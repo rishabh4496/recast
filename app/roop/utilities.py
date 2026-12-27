@@ -7,9 +7,8 @@ import shutil
 import ssl
 import subprocess
 import sys
-import urllib
+import urllib.request
 import torch
-import gradio
 import tempfile
 import cv2
 import zipfile
@@ -413,23 +412,41 @@ def is_video(video_path: str) -> bool:
 
 
 def conditional_download(download_directory_path: str, urls: List[str]) -> None:
-    if not os.path.exists(download_directory_path):
-        os.makedirs(download_directory_path)
+    os.makedirs(download_directory_path, exist_ok=True)
     for url in urls:
         download_file_path = os.path.join(
             download_directory_path, os.path.basename(url)
         )
         if not os.path.exists(download_file_path):
-            request = urllib.request.urlopen(url)  # type: ignore[attr-defined]
-            total = int(request.headers.get("Content-Length", 0))
+            _download_file(url, download_file_path)
+
+
+def _download_file(url: str, destination: str) -> None:
+    """Download to a .part file and rename it only once it is complete, so an
+    interrupted download is never mistaken for a finished one."""
+    part_path = f"{destination}.part"
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, open(part_path, "wb") as part:
+            total = int(response.headers.get("Content-Length") or 0)
+            received = 0
             with tqdm(
-                total=total,
-                desc=f"Downloading {url}",
+                total=total or None,
+                desc=f"Downloading {os.path.basename(destination)}",
                 unit="B",
                 unit_scale=True,
                 unit_divisor=1024,
             ) as progress:
-                urllib.request.urlretrieve(url, download_file_path, reporthook=lambda count, block_size, total_size: progress.update(block_size))  # type: ignore[attr-defined]
+                while chunk := response.read(1024 * 1024):
+                    part.write(chunk)
+                    received += len(chunk)
+                    progress.update(len(chunk))
+        if total and received != total:
+            raise IOError(f"Incomplete download of {url}: got {received} of {total} bytes")
+        os.replace(part_path, destination)
+    except BaseException:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+        raise
 
 
 def get_local_files_from_folder(folder: str) -> List[str]:
@@ -594,6 +611,8 @@ def open_folder(path: str):
 
 
 def create_version_html() -> str:
+    import gradio  # only the legacy UI needs it
+
     python_version = ".".join([str(x) for x in sys.version_info[0:3]])
     versions_html = f"""
 python: <span title="{sys.version}">{python_version}</span>
