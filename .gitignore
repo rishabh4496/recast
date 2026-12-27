@@ -27,3 +27,8 @@ app/config.yaml
 app/saved_configs
 
 # app/output and app/temp are already ignored above as directories
+
+# Uploads, running jobs and finished results
+/data/
+/web/node_modules/
+/web/dist/

@@ -1,0 +1,233 @@
+"""The only module that talks to the swap engine in app/roop.
+
+The engine keeps its settings and models in module globals, so everything here
+runs one at a time behind `Engine.lock`.
+"""
+import mimetypes
+import os
+import shutil
+import sys
+import threading
+import zipfile
+from contextlib import contextmanager
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .options import ENHANCERS, MASKS, MODES, NO_FACE, SwapOptions
+
+APP_DIR = Path(__file__).resolve().parent.parent / "app"
+sys.path.insert(0, str(APP_DIR))
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")  # no update check on every start
+mimetypes.add_type("video/x-matroska", ".mkv")  # unknown to Python 3.10
+mimetypes.add_type("video/webm", ".webm")
+
+FACE_MODELS = ["landmark_3d_68", "landmark_2d_106", "detection", "recognition"]
+MAX_FACESET_IMAGES = 200
+MAX_FACESET_IMAGE_BYTES = 50 * 1024 * 1024
+
+
+class EngineError(Exception):
+    """A problem the user can understand and act on."""
+
+
+class EngineBusy(EngineError):
+    """The engine is working on something else."""
+
+
+def read_image(data: bytes):
+    return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+
+
+def crop_face(frame, face, padding=0.35):
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = face.bbox[:4]
+    pad = max(x2 - x1, y2 - y1) * padding
+    return frame[max(0, int(y1 - pad)):min(h, int(y2 + pad)), max(0, int(x1 - pad)):min(w, int(x2 + pad))]
+
+
+class Engine:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state = "starting"  # starting, ready or error
+        self.message = "Starting"
+        self.provider = None
+        self._cancel = threading.Event()
+
+    # ── start ────────────────────────────────────────────────────────────────
+    def start(self):
+        try:
+            with self.lock:
+                self._start()
+            self.state, self.message = "ready", "Ready"
+        except Exception as exc:
+            self.state, self.message = "error", f"The engine could not start: {exc}"
+            raise
+
+    def _start(self):
+        self.message = "Loading the engine"
+        import roop.core as core
+        import roop.face_util as face_util
+        import roop.globals as g
+        import roop.utilities as util
+        from settings import Settings
+
+        self.core, self.faces, self.g, self.util = core, face_util, g, util
+        if not shutil.which("ffmpeg"):
+            raise EngineError("ffmpeg is not installed")
+        g.CFG = Settings(str(APP_DIR / "no-config-file"))  # defaults; the server sends its own options
+        g.CFG.output_template = "{file}"
+        g.log_level = "error"
+        g.keep_frames = g.wait_after_extraction = False  # waiting would block on the console
+        g.execution_threads = g.CFG.max_threads
+        g.max_memory = None
+        g.execution_providers = core.decode_execution_providers(["cuda" if util.has_cuda_device() else "cpu"])
+        first = g.execution_providers[0]
+        self.provider = (first[0] if isinstance(first, tuple) else first).replace("ExecutionProvider", "")
+        g.g_desired_face_analysis = list(FACE_MODELS)
+        self.message = "Checking the models"
+        if not core.pre_check():
+            raise EngineError("the engine's own check failed")
+        self.message = "Loading the face detector"
+        face_util.get_face_analyser()
+
+    def require_ready(self):
+        if self.state != "ready":
+            raise EngineError(self.message)
+
+    @contextmanager
+    def _turn(self):
+        """Wait briefly for the engine; a running job would take too long."""
+        self.require_ready()
+        if not self.lock.acquire(timeout=20):
+            raise EngineBusy("Recast is busy swapping. Wait for the job to finish, or stop it.")
+        try:
+            yield
+        finally:
+            self.lock.release()
+
+    # ── faces ────────────────────────────────────────────────────────────────
+    def detect(self, frame):
+        faces = self.faces.get_all_faces_any_orientation(frame)
+        if faces is None:
+            raise EngineError("Face detection failed, see the server log")
+        return faces
+
+    def find_faces(self, frame):
+        """[(face, thumbnail)] from left to right."""
+        with self._turn():
+            return [(face, crop_face(frame, face)) for face in self.detect(frame)]
+
+    def _face_set(self, pairs):
+        from roop.FaceSet import FaceSet
+        face_set = FaceSet()
+        for face, image in pairs:
+            face_set.faces.append(face)
+            face_set.ref_images.append(image)
+        face_set.AverageEmbeddings()
+        return face_set
+
+    def sources_from_image(self, frame):
+        """One source per face in the picture: [(face set, thumbnail)]."""
+        return [(self._face_set([(face, crop_face(frame, face, 0.5))]), thumb)
+                for face, thumb in self.find_faces(frame)]
+
+    def source_from_faceset(self, path):
+        """A .fsz file is a zip of pictures of one person."""
+        pairs, thumb = [], None
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = [i for i in archive.infolist() if i.filename.lower().endswith(".png")]
+                if len(names) > MAX_FACESET_IMAGES or any(i.file_size > MAX_FACESET_IMAGE_BYTES for i in names):
+                    raise EngineError("This faceset is too large")
+                for info in names:
+                    frame = read_image(archive.read(info))
+                    if frame is None:
+                        continue
+                    for face, crop in self.find_faces(frame):
+                        pairs.append((face, frame))
+                        thumb = crop if thumb is None else thumb
+        except zipfile.BadZipFile:
+            raise EngineError("This is not a valid faceset file")
+        return [(self._face_set(pairs), thumb)] if pairs else []
+
+    # ── swapping ─────────────────────────────────────────────────────────────
+    def _apply(self, options: SwapOptions, face_sets, target_faces):
+        g = self.g
+        g.selected_enhancer = ENHANCERS[options.enhancer][0]
+        g.distance_threshold = options.max_face_distance
+        g.blend_ratio = options.enhancer_blend
+        g.det_score_threshold = options.detection_threshold
+        g.face_swap_mode = MODES[options.mode]
+        g.no_face_action = NO_FACE.index(options.no_face)
+        g.autorotate_faces = options.auto_rotate
+        g.subsample_size = options.resolution
+        g.skip_audio = not options.keep_audio
+        g.video_encoder = options.video_codec
+        g.video_quality = options.video_quality
+        g.CFG.output_image_format = options.image_format
+        g.CFG.output_video_format = options.video_format
+        g.INPUT_FACESETS = list(face_sets)
+        g.TARGET_FACES = list(target_faces)
+        for face_set in face_sets:
+            for face in face_set.faces:
+                face.mask_offsets = options.mask_offsets()
+
+    @staticmethod
+    def _mask(options):
+        return None if options.mask == "clip" and not options.mask_text.strip() else MASKS[options.mask][0]
+
+    @staticmethod
+    def _expression(options):
+        return None if options.expression == "none" else options.expression
+
+    def preview(self, frame, options: SwapOptions, face_sets, target_faces):
+        from roop.ProcessOptions import ProcessOptions
+        with self._turn():
+            self._apply(options, face_sets, target_faces)
+            return self.core.live_swap(frame, ProcessOptions(
+                self.core.get_processing_plugins(self._mask(options)), options.max_face_distance,
+                options.enhancer_blend, MODES[options.mode], 0, options.mask_text, None,
+                options.swap_steps, options.resolution, False, options.restore_mouth,
+                use_3d_recon=options.match_pose, use_source_bank=options.source_bank,
+                inner_mouth_blend=options.inner_mouth_blend,
+                expression_strength=options.expression_strength, expression_preset=self._expression(options)))
+
+    def run(self, items, output_dir, options: SwapOptions, face_sets, target_faces, on_progress):
+        """Swap whole files. `items` is [(path, start, end, fps)] with `end` exclusive.
+
+        Results land in `output_dir` under the name of their input file.
+        Returns the number of frames the GPU failed on, which stay unswapped.
+        """
+        core, g = self.core, self.g
+        done, last, manager = 0, 0, None
+
+        def progress(position, **_):
+            nonlocal done, last, manager
+            manager = core.process_mgr
+            if position[0] < last:  # the next file starts counting from one again
+                done += last
+            last = position[0]
+            if self._cancel.is_set():
+                g.processing = False
+            on_progress(done + last)
+
+        with self.lock:
+            self._apply(options, face_sets, target_faces)
+            g.output_path = str(output_dir)
+            try:
+                core.batch_process_regular(
+                    [core.ProcessEntry(str(path), start, end, fps) for path, start, end, fps in items],
+                    self._mask(options), options.mask_text, True, None, options.restore_mouth,
+                    options.swap_steps, progress, 0, use_3d_recon=options.match_pose,
+                    use_source_bank=options.source_bank, inner_mouth_blend=options.inner_mouth_blend,
+                    expression_strength=options.expression_strength, expression_preset=self._expression(options))
+            finally:
+                g.processing = False
+                self._cancel.clear()
+        return manager.num_failed_frames if manager else 0
+
+    def cancel(self):
+        self._cancel.set()
+        self.g.processing = False

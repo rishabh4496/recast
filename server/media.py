@@ -1,0 +1,109 @@
+"""Uploaded pictures and videos: what they are, and how to read one frame."""
+import os
+import re
+import shutil
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
+VIDEOS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".gif"}
+
+
+class MediaError(Exception):
+    pass
+
+
+def clean_name(name):
+    """The bare file name, without anything Windows does not allow in one."""
+    name = unicodedata.normalize("NFC", os.path.basename((name or "").replace("\\", "/")))
+    stem, ext = os.path.splitext(name)
+    stem = re.sub(r'[<>:"/|?*\x00-\x1f]', "_", stem).strip(" .")[:120] or "file"
+    if re.fullmatch(r"(?i)con|prn|aux|nul|com\d|lpt\d", stem):
+        stem = f"_{stem}"
+    return stem, ext.lower()
+
+
+def jpeg(frame, width=None, quality=88):
+    if width and frame.shape[1] > width:
+        height = max(1, round(frame.shape[0] * width / frame.shape[1]))
+        frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+    ok, data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise MediaError("The picture could not be encoded")
+    return data.tobytes()
+
+
+@dataclass
+class Target:
+    id: str
+    name: str
+    path: Path
+    kind: str  # image or video
+    width: int
+    height: int
+    frames: int
+    fps: float
+    has_audio: bool = False
+    faces: dict = field(default_factory=dict)  # face id -> (face, thumbnail)
+
+    def info(self):
+        return {"id": self.id, "name": self.name, "kind": self.kind, "width": self.width,
+                "height": self.height, "frames": self.frames, "fps": round(self.fps, 3),
+                "duration": round(self.frames / self.fps, 3) if self.fps else 0}
+
+    def frame(self, index):
+        """Frame `index`, counting from 0."""
+        if not 0 <= index < self.frames:
+            raise MediaError(f"This file has frames 0 to {self.frames - 1}")
+        if self.path.suffix == ".webp" and self.kind == "video":
+            from roop.capturer import get_video_frame
+            frame = get_video_frame(str(self.path), index + 1)
+        elif self.kind == "image":
+            frame = cv2.imdecode(np.fromfile(self.path, np.uint8), cv2.IMREAD_COLOR)
+        else:
+            capture = cv2.VideoCapture(str(self.path))
+            try:
+                capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+                frame = capture.read()[1]
+            finally:
+                capture.release()
+        if frame is None:
+            raise MediaError("This frame could not be read")
+        return frame
+
+
+def open_target(target_id, name, path: Path):
+    """Check that an uploaded file really is a picture or video we can read."""
+    from roop.utilities import detect_fps, is_animated_webp
+    ext = path.suffix
+    if ext in IMAGES and not is_animated_webp(str(path)):
+        frame = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise MediaError(f"{name} is not a readable picture")
+        return Target(target_id, name, path, "image", frame.shape[1], frame.shape[0], 1, 0)
+    if ext not in VIDEOS | {".webp"}:
+        raise MediaError(f"{name}: this file type is not supported")
+    from roop.capturer import get_video_frame_total
+    frames = get_video_frame_total(str(path))
+    fps = detect_fps(str(path)) or 0
+    if frames < 1 or not 0 < fps < 1000:
+        raise MediaError(f"{name} is not a readable video")
+    target = Target(target_id, name, path, "video", 0, 0, frames, fps)
+    target.height, target.width = target.frame(0).shape[:2]
+    return target
+
+
+def save_result(source: Path, folder: Path, name: str):
+    """Move a finished file to `folder` as `name`, never replacing another one."""
+    folder.mkdir(parents=True, exist_ok=True)
+    stem, ext = os.path.splitext(name)
+    for number in range(1, 10000):
+        target = folder / (name if number == 1 else f"{stem} ({number}){ext}")
+        if not target.exists():
+            shutil.move(source, target)
+            return target
+    raise MediaError("Too many results with the same name")

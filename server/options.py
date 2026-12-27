@@ -1,0 +1,109 @@
+"""The swap settings a client can send, and the choices the UI can offer."""
+import os
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+MODELS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app", "models")
+
+Unit = Annotated[float, Field(ge=0, le=1)]
+Scale = Annotated[float, Field(ge=0, le=2)]
+Blend = Annotated[float, Field(ge=0, le=200)]
+
+# choice -> (engine name, model files, download size in MB)
+ENHANCERS = {
+    "none": (None, [], 0),
+    "gpen": ("GPEN", ["GPEN-BFR-512.onnx"], 284),
+    "gfpgan": ("GFPGAN", ["GFPGANv1.4.onnx"], 340),
+    "codeformer": ("Codeformer", ["CodeFormer/CodeFormerv0.1.onnx"], 377),
+    "restoreformer": ("Restoreformer++", ["restoreformer_plus_plus.onnx"], 294),
+    "dmdnet": ("DMDNet", ["DMDNet.pth"], 604),
+}
+MASKS = {
+    "none": (None, [], 0),
+    "xseg": ("mask_xseg", ["xseg.onnx"], 70),
+    # CLIP's own 351 MB model is stored in the user's cache folder, not here
+    "clip": ("mask_clip2seg", ["CLIP/rd64-uni-refined.pth"], 356),
+}
+SWAPPERS = {"inswapper": ("inswapper", ["inswapper_128.onnx"], 554)}
+NO_FACE = ["keep", "retry_rotated", "skip", "skip_if_other_person", "repeat_last"]
+MODES = {"all": "all", "first": "first", "in_order": "all_input", "selected": "selected"}
+CODECS = {
+    "mp4": ["libx264", "libx265", "h264_nvenc", "hevc_nvenc"],
+    "mkv": ["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "libvpx-vp9"],
+    "webm": ["libvpx-vp9"],
+}
+
+
+class SwapOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # who gets swapped
+    mode: Literal["all", "first", "in_order", "selected"] = "all"
+    max_face_distance: Annotated[float, Field(ge=0.01, le=1)] = 0.85
+    detection_threshold: Annotated[float, Field(ge=0.3, le=0.8)] = 0.5
+    auto_rotate: bool = True
+    no_face: Literal["keep", "retry_rotated", "skip", "skip_if_other_person", "repeat_last"] = "retry_rotated"
+
+    # models and quality
+    swapper: Literal["inswapper"] = "inswapper"
+    enhancer: Literal["none", "gpen", "gfpgan", "codeformer", "restoreformer", "dmdnet"] = "gpen"
+    enhancer_blend: Unit = 0.8
+    resolution: Literal[128, 256, 512] = 256
+    swap_steps: Annotated[int, Field(ge=1, le=5)] = 1
+
+    # masking
+    mask: Literal["none", "xseg", "clip"] = "xseg"
+    mask_text: Annotated[str, Field(max_length=300)] = "cup,hands,hair,banana"
+    mask_top: Scale = 0
+    mask_bottom: Scale = 0
+    mask_left: Scale = 0
+    mask_right: Scale = 0
+    face_edge_blend: Blend = 20
+
+    # mouth and expression
+    restore_mouth: bool = False
+    mouth_edge_blend: Blend = 10
+    mouth_top: Scale = 1
+    mouth_bottom: Scale = 1
+    mouth_left: Scale = 1
+    mouth_right: Scale = 1
+    inner_mouth_blend: Unit = 0
+    expression: Literal["none", "Happy", "Sad", "Angry", "Surprised", "Fear", "Disgusted", "Pain", "Terror", "Ecstasy"] = "none"
+    expression_strength: Unit = 0
+
+    # experimental
+    match_pose: bool = False
+    source_bank: bool = False
+
+    # output
+    image_format: Literal["png", "jpg", "webp"] = "png"
+    video_format: Literal["mp4", "mkv", "webm"] = "mp4"
+    video_codec: Literal["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "libvpx-vp9"] = "libx264"
+    video_quality: Annotated[int, Field(ge=0, le=51)] = 14
+    keep_audio: bool = True
+
+    @model_validator(mode="after")
+    def codec_fits_container(self):
+        if self.video_codec not in CODECS[self.video_format]:
+            raise ValueError(f"{self.video_format} files cannot use the {self.video_codec} encoder")
+        return self
+
+    def mask_offsets(self):
+        return [self.mask_top, self.mask_bottom, self.mask_left, self.mask_right,
+                self.face_edge_blend, self.mouth_edge_blend,
+                self.mouth_top, self.mouth_bottom, self.mouth_left, self.mouth_right]
+
+
+def catalogue():
+    def models(table):
+        return [{"id": key, "installed": all(os.path.isfile(os.path.join(MODELS_DIR, f)) for f in files),
+                 "download_mb": size} for key, (_, files, size) in table.items()]
+    return {
+        "defaults": SwapOptions().model_dump(),
+        "schema": SwapOptions.model_json_schema()["properties"],
+        "swappers": models(SWAPPERS),
+        "enhancers": models(ENHANCERS),
+        "masks": models(MASKS),
+        "codecs": CODECS,
+    }
