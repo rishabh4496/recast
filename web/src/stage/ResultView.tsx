@@ -1,0 +1,75 @@
+import { useRef, useState, type CSSProperties } from "react";
+import { resultUrl } from "../api/client";
+import type { Result } from "../api/types";
+import { useStore } from "../store";
+import { Button, IconButton } from "../ui/ui";
+import { MiniMap, ZoomBar } from "./ViewTools";
+import type { Viewport } from "./viewport";
+
+const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+
+/** A finished file, with the same zoom as the editor. Remount it (`key`) for another file. */
+export function ResultView({ result, viewport }: { result: Result; viewport: Viewport }) {
+  const view = useStore((s) => s.view), remove = useStore((s) => s.deleteResult);
+  const [asking, setAsking] = useState(false);
+  const [size, setSize] = useState<{ width: number; height: number } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [time, setTime] = useState({ now: 0, total: 0 });
+  const video = useRef<HTMLVideoElement>(null);
+  const src = resultUrl(result.name);
+  const loaded = (width: number, height: number) => { viewport.setMedia(width, height); setSize({ width, height }); };
+  const toggle = () => {
+    if (video.current?.paused) video.current.play().catch(() => {});
+    else video.current?.pause();
+  };
+  return (
+    <>
+      <div className="stage-tilt">
+        <div className="stage-plane" style={size ?? { opacity: 0 }}>
+          <div className="stage-pane" style={size ?? undefined}>
+            {result.kind === "image" ? (
+              <img src={src} alt={`Finished swap ${result.name}`} draggable={false} onError={() => setFailed(true)}
+                onLoad={(event) => loaded(event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)} />
+            ) : (
+              <video ref={video} src={src} playsInline autoPlay loop muted={muted} onError={() => setFailed(true)}
+                onLoadedMetadata={(event) => { loaded(event.currentTarget.videoWidth, event.currentTarget.videoHeight); setTime({ now: 0, total: event.currentTarget.duration }); }}
+                onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
+                onTimeUpdate={(event) => setTime({ now: event.currentTarget.currentTime, total: event.currentTarget.duration })} />
+            )}
+          </div>
+        </div>
+      </div>
+      {failed && <p className="stage-notice" role="alert">⚠️ This file cannot be shown here. You can still download it.</p>}
+      <div className="stage-top">
+        <div className="stage-bar stage-ui">
+          <Button look="ghost" emoji="↩️" onClick={() => view(null)}>Back to editing</Button>
+          <span className="stage-result-name">🎉 <strong title={result.name}>{result.name}</strong></span>
+          {asking ? (
+            <>
+              <Button look="soft" className="stage-danger" onClick={() => void remove(result.name)}>Delete for good</Button>
+              <Button look="ghost" onClick={() => setAsking(false)}>Keep</Button>
+            </>
+          ) : <IconButton emoji="🗑️" label="Delete this swap" onClick={() => setAsking(true)} />}
+          <a className="btn btn-solid" href={resultUrl(result.name, true)} download={result.name}><span className="btn-emoji" aria-hidden>⬇️</span><span>Download</span></a>
+        </div>
+      </div>
+      <div className="stage-bottom">
+        {result.kind === "video" ? (
+          <div className="stage-bar stage-player stage-ui">
+            <IconButton emoji={playing ? "⏸️" : "▶️"} label={playing ? "Pause" : "Play"} onClick={toggle} />
+            <input type="range" min={0} max={time.total || 1} step={0.01} value={time.now} aria-label="Position" aria-valuetext={clock(time.now)}
+              style={{ "--fill": `${(time.now / (time.total || 1)) * 100}%` } as CSSProperties}
+              onChange={(event) => { if (video.current) video.current.currentTime = Number(event.target.value); }} />
+            <span className="mono">{clock(time.now)} / {clock(time.total)}</span>
+            <IconButton emoji={muted ? "🔇" : "🔊"} label={muted ? "Sound on" : "Sound off"} onClick={() => setMuted(!muted)} />
+          </div>
+        ) : <span />}
+        <ZoomBar viewport={viewport} />
+        <p className="stage-bar stage-facts mono stage-result-facts">{size && `${size.width}×${size.height} · `}{(result.size / 2 ** 20).toFixed(1)} MB</p>
+      </div>
+      {size && <MiniMap viewport={viewport} src={result.kind === "image" ? src : null} aspect={size.width / size.height} />}
+    </>
+  );
+}

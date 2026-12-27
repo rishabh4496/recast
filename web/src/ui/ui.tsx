@@ -1,0 +1,85 @@
+// Shared controls. Use these everywhere so all panels feel like one product.
+import { useId, type ButtonHTMLAttributes, type CSSProperties, type ReactNode } from "react";
+import "./ui.css";
+
+export function Panel({ title, emoji, actions, children, className = "" }: {
+  title?: string; emoji?: string; actions?: ReactNode; children: ReactNode; className?: string;
+}) {
+  return (
+    <section className={`panel ${className}`}>
+      {title && (
+        <header className="panel-head">
+          <h2>{emoji && <span aria-hidden>{emoji}</span>} {title}</h2>
+          {actions}
+        </header>
+      )}
+      {children}
+    </section>
+  );
+}
+
+export function Button({ look = "soft", emoji, children, className = "", ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & {
+  look?: "soft" | "solid" | "ghost"; emoji?: string;
+}) {
+  return (
+    <button type="button" className={`btn btn-${look} ${className}`} {...rest}>
+      {emoji && <span className="btn-emoji" aria-hidden>{emoji}</span>}
+      {children && <span>{children}</span>}
+    </button>
+  );
+}
+
+/** A round button with only an emoji; `label` is its tooltip and accessible name. */
+export function IconButton({ emoji, label, pressed, className = "", ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & {
+  emoji: string; label: string; pressed?: boolean;
+}) {
+  return (
+    <button type="button" className={`icon-btn ${className}`} title={label} aria-label={label} aria-pressed={pressed} {...rest}>
+      <span aria-hidden>{emoji}</span>
+    </button>
+  );
+}
+
+export function Slider({ label, emoji, value, min = 0, max = 1, step = 0.01, format, onChange, hint, disabled }: {
+  label: string; emoji?: string; value: number; min?: number; max?: number; step?: number;
+  format?: (value: number) => string; onChange: (value: number) => void; hint?: string; disabled?: boolean;
+}) {
+  const id = useId();
+  const text = format ? format(value) : String(Math.round(value * 100) / 100);
+  return (
+    <div className="field" title={hint}>
+      <label htmlFor={id}>{emoji && <span aria-hidden>{emoji} </span>}{label}</label>
+      <output htmlFor={id}>{text}</output>
+      <input id={id} type="range" min={min} max={max} step={step} value={value} disabled={disabled} aria-valuetext={text}
+        style={{ "--fill": `${((value - min) / (max - min)) * 100}%` } as CSSProperties}
+        onChange={(event) => onChange(Number(event.target.value))} />
+    </div>
+  );
+}
+
+export function Toggle({ label, emoji, checked, onChange, hint, disabled }: {
+  label: string; emoji?: string; checked: boolean; onChange: (checked: boolean) => void; hint?: string; disabled?: boolean;
+}) {
+  return (
+    <label className="toggle" title={hint}>
+      <span>{emoji && <span aria-hidden>{emoji} </span>}{label}</span>
+      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
+    </label>
+  );
+}
+
+export function Segmented<T extends string | number>({ label, value, options, onChange }: {
+  label: string; value: T; options: { value: T; label: string; emoji?: string; hint?: string }[]; onChange: (value: T) => void;
+}) {
+  return (
+    <div className="segmented" role="radiogroup" aria-label={label}>
+      {options.map((option) => (
+        <button key={option.value} type="button" role="radio" aria-checked={option.value === value} title={option.hint}
+          onClick={() => onChange(option.value)}>
+          {option.emoji && <span aria-hidden>{option.emoji}</span>}
+          <span>{option.label}</span>
+        </button>
+      ))}
+    </div>
+  );
+}

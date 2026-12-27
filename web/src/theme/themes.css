@@ -1,0 +1,61 @@
+/* Tokens. Components only use these variables, never raw colours. */
+:root {
+  --font-body: "Manrope Variable", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, monospace;
+  --ease: cubic-bezier(0.2, 0.9, 0.25, 1);
+  --spring: linear(0, 0.36 9%, 0.84 20%, 1.06 30%, 1.08 37%, 1.01 54%, 0.995 70%, 1);
+}
+[data-theme="nebula"] {
+  color-scheme: dark;
+  --bg: radial-gradient(120% 90% at 75% 0%, #2a2350 0%, #14152c 45%, #0b0c1a 100%);
+  --ink: #eef0ff; --ink-2: #b3b8dc; --ink-3: #8389b3;
+  --panel: rgb(29 31 60 / 0.72); --raise: rgb(139 152 224 / 0.13); --raise-2: rgb(139 152 224 / 0.24); --line: rgb(160 172 240 / 0.2);
+  --accent: #8ea6ff; --accent-ink: #0c1030; --hot: #ff8b6b; --hot-ink: #2b0d04; --ok: #7fe3b0; --bad: #ff8a98;
+  --radius: 20px; --radius-s: 11px; --blur: 22px; --shadow: 0 24px 60px rgb(4 5 18 / 0.5);
+  --font-display: "Unbounded Variable", sans-serif;
+}
+[data-theme="biolume"] {
+  color-scheme: dark;
+  --bg: radial-gradient(90% 110% at 20% 100%, #0d4a43 0%, #07251f 45%, #041310 100%);
+  --ink: #e6fff4; --ink-2: #a0cdbb; --ink-3: #74a08f;
+  --panel: rgb(8 40 34 / 0.74); --raise: rgb(95 242 180 / 0.1); --raise-2: rgb(95 242 180 / 0.2); --line: rgb(95 242 180 / 0.2);
+  --accent: #5ff2b4; --accent-ink: #03231a; --hot: #ffd36a; --hot-ink: #2d1f00; --ok: #5ff2b4; --bad: #ff9a8a;
+  --radius: 28px; --radius-s: 15px; --blur: 18px; --shadow: 0 24px 60px rgb(0 16 12 / 0.55);
+  --font-display: "Unbounded Variable", sans-serif;
+}
+[data-theme="noir"] {
+  color-scheme: dark;
+  --bg: linear-gradient(180deg, #1b1b1a 0%, #0c0c0c 60%, #060606 100%);
+  --ink: #f3f1ec; --ink-2: #b5b2ab; --ink-3: #8a8780;
+  --panel: rgb(20 20 19 / 0.92); --raise: rgb(243 241 236 / 0.07); --raise-2: rgb(243 241 236 / 0.15); --line: rgb(243 241 236 / 0.18);
+  --accent: #f3f1ec; --accent-ink: #10100f; --hot: #ff3a2f; --hot-ink: #190200; --ok: #b9d8a8; --bad: #ff7a70;
+  --radius: 3px; --radius-s: 2px; --blur: 0px; --shadow: 0 18px 40px rgb(0 0 0 / 0.6);
+  --font-display: "Bricolage Grotesque Variable", sans-serif;
+}
+[data-theme="solar"] {
+  color-scheme: light;
+  --bg: linear-gradient(190deg, #ffd0a6 0%, #ffb3a0 38%, #e9a3c4 74%, #b89be0 100%);
+  --ink: #341021; --ink-2: #6a3546; --ink-3: #7f4a58;
+  --panel: rgb(255 244 236 / 0.78); --raise: rgb(120 30 40 / 0.08); --raise-2: rgb(120 30 40 / 0.16); --line: rgb(120 30 40 / 0.2);
+  --accent: #b3261e; --accent-ink: #fff6f0; --hot: #6a2bd9; --hot-ink: #ffffff; --ok: #1d6b45; --bad: #a80f2b;
+  --radius: 24px; --radius-s: 12px; --blur: 20px; --shadow: 0 22px 50px rgb(120 40 60 / 0.24);
+  --font-display: "Bricolage Grotesque Variable", sans-serif;
+}
+[data-theme="glacier"] {
+  color-scheme: light;
+  --bg: linear-gradient(165deg, #f4fafd 0%, #d3e5ef 50%, #a9c8dc 100%);
+  --ink: #0b2233; --ink-2: #3b566a; --ink-3: #4f6a7d;
+  --panel: rgb(255 255 255 / 0.7); --raise: rgb(11 60 100 / 0.07); --raise-2: rgb(11 60 100 / 0.15); --line: rgb(11 60 100 / 0.17);
+  --accent: #0b57c9; --accent-ink: #ffffff; --hot: #d32452; --hot-ink: #ffffff; --ok: #0f6b4b; --bad: #b3123c;
+  --radius: 12px; --radius-s: 7px; --blur: 26px; --shadow: 0 20px 50px rgb(20 60 90 / 0.2);
+  --font-display: "Unbounded Variable", sans-serif;
+}
+[data-theme="candy"] {
+  color-scheme: light;
+  --bg: radial-gradient(80% 80% at 15% 10%, #fff3b8 0%, transparent 60%), radial-gradient(90% 90% at 95% 90%, #a8f0e4 0%, transparent 60%), #ffc4e1;
+  --ink: #43092f; --ink-2: #7a2f60; --ink-3: #8a4270;
+  --panel: rgb(255 250 253 / 0.86); --raise: rgb(196 18 123 / 0.09); --raise-2: rgb(196 18 123 / 0.18); --line: rgb(196 18 123 / 0.24);
+  --accent: #c4127b; --accent-ink: #ffffff; --hot: #00827c; --hot-ink: #ffffff; --ok: #00705a; --bad: #b0102f;
+  --radius: 34px; --radius-s: 18px; --blur: 10px; --shadow: 0 16px 0 -4px rgb(196 18 123 / 0.16), 0 26px 44px rgb(140 20 90 / 0.18);
+  --font-display: "Unbounded Variable", sans-serif;
+}

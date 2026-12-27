@@ -28,6 +28,7 @@ class Job:
     created: float = field(default_factory=time.time)
     started: float = 0
     finished: float = 0
+    first_frame: float = 0  # when it was done; loading the models before it says nothing about the speed
     cancelled: bool = False
 
     @property
@@ -36,7 +37,8 @@ class Job:
 
     def info(self):
         elapsed = (self.finished or time.time()) - self.started if self.started else 0
-        fps = self.done / elapsed if elapsed > 0 else 0
+        swapping = (self.finished or time.time()) - self.first_frame if self.first_frame else 0
+        fps = (self.done - 1) / swapping if self.done > 1 and swapping > 0 else 0
         left = (self.total - self.done) / fps if fps and self.state == "running" else None
         return {"id": self.id, "state": self.state, "message": self.message, "done": self.done,
                 "total": self.total, "progress": round(self.done / self.total, 4) if self.total else 0,
@@ -117,6 +119,7 @@ class JobQueue:
         def progress(done):
             nonlocal last_told
             job.done = min(done, job.total)
+            job.first_frame = job.first_frame or time.time()
             if not job.cancelled:
                 job.message = "Swapping"
             if time.monotonic() - last_told > 0.1:

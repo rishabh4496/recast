@@ -1,0 +1,66 @@
+// Mirrors server/app.py and server/options.py.
+export type EngineInfo = { state: "starting" | "ready" | "error"; message: string; provider: string | null };
+export type Gpu = { name: string; memory_used: number; memory_total: number }; // bytes
+export type Status = { engine: EngineInfo; gpu: Gpu | null };
+
+/** A face to put on somebody. `thumb` is a URL. */
+export type Source = { id: string; name: string; pictures: number; thumb: string };
+/** A picture or video to change. `frames` is 1 and `fps` 0 for pictures. */
+export type Target = {
+  id: string; name: string; kind: "image" | "video"; width: number; height: number;
+  frames: number; fps: number; duration: number;
+};
+/** A face found in a target. `box` is x1, y1, x2, y2 in target pixels. */
+export type TargetFace = { id: string; box: [number, number, number, number]; score: number; thumb: string };
+
+export type SwapOptions = {
+  mode: "all" | "first" | "in_order" | "selected";
+  max_face_distance: number; // 0.01 to 1
+  detection_threshold: number; // 0.3 to 0.8
+  auto_rotate: boolean;
+  no_face: "keep" | "retry_rotated" | "skip" | "skip_if_other_person" | "repeat_last";
+  swapper: "inswapper";
+  enhancer: "none" | "gpen" | "gfpgan" | "codeformer" | "restoreformer" | "dmdnet";
+  enhancer_blend: number; // 0 to 1
+  resolution: 128 | 256 | 512;
+  swap_steps: number; // 1 to 5
+  mask: "none" | "xseg" | "clip";
+  mask_text: string;
+  mask_top: number; mask_bottom: number; mask_left: number; mask_right: number; // 0 to 2
+  face_edge_blend: number; // 0 to 200
+  restore_mouth: boolean;
+  mouth_edge_blend: number; // 0 to 200
+  mouth_top: number; mouth_bottom: number; mouth_left: number; mouth_right: number; // 0 to 2
+  inner_mouth_blend: number; // 0 to 1
+  expression: "none" | "Happy" | "Sad" | "Angry" | "Surprised" | "Fear" | "Disgusted" | "Pain" | "Terror" | "Ecstasy";
+  expression_strength: number; // 0 to 1
+  match_pose: boolean;
+  source_bank: boolean;
+  image_format: "png" | "jpg" | "webp";
+  video_format: "mp4" | "mkv" | "webm";
+  video_codec: "libx264" | "libx265" | "h264_nvenc" | "hevc_nvenc" | "libvpx-vp9";
+  video_quality: number; // 0 (best) to 51
+  keep_audio: boolean;
+};
+
+export type ModelInfo = { id: string; installed: boolean; download_mb: number };
+export type Catalogue = {
+  defaults: SwapOptions;
+  swappers: ModelInfo[]; enhancers: ModelInfo[]; masks: ModelInfo[];
+  codecs: Record<SwapOptions["video_format"], SwapOptions["video_codec"][]>;
+};
+
+export type JobState = "queued" | "running" | "done" | "cancelled" | "error";
+export type Job = {
+  id: string; state: JobState; message: string; done: number; total: number; progress: number; // 0 to 1
+  fps: number; elapsed: number; seconds_left: number | null; targets: string[]; results: string[]; created: number;
+};
+export type Result = { name: string; size: number; created: number; kind: "image" | "video" };
+
+export type Selection = {
+  options: SwapOptions; source_ids: string[]; assignments: { face_id: string; source_id: string }[];
+};
+export type ServerEvent =
+  | { type: "hello"; engine: EngineInfo; jobs: Job[] }
+  | { type: "engine"; engine: EngineInfo }
+  | { type: "job"; job: Job };

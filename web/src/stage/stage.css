@@ -1,0 +1,81 @@
+.stage { position: absolute; inset: 0; overflow: hidden; container: stage / inline-size; perspective: 1400px; touch-action: none; cursor: grab; outline: none; user-select: none; }
+.stage:focus-visible { outline: none; } /* it takes the focus on every click; its tools have their own rings */
+.stage[data-dragging] { cursor: grabbing; }
+.stage:fullscreen { background: var(--bg); }
+.stage-ui { cursor: default; touch-action: auto; }
+
+/* The picture. --zoom, --x, --y and the tilt come from viewport.ts */
+.stage-tilt { position: absolute; inset: 0; transform: rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg)); transition: transform 0.5s var(--ease); }
+.stage-plane { position: absolute; left: 50%; top: 50%; display: flex; justify-content: space-between; transform: translate(-50%, -50%) translate(var(--x, 0), var(--y, 0)) scale(var(--zoom, 1)); }
+.stage-pane { position: relative; flex: none; border-radius: calc(10px / var(--zoom, 1)); background: var(--raise); box-shadow: 0 calc(26px / var(--zoom, 1)) calc(70px / var(--zoom, 1)) rgb(0 0 0 / 0.42); animation: stage-in 0.7s var(--ease) backwards; }
+@keyframes stage-in { from { opacity: 0; transform: perspective(1600px) rotateX(-14deg) scale(0.9); } }
+.stage-pane > :is(img, video), .stage-swap, .stage-swap img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: inherit; }
+.stage-pane > :is(img, video) { object-fit: fill; }
+.is-crisp :is(img, video) { image-rendering: pixelated; }
+.stage-swap { overflow: hidden; transition: opacity 0.2s; }
+.stage-swap.is-old img { opacity: 0.82; transition: opacity 0.4s 0.3s; }
+.stage-reveal { animation: stage-reveal 0.6s cubic-bezier(0.5, 0, 0.2, 1) backwards; }
+@keyframes stage-reveal { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+.stage-beam { position: absolute; inset: 0 auto 0 0; width: 14%; transform: translateX(-100%); opacity: 0; background: linear-gradient(90deg, transparent, var(--accent) 88%, white); mix-blend-mode: screen; animation: stage-beam 0.6s cubic-bezier(0.5, 0, 0.2, 1); }
+@keyframes stage-beam { from { transform: translateX(-100%); opacity: 0.9; } 85% { opacity: 0.9; } to { transform: translateX(615%); opacity: 0; } }
+.stage-tag { position: absolute; bottom: calc(10px / var(--zoom)); padding: 5px 9px; border-radius: var(--radius-s); background: var(--panel); color: var(--ink); font: 650 12px/1 var(--font-body); transform: scale(calc(1 / var(--zoom))); pointer-events: none; }
+.stage-tag-left { left: calc(10px / var(--zoom)); transform-origin: 0 100%; } .stage-tag-right { right: calc(10px / var(--zoom)); transform-origin: 100% 100%; }
+
+.stage-split { position: absolute; top: 0; bottom: 0; width: 34px; margin-left: -17px; cursor: ew-resize; touch-action: none; transform: scaleX(calc(1 / var(--zoom))); display: grid; place-items: center; }
+.stage-split::before { content: ""; position: absolute; inset: 0 16px; background: white; box-shadow: 0 0 14px var(--accent), 0 0 2px rgb(0 0 0 / 0.6); }
+.stage-split span { position: relative; width: 36px; height: 36px; margin-inline: -1px; display: grid; place-items: center; border-radius: 50%; border: 2px solid white; background: var(--panel); font-size: 17px; transform: scaleY(calc(1 / var(--zoom))); }
+.stage-split:focus-visible { outline: none; } .stage-split:focus-visible span { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+/* People */
+.stage-face { position: absolute; }
+.stage-face svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; animation: stage-lock 0.6s var(--spring) backwards; }
+@keyframes stage-lock { from { opacity: 0; transform: scale(1.5) rotate(6deg); } }
+.stage-face path { fill: none; stroke: var(--hot); stroke-width: calc(3px / var(--zoom)); stroke-linecap: round; stroke-linejoin: round; filter: drop-shadow(0 0 calc(4px / var(--zoom)) rgb(0 0 0 / 0.7)); }
+.stage-face.is-assigned path { stroke: var(--ok); }
+.stage-face-menu { position: absolute; left: 50%; top: 100%; transform: translate(-50%, calc(8px / var(--zoom))) scale(calc(1 / var(--zoom))); transform-origin: 50% 0; display: grid; justify-items: center; gap: 6px; }
+.stage-face-name { display: flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 12px 4px 5px; border: 1px solid var(--line); border-radius: 99px; background: var(--panel); backdrop-filter: blur(var(--blur)); color: var(--ink); font: 650 12px/1 var(--font-body); white-space: nowrap; cursor: pointer; }
+.stage-face-name > span:first-child { padding-left: 5px; } .stage-face-name img { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; }
+.stage-face-options { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; width: max-content; max-width: 260px; padding: 8px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); backdrop-filter: blur(24px); box-shadow: var(--shadow); }
+.stage-face-options button { width: 52px; height: 52px; padding: 0; overflow: hidden; border: 2px solid transparent; border-radius: var(--radius-s); background: var(--raise); font-size: 20px; cursor: pointer; transition: transform 0.35s var(--spring); }
+.stage-face-options button:hover { transform: scale(1.08); } .stage-face-options button[aria-pressed="true"] { border-color: var(--accent); }
+.stage-face-options img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* Floating bars */
+.stage-top, .stage-bottom { position: absolute; left: 10px; right: 10px; display: flex; justify-content: center; pointer-events: none; }
+.stage-top { top: 8px; }
+.stage-bottom { bottom: 8px; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 10px; }
+.stage-bar { pointer-events: auto; display: flex; align-items: center; gap: 3px; min-width: 0; min-height: 44px; padding: 4px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); backdrop-filter: blur(var(--blur)) saturate(1.3); box-shadow: 0 10px 30px rgb(0 0 0 / 0.18); color: var(--ink); }
+.stage-tool, .stage-text { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px; border: 0; border-radius: max(var(--radius-s), calc(var(--radius) - 5px)); background: none; color: var(--ink-2); font: 650 12px/1 var(--font-body); white-space: nowrap; cursor: pointer; transition: background 0.2s, color 0.2s, transform 0.35s var(--spring); }
+.stage-tool > span:first-child { font-size: 15px; }
+:is(.stage-tool, .stage-text):hover { background: var(--raise-2); color: var(--ink); } .stage-tool:active { transform: scale(0.94); }
+.stage-tool[aria-pressed="true"], .stage-text[aria-pressed="true"] { background: var(--raise-2); color: var(--ink); }
+.stage-tool[aria-pressed="true"]:nth-child(-n + 4) { background: var(--accent); color: var(--accent-ink); }
+.stage-gap { width: 1px; height: 22px; margin: 0 5px; background: var(--line); }
+.stage-bar input[type="range"] { width: 120px; } .stage-bar output { width: 46px; text-align: center; font-size: 12px; }
+.stage-facts { justify-self: start; max-width: 100%; gap: 9px; padding-inline: 14px; overflow: hidden; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.stage-facts strong { color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
+.stage-status { justify-self: end; max-width: 100%; padding-left: 14px; } .stage-status:not(:has(button)) { padding-right: 14px; }
+.stage-status p { font-size: 12px; font-weight: 600; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.is-busy { display: inline-block; animation: stage-wand 0.7s ease-in-out infinite alternate; } @keyframes stage-wand { from { transform: rotate(-18deg); } to { transform: rotate(22deg) scale(1.15); } }
+.stage-result-facts { justify-self: end; } .stage-danger.btn { color: var(--bad); }
+.stage-result-name { min-width: 0; padding: 0 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.stage-bar .btn { min-height: 34px; text-decoration: none; }
+.stage-player { font-size: 12px; } .stage-player input[type="range"] { flex: 1; width: 60px; min-width: 40px; } .stage-player .mono { padding: 0 6px; white-space: nowrap; }
+.stage-notice { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 14px 18px; border-radius: var(--radius-s); background: var(--panel); }
+
+.stage-map { position: absolute; right: 10px; bottom: 62px; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--panel) center / 100% 100%; box-shadow: var(--shadow); cursor: move; touch-action: none; animation: stage-in 0.4s var(--ease); }
+.stage-map span { position: absolute; left: 0; top: 0; border: 2px solid var(--accent); border-radius: 4px; box-shadow: 0 0 0 400px rgb(0 0 0 / 0.5); }
+.stage-loupe { position: absolute; left: 0; top: 0; width: 230px; height: 230px; overflow: hidden; border-radius: 50%; border: 3px solid white; background: var(--panel); box-shadow: 0 0 0 1px rgb(0 0 0 / 0.4), 0 22px 50px rgb(0 0 0 / 0.5); opacity: 0; pointer-events: none; transition: opacity 0.2s; }
+.stage-loupe img { position: absolute; left: 112px; top: 112px; max-width: none; transform-origin: 0 0; }
+.stage-loupe div { position: absolute; inset: 0; clip-path: inset(0 0 0 50%); } .stage-loupe div::after { content: ""; position: absolute; inset: 0 auto 0 50%; width: 2px; margin-left: -1px; background: white; }
+
+/* Nothing loaded, and dropping */
+.stage-invite { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; align-items: center; gap: 26px; width: max-content; max-width: calc(100% - 24px); padding: 16px 18px 16px 24px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); backdrop-filter: blur(var(--blur)); box-shadow: var(--shadow); }
+.stage-invite h2 { font: 650 18px/1.25 var(--font-display); text-wrap: balance; } .stage-invite p { margin-top: 3px; color: var(--ink-2); }
+.stage-invite .btn { min-height: 46px; padding: 0 20px; font-size: 14px; }
+.stage-drop { position: absolute; inset: 8px; display: grid; place-content: center; justify-items: center; gap: 10px; border: 3px dashed var(--accent); border-radius: var(--radius); background: color-mix(in srgb, var(--panel) 85%, transparent); backdrop-filter: blur(8px); font: 650 22px/1.2 var(--font-display); pointer-events: none; animation: stage-portal 0.45s var(--spring); }
+.stage-drop span { font-size: 64px; line-height: 1; animation: stage-float 0.9s ease-in-out infinite alternate; }
+@keyframes stage-portal { from { opacity: 0; transform: perspective(900px) translateZ(-260px) rotateX(16deg); } } @keyframes stage-float { to { transform: translateY(-14px) rotate(8deg); } }
+
+@container stage (max-width: 830px) { .stage-tool > span:last-child:not(:first-child) { display: none; } .stage-tool { font-size: 15px; } .stage-facts > :not(strong) { display: none; } }
+@container stage (max-width: 620px) { .stage-bottom { grid-template-columns: minmax(0, 1fr) auto; } .stage-facts, .stage-bar input[type="range"]:not(.stage-player *) { display: none; } .stage-status { justify-self: start; } .stage-status { order: -1; } .stage-invite { flex-direction: column; align-items: stretch; text-align: center; gap: 12px; } }

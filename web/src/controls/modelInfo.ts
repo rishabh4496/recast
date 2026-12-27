@@ -1,0 +1,103 @@
+// Plain-language copy for the models the server can offer. Ids come from the catalogue.
+import type { ModelInfo, SwapOptions } from "../api/types";
+
+export type ModelCopy = { emoji: string; name: string; line: string };
+
+const ENHANCERS: Record<string, ModelCopy> = {
+  none: { emoji: "🪞", name: "None", line: "The raw swap, fastest." },
+  gpen: { emoji: "🌿", name: "GPEN", line: "Crisp and natural, a good default." },
+  gfpgan: { emoji: "🧼", name: "GFPGAN", line: "Smooth and clean." },
+  codeformer: { emoji: "🛠️", name: "CodeFormer", line: "Rebuilds badly damaged or blurry faces." },
+  restoreformer: { emoji: "🔎", name: "RestoreFormer", line: "Strong detail, can look sharpened." },
+  dmdnet: { emoji: "🪶", name: "DMDNet", line: "Gentle, follows the original closely." },
+};
+
+const MASKS: Record<string, ModelCopy> = {
+  none: { emoji: "😶", name: "None", line: "Whole face." },
+  xseg: { emoji: "🕵️", name: "XSeg", line: "Finds what covers the face (hands, hair, glasses) automatically." },
+  clip: { emoji: "💬", name: "CLIP", line: "You describe in words what to keep, separated by commas." },
+};
+
+const SWAPPERS: Record<string, ModelCopy> = {
+  inswapper: { emoji: "🪪", name: "InSwapper", line: "Puts the source face onto the target." },
+};
+
+const copies = { enhancers: ENHANCERS, masks: MASKS, swappers: SWAPPERS };
+
+function describe(kind: keyof typeof copies, id: string): ModelCopy {
+  return copies[kind][id] ?? { emoji: "🧩", name: id, line: "" };
+}
+
+/** A model from the catalogue, with the copy that explains it. */
+export type ModelCard = ModelInfo & ModelCopy;
+
+export function modelCards(kind: keyof typeof copies, models: ModelInfo[]): ModelCard[] {
+  return models.map((model) => ({ ...model, ...describe(kind, model.id) }));
+}
+
+export function badgeText(model: ModelInfo): string {
+  if (model.installed) return "Ready";
+  return `Downloads ${model.download_mb} MB the first time`;
+}
+
+export type QuickLookId = "fast" | "balanced" | "best";
+
+export const QUICK_LOOKS: {
+  id: QuickLookId;
+  emoji: string;
+  label: string;
+  patch: Partial<SwapOptions>;
+  matches: (o: SwapOptions) => boolean;
+}[] = [
+  {
+    id: "fast",
+    emoji: "⚡",
+    label: "Fast",
+    patch: { resolution: 128, enhancer: "none", swap_steps: 1 },
+    matches: (o) => o.resolution === 128 && o.enhancer === "none" && o.swap_steps === 1,
+  },
+  {
+    id: "balanced",
+    emoji: "⚖️",
+    label: "Balanced",
+    patch: { resolution: 256, enhancer: "gpen", enhancer_blend: 0.8, swap_steps: 1 },
+    matches: (o) => o.resolution === 256 && o.enhancer === "gpen" && o.enhancer_blend === 0.8 && o.swap_steps === 1,
+  },
+  {
+    id: "best",
+    emoji: "💎",
+    label: "Best",
+    patch: { resolution: 512, enhancer: "gpen", enhancer_blend: 1, swap_steps: 2 },
+    matches: (o) => o.resolution === 512 && o.enhancer === "gpen" && o.enhancer_blend === 1 && o.swap_steps === 2,
+  },
+];
+
+export const RESOLUTIONS: { value: SwapOptions["resolution"]; label: string; word: string; hint: string }[] = [
+  { value: 128, label: "128", word: "fast", hint: "128 — fastest, least detail" },
+  { value: 256, label: "256", word: "balanced", hint: "256 — balanced detail and speed" },
+  { value: 512, label: "512", word: "sharpest", hint: "512 — sharpest, slowest" },
+];
+
+export const NO_FACE_OPTIONS: { value: SwapOptions["no_face"]; label: string; hint: string }[] = [
+  { value: "keep", label: "Keep the original frame", hint: "Leave frames without a face exactly as they are." },
+  { value: "retry_rotated", label: "Try the frame turned sideways", hint: "Turn the frame to look for a face; if there is still none, keep the original." },
+  { value: "skip", label: "Remove the frame", hint: "Skip removes frames without a face from the video, so the clip can jump." },
+  { value: "skip_if_other_person", label: "Remove frames of other people", hint: "Drop frames that only show someone else; frames with nobody stay." },
+  { value: "repeat_last", label: "Repeat the last swap", hint: "Briefly hold the last swapped frame where no face is found, then show the original." },
+];
+
+export const CODEC_LINES: Record<SwapOptions["video_codec"], string> = {
+  libx264: "Plays everywhere.",
+  libx265: "Smaller files.",
+  h264_nvenc: "Made on the graphics card, fast.",
+  hevc_nvenc: "Made on the graphics card, fast.",
+  "libvpx-vp9": "For the web.",
+};
+
+export const CODEC_NAMES: Record<SwapOptions["video_codec"], string> = {
+  libx264: "H.264 (standard)",
+  libx265: "H.265 (smaller files)",
+  h264_nvenc: "H.264 on the graphics card",
+  hevc_nvenc: "H.265 on the graphics card",
+  "libvpx-vp9": "VP9 (for the web)",
+};
