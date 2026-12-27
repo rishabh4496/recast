@@ -21,6 +21,11 @@ DEVNULL = -3
 
 FFMPEG_BINARY = "ffmpeg"
 
+def quality_args(codec, quality):
+    """NVIDIA's encoders silently ignore -crf; their equivalent is -cq."""
+    return ['-cq' if codec.endswith('_nvenc') else '-crf', str(quality)]
+
+
 class FFMPEG_VideoWriter:
     """ A class for FFMPEG-based video writing.
 
@@ -107,7 +112,7 @@ class FFMPEG_VideoWriter:
 
         cmd.extend([
             '-vcodec', codec,
-            '-crf', str(crf)
+            *quality_args(codec, crf)
             #'-preset', preset,
         ])
         if ffmpeg_params is not None:
@@ -197,13 +202,16 @@ class FFMPEG_VideoWriter:
             raise IOError(error)
 
     def close(self):
+        """Finish the file and return ffmpeg's exit code."""
+        return_code = 0
         if self.proc:
             self.proc.stdin.close()
             if self.proc.stderr is not None:
                 self.proc.stderr.close()
-            self.proc.wait()
+            return_code = self.proc.wait()
 
         self.proc = None
+        return return_code
 
     # Support the Context Manager protocol, to ensure that resources are cleaned up.
 

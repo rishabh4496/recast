@@ -6,6 +6,8 @@ import roop.utilities as util
 
 from typing import List, Any
 
+from roop.ffmpeg_writer import quality_args
+
 def run_ffmpeg(args: List[str]) -> bool:
     commands = ['ffmpeg', '-hide_banner', '-hwaccel', 'auto', '-y', '-loglevel', roop.globals.log_level]
     commands.extend(args)
@@ -132,7 +134,7 @@ def create_video(target_path: str, dest_filename: str, fps: float = 24.0, temp_d
     # required by yuv420p / libx264. Without this, frames with odd width or height
     # cause ffmpeg to fail silently and produce an empty (corrupt) output file.
     vf = 'scale=trunc(iw/2)*2:trunc(ih/2)*2,colorspace=bt709:iall=bt601-6-625:fast=1'
-    run_ffmpeg(['-r', str(fps), '-i', os.path.join(temp_directory_path, f'%06d.{roop.globals.CFG.output_image_format}'), '-c:v', roop.globals.video_encoder, '-crf', str(roop.globals.video_quality), '-pix_fmt', 'yuv420p', '-vf', vf, '-y', dest_filename])
+    run_ffmpeg(['-r', str(fps), '-i', os.path.join(temp_directory_path, f'%06d.{roop.globals.CFG.output_image_format}'), '-c:v', roop.globals.video_encoder, *quality_args(roop.globals.video_encoder, roop.globals.video_quality), '-pix_fmt', 'yuv420p', '-vf', vf, '-y', dest_filename])
     return dest_filename
 
 
@@ -472,14 +474,17 @@ def restore_audio(intermediate_video: str, original_video: str, trim_frame_start
     if trim_frame_end is not None:
         audio_seek += ['-to', format(trim_frame_end / fps, ".2f")]
 
-    commands = (
-        ['-i', intermediate_video]
-        + audio_seek
-        + ['-i', original_video,
-           '-c', 'copy',
-           '-map', '0:v:0',
-           '-map', '1:a:0?',
-           '-shortest',
-           final_video]
-    )
-    return run_ffmpeg(commands)
+    def mux(*codec):
+        return run_ffmpeg(
+            ['-i', intermediate_video]
+            + audio_seek
+            + ['-i', original_video,
+               *codec,
+               '-map', '0:v:0',
+               '-map', '1:a:0?',
+               '-shortest',
+               final_video]
+        )
+    # Not every container can hold every audio format, so convert it if copying fails.
+    converted = 'libopus' if final_video.lower().endswith('.webm') else 'aac'
+    return mux('-c', 'copy') or mux('-c:v', 'copy', '-c:a', converted)

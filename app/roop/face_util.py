@@ -56,20 +56,53 @@ def get_face_analyser() -> Any:
     return FACE_ANALYSER
 
 
+# The detector misses faces that fill almost the whole picture. Giving them a
+# border this wide (relative to the longer side) makes them detectable again.
+_CLOSE_UP_BORDER = 0.6
+
+
+def _retry_with_border(detect, frame: Frame) -> Any:
+    """Run `detect`, and once more with a border around the frame if it finds
+    nothing. Coordinates are always returned relative to the original frame."""
+    faces = detect(frame)
+    if faces or faces is None:
+        return faces
+    h, w = frame.shape[:2]
+    pad = int(max(h, w) * _CLOSE_UP_BORDER)
+    bordered = cv2.copyMakeBorder(frame, pad, pad, pad, pad, cv2.BORDER_CONSTANT)
+    found = []
+    for face in detect(bordered) or []:
+        for name in ('bbox', 'kps', 'landmark_2d_106', 'landmark_3d_68'):
+            points = getattr(face, name, None)
+            if points is None:
+                continue
+            points = np.array(points, dtype=np.float32)
+            if name == 'bbox':
+                points -= pad
+            else:
+                points[:, :2] -= pad
+            setattr(face, name, points)
+        x1, y1, x2, y2 = face.bbox[:4]
+        if 0 <= (x1 + x2) / 2 < w and 0 <= (y1 + y2) / 2 < h:
+            found.append(face)
+    return found
+
+
+def _detect_upright(frame: Frame) -> Any:
+    return sorted(get_face_analyser().get(frame), key=lambda x: x.bbox[0])
+
+
 def get_first_face(frame: Frame) -> Any:
-    try:
-        faces = get_face_analyser().get(frame)
-        return min(faces, key=lambda x: x.bbox[0])
-    #   return sorted(faces, reverse=True, key=lambda x: (x.bbox[2] - x.bbox[0]) * (x.bbox[3] - x.bbox[1]))[0]
-    except:
-        return None
+    faces = get_all_faces(frame)
+    return faces[0] if faces else None
 
 
 def get_all_faces(frame: Frame) -> Any:
+    """All faces from left to right, [] if there are none, None on an error."""
     try:
-        faces = get_face_analyser().get(frame)
-        return sorted(faces, key=lambda x: x.bbox[0])
-    except:
+        return _retry_with_border(_detect_upright, frame)
+    except Exception as exc:
+        print(f"[face_util] Face detection failed: {exc!r}")
         return None
 
 
@@ -159,6 +192,10 @@ def _boxes_overlap(a, b):
 
 
 def get_all_faces_any_orientation(frame: Frame) -> Any:
+    return _retry_with_border(_detect_any_orientation, frame)
+
+
+def _detect_any_orientation(frame: Frame) -> Any:
     """Like get_all_faces(), but finds faces at ANY in-plane angle.
 
     Returned Face objects are in original-frame coordinates (bbox, kps,
@@ -229,7 +266,8 @@ def get_all_faces_any_orientation(frame: Frame) -> Any:
             faces.append(face)
         views.clear()
         return sorted(faces, key=lambda x: x.bbox[0])
-    except Exception:
+    except Exception as exc:
+        print(f"[face_util] Face detection failed: {exc!r}")
         return None
 
 

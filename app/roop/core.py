@@ -400,6 +400,7 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
 
     # Stash per-frame mask map and batch options on globals so batch_process can access them
     roop.globals.mask_per_frame = _parse_per_frame_masks(mask_per_frame_json)
+    roop.globals._batch_masking_engine       = masking_engine
     roop.globals._batch_selected_index       = selected_index
     roop.globals._batch_clip_text            = new_clip_text
     roop.globals._batch_num_steps            = num_swap_steps
@@ -520,7 +521,7 @@ def batch_process(files:list[ProcessEntry], use_new_method) -> None:
                     orig_paths = util.get_temp_frame_paths_from_dir(util.get_frames_orig_path(v.filename))
                     _reprocess_custom_mask_frames(
                         temp_frame_paths, orig_paths, per_frame_masks,
-                        masking_engine=None,
+                        masking_engine=getattr(roop.globals, '_batch_masking_engine', None),
                         new_clip_text=getattr(roop.globals, '_batch_clip_text', ''),
                         num_swap_steps=getattr(roop.globals, '_batch_num_steps', 1),
                         restore_original_mouth=getattr(roop.globals, '_batch_restore_mouth', False),
@@ -592,17 +593,20 @@ def batch_process(files:list[ProcessEntry], use_new_method) -> None:
                                 v.startframe, v.endframe, destination)
                             if not ok:
                                 # Fall back to plain restore (better than silence)
-                                ffmpeg.restore_audio(video_file_name, v.filename, v.startframe, v.endframe, destination)
+                                ok = ffmpeg.restore_audio(video_file_name, v.filename, v.startframe, v.endframe, destination)
                         else:
-                            ffmpeg.restore_audio(video_file_name, v.filename, v.startframe, v.endframe, destination)
-                        if os.path.isfile(destination):
+                            ok = ffmpeg.restore_audio(video_file_name, v.filename, v.startframe, v.endframe, destination)
+                        if ok and os.path.isfile(destination):
                             os.remove(video_file_name)
+                        else:
+                            update_status('The sound could not be restored, saving the video without it.')
+                            os.replace(video_file_name, destination)
                     else:
                         shutil.move(video_file_name, destination)
 
             else:
                 update_status(f'Failed processing {os.path.basename(v.finalname)}!')
-            elapsed_time = time() - start_processing
+            elapsed_time = max(time() - start_processing, 1e-6)
             average_fps = (v.endframe - v.startframe) / elapsed_time
             update_status(f'\nProcessing {os.path.basename(destination)} took {elapsed_time:.2f} secs, {average_fps:.2f} frames/s')
             import gc

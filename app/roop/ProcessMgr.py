@@ -35,7 +35,7 @@ class eNoFaceAction():
     USE_ORIGINAL_FRAME = 0
     RETRY_ROTATED = 1
     SKIP_FRAME = 2
-    SKIP_FRAME_IF_DISSIMILAR = 3,
+    SKIP_FRAME_IF_DISSIMILAR = 3
     USE_LAST_SWAPPED = 4
 
 
@@ -172,6 +172,9 @@ class ProcessMgr():
         # Per-faceset canvas masks: {faceset_idx (int): {'exclude_mask': arr, 'include_mask': arr,
         #                                                  'ref_kps': arr, 'is_canonical': bool}}
         self.face_masks = {}
+        self.num_faces_in_frame = 0     # faces detected in the current frame, swapped or not
+        self.num_failed_frames = 0      # frames written unswapped because of a GPU error
+        self.worker_error = None        # first exception raised in a video worker thread
 
         if progress is not None:
             self.progress_gradio = progress
@@ -191,6 +194,8 @@ class ProcessMgr():
         self.last_found_bboxes = None
         self.expression_driving_data = None
         self.skipped_frame_indices = []
+        self.num_failed_frames = 0
+        self.worker_error = None
         self.options = options
         devicename = get_device()
 
@@ -423,6 +428,7 @@ class ProcessMgr():
                     err_str = str(exc)
                     if 'CUDA' in err_str or 'cuda' in err_str or 'onnxruntime' in err_str.lower():
                         print(f'[ProcessMgr] GPU error on {f} — writing original frame: {err_str[:200]}')
+                        self.num_failed_frames += 1
                         resimg = temp_frame   # fall back to unmodified frame
                     else:
                         raise   # non-GPU errors propagate normally
@@ -486,16 +492,28 @@ class ProcessMgr():
                             resimg = out
                         else:
                             resimg = self.process_frame(frame)
-                except RuntimeError as exc:
+                except Exception as exc:
                     err_str = str(exc)
-                    if 'CUDA' in err_str or 'cuda' in err_str or 'onnxruntime' in err_str.lower():
+                    if isinstance(exc, RuntimeError) and ('CUDA' in err_str or 'cuda' in err_str or 'onnxruntime' in err_str.lower()):
                         print(f'[ProcessMgr] GPU error on video frame {threadindex} — writing original: {err_str[:200]}')
                         resimg = frame  # fall back to unmodified frame
+                        self.num_failed_frames += 1
                     else:
-                        raise
+                        self._fail(exc)
+                        resimg = None
                 self.processed_queue[threadindex].put((True, resimg))
                 del frame
                 progress()
+
+
+    def _fail(self, exc):
+        """Remember the first worker error and wind the job down. The worker
+        itself must keep emptying its queue: a thread that just died would leave
+        the reader, the other workers and the writer waiting on it forever."""
+        with self.lock:
+            if self.worker_error is None:
+                self.worker_error = exc
+        roop.globals.processing = False
 
 
     def write_frames_thread(self):
@@ -507,7 +525,11 @@ class ProcessMgr():
             frame_idx = nextindex          # 0-based index of this frame in the output
             nextindex += 1
             if frame is not None:
-                self.videowriter.write_frame(frame)
+                if self.worker_error is None:
+                    try:
+                        self.videowriter.write_frame(frame)
+                    except Exception as exc:
+                        self._fail(exc)
                 del frame
             elif process == False:
                 num_producers -= 1
@@ -583,11 +605,15 @@ class ProcessMgr():
         writethread.join()
         if cap is not None:
             cap.release()
-        self.videowriter.close()
+        return_code = self.videowriter.close()
         self.videowriter = None  # FIX: null out so GC can collect
 
         self.frames_queue.clear()
         self.processed_queue.clear()
+        if self.worker_error is not None:
+            raise RuntimeError(f'Video processing failed: {self.worker_error}') from self.worker_error
+        if return_code:
+            raise RuntimeError(f'ffmpeg could not write {os.path.basename(target_video)} (exit code {return_code})')
 
 
     def update_progress(self, progress: Any = None) -> None:
@@ -608,9 +634,6 @@ class ProcessMgr():
         temp_frame = frame.copy()
         num_swapped, temp_frame = self.swap_faces(frame, temp_frame)
         if num_swapped > 0:
-            if roop.globals.no_face_action == eNoFaceAction.SKIP_FRAME_IF_DISSIMILAR:
-                if len(self.input_face_datas) > num_swapped:
-                    return None
             self.num_frames_no_face = 0
             self.last_swapped_frame = temp_frame.copy()
             return temp_frame
@@ -621,6 +644,9 @@ class ProcessMgr():
             return frame
         elif roop.globals.no_face_action == eNoFaceAction.USE_ORIGINAL_FRAME:
             return frame
+        if roop.globals.no_face_action == eNoFaceAction.SKIP_FRAME_IF_DISSIMILAR:
+            # Drop frames that only show other people, keep frames without anyone.
+            return None if self.num_faces_in_frame > 0 else frame
         if roop.globals.no_face_action == eNoFaceAction.SKIP_FRAME:
             return None
         else:
@@ -646,6 +672,7 @@ class ProcessMgr():
 
     def swap_faces(self, frame, temp_frame):
         num_faces_found = 0
+        self.num_faces_in_frame = 0
 
         if self.options.swap_mode == "first":
             # get_*_auto: any-orientation detection when 'Auto rotate tilted Faces' is on
@@ -656,6 +683,7 @@ class ProcessMgr():
             if face is None:
                 return num_faces_found, frame
             self.last_found_bboxes = np.array([face.bbox])   # cache for next frame
+            self.num_faces_in_frame = 1
             num_faces_found += 1
             temp_frame = self.process_face(self.options.selected_index, face, temp_frame)
             del face
@@ -663,7 +691,7 @@ class ProcessMgr():
         else:
             faces = get_all_faces_auto(frame)
             # Temporal hint: if detection failed, retry each last-known face region
-            if faces is None and self.last_found_bboxes is not None:
+            if not faces and self.last_found_bboxes is not None:
                 recovered = []
                 for bbox in self.last_found_bboxes:
                     f = _detect_face_in_roi(frame, bbox)
@@ -671,8 +699,9 @@ class ProcessMgr():
                         recovered.append(f)
                 if recovered:
                     faces = recovered
-            if faces is None:
+            if not faces:
                 return num_faces_found, frame
+            self.num_faces_in_frame = len(faces)
             # Cache bboxes from all found faces for next frame
             self.last_found_bboxes = np.array([f.bbox for f in faces])
 
