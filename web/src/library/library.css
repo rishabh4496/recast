@@ -12,10 +12,10 @@
 @keyframes lib-sweep { to { transform: translateX(100%); } }
 
 /* Face hand: cards tilt towards the pointer, the chosen one floats up. */
-.lib-hand { list-style: none; margin: 0; padding: 12px 8px 6px; display: grid; grid-template-columns: 1fr 1fr; gap: 14px 10px; perspective: 700px; }
+.lib-hand { list-style: none; margin: 0; padding: 12px 8px 6px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 10px; perspective: 700px; }
 .lib-card {
   --rx: 0deg; --ry: 0deg; --gx: 50%; --gy: 50%; --lift: 0px; --shine: 0;
-  position: relative; display: grid; align-content: start; gap: 5px; min-width: 0; padding: 6px; border-radius: var(--radius-s);
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 5px; min-width: 0; padding: 6px; border-radius: var(--radius-s);
   background: var(--raise); border: 1px solid var(--line); box-shadow: 0 6px 14px rgb(0 0 0 / 0.18);
   transform-style: preserve-3d; transform: translateZ(var(--lift)) rotateX(var(--rx)) rotateY(var(--ry));
   transition: transform 0.25s var(--ease), box-shadow 0.3s, border-color 0.2s;
@@ -28,14 +28,14 @@
 .lib-card:hover { --shine: 1; }
 .lib-card[data-selected="true"] { --lift: 16px; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent), 0 16px 28px rgb(0 0 0 / 0.28); }
 .lib-card[data-over="true"] { outline: 2px dashed var(--accent); outline-offset: 3px; }
-.lib-card-pick { display: grid; gap: 6px; min-width: 0; padding: 0; border: 0; background: none; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.lib-card-pick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; padding: 0; border: 0; background: none; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
 .lib-face { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: calc(var(--radius-s) - 3px); background: var(--raise-2); }
 .lib-stack { box-shadow: 3px -3px 0 -1px var(--raise-2), 5px -5px 0 -2px var(--line); }
 .lib-hand[data-waiting="true"] .lib-face { outline: 2px dashed var(--hot); outline-offset: 3px; }
 .lib-card-name { font: 600 12px/1.25 var(--font-body); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lib-card-meta { font-size: 12px; line-height: 1.3; color: var(--ink-2); }
 .lib-card-tools { display: flex; justify-content: space-between; }
-.lib-card .lib-tool { width: 28px; height: 28px; font-size: 13px; }
+.lib-card .lib-tool { flex: 0 1 28px; min-width: 0; height: 28px; padding: 0; font-size: 13px; }
 .lib-num {
   position: absolute; top: -9px; left: -7px; z-index: 2; display: grid; place-items: center; width: 24px; height: 24px;
   border-radius: 50%; background: var(--accent); color: var(--accent-ink); font: 700 12px/1 var(--font-mono);

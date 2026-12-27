@@ -66,8 +66,8 @@ button { font-family: inherit; }
   .topbar { flex-wrap: wrap; } .themes-menu { width: min(92vw, 470px); grid-template-columns: 1fr 1fr; right: -50px; }
 }
 @media (max-width: 680px) { .topbar { gap: 8px; } .themes > .btn > span:last-child { display: none; } }
-/* Low windows: the right column scrolls as a whole instead of squeezing the settings. */
+/* Low windows: the settings get the height, and the panel below them keeps the swap button in view and scrolls to the results. */
 @media (min-width: 1101px) and (max-height: 780px) {
-  .zone-right { overflow-y: auto; scrollbar-width: none; }
-  .zone-right > :first-child { flex: none; height: 400px; }
+  .job-panel .job-body { max-height: 102px; padding: 12px 16px; }
+  .ctl-panel .panel-head { padding-bottom: 0; }
 }
