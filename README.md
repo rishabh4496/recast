@@ -13,7 +13,7 @@ For personal use. Only swap faces of people who agree to it.
 
 1. In Pinokio, choose **Download from URL** and paste `https://github.com/rishabh4496/recast`.
    The repository is private, so Pinokio must be signed in to a GitHub account that can see it.
-2. Click **Install**. It sets up Python, builds the web page and downloads the models (about 1.5 GB).
+2. Click **Install**. It sets up Python, builds the web page and downloads the models (about 1.2 GB).
 3. Click **Start**. Recast opens by itself.
 
 | Button | What it does |
@@ -83,7 +83,7 @@ curl -F "files=@clip.mp4"  http://127.0.0.1:8600/api/targets      # -> [{"id": "
 curl -H "Content-Type: application/json" http://127.0.0.1:8600/api/jobs \
      -d '{"source_ids": ["SOURCE"], "targets": [{"target_id": "TARGET"}], "options": {"enhancer": "gpen_zero"}}'
 curl http://127.0.0.1:8600/api/jobs/JOB                           # until "state" is "done"
-curl -OJ "http://127.0.0.1:8600/api/results/RESULT"               # a name from "results", with %20 for spaces
+curl -o result.mp4 http://127.0.0.1:8600/api/results/RESULT       # a name from "results", with %20 for spaces
 ```
 
 **Python**

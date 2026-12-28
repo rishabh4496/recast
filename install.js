@@ -33,7 +33,7 @@ module.exports = {
       }
     },
     {
-      // downloads the models (about 1.5 GB, only what is missing) and checks that the engine starts
+      // downloads the models (about 1.2 GB, only what is missing) and checks that the engine starts
       method: "shell.run",
       params: {
         venv: "app/env",
