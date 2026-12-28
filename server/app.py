@@ -532,6 +532,10 @@ def create_app(engine=None, data_dir=None):
 
     def start_again(old, kind):
         engine.require_ready()
+        if old.again:
+            job = old.again()
+            app.state.jobs.add(job)
+            return job.info()
         if old.folder and not old.face_sets:
             try:
                 load(old)

@@ -39,6 +39,16 @@ class EngineBusy(EngineError):
     """The engine is working on something else."""
 
 
+def encodes_on_gpu(path):
+    """NVENC refuses pictures that are smaller than about 145 pixels on a side."""
+    from roop.ProcessMgr import draft_size
+    video = cv2.VideoCapture(str(path))
+    try:
+        return min(draft_size(max(1, int(video.get(cv2.CAP_PROP_FRAME_WIDTH))), max(1, int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))))) >= 160
+    finally:
+        video.release()
+
+
 def read_image(data: bytes):
     return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
 
@@ -245,6 +255,8 @@ class Engine:
         manager = None
         if draft:
             options = options.model_copy(update=DRAFT)
+            if self.provider not in ("CUDA", "Tensorrt") or not all(encodes_on_gpu(path) for path, *_ in items):
+                options = options.model_copy(update={"video_codec": "libx264"})
 
         def progress(position, **_):
             nonlocal manager

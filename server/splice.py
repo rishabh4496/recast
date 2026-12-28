@@ -87,7 +87,7 @@ def splice_result(old, replacements, output, codec="", quality=14):
     times = real_times(old, frames, fps)
     if times is not None:
         frames, times = len(times), times - times[0]
-    fitting = ENCODERS.get(found["codec_name"], ENCODERS["h264"])
+    fitting = ENCODERS["vp9"] if output.suffix.lower() == ".webm" else ENCODERS.get(found["codec_name"], ENCODERS["h264"])
     codec = codec if codec in fitting else fitting[0]
     colours = [part for option, name in (("-color_range", "color_range"), ("-colorspace", "color_space"),
                                          ("-color_trc", "color_transfer"), ("-color_primaries", "color_primaries"))

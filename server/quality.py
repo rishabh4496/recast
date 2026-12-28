@@ -135,12 +135,15 @@ def angles(points):
     middle = (a + b) / 2
     span = b - a
     distance = float(np.linalg.norm(span))
+    if distance < 1e-6:
+        return 0.0, 0.0, 0.0        # no face looks like this: the detector was wrong
     across = span / distance                          # along the eyes, pointing to the picture's right
     down = np.array([-across[1], across[0]])          # down the face
     nose = points[2] - middle
     sideways = float(nose @ across) / distance
     ratio = float(nose @ down) / max(float(((points[3] + points[4]) / 2 - middle) @ down), 1e-6)
-    tilt = (NOSE_DOWN - ratio * MOUTH_DOWN) / (ratio * MOUTH_FORWARD - NOSE_FORWARD)
+    forward = ratio * MOUTH_FORWARD - NOSE_FORWARD
+    tilt = (NOSE_DOWN - ratio * MOUTH_DOWN) / (forward if abs(forward) > 1e-6 else 1e-6)
     yaw = float(np.degrees(np.arctan(sideways * EYE_SPACING / NOSE_FORWARD)))
     return yaw, float(np.degrees(np.arctan(tilt))), float(np.degrees(np.arctan2(across[1], across[0])))
 

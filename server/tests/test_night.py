@@ -262,6 +262,17 @@ class OvernightTest(NightCase):
         info = self.night_info()
         self.assertEqual((info["after"], info["countdown"]), ("nothing", None))
 
+    def test_the_queue_answers_while_the_computer_goes_to_sleep(self):
+        asleep, awake = threading.Event(), threading.Event()
+        self.addCleanup(awake.set)
+        self.act.side_effect = lambda action: (asleep.set(), awake.wait(5))
+        self.night_put(after="sleep")
+        self.job_in(self.job(self.photo())["id"])
+        self.assertTrue(asleep.wait(3))
+        jobs = self.client.app.state.jobs
+        self.assertTrue(jobs.lock.acquire(timeout=1), "nothing may be locked: this can take until the morning")
+        jobs.lock.release()
+
     def test_an_empty_queue_does_not_trigger_it(self):
         self.night_put(after="shutdown")
         time.sleep(0.4)

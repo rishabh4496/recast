@@ -186,8 +186,8 @@ class Night:
                     action = self._review()
                     self._publish()
                     wait = self._wait()
-                    if action:
-                        act(action)
+                if action and not self.closing:
+                    act(action)     # without the locks: it may only come back when the computer wakes up
             except Exception:
                 traceback.print_exc()
             self._keep(self.keep_wanted)

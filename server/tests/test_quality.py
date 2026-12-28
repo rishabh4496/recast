@@ -25,6 +25,10 @@ def head(yaw=0.0, pitch=0.0, roll=0.0, centre=(0.0, 0.0), unit=1.0):
 
 
 class AnglesTest(unittest.TestCase):
+    def test_points_that_are_no_face(self):
+        for points in (np.zeros((5, 2)), np.array([[0, 0], [10, 0], [5, 30], [0, 10], [10, 10.0]])):
+            self.assertTrue(np.isfinite(angles(points)).all())
+
     def test_nose_towards_the_right_side_means_positive_yaw_and_right_view(self):
         points = head(yaw=30)
         self.assertGreater(points[2, 0], (points[0, 0] + points[1, 0]) / 2)  # the nose moves to the right of the picture

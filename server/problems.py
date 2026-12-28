@@ -17,6 +17,9 @@ from .media import Target, save_result
 from .options import SwapOptions
 
 
+SKIPS = ("skip", "skip_if_other_person")      # settings that leave frames out
+
+
 class RedoRequest(BaseModel):
     ranges: list[tuple[int, int]] = Field(min_length=1, max_length=200)
     options: SwapOptions
@@ -31,7 +34,7 @@ def _queue_has_work(ctx):
     try:
         queue = ctx.jobs
         with queue.lock:
-            return bool(queue.waiting) or any(job.state == "running" for job in queue.jobs.values())
+            return bool(queue.waiting and not queue.paused) or any(job.state == "running" for job in queue.jobs.values())
     except (AttributeError, RuntimeError):
         return False
 
@@ -69,15 +72,13 @@ def _original_for(ctx, result_name):
 def _why_not(result, job, original, start, end):
     if result.kind != "video":
         return "A photo has no stretches to swap again"
-    if " draft " in f" {result.name} " or result.name.split(".")[-1].lower() == "gif" and job and job.kind == "draft":
+    if re.search(r" draft \d{8}-\d{6}(?: \(\d+\))?\.\w+$", result.name) or job and job.kind == "draft":
         return "Drafts are only quick previews. Swap the full video first"
     if job is None or not job.face_sets:
         return "The original swap details are no longer available. This result can still be checked"
-    if job.kind == "draft":
-        return "Drafts are only quick previews. Swap the full video first"
     if original is None:
         return "The original video is no longer available"
-    if job.options.no_face == "skip":
+    if job.options.no_face in SKIPS:
         return "Some frames may have been dropped when this was swapped"
     if result.frames != end - start:
         return "The result has a different number of frames because some were dropped"
@@ -243,7 +244,7 @@ def add_routes(ctx):
         why_not = _why_not(result, job, original, offset, end)
         if why_not:
             raise HTTPException(409, why_not)
-        if request.options.no_face == "skip":
+        if request.options.no_face in SKIPS:
             raise HTTPException(422, "Choose settings that keep every frame in place")
         ranges = sorted((int(first), int(last)) for first, last in request.ranges)
         if any(first < 0 or first >= last or last > result.frames for first, last in ranges):
@@ -260,53 +261,65 @@ def add_routes(ctx):
         if item_paints is None and job.kind == "redo" and job.items:
             item_paints = job.items[0][3]
         item_paints = item_paints or []
-        job_id = uuid.uuid4().hex
-        folder = ctx.jobs.work_dir / job_id
-        inputs = folder / "inputs"
-        inputs.mkdir(parents=True, exist_ok=True)
-        items, groups = [], {}
-        try:
-            for first, last in merged:
-                file_id = uuid.uuid4().hex
-                path = inputs / f"{file_id}{original.path.suffix.lower()}"
-                try:
-                    os.link(original.path, path)
-                except OSError:
-                    shutil.copyfile(original.path, path)
-                target = Target(file_id, original.name, path, "video", original.width, original.height,
-                                original.frames, original.fps, original.has_audio, times=original.times)
-                items.append((target, offset + first, offset + last, item_paints))
-                groups[file_id] = (first, last)
-        except Exception:
-            shutil.rmtree(folder, ignore_errors=True)
-            raise
 
-        old_path = result.path
+        def make():
+            """The job, with links to the original video as its own files: they stay if the original is removed meanwhile."""
+            job_id = uuid.uuid4().hex
+            folder = ctx.jobs.work_dir / job_id
+            inputs = folder / "inputs"
+            inputs.mkdir(parents=True, exist_ok=True)
+            items, groups = [], {}
+            try:
+                for first, last in merged:
+                    file_id = uuid.uuid4().hex
+                    path = inputs / f"{file_id}{original.path.suffix.lower()}"
+                    try:
+                        os.link(original.path, path)
+                    except OSError:
+                        shutil.copyfile(original.path, path)
+                    target = Target(file_id, original.name, path, "video", original.width, original.height,
+                                    original.frames, original.fps, original.has_audio, times=original.times)
+                    items.append((target, offset + first, offset + last, item_paints))
+                    groups[file_id] = (first, last)
+            except Exception:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise
 
-        def finish(redo_job, files):
-            from .splice import splice_result       # it needs the engine, which takes a while to load
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            stem = re.sub(r" (?:recast|draft|edited) \d{8}-\d{6}(?: \(\d+\))?$", "", Path(name).stem)
-            joined = folder / f"joined{old_path.suffix}"
-            replacements = []
-            for target, first, last, _ in redo_job.items:
-                segment = files.get(target.id)
-                if segment is None:
-                    raise RuntimeError("A replacement stretch was not finished")
-                local_first, local_end = groups[target.id]
-                replacements.append((local_first, local_end, segment))
-            splice_result(old_path, replacements, joined, job.options.video_codec, job.options.video_quality)
-            saved = save_result(joined, ctx.saved.output, f"{stem} recast {stamp}{old_path.suffix}")
-            # Keep the original upload discoverable for scans of this new result.
-            # JobQueue's custom finish path does not populate made itself.
-            with ctx.jobs.lock:
-                redo_job.made.append((saved.name, original.id, offset, offset + result.frames))
-            return [saved.name]
+            def finish(redo_job, files):
+                from .splice import splice_result       # it needs the engine, which takes a while to load
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                stem = re.sub(r" (?:recast|draft|edited) \d{8}-\d{6}(?: \(\d+\))?$", "", Path(name).stem)
+                joined = folder / f"joined{result.path.suffix}"
+                replacements = []
+                for target, first, last, _ in redo_job.items:
+                    segment = files.get(target.id)
+                    if segment is None:
+                        raise RuntimeError("A replacement stretch was not finished")
+                    local_first, local_end = groups[target.id]
+                    replacements.append((local_first, local_end, segment))
+                splice_result(result.path, replacements, joined, job.options.video_codec, job.options.video_quality)
+                saved = save_result(joined, ctx.saved.output, f"{stem} recast {stamp}{result.path.suffix}")
+                # Keep the original upload discoverable for scans of this new result.
+                # JobQueue's custom finish path does not populate made itself.
+                with ctx.jobs.lock:
+                    redo_job.made.append((saved.name, original.id, offset, offset + result.frames))
+                return [saved.name]
 
-        redo = Job(items, request.options, job.face_sets, job.target_faces, kind="redo", finish=finish, id=job_id)
+            redo = Job(items, request.options, job.face_sets, job.target_faces, kind="redo", finish=finish, id=job_id)
+            redo.again = again
+            return redo
+
+        def again():
+            if not original.path.is_file():
+                raise HTTPException(409, "The original video is no longer available")
+            if not result.path.is_file():
+                raise HTTPException(409, "This result was deleted")
+            return make()
+
+        redo = make()
         try:
             ctx.jobs.add(redo)
         except Exception:
-            shutil.rmtree(folder, ignore_errors=True)
+            shutil.rmtree(ctx.jobs.work_dir / redo.id, ignore_errors=True)
             raise
         return redo.info()

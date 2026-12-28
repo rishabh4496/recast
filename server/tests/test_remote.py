@@ -11,11 +11,22 @@ from urllib.parse import urlsplit
 import cv2
 import httpx
 import numpy as np
-from websockets.sync.client import connect as websocket_connect
+from websockets.sync.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from server.remote import PHONE_PATHS, PhoneAccess, _private_client, phone_route_allowed
 from server.tests.test_api import ApiCase
+
+
+def websocket_connect(*args, **options):
+    """This client reads and writes with two threads. With Python 3.10 its first message gets lost in
+    about one of 150 encrypted connections, so it has to try again. Browsers and phones do not do that."""
+    for _ in range(3):
+        try:
+            return connect(*args, **{**options, "open_timeout": 2})
+        except TimeoutError:
+            pass
+    return connect(*args, **options)
 
 
 class PhoneCase(ApiCase):

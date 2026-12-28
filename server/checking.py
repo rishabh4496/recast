@@ -196,7 +196,7 @@ class Checker:
     def usual(self, track):
         """What to expect of a face: (likeness with the source, who it is in the original)."""
         values = [one.source for one in track.seen.values() if one.source is not None and one.sure >= SURE and not self.unswapped(one)]
-        steady = [np.asarray(one.steady, np.float32) / np.linalg.norm(one.steady) for one in track.seen.values() if one.steady is not None]
+        steady = [np.asarray(one.steady, np.float32) / max(float(np.linalg.norm(one.steady)), 1e-6) for one in track.seen.values() if one.steady is not None]
         return (float(np.median(values)) if len(values) >= 5 else None), (np.mean(steady, axis=0) if steady else None)
 
     @staticmethod

@@ -2,6 +2,7 @@
 import json
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
+from server.problems import _queue_has_work, _why_not
 from server.splice import _frame_times, splice_result
 from server.tests.test_api import ApiCase, FakeEngine
 
@@ -146,7 +148,14 @@ class ScanTest(ApiCase):
         self.assertEqual(scan["problems"], [])
 
     def test_redo_runs_only_the_chosen_stretch_and_keeps_old_result(self):
+        running = threading.Event()
+
         def range_run(items, output_dir, options, face_sets, target_faces, on_progress, draft=False):
+            running.set()
+            while not self.engine.release.wait(0.01):
+                if self.engine._cancel.is_set():
+                    self.engine._cancel.clear()
+                    return 0
             for path, start, end, fps, _ in items:
                 cap = cv2.VideoCapture(str(path))
                 width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -190,10 +199,34 @@ class ScanTest(ApiCase):
                 break
             time.sleep(0.01)
         problem = next(problem for problem in scan["problems"] if problem["kind"] == "unswapped")
-        response = self.client.post(f"/api/results/{old_name}/problems/redo", json={
-            "ranges": [[problem["start"], problem["end"]]], "options": scan["options"]})
+        def redo(**changes):
+            return self.client.post(f"/api/results/{old_name}/problems/redo", json={
+                "ranges": [[problem["start"], problem["end"]]], "options": {**scan["options"], **changes}})
+        for skipping in ("skip", "skip_if_other_person"):
+            self.assertEqual(redo(no_face=skipping).status_code, 422, "frames would be missing")
+        self.client.put("/api/queue", json={"paused": True})
+        response = redo()
         self.assertEqual(response.status_code, 202, response.text)
         self.assertEqual(response.json()["kind"], "redo")
+        # stopped before it began, then tried again after all
+        inputs = Path(self.dir.name, "jobs", response.json()["id"], "inputs")
+        self.assertTrue(any(inputs.iterdir()))
+        self.client.post(f"/api/jobs/{response.json()['id']}/cancel")
+        self.assertFalse(inputs.exists())
+        response = self.client.post(f"/api/jobs/{response.json()['id']}/retry")
+        self.assertEqual(response.status_code, 202, response.text)
+        # paused in the middle: the files it needs must stay
+        running.clear()
+        self.engine.release.clear()
+        self.client.put("/api/queue", json={"paused": False})
+        self.assertTrue(running.wait(3))
+        self.client.put("/api/queue", json={"paused": True, "now": True})
+        for _ in range(300):
+            if self.client.get(f"/api/jobs/{response.json()['id']}").json()["message"] == "Paused":
+                break
+            time.sleep(0.01)
+        self.engine.release.set()
+        self.client.put("/api/queue", json={"paused": False})
         finished = self.wait(response.json())
         self.assertEqual(finished["state"], "done", finished["message"])
         self.assertEqual(len(finished["results"]), 1)
@@ -212,6 +245,19 @@ class ScanTest(ApiCase):
         self.assertEqual(rescanned["state"], "done", rescanned)
         self.assertTrue(rescanned["compared"])
         self.assertTrue(rescanned["can_redo"], rescanned["why_not"])
+
+    def test_only_real_drafts_are_called_drafts(self):
+        options = SimpleNamespace(no_face="keep")
+        job, original = SimpleNamespace(kind="swap", face_sets=[1], options=options), object()
+        for name, blocked in (("my draft clip recast 20260101-120000.mp4", False), ("clip draft 20260101-120000.mp4", True)):
+            result = SimpleNamespace(kind="video", name=name, frames=5)
+            self.assertEqual(bool(_why_not(result, job, original, 0, 5)), blocked, name)
+
+    def test_a_paused_queue_does_not_hold_up_the_check(self):
+        waiting = SimpleNamespace(lock=threading.Lock(), waiting=[1], jobs={}, paused=True)
+        self.assertFalse(_queue_has_work(SimpleNamespace(jobs=waiting)))
+        waiting.paused = False
+        self.assertTrue(_queue_has_work(SimpleNamespace(jobs=waiting)))
 
     def test_photo_gets_a_friendly_422(self):
         source, target = self.ready()
@@ -279,7 +325,8 @@ class SpliceTest(unittest.TestCase):
     def test_x265_mkv_and_webm(self):
         cases = [("x265.mp4", "libx265", "aac", ("-preset", "ultrafast", "-x265-params", "log-level=error:bframes=3")),
                  ("h264.mkv", "libx264", "aac", ("-preset", "ultrafast", "-crf", "18", "-bf", "3")),
-                 ("vp9.webm", "libvpx-vp9", "libopus", ("-deadline", "realtime", "-cpu-used", "8", "-b:v", "0", "-crf", "27"))]
+                 ("vp9.webm", "libvpx-vp9", "libopus", ("-deadline", "realtime", "-cpu-used", "8", "-b:v", "0", "-crf", "27")),
+                 ("vp8.webm", "libvpx", "libopus", ("-deadline", "realtime", "-b:v", "2M"))]
         for filename, codec, audio, extra in cases:
             with self.subTest(filename=filename):
                 old = self.root / filename

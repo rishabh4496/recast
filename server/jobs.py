@@ -42,6 +42,7 @@ class Job:
     kept: int = 0
     made: list = field(default_factory=list)  # [(result name, target id, start, end)]
     pausing: bool = False  # stopped to pause the queue: it waits again at the front
+    again: Callable | None = field(default=None, repr=False)  # makes this job anew, for one with files of its own
 
     @property
     def lasts(self):
@@ -155,6 +156,8 @@ class JobQueue:
                 self._changed()
         if running:
             self.engine.cancel()
+        elif not job.lasts:
+            shutil.rmtree(self.work_dir / job.id, ignore_errors=True)
         elif job.folder:
             mark(job.folder, "Stopped")
         self._tell(job)
@@ -180,8 +183,8 @@ class JobQueue:
             self.closing = True
             running = next((job for job in self.jobs.values() if job.state == "running" and not job.finishing), None)
             if running:
-                running.cancelled = True
-                running.shutting_down = True
+                running.cancelled = running.shutting_down = True
+                running.pausing = False
             self.lock.notify_all()
         if running:
             self.engine.cancel()
@@ -249,9 +252,16 @@ class JobQueue:
     def _wait_again(self, job, folder):
         """Stopped to pause the queue. A video keeps its checkpoint and goes on from it; anything else starts again."""
         if job.lasts:
-            mark(folder, "Interrupted" if job.shutting_down else "Stopped")
+            mark(folder, "Stopped")
         else:
-            shutil.rmtree(folder, ignore_errors=True)
+            if not (folder / "inputs").is_dir():    # files that were made for this job alone
+                shutil.rmtree(folder, ignore_errors=True)
+            else:
+                for path in folder.iterdir():
+                    if path.is_file():
+                        path.unlink(missing_ok=True)
+                    elif path.name != "inputs":
+                        shutil.rmtree(path, ignore_errors=True)
             job.folder, job.done, job.kept = None, 0, 0
         with self.lock:
             job.pausing = job.cancelled = job.finishing = False

@@ -44,7 +44,7 @@ export function ProblemFinder({ result, open, onClose, onJump, duration, current
   const there = kinds.filter(({ value }) => value === "all" || scan?.problems.some((problem) => problem.kind === value));
   const picked = scan?.problems.filter((problem) => selected.includes(problem.id)) ?? [];
   const selectedOptions = (): SwapOptions | null => {
-    const base = currentOptions ?? scan?.options;
+    const base = scan?.options ?? currentOptions;
     if (!base) return null;
     if (method === "calmer") return { ...base, steady_video: true };
     if (method === "studio") return currentOptions;
