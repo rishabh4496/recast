@@ -14,7 +14,7 @@ For personal use. Only swap faces of people who agree to it.
 1. In Pinokio, choose **Download from URL** and paste `https://github.com/rishabh4496/recast`.
    The repository is private, so Pinokio must be signed in to a GitHub account that can see it.
 2. Click **Install**. It sets up Python, builds the web page and downloads the models (about 1.2 GB).
-3. Click **Start**. Recast opens by itself.
+3. Click **Start**, then **Open Recast** if it does not open by itself.
 
 | Button | What it does |
 |---|---|
