@@ -7,6 +7,7 @@ from roop.ProcessOptions import ProcessOptions
 
 from roop.any_angle import TEMPLATE, move, scale_of, similarity, warp_shrinking
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
+from roop.steady import Link, steady
 from roop.face_util import get_all_faces_auto, get_face_analyser, measure_face, rotate_anticlockwise, rotate_clockwise
 from roop.utilities import compute_cosine_distance, get_device, str_to_class
 
@@ -178,6 +179,7 @@ class ProcessMgr():
         #                                                  'ref_kps': arr, 'is_canonical': bool}}
         self.face_masks = {}
         self.first_track = None         # the person 'first' mode stays with in a video
+        self.last_links = {}            # (track, face set) -> steady.Link of the latest frame
         self.num_failed_frames = 0      # frames written unswapped because of a GPU error
         self.worker_error = None        # first exception raised in a video worker thread
 
@@ -542,6 +544,7 @@ class ProcessMgr():
         looking = not self.options.frame_processing and (len(self.input_face_datas) > 0 or self.options.show_face_masking)
         turned = getattr(roop.globals, 'autorotate_faces', False)
         searches, number = deque(), 0
+        self.last_links = {}
         frame = ()      # until the first one arrives
 
         def look(frame):
@@ -551,8 +554,18 @@ class ProcessMgr():
         def hand_over(end=False):
             for picture, tracked in tracker.ready(end):
                 chosen = self._choose_tracked(tracked, tracker)
-                results.put(swappers.submit(lambda f=picture, c=chosen: (f, self._process_video_frame(f, c))))
+                links = self._link_faces(tracked, chosen) if self.options.steady_video else []
+                results.put(swappers.submit(swap, picture, chosen, links))
 
+        def swap(frame, chosen, links):
+            try:
+                return frame, self._process_video_frame(frame, chosen)
+            finally:
+                for link in links:
+                    link.finish()
+
+        if self.options.steady_video and _gpu_turn() is _gpu_lock:
+            threads = 1     # a frame waits for the one before, which could not get its turn
         with ThreadPoolExecutor(threads, thread_name_prefix='swap') as swappers, \
              ThreadPoolExecutor(2, thread_name_prefix='find') as finders:
             try:
@@ -582,6 +595,7 @@ class ProcessMgr():
                 while frame is not None:
                     frame = frames.get()
             finally:
+                self.last_links = {}
                 results.put(None)
 
 
@@ -775,6 +789,16 @@ class ProcessMgr():
                 track.choice = int(np.argmin([row[person] for row in distances]))
                 pairs.append((index, face))
         return pairs, len(tracked)
+
+
+    def _link_faces(self, tracked, chosen):
+        """Tie each face to swap to the same swap in the frame before, for `steady`."""
+        links = {}
+        for index, face in chosen[0]:
+            track = next(track for track, one in tracked if one is face)
+            links[track.number, index] = face['steady'] = Link(self.last_links.get((track.number, index)))
+        self.last_links = links
+        return list(links.values())
 
 
     def _swap_chosen(self, frame, pairs):
@@ -1110,7 +1134,8 @@ class ProcessMgr():
         face_lm = target_face.landmark_2d_106 if hasattr(target_face, 'landmark_2d_106') and target_face.landmark_2d_106 is not None else None
         outline = target_face.get('landmark_68') if isinstance(target_face, dict) else None
         result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, _exclude_mask_crop,
-                                 target_face.get('visible', 1.0) if isinstance(target_face, dict) else 1.0)
+                                 target_face.get('visible', 1.0) if isinstance(target_face, dict) else 1.0,
+                                 target_face.get('steady') if isinstance(target_face, dict) else None)
 
         # ── Inner-mouth (teeth / tongue) blend ───────────────────────────────
         # Blends the original target frame back into the inner-lip opening so
@@ -1153,9 +1178,10 @@ class ProcessMgr():
         return blended_image.astype(np.uint8)
 
 
-    def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, exclude_mask=None, strength=1.0):
+    def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, exclude_mask=None, strength=1.0, link=None):
         """Blend the upright face back into `target_img` (changed in place).
-        `strength` below 1 lets the original show through a face that turns away."""
+        `strength` below 1 lets the original show through a face that turns away,
+        `link` holds the face steady over the frames of a video."""
         size = 512
         if enhanced is not None and enhanced.shape[0] > size and fake_face.shape[0] / scale_of(M) > size:
             size = enhanced.shape[0]        # large enough in the picture to show the extra detail
@@ -1198,7 +1224,10 @@ class ProcessMgr():
             em = cv2.resize((exclude_mask * 255.0).clip(0, 255).astype(np.uint8), (size, size), interpolation=cv2.INTER_LINEAR)
             img_matte *= 1 - self.blur_area(em, mask_offsets[4]).astype(np.float32) / 255
 
-        fake_face = self.match_edges(fake_face, warp_shrinking(target_img, to_face, (size, size), cv2.BORDER_REPLICATE), img_matte)
+        original = warp_shrinking(target_img, to_face, (size, size), cv2.BORDER_REPLICATE)
+        fake_face = self.match_edges(fake_face, original, img_matte)
+        if link is not None:
+            fake_face = steady(fake_face, original, link)
 
         # ── Only the part of the frame that the face covers ──────────────────
         back = cv2.invertAffineTransform(to_face)

@@ -56,6 +56,7 @@ class SwapOptions(BaseModel):
     swapper: Literal["inswapper", "hyperswap", "alphaface"] = "hyperswap"
     enhancer: Literal["none", "gpen_zero", "gpen_256", "gpen", "gpen_1024", "gfpgan", "codeformer", "restoreformer", "dmdnet"] = "gpen_zero"
     enhancer_blend: Unit = 0.8
+    steady_video: bool = False      # averages the change to the face over time
     resolution: Literal[128, 256, 512] = 256
     swap_steps: Annotated[int, Field(ge=1, le=5)] = 1
 

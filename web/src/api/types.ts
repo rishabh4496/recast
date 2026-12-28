@@ -22,6 +22,7 @@ export type SwapOptions = {
   swapper: "inswapper" | "hyperswap" | "alphaface";
   enhancer: "none" | "gpen_zero" | "gpen_256" | "gpen" | "gpen_1024" | "gfpgan" | "codeformer" | "restoreformer" | "dmdnet";
   enhancer_blend: number; // 0 to 1
+  steady_video: boolean;
   resolution: 128 | 256 | 512;
   swap_steps: number; // 1 to 5
   mask: "none" | "xseg" | "clip";

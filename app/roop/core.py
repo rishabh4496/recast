@@ -406,7 +406,7 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
                           use_source_bank=False, use_frontalization=False,
                           frontalization_threshold=25.0, swap_model='inswapper',
                           inner_mouth_blend=0.0, expression_strength=0.0,
-                          expression_preset=None) -> None:
+                          expression_preset=None, steady_video=False) -> None:
     global clip_text, process_mgr
 
     limit_resources()
@@ -427,7 +427,8 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
                               swap_model=swap_model,
                               inner_mouth_blend=inner_mouth_blend,
                               expression_strength=expression_strength,
-                              expression_preset=expression_preset)
+                              expression_preset=expression_preset,
+                              steady_video=steady_video)
     process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
 
     # Stash per-frame mask map and batch options on globals so batch_process can access them

@@ -234,7 +234,8 @@ class Engine:
                     self._mask(options), options.mask_text, True, None, options.restore_mouth,
                     options.swap_steps, progress, 0, use_3d_recon=options.match_pose,
                     use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0], inner_mouth_blend=options.inner_mouth_blend,
-                    expression_strength=options.expression_strength, expression_preset=self._expression(options))
+                    expression_strength=options.expression_strength, expression_preset=self._expression(options),
+                    steady_video=options.steady_video)
             except Exception:
                 core.release_resources()  # a failed job may have left the graphics memory full
                 raise

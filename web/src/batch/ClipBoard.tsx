@@ -135,7 +135,7 @@ function ClipCard({ target, selected, onSelect }: { target: Target; selected: bo
     setup?.options.mode === "in_order" ? "Faces in order" : "Chosen people";
   const format = target.kind === "video" ? setup?.options.video_format.toUpperCase() : setup?.options.image_format.toUpperCase();
   const summary = setup
-    ? `${who} · ${sourceName} · ${enhancer} at ${setup.options.resolution} · ${setup.options.expression === "none" ? "No expression" : setup.options.expression} · ${format}`
+    ? `${who} · ${sourceName} · ${enhancer} at ${setup.options.resolution} · ${setup.options.expression === "none" ? "No expression" : setup.options.expression} · ${format}${target.kind === "video" && setup.options.steady_video ? " · Steady video" : ""}`
     : "Settings are loading";
   const openStudio = () => {
     selectTarget(target.id);

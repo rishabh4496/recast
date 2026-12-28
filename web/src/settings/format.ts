@@ -18,7 +18,7 @@ export function summariseOptions(options: SwapOptions, catalogue: Catalogue | nu
   };
   const enhancer = options.enhancer === "none" ? "no enhancer" : name("enhancers", options.enhancer);
   const mask = options.mask === "none" ? "no mask" : `${name("masks", options.mask)} mask`;
-  return `${options.resolution} px · ${enhancer} · ${mask}`;
+  return `${options.resolution} px · ${enhancer} · ${mask}${options.steady_video ? " · Steady video" : ""}`;
 }
 
 export function errorText(error: unknown): string {

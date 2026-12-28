@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ import roop.face_util as face_util
 import roop.globals as g
 import roop.ProcessMgr as pm
 import roop.util_ffmpeg as ffmpeg
+from roop.any_angle import TEMPLATE
 from roop.ffmpeg_writer import FFMPEG_VideoWriter
 from settings import Settings
 
@@ -46,7 +48,7 @@ def manager(mode="all", targets=()):
     m._unused_models = lambda: set()    # would load the models to find out
     m.options = SimpleNamespace(
         swap_mode=mode, selected_index=0, face_distance_threshold=0.5,
-        show_face_masking=False, max_num_reuse_frame=15, frame_processing=False)
+        show_face_masking=False, max_num_reuse_frame=15, frame_processing=False, steady_video=False)
     m.process_face = lambda index, f, frame: frame + 1
     return m
 
@@ -141,14 +143,14 @@ class VideoJobs(unittest.TestCase):
     def tearDownClass(cls):
         cls.dir.cleanup()
 
-    def run_video(self, m):
+    def run_video(self, m, faces=(), threads=2):
         g.processing, g.video_encoder, g.video_quality = True, "libx264", 20
-        m.find_faces = lambda frame, skip=(): []
+        m.find_faces = lambda frame, skip=(): list(faces)
         out, error = str(Path(self.dir.name, "out.mp4")), []
 
         def work():
             try:
-                m.run_batch_inmem(self.clip, out, 0, 20, 20, 2)
+                m.run_batch_inmem(self.clip, out, 0, 20, 20, threads)
             except Exception as exc:
                 error.append(exc)
         t = threading.Thread(target=work, daemon=True)
@@ -161,6 +163,50 @@ class VideoJobs(unittest.TestCase):
         m = manager()
         m.process_frame = lambda f, chosen: f
         self.assertEqual(self.run_video(m), [])
+
+    def steady_video(self, fails=None, threads=4):
+        """(errors, the links in the order of the frames, frames whose link had a finished one before it)"""
+        m, order, linked, lock = manager(), [], set(), threading.Lock()
+        m.options.steady_video = True
+        link_faces = m._link_faces
+        m._link_faces = lambda *a: [order.append(link) or link for link in link_faces(*a)]
+
+        def process_face(index, f, frame):
+            link, number = f['steady'], order.index(f['steady'])
+            time.sleep(0.02 * (number % 3 == 0))        # later frames overtake
+            if fails and number == 5:
+                raise fails
+            square = np.full((512, 512, 3), 90, np.uint8)
+            with lock:
+                before = link.before
+            pm.steady(square + 9, square, link)
+            if before is not None and before.change is not None:
+                linked.add(number)
+            return frame
+        m.process_face = process_face
+        one = face(20, 20, 90, 90)
+        one.kps = TEMPLATE.astype(np.float32) * 0.6 + 20
+        return self.run_video(m, [one], threads), order, linked
+
+    def test_steady_video_links_every_frame_to_the_one_before(self):
+        for threads in (1, 4):
+            errors, order, linked = self.steady_video(threads=threads)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(order), 20)
+            self.assertEqual(linked, set(range(1, 20)))
+            self.assertTrue(all(link.before is None for link in order), "old frames stay in memory")
+
+    def test_steady_video_goes_on_after_a_gpu_error(self):
+        errors, order, linked = self.steady_video(RuntimeError("CUDA out of memory"))
+        self.assertEqual(errors, [])
+        self.assertEqual(linked, set(range(1, 20)) - {5, 6})
+
+    def test_steady_video_stops_after_a_crash(self):
+        self.assertIn("boom", str(self.steady_video(ValueError("boom"))[0]))
+
+    def test_steady_video_with_tensorrt_takes_turns(self):
+        with mock.patch.object(g, "execution_providers", ["TensorrtExecutionProvider"]):
+            self.assertEqual(self.steady_video()[0], [])
 
     def test_crash_in_a_frame_stops_the_job(self):
         m = manager()
