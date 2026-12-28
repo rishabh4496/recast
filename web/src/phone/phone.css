@@ -1,5 +1,14 @@
 /* Recast Phone App — uses only theme variables from theme/themes.css */
 
+/* The space the bars of the phone take. The Android app sets --inset-*, because older web views
+   leave the navigation bar out of env(). */
+:root {
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--inset-top, 0px));
+  --safe-right: max(env(safe-area-inset-right, 0px), var(--inset-right, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--inset-bottom, 0px));
+  --safe-left: max(env(safe-area-inset-left, 0px), var(--inset-left, 0px));
+}
+
 .ph-root {
   position: fixed;
   inset: 0;
@@ -27,7 +36,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: calc(env(safe-area-inset-top, 0px) + 8px) max(14px, env(safe-area-inset-right, 0px)) 8px max(14px, env(safe-area-inset-left, 0px));
+  padding: calc(var(--safe-top) + 8px) max(14px, var(--safe-right)) 8px max(14px, var(--safe-left));
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   backdrop-filter: blur(var(--blur)) saturate(1.3);
@@ -102,7 +111,7 @@
   width: 100%;
   max-width: 960px;
   margin: 0 auto;
-  padding: 12px max(12px, env(safe-area-inset-right, 0px)) 18px max(12px, env(safe-area-inset-left, 0px));
+  padding: 12px max(12px, var(--safe-right)) 18px max(12px, var(--safe-left));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -803,7 +812,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: calc(env(safe-area-inset-top, 0px) + 10px) max(12px, env(safe-area-inset-right, 0px)) 10px max(12px, env(safe-area-inset-left, 0px));
+  padding: calc(var(--safe-top) + 10px) max(12px, var(--safe-right)) 10px max(12px, var(--safe-left));
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   backdrop-filter: blur(var(--blur));
@@ -853,7 +862,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
 
 .ph-viewer-footer {
   flex: none;
-  padding: 10px max(12px, env(safe-area-inset-right, 0px)) calc(env(safe-area-inset-bottom, 0px) + 10px) max(12px, env(safe-area-inset-left, 0px));
+  padding: 10px max(12px, var(--safe-right)) calc(var(--safe-bottom) + 10px) max(12px, var(--safe-left));
   background: var(--panel);
   border-top: 1px solid var(--line);
   backdrop-filter: blur(var(--blur));
@@ -923,7 +932,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
   display: flex;
   align-items: stretch;
   justify-content: space-around;
-  padding: 6px max(4px, env(safe-area-inset-right, 0px)) calc(env(safe-area-inset-bottom, 0px) + 6px) max(4px, env(safe-area-inset-left, 0px));
+  padding: 6px max(4px, var(--safe-right)) calc(var(--safe-bottom) + 6px) max(4px, var(--safe-left));
   background: var(--panel);
   border-top: 1px solid var(--line);
   backdrop-filter: blur(var(--blur)) saturate(1.3);
@@ -944,7 +953,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
   border-radius: var(--radius-s);
   background: none;
   color: var(--ink-2);
-  font: 600 11px/1 var(--font-body);
+  font: 600 11px/1.3 var(--font-body);
   padding: 4px 2px;
   cursor: pointer;
   transition: color 0.18s, background 0.18s, transform 0.25s var(--spring);
@@ -1001,7 +1010,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
   flex-direction: column;
   overflow: hidden;
   outline: none;
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: var(--safe-bottom);
   animation: ph-slide-up 0.28s var(--ease);
   transition: transform 0.25s var(--ease);
 }
@@ -1074,7 +1083,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
   height: 100%;
   width: 100%;
   overflow-y: auto;
-  padding: calc(env(safe-area-inset-top, 0px) + 20px) max(16px, env(safe-area-inset-right, 0px)) calc(env(safe-area-inset-bottom, 0px) + 24px) max(16px, env(safe-area-inset-left, 0px));
+  padding: calc(var(--safe-top) + 20px) max(16px, var(--safe-right)) calc(var(--safe-bottom) + 24px) max(16px, var(--safe-left));
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1141,9 +1150,9 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
 .ph-toasts {
   position: fixed;
   z-index: 65;
-  left: max(12px, env(safe-area-inset-left, 0px));
-  right: max(12px, env(safe-area-inset-right, 0px));
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 74px);
+  left: max(12px, var(--safe-left));
+  right: max(12px, var(--safe-right));
+  bottom: calc(var(--safe-bottom) + 74px);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1197,14 +1206,14 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
 /* Landscape short phones (e.g. 844x390) */
 @media (max-height: 460px) and (orientation: landscape) {
   .ph-topbar { padding-top: 5px; padding-bottom: 5px; }
-  .ph-tabbar { padding-top: 3px; padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 3px); }
+  .ph-tabbar { padding-top: 3px; padding-bottom: calc(var(--safe-bottom) + 3px); }
   .ph-tab { flex-direction: row; min-height: 42px; gap: 6px; font-size: 12px; }
   .ph-tab-badge { top: -6px; right: -8px; min-width: 16px; height: 16px; line-height: 16px; font-size: 9px; }
   .ph-swap-stage-col { position: static; }
   .ph-swap-cta { position: static; }
   .ph-preview-frame,
   .ph-preview-img { max-height: 62dvh; }
-  .ph-toasts { bottom: calc(env(safe-area-inset-bottom, 0px) + 56px); }
+  .ph-toasts { bottom: calc(var(--safe-bottom) + 56px); }
 }
 
 /* Tiny 320px tweaks */

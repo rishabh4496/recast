@@ -3,7 +3,7 @@ import { api, ApiError } from "../api/client";
 import type { Me } from "../api/types";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
-import { bridge, reportWorking } from "./bridge";
+import { bridge, reportDisconnected, reportWorking } from "./bridge";
 import { FilesTab } from "./FilesTab";
 import { PairScreen, takePairHash, type PairSeed } from "./PairScreen";
 import "./phone.css";
@@ -91,6 +91,19 @@ export function PhoneApp() {
     return useStore.getState().init();
   }, [auth.kind]);
 
+  // A lost connection may mean that this phone was removed on the computer: ask who it is.
+  useEffect(() => {
+    if (auth.kind !== "ready" || connected) return;
+    const ask = () => api.me().then((me) => { if (!me.local && !me.device) setAuth({ kind: "pair", computer: me.computer }); }, () => {});
+    const timer = window.setInterval(ask, 3000);
+    return () => window.clearInterval(timer);
+  }, [auth.kind, connected]);
+
+  // The Android app has its own screen for pairing, which also gives its background work the new key.
+  useEffect(() => {
+    if (auth.kind === "pair") reportDisconnected();
+  }, [auth.kind]);
+
   // Any later 401 sends the phone back to the pairing screen without touching client.ts.
   useEffect(() => {
     if (auth.kind !== "ready") return;
@@ -109,6 +122,30 @@ export function PhoneApp() {
     return () => {
       window.fetch = originalFetch;
     };
+  }, [auth.kind]);
+
+  // The Android app has sent files that were shared with it. This page did not add them, so it asks for the list.
+  useEffect(() => {
+    if (auth.kind !== "ready") return;
+    const show = async () => {
+      try {
+        const known = new Set(useStore.getState().targets.map((target) => target.id));
+        const added = (await api.targets()).filter((target) => !known.has(target.id));
+        if (!added.length) return;
+        useStore.getState().acceptTargets(added);
+        useStore.getState().selectTarget(added[0].id);
+        setTab("swap");
+      } catch { /* the list comes with the next connection */ }
+    };
+    window.addEventListener("recast-shared", show);
+    // Opened by sharing: the file is the last one of the list, once that is here.
+    const stop = location.hash !== "#shared" ? undefined : useStore.subscribe(({ targets, selectTarget }) => {
+      if (!targets.length) return;
+      stop?.();
+      history.replaceState(null, "", location.pathname + location.search);
+      selectTarget(targets[targets.length - 1].id);
+    });
+    return () => { stop?.(); window.removeEventListener("recast-shared", show); };
   }, [auth.kind]);
 
   // The Android app shows the progress while something runs. It asks for the count again when it comes back to the front.

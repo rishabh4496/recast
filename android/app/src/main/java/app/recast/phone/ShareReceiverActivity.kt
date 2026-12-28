@@ -32,7 +32,10 @@ class ShareReceiverActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) return@runOnUiThread
             if (success) {
                 startActivity(Intent(this, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    // The app has a task of its own. In the one of the share, Android would take the
+                    // next share of the same file for this one and only bring the app to the front.
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra(MainActivity.EXTRA_SHARED, true)
                 })
             } else {
                 Toast.makeText(
@@ -82,7 +85,12 @@ class ShareReceiverActivity : AppCompatActivity() {
         if (startedUpload) return
         startedUpload = true
         UploadService.addListener(uploadListener)
-        UploadService.startForUris(this, uris)
+        try {
+            UploadService.startForUris(this, uris)
+        } catch (_: SecurityException) {    // the other app did not let Recast read the file
+            Toast.makeText(this, R.string.share_copy_failed, Toast.LENGTH_LONG).show()
+            finish()
+        }
     }
 
     private fun saveForLaterAndOpenConnect(uris: List<Uri>) {
@@ -149,7 +157,7 @@ class ShareReceiverActivity : AppCompatActivity() {
                 list?.forEach { if (it != null) result.add(it) }
             }
         }
-        return result
+        return result.filter { it.scheme == "content" }     // never a path, which could point into this app
     }
 
     private fun queryDisplayName(uri: Uri): String? {

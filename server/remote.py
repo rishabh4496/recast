@@ -58,6 +58,8 @@ PHONE_PATHS = (
     ("GET", r"/api/events"), ("GET", r"/api/about"), ("GET", r"/api/settings"),
     ("GET", r"/api/phone/me"), ("POST", r"/api/phone/unpair"),
 )
+PAGE_FILES = ("/", "/index.html", "/pair", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png",
+              "/icon-maskable.png")
 COMPILED_PHONE_PATHS = tuple((method, re.compile(pattern)) for method, pattern in PHONE_PATHS)
 CGNAT = ipaddress.ip_network("100.64.0.0/10")
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
@@ -105,9 +107,9 @@ def _private_client(scope):
 
 def _safe_path(scope):
     path = scope.get("path", "")
-    raw = scope.get("raw_path", b"").lower()
+    raw = scope.get("raw_path", b"")
     # These characters can change path segmentation after a proxy/router decodes them.
-    if any(token in raw for token in (b"%2f", b"%5c", b"%2e", b"%25")):
+    if any(token in raw.lower() for token in (b"%2f", b"%5c", b"%2e", b"%25")):
         return None
     if "\\" in path or "//" in path or (path != "/" and path.endswith("/")):
         return None
@@ -247,7 +249,7 @@ class Gate:
         # A token that is no longer valid counts as none: a phone that was removed can still open the
         # page and pair again. A token has 256 random bits, so there is no need to limit the attempts.
         public_page = kind == "http" and method in ("GET", "HEAD") and (
-            path in ("/", "/index.html", "/pair", "/favicon.ico", "/favicon.svg") or path.startswith("/assets/"))
+            path in PAGE_FILES or path.startswith("/assets/"))
         public_api = kind == "http" and not device and ((method == "POST" and path == "/api/phone/pair") or
                                                         (method == "GET" and path == "/api/phone/me"))
         if not public_page and not public_api:

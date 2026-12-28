@@ -36,6 +36,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -45,6 +46,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
     private lateinit var store: SecureStore
+    private var pageInsets = Insets.NONE
     private var connection: ConnectionConfig? = null
 
     private lateinit var rootLayout: FrameLayout
@@ -149,12 +151,15 @@ class MainActivity : AppCompatActivity() {
                 dp(36) + bars.bottom
             )
             loadingBar.translationY = bars.top.toFloat()
+            // The keyboard covers the navigation bar, and the page ends above the keyboard.
+            pageInsets = Insets.of(bars.left, bars.top, bars.right, if (imeBottom > 0) 0 else bars.bottom)
+            sendInsets()
             insets
         }
 
         retryButton.setOnClickListener {
             hideErrorOverlay()
-            loadStartPage(openResults = false)
+            loadStartPage()
         }
         changeAddressButton.setOnClickListener {
             startActivity(Intent(this, ConnectActivity::class.java).apply {
@@ -168,13 +173,17 @@ class MainActivity : AppCompatActivity() {
         configureWebView()
         setupBackNavigation()
 
-        val openResults = intent.getBooleanExtra(EXTRA_OPEN_RESULTS, false)
-        if (savedInstanceState != null && !openResults) {
+        val part = when {
+            intent.getBooleanExtra(EXTRA_OPEN_RESULTS, false) -> "#results"
+            intent.getBooleanExtra(EXTRA_SHARED, false) -> "#shared"
+            else -> ""
+        }
+        if (savedInstanceState != null && part.isEmpty()) {
             ensureSessionCookie(saved) {
                 webView.restoreState(savedInstanceState)
             }
         } else {
-            loadStartPage(openResults)
+            loadStartPage(part)
         }
     }
 
@@ -187,7 +196,9 @@ class MainActivity : AppCompatActivity() {
         }
         connection = latest
         if (intent.getBooleanExtra(EXTRA_OPEN_RESULTS, false)) {
-            loadStartPage(openResults = true)
+            loadStartPage("#results")
+        } else if (intent.getBooleanExtra(EXTRA_SHARED, false)) {
+            webView.evaluateJavascript("window.dispatchEvent(new Event('recast-shared'))", null)
         }
     }
 
@@ -290,8 +301,11 @@ class MainActivity : AppCompatActivity() {
                 loadingBar.visibility = View.VISIBLE
             }
 
+            override fun onPageCommitVisible(view: WebView, url: String?) = sendInsets()
+
             override fun onPageFinished(view: WebView, url: String?) {
                 loadingBar.visibility = View.GONE
+                sendInsets()
                 if (!mainFrameLoadFailed && !mainFrameSslFailed) {
                     hideErrorOverlay()
                 }
@@ -378,13 +392,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadStartPage(openResults: Boolean) {
+    /** `part` is what the page shows first: #results, or #shared for the file that was sent last. */
+    private fun loadStartPage(part: String = "") {
         val current = connection ?: return
-        val target = if (openResults) {
-            "${current.origin.baseUrl}/?view=phone#results"
-        } else {
-            "${current.origin.baseUrl}/?view=phone"
-        }
+        val target = "${current.origin.baseUrl}/?view=phone$part"
         ensureSessionCookie(current) {
             mainFrameLoadFailed = false
             mainFrameSslFailed = false
@@ -602,10 +613,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Tells the page how much room the status and navigation bars take. */
+    private fun sendInsets() {
+        val density = resources.displayMetrics.density
+        val sides = listOf("left" to pageInsets.left, "top" to pageInsets.top, "right" to pageInsets.right, "bottom" to pageInsets.bottom)
+        val calls = sides.joinToString("") { (side, size) -> "s.setProperty('--inset-$side','${(size / density).toInt()}px');" }
+        webView.evaluateJavascript("(()=>{const s=document.documentElement.style;$calls})()", null)
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
         const val EXTRA_OPEN_RESULTS = "open_results"
+        const val EXTRA_SHARED = "shared"       // files were just sent to the computer
         private const val JS_INTERFACE_NAME = "RecastApp"
     }
 }

@@ -162,6 +162,12 @@ class PhoneCase(ApiCase):
         again = self.lan.post(self.base + "/api/phone/pair", json={"code": f" {code[:4].lower()}-{code[4:]}", "name": "Again"})
         self.assertEqual(again.status_code, 200, again.text)
 
+    def test_names_with_capitals_spaces_and_other_letters_pass(self):
+        token, _ = self.pair()
+        for path in ("/api/results/Söhne A recast 20260101-000000.mp4", "/api/jobs/ABC", "/assets/App-DpMkYyLr.js"):
+            answer = self.lan.get(self.base + path, headers=self.bearer(token))
+            self.assertEqual(answer.status_code, 404, path)     # not 403: the gate lets it through
+
     def test_stranger_cannot_send_a_large_body(self):
         client = self.enable()
         large = client.post(self.base + "/api/phone/pair", json={"code": "x" * 5000, "name": "Phone"})

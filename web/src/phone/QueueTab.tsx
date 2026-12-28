@@ -295,7 +295,7 @@ function NightCard({ night, onChange, onStayAwake }: {
   const afterOptions: { value: Night["after"]; label: string; emoji: string }[] = [
     { value: "nothing", label: "Nothing", emoji: "🌙" },
     ...(night.can.sleep ? [{ value: "sleep" as const, label: "Sleep", emoji: "😴" }] : []),
-    ...(night.can.shutdown ? [{ value: "shutdown" as const, label: "Shut down", emoji: "⏻" }] : []),
+    ...(night.can.shutdown ? [{ value: "shutdown" as const, label: "Shut down", emoji: "🔌" }] : []),
   ];
 
   return (
@@ -334,7 +334,7 @@ function NightCard({ night, onChange, onStayAwake }: {
 
       <div className="ph-time-grid">
         <div className="ph-time-field">
-          <label htmlFor="ph-stop-at">Pause at</label>
+          <label htmlFor="ph-stop-at">Pause at{!night.stop_at && " · off"}</label>
           <div className="ph-time-row">
             <input
               id="ph-stop-at"
@@ -363,7 +363,7 @@ function NightCard({ night, onChange, onStayAwake }: {
         </div>
 
         <div className="ph-time-field">
-          <label htmlFor="ph-start-at">Start again at</label>
+          <label htmlFor="ph-start-at">Start again at{!night.start_at && " · off"}</label>
           <div className="ph-time-row">
             <input
               id="ph-start-at"
