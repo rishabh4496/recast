@@ -1,6 +1,7 @@
 import { useRef, useState, type CSSProperties } from "react";
 import { resultUrl } from "../api/client";
 import type { Result } from "../api/types";
+import { useEditor } from "../editor/store";
 import { useStore } from "../store";
 import { Button, IconButton } from "../ui/ui";
 import { MiniMap, ZoomBar } from "./ViewTools";
@@ -17,6 +18,7 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
   const [time, setTime] = useState({ now: 0, total: 0 });
+  const [working, setWorking] = useState(false); // a click on Edit or Swap again is still being answered
   const video = useRef<HTMLVideoElement>(null);
   const src = resultUrl(result.name);
   const loaded = (width: number, height: number) => { viewport.setMedia(width, height); setSize({ width, height }); };
@@ -24,13 +26,18 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
     if (video.current?.paused) video.current.play().catch(() => {});
     else video.current?.pause();
   };
+  const again = async (act: () => Promise<void>) => {
+    if (working) return;
+    setWorking(true);
+    try { await act(); } finally { setWorking(false); }
+  };
   return (
     <>
       <div className="stage-tilt">
         <div className="stage-plane" style={size ?? { opacity: 0 }}>
           <div className="stage-pane" style={size ?? undefined}>
             {result.kind === "image" ? (
-              <img src={src} alt={`Finished swap ${result.name}`} draggable={false} onError={() => setFailed(true)}
+              <img src={src} alt={`Finished file ${result.name}`} draggable={false} onError={() => setFailed(true)}
                 onLoad={(event) => loaded(event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)} />
             ) : (
               <video ref={video} src={src} playsInline autoPlay loop muted={muted} onError={() => setFailed(true)}
@@ -46,12 +53,16 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
         <div className="stage-bar stage-ui">
           <Button look="ghost" emoji="↩️" onClick={() => view(null)}>Back to editing</Button>
           <span className="stage-result-name">🎉 <strong title={result.name}>{result.name}</strong></span>
+          <IconButton emoji="✂️" text="Edit" label="Edit this file in the editor" disabled={working}
+            onClick={() => void again(() => useEditor.getState().openResult(result.name))} />
+          <IconButton emoji="🔁" text="Swap again" label="Swap this file again in the Studio" disabled={working}
+            onClick={() => void again(() => useStore.getState().swapResult(result.name))} />
           {asking ? (
             <>
               <Button look="soft" className="stage-danger" onClick={() => void remove(result.name)}>Delete for good</Button>
               <Button look="ghost" onClick={() => setAsking(false)}>Keep</Button>
             </>
-          ) : <IconButton emoji="🗑️" text="Delete" label="Delete this swap" onClick={() => setAsking(true)} />}
+          ) : <IconButton emoji="🗑️" text="Delete" label="Delete this file" onClick={() => setAsking(true)} />}
           <a className="btn btn-solid" href={resultUrl(result.name, true)} download={result.name}><span className="btn-emoji" aria-hidden>⬇️</span><span>Download</span></a>
         </div>
       </div>

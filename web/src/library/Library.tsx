@@ -2,6 +2,7 @@ import { motion } from "motion/react";
 import { useMemo, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type PointerEvent } from "react";
 import { frameUrl } from "../api/client";
 import type { Source, SwapOptions, TargetFace } from "../api/types";
+import { useEditor } from "../editor/store";
 import { isPainted } from "../paint/strokes";
 import { useStore, useTarget } from "../store";
 import { Button, IconButton, Panel } from "../ui/ui";
@@ -347,7 +348,12 @@ function Media() {
                     {isPainted(paint[target.id]) && <small className="lib-painted">🖌️ Painted</small>}
                   </span>
                 </button>
-                <IconButton className="lib-tool" emoji="🗑️" text="Remove" label={`Remove ${target.name}`} onClick={() => void removeTarget(target.id)} />
+                <div className="lib-row-tools">
+                  <IconButton className="lib-tool" emoji="✂️" text="Edit" label={`Edit ${target.name}`}
+                    onClick={() => useEditor.getState().open(target.id)} />
+                  <IconButton className="lib-tool" emoji="🗑️" text="Remove" label={`Remove ${target.name}`}
+                    onClick={() => void removeTarget(target.id)} />
+                </div>
               </li>
             ))}
           </ul>

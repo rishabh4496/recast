@@ -56,7 +56,8 @@ class FakeEngine(Engine):
         return 0
 
 
-class ApiTest(unittest.TestCase):
+class ApiCase(unittest.TestCase):
+    """A server with the stand-in engine, for the tests of this and other files."""
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.engine = FakeEngine()
@@ -90,6 +91,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 202, response.text)
         return response.json()
 
+
+class ApiTest(ApiCase):
     def test_job_makes_a_result_and_keeps_the_name(self):
         for _ in range(2):  # the second one must not replace the first
             info = self.wait(self.start())

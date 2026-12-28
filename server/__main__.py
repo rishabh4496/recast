@@ -48,6 +48,7 @@ parser = argparse.ArgumentParser(prog="python -m server", description="Start Rec
 parser.add_argument("--port", type=int, help=f"default: the first free port from {FIRST_PORT} up")
 parser.add_argument("--prepare", action="store_true", help="download the models, check the engine and stop")
 args = parser.parse_args()
+sys.stdout.reconfigure(errors="replace")  # a letter the console cannot show must not stop the work
 if args.prepare:
     prepare()
 else:

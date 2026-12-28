@@ -8,6 +8,7 @@ import { Toggle } from "./ui/ui";
 
 const PAGES: { id: Page; emoji: string; label: string }[] = [
   { id: "studio", emoji: "🎬", label: "Studio" },
+  { id: "editor", emoji: "✂️", label: "Editor" },
   { id: "batch", emoji: "🧺", label: "Batch" },
   { id: "facesets", emoji: "🗂️", label: "Face sets" },
   { id: "settings", emoji: "⚙️", label: "Settings" },
@@ -32,12 +33,14 @@ export function TopBar() {
 function Pages() {
   const page = useStore((s) => s.page), setPage = useStore((s) => s.setPage);
   const busy = useStore((s) => s.queue.order.length + (s.jobs.some((job) => job.state === "running") ? 1 : 0));
+  const editing = useStore((s) => s.edits.filter((edit) => edit.state === "running" || edit.state === "queued").length);
   return (
     <nav className="pages" aria-label="Pages">
       {PAGES.map((item) => (
         <button key={item.id} type="button" aria-current={item.id === page ? "page" : undefined} onClick={() => setPage(item.id)}>
           <span aria-hidden>{item.emoji}</span><span>{item.label}</span>
           {item.id === "batch" && busy > 0 && <b aria-label={`${busy} in the queue`}>{busy}</b>}
+          {item.id === "editor" && editing > 0 && <b aria-label={`${editing} being made`}>{editing}</b>}
         </button>
       ))}
     </nav>

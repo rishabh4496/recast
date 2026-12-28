@@ -49,6 +49,11 @@ Recast takes the first free port from 8600 up and prints its address. `--port 90
 **Batch** swaps many files, each with its own settings. **Face sets** keeps several pictures of one person together,
 which gives a better likeness. **Settings** has themes, animations, the output folder and the number of threads.
 
+**Editor** cuts, joins, crops and turns, mirrors, resizes and changes the speed of photos and videos. It also sets the
+sound of a video or puts music under it, and saves a frame as a photo, as a file to swap or as a face for the cast.
+Open it with **Edit** next to a file in Cast, or on a finished swap. **Swap again** on a finished swap puts that file
+back among the files to change. Every edit is a new file in `data/output`; the original files never change.
+
 ### Painted masks
 
 **Paint** above the picture (key **B**) lets you decide by hand what gets swapped: **Keep original** for glasses, hair or
@@ -139,6 +144,51 @@ while (["queued", "running"].includes(job.state)) {
 }
 for (const name of job.results)
   await writeFile(name, Buffer.from(await (await fetch(`${api}/results/${encodeURIComponent(name)}`)).arrayBuffer()));
+```
+
+### Editor
+
+Edits run in the background, one after another. Each finished edit is a new result, and the files it is made from never
+change. `POST /api/results/{name}/use` puts a finished file back among the files to edit or swap.
+
+```bash
+curl -X POST http://127.0.0.1:8600/api/results/RESULT/use   # -> {"id": "TARGET", "name": "clip edited ....mp4", ...}
+curl -F "files=@clip.mp4" http://127.0.0.1:8600/api/editor/sounds   # -> [{"id": "SOUND", "name": "clip.mp4", "duration": 4.0}]
+curl -H "Content-Type: application/json" http://127.0.0.1:8600/api/edits \
+     -d '{"parts": [{"target_id": "TARGET", "start": 0, "end": 90, "speed": 1, "volume": 1, "turn": 0, "mirror": false, "flip": false, "crop": null},
+                    {"target_id": "TARGET2", "start": 30, "end": 120, "speed": 2, "volume": 0.5, "turn": 90, "mirror": true, "flip": false, "crop": [0.1, 0.1, 0.8, 0.8]}],
+          "width": 640, "height": 360, "fit": "bars", "keep_sound": true,
+          "music": {"sound_id": "SOUND", "volume": 0.5, "loop": true}, "format": "mp4", "quality": "high"}'
+# -> {"id": "EDIT", "name": "clip", "state": "queued", "message": "Waiting", "progress": 0, "result": null, ...}
+curl http://127.0.0.1:8600/api/edits                        # -> [{"id": "EDIT", "state": "done", "result": "clip edited ....mp4", ...}]
+curl -X POST http://127.0.0.1:8600/api/edits/EDIT/cancel    # -> the edit; a queued or running one ends as "cancelled"
+curl -H "Content-Type: application/json" http://127.0.0.1:8600/api/editor/frame \
+     -d '{"part": {"target_id": "TARGET"}, "frame": 30, "to": "photo"}'   # -> {"result": "clip edited ....png"}
+```
+
+`to` says where the frame goes: `photo` for a result, `target` for a new file to swap, `face` for a face in the cast.
+
+| Field | What it does |
+|---|---|
+| `parts` | One to 200 stretches of files, played in this order |
+| `target_id` | The file a part comes from |
+| `start`, `end` | Frame numbers from 0. `end` is not included; leave it out or `null` for the end of the file |
+| `speed` | From 0.25 to 4 |
+| `volume` | The loudness of the part's own sound, from 0 to 2 |
+| `turn` | 0, 90, 180 or 270, clockwise |
+| `mirror`, `flip` | Left and right, top and bottom |
+| `crop` | Left, top, width and height as shares from 0 to 1 of the turned picture, or `null` |
+| `width`, `height` | The size of the result: both or neither. Without them the first part decides |
+| `fit` | `bars` adds black edges, `fill` cuts off what sticks out |
+| `keep_sound` | Keep the sound of the videos |
+| `music` | `sound_id`, `volume` and `loop` (start again until the video ends), or `null` |
+| `format` | `mp4`, `webm` or `gif` for videos; `png`, `jpg` or `webp` for a photo, which is edited on its own |
+| `quality` | `high`, `medium` or `small` |
+
+While an edit runs, the event socket at `/api/events` tells its state and how far it is (`progress` from 0 to 1):
+
+```json
+{"type": "edit", "edit": {"id": "EDIT", "name": "clip", "state": "running", "message": "Making the video", "progress": 0.42, "result": null, "created": 1798453162.9}}
 ```
 
 ## What is where

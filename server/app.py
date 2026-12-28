@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -16,11 +17,12 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from . import media
+from .editor import MADE, Edit, Editor, FrameRequest, change_picture, probe, write_picture
 from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
 from .facesets import Facesets
 from .jobs import Job, JobQueue
@@ -32,7 +34,7 @@ VERSION = "0.2.0"
 ROOT = Path(__file__).resolve().parent.parent
 MAX_PICTURE = 100 * 1024 * 1024
 # Only files with a name that Recast gave them are results; the output folder may hold other things.
-RESULT_NAME = re.compile(r".+ recast \d{8}-\d{6}( \(\d+\))?\.\w+")
+RESULT_NAME = re.compile(r".+ (recast|edited) \d{8}-\d{6}( \(\d+\))?\.\w+")
 
 
 def is_local(host):
@@ -186,7 +188,8 @@ def create_app(engine=None, data_dir=None):
     data = Path(data_dir or os.environ.get("RECAST_DATA") or ROOT / "data")
     uploads, work = data / "uploads", data / "jobs"
     saved, facesets = Store(data), Facesets(data / "facesets", engine)
-    hub, sources, targets = Hub(), {}, {}
+    hub, sources, targets, sounds = Hub(), {}, {}, {}
+    keep = threading.Lock()  # a file cannot be deleted while an edit with it is being added
 
     def apply_settings():
         engine.threads, engine.keep_models = saved.settings.threads, saved.settings.keep_models
@@ -200,6 +203,7 @@ def create_app(engine=None, data_dir=None):
             folder.mkdir(parents=True, exist_ok=True)
         hub.loop = asyncio.get_running_loop()
         app.state.jobs = JobQueue(engine, work, saved, hub.publish)
+        app.state.editor = Editor(work, saved, hub.publish)
 
         def start():
             try:
@@ -209,6 +213,7 @@ def create_app(engine=None, data_dir=None):
             hub.publish({"type": "engine", "engine": engine_info()})
         threading.Thread(target=start, name="engine-start", daemon=True).start()
         yield
+        await asyncio.to_thread(app.state.editor.close)
         await asyncio.to_thread(app.state.jobs.close)
 
     app = FastAPI(title="Recast", lifespan=lifespan, docs_url="/api/docs", redoc_url=None, openapi_url="/api/openapi.json")
@@ -248,6 +253,17 @@ def create_app(engine=None, data_dir=None):
             shutil.rmtree(path.parent, ignore_errors=True)
             raise MediaError(f"{stem}{ext} is too large")
         return file_id, stem + ext, path
+
+    def take(source: Path):
+        """One more upload with the content of a file that Recast has already."""
+        file_id = uuid.uuid4().hex
+        path = uploads / file_id / f"{file_id}{source.suffix.lower()}"
+        path.parent.mkdir()
+        try:
+            os.link(source, path)  # takes no extra space
+        except OSError:
+            shutil.copyfile(source, path)
+        return file_id, path
 
     def choose(selection: Selection):
         """The face sets and target faces the engine should use, in matching order."""
@@ -357,13 +373,7 @@ def create_app(engine=None, data_dir=None):
     def copy_target(target_id: str):
         """The same file once more, so that it can be swapped in another way too."""
         target = find(targets, target_id, "file")
-        file_id = uuid.uuid4().hex
-        path = uploads / file_id / f"{file_id}{target.path.suffix}"
-        path.parent.mkdir()
-        try:
-            os.link(target.path, path)  # takes no extra space
-        except OSError:
-            shutil.copyfile(target.path, path)
+        file_id, path = take(target.path)
         stem, ext = os.path.splitext(target.name)
         stem = re.sub(r" \(\d+\)$", "", stem)
         names = {t.name for t in targets.values()}
@@ -375,9 +385,10 @@ def create_app(engine=None, data_dir=None):
     @app.delete("/api/targets/{target_id}", status_code=204)
     def delete_target(target_id: str):
         target = find(targets, target_id, "file")
-        if app.state.jobs.uses(target):
-            raise HTTPException(409, "A job is still using this file")
-        del targets[target_id]
+        with keep:
+            if app.state.jobs.uses(target) or app.state.editor.uses(target):
+                raise HTTPException(409, "A job is still using this file")
+            targets.pop(target_id, None)
         shutil.rmtree(target.path.parent, ignore_errors=True)
 
     @app.get("/api/targets/{target_id}/file")
@@ -525,6 +536,92 @@ def create_app(engine=None, data_dir=None):
     @app.delete("/api/results/{name}", status_code=204)
     def delete_result(name: str):
         result_path(name).unlink()
+
+    @app.post("/api/results/{name}/use", status_code=201)
+    def use_result(name: str):
+        """Puts a result among the photos and videos, to swap or edit it further."""
+        return open_copy(result_path(name), name)
+
+    def open_copy(source: Path, name):
+        file_id, path = take(source)
+        try:
+            targets[file_id] = media.open_target(file_id, name, path)
+        except Exception:
+            shutil.rmtree(path.parent, ignore_errors=True)
+            raise
+        return targets[file_id].info()
+
+    # ── editor ───────────────────────────────────────────────────────────────
+    @app.post("/api/editor/sounds", status_code=201)
+    def add_sounds(files: list[UploadFile]):
+        """Music or speech to put under a video. A video file gives its sound."""
+        added = []
+        for upload in files:
+            file_id, name, path = store(upload)
+            info = probe(str(path))
+            if not info["audio"] or info["duration"] <= 0:
+                shutil.rmtree(path.parent, ignore_errors=True)
+                raise MediaError(f"{name} has no sound that can be read")
+            sounds[file_id] = (name, path)
+            added.append({"id": file_id, "name": name, "duration": round(info["duration"], 2)})
+        return added
+
+    @app.get("/api/editor/sounds/{sound_id}/file")
+    def sound_file(sound_id: str):
+        path = find(sounds, sound_id, "sound")[1]
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0])
+
+    def check_part(part, target):
+        end = target.frames if part.end is None else part.end
+        if not part.start < end <= target.frames:
+            raise HTTPException(422, f"{target.name} has {target.frames} frames, so {part.start} to {end} is not possible")
+        return part.model_copy(update={"end": end})
+
+    @app.post("/api/edits", status_code=202)
+    def add_edit(edit: Edit):
+        """Makes a new file from parts of others. The files themselves stay as they are."""
+        used = {part.target_id: find(targets, part.target_id, "file") for part in edit.parts}
+        photo = any(target.kind == "image" for target in used.values())
+        if photo and len(edit.parts) > 1:
+            raise HTTPException(422, "A photo can only be edited on its own")
+        if photo != (edit.format in ("png", "jpg", "webp")):
+            raise HTTPException(422, f"A {'photo' if photo else 'video'} cannot be saved as {edit.format}")
+        edit = edit.model_copy(update={"parts": [check_part(part, used[part.target_id]) for part in edit.parts]})
+        music = edit.music and find(sounds, edit.music.sound_id, "sound")[1]
+        with keep:
+            for target_id in used:
+                find(targets, target_id, "file")
+            return app.state.editor.add(edit, used, music).info()
+
+    @app.get("/api/edits")
+    def list_edits():
+        return [job.info() for job in list(app.state.editor.jobs.values())]
+
+    @app.post("/api/edits/{edit_id}/cancel")
+    def cancel_edit(edit_id: str):
+        job = find(app.state.editor.jobs, edit_id, "edit")
+        app.state.editor.cancel(job)
+        return job.info()
+
+    @app.post("/api/editor/frame", status_code=201)
+    def save_frame(request: FrameRequest):
+        """One frame with the turn and crop of its part: as a photo in the results, as a new file to swap, or as source faces."""
+        target = find(targets, request.part.target_id, "file")
+        picture = change_picture(target.frame(request.frame), request.part)
+        if request.to == "face":
+            engine.require_ready()
+            found = [Source(target.name, face_set, thumb) for face_set, thumb in engine.sources_from_image(picture)]
+            if not found:
+                raise HTTPException(422, "No face found in this frame")
+            sources.update((source.id, source) for source in found)
+            return {"sources": [source.info() for source in found]}
+        stem = MADE.sub("", os.path.splitext(target.name)[0])
+        with tempfile.TemporaryDirectory(dir=work) as folder:
+            path = Path(folder) / "frame.png"
+            write_picture(path, picture)
+            if request.to == "target":
+                return {"target": open_copy(path, f"{stem} frame {request.frame}.png")}
+            return {"result": media.save_result(path, saved.output, f"{stem} edited {time.strftime('%Y%m%d-%H%M%S')}.png").name}
 
     # ── face sets ────────────────────────────────────────────────────────────
     def faceset(key):
@@ -684,7 +781,7 @@ def create_app(engine=None, data_dir=None):
         hub.clients.add(client)
 
         async def send():
-            await socket.send_json({"type": "hello", "engine": engine_info(), "jobs": list_jobs(), "queue": queue_state()})
+            await socket.send_json({"type": "hello", "engine": engine_info(), "jobs": list_jobs(), "queue": queue_state(), "edits": list_edits()})
             while True:
                 await socket.send_json(await client.get())
         sender = asyncio.create_task(send())

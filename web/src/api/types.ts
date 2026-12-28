@@ -87,8 +87,23 @@ type Size = { count: number; bytes: number };
 export type Storage = { results: Size; uploads: Size; facesets: Size; models: Size; free: number };
 export type About = { version: string; python: string; torch: string | null; onnxruntime: string | null; provider: string | null };
 
+/** A stretch of a file in an edit. Order: turn (clockwise), mirror and flip, crop (shares of the turned picture), speed. */
+export type EditPart = {
+  target_id: string; start: number; end: number; speed: number; volume: number; // 0.25 to 4, 0 to 2
+  turn: 0 | 90 | 180 | 270; mirror: boolean; flip: boolean; crop: [number, number, number, number] | null;
+};
+export type EditRequest = {
+  parts: EditPart[]; width: number | null; height: number | null; fit: "bars" | "fill"; keep_sound: boolean;
+  music: { sound_id: string; volume: number; loop: boolean } | null;
+  format: "mp4" | "webm" | "gif" | "png" | "jpg" | "webp"; quality: "high" | "medium" | "small";
+};
+/** A file being made by the editor. `result` is its name among the results. */
+export type EditJob = { id: string; name: string; state: JobState; message: string; progress: number; result: string | null; created: number };
+export type Sound = { id: string; name: string; duration: number };
+
 export type ServerEvent =
-  | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue }
+  | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue; edits: EditJob[] }
+  | { type: "edit"; edit: EditJob }
   | { type: "queue"; queue: Queue }
   | { type: "job_removed"; id: string }
   | { type: "engine"; engine: EngineInfo }

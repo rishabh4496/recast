@@ -1,0 +1,119 @@
+/* The editor's tools: a scrolling body with the parts and the result, and the save panel fixed at the foot. Every class is prefixed tool-. */
+
+.tool-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px 16px;
+}
+.tool-part { display: grid; gap: 2px; min-width: 0; }
+.tool-part h2 {
+  margin: 0;
+  font: 650 15px/1.25 var(--font-display);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-part p { margin: 0; font: 600 12px/1.3 var(--font-body); color: var(--ink-2); }
+.tool-group { margin: 0; font: 650 12px/1.2 var(--font-body); color: var(--ink-2); }
+.tool-divider { width: 100%; margin: 0; border: 0; border-top: 1px solid var(--line); }
+.tool-empty { margin: 0; font-size: 13px; color: var(--ink-2); }
+
+.tool-section { display: grid; gap: 8px; min-width: 0; align-content: start; }
+.tool-section h3 { margin: 0; font: 650 13px/1.2 var(--font-body); }
+.tool-label { margin: 2px 0 -2px; font: 600 12px/1.2 var(--font-body); color: var(--ink-2); }
+.tool-note { margin: 0; font-size: 12px; line-height: 1.4; color: var(--ink-2); }
+.tool-outcome { margin: 0; font: 600 13px/1.3 var(--font-body); color: var(--ink-2); }
+.tool-mono { font: 700 13px/1 var(--font-mono); color: var(--ink); }
+.tool-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tool-row .btn { min-height: 34px; padding: 0 10px; }
+
+/* Buttons that stay pressed: mirror, flip, crop, mute. */
+.tool-press[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
+
+.tool-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.tool-chip {
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--raise);
+  color: var(--ink-2);
+  font: 650 12px/1 var(--font-body);
+  cursor: pointer;
+  transition: transform 0.35s var(--spring), background 0.2s, color 0.2s, box-shadow 0.25s;
+}
+.tool-chip:hover { background: var(--raise-2); color: var(--ink); transform: translateY(-1px); }
+.tool-chip:active { transform: scale(0.95); }
+.tool-chip[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+  box-shadow: 0 6px 14px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.tool-own { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: end; gap: 6px; }
+.tool-times { padding-bottom: 9px; font: 600 14px/1 var(--font-body); color: var(--ink-2); }
+.tool-side { display: grid; gap: 4px; min-width: 0; font: 600 12px/1.2 var(--font-body); color: var(--ink-2); }
+.tool-side input {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--radius-s) - 2px);
+  background: var(--panel);
+  color: var(--ink);
+  font: 650 13px/1 var(--font-mono);
+}
+
+.tool-music { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); }
+.tool-music-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; font: 650 13px/1.3 var(--font-body); }
+.tool-music-top strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-music-top span { flex: none; font: 600 12px/1.3 var(--font-mono); color: var(--ink-2); }
+
+/* ── Foot: save, progress and the result ─────────────────────────────── */
+
+.tool-foot {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--line);
+  background: linear-gradient(0deg, var(--raise), transparent);
+}
+.tool-save { width: 100%; min-height: 44px; font-size: 15px; }
+.tool-summary { margin: 0; text-align: center; font: 600 12px/1.3 var(--font-mono); color: var(--ink-2); }
+.tool-small { margin: 0; text-align: center; font-size: 12px; color: var(--ink-2); }
+.tool-progress-box { display: grid; gap: 6px; }
+.tool-progress { height: 8px; overflow: hidden; border-radius: 8px; background: var(--raise-2); }
+.tool-progress span { display: block; height: 100%; border-radius: 8px; background: var(--accent); transition: width 0.3s ease; }
+.tool-progress-box .tool-row { justify-content: space-between; }
+.tool-status { margin: 0; font: 600 12px/1.3 var(--font-mono); color: var(--ink-2); }
+.tool-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--bad) 14%, transparent);
+  color: var(--bad);
+  font-size: 13px;
+  line-height: 1.35;
+}
+.tool-done {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: var(--raise);
+  font-size: 13px;
+}
+.tool-done-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tool-done-head strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-close { flex: none; width: 26px; height: 26px; border: 0; border-radius: 50%; background: none; color: var(--ink-2); font-size: 13px; cursor: pointer; }
+.tool-close:hover { background: var(--raise-2); color: var(--ink); }
+.tool-done .tool-row > * { flex: 1; }
+.tool-done .btn { min-height: 34px; padding: 0 10px; text-decoration: none; }

@@ -15,6 +15,24 @@ const GROUPS: KeyGroup[] = [
     ],
   },
   {
+    title: "Editor", emoji: "✂️", where: "The editor page is open and you are not typing in a box.",
+    keys: [
+      { keys: "Space", what: "Play or pause (not while a button is focused)" },
+      { keys: "← / →", what: "Step one frame" },
+      { keys: "Shift + ← / →", what: "Step one second" },
+      { keys: "S", what: "Split the part at the playhead" },
+      { keys: "C", what: "Show or hide the crop frame" },
+      { keys: "Delete", what: "Remove the part that is selected" },
+      { keys: "Ctrl + Z", what: "Undo" },
+      { keys: "Ctrl + Y or Ctrl + Shift + Z", what: "Redo" },
+      { keys: "Alt + ← / →", what: "Move the focused part earlier or later" },
+      { keys: "← ↑ → ↓ on a crop frame or handle", what: "Move it by 1% (hold Shift for 5%)" },
+      { keys: "← / → on the end of a part", what: "Move that end by one frame (hold Shift for one second)" },
+      { keys: "Escape", what: "Leave the crop frame" },
+      { keys: "Ctrl + scroll", what: "Zoom the parts" },
+    ],
+  },
+  {
     title: "Stage", emoji: "🖼️", where: "A photo or video is on the stage.",
     keys: [
       { keys: "B", what: "Start or stop painting" },

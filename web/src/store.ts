@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
-  Catalogue, EngineInfo, Faceset, Gpu, Job, JobRequest, Paint, Preset, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
+  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, Paint, Preset, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
 } from "./api/types";
 import { usefulPaint } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
@@ -15,7 +15,7 @@ export type Preview = {
   loading: boolean; error: string | null; seconds: number | null;
 };
 export type Trim = [start: number, end: number]; // frames from 0, `end` exclusive
-export type Page = "studio" | "batch" | "facesets" | "settings";
+export type Page = "studio" | "editor" | "batch" | "facesets" | "settings";
 /** Everything about how one clip is swapped, apart from its trim. */
 export type Setup = { options: SwapOptions; sourceId: string | null };
 /** Choices about the app itself, kept in this browser. */
@@ -60,6 +60,7 @@ type State = {
   presets: Preset[]; facesets: Faceset[] | null; settings: ServerSettings | null;
   queue: Queue; page: Page; prefs: Prefs; layout: LayoutSizes;
   livePreview: boolean; preview: Preview;
+  edits: EditJob[]; // files made by the editor
   jobs: Job[]; results: Result[]; viewing: string | null; // result shown on the stage instead of the target
   uploading: "sources" | "targets" | null; findingFaces: boolean;
   themeId: ThemeId; calm: boolean; // calm: little or no motion
@@ -80,6 +81,14 @@ type Actions = {
   selectSource(id: string): void;
   moveSource(id: string, to: number): Promise<void>;
   addTargets(files: File[]): Promise<void>;
+  uploadTargets(files: File[]): Promise<Target[]>; // like addTargets, for the caller to go on with
+  acceptTargets(added: Target[]): void; // files that the server has made
+  acceptSources(added: Source[]): void;
+  /** Put a result among the files to swap or edit. Null after telling the user about an error. */
+  useResult(name: string): Promise<Target | null>;
+  /** The same, and show it in the Studio. */
+  swapResult(name: string): Promise<void>;
+  updateEdit(edit: EditJob): void;
   removeTarget(id: string): Promise<void>;
   selectTarget(id: string): void;
   setFrame(frame: number): void; // clamped to the target
@@ -248,7 +257,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     options: null, shared: null, setups: {}, skipped: {},
     presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
     prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, livePreview: true, preview: NO_PREVIEW,
-    jobs: [], results: [], viewing: null, uploading: null, findingFaces: false,
+    edits: [], jobs: [], results: [], viewing: null, uploading: null, findingFaces: false,
     themeId: themes.some((t) => t.id === savedTheme) ? savedTheme : themes[0].id,
     calm: saved("calm", matchMedia("(prefers-reduced-motion: reduce)").matches),
     toasts: [],
@@ -270,11 +279,12 @@ export const useStore = create<State & Actions>()((set, get) => {
       const stopListening = listen(
         (event) => {
           if (event.type === "job") return updateJob(event.job);
+          if (event.type === "edit") return get().updateEdit(event.edit);
           if (event.type === "queue") return set({ queue: event.queue });
           if (event.type === "job_removed") return set({ jobs: get().jobs.filter((job) => job.id !== event.id) });
           set({ engine: event.engine });
           if (event.type === "hello") {
-            set({ jobs: event.jobs, queue: event.queue });
+            set({ jobs: event.jobs, queue: event.queue, edits: event.edits });
             load().catch(fail);
           } else touch();
         },
@@ -315,9 +325,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       if (!files.length) return;
       set({ uploading: "sources" });
       try {
-        const added = await api.addSources(files);
-        set({ sources: [...get().sources, ...added] });
-        if (added[0]) change(get().targetId, { sourceId: added[0].id });
+        get().acceptSources(await api.addSources(files));
       } catch (error) { fail(error); } finally { set({ uploading: null }); }
     },
     async removeSource(id) {
@@ -340,21 +348,57 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
 
     async addTargets(files) {
-      if (!files.length) return;
+      const [first] = await get().uploadTargets(files);
+      if (first) get().selectTarget(first.id);
+    },
+    async uploadTargets(files) {
+      if (!files.length) return [];
       set({ uploading: "targets" });
       try {
         const added = await api.addTargets(files);
-        set({
-          targets: [...get().targets, ...added],
-          trims: { ...get().trims, ...Object.fromEntries(added.map((t) => [t.id, [0, t.frames] as Trim])) },
-        });
-        if (added[0]) get().selectTarget(added[0].id);
+        get().acceptTargets(added);
+        return added;
       } catch (error) {
         fail(error);
         api.targets().then((targets) => set({ // some files of the batch may have made it
           targets, trims: Object.fromEntries(targets.map((t) => [t.id, get().trims[t.id] ?? ([0, t.frames] as Trim)])),
         })).catch(() => {});
+        return [];
       } finally { set({ uploading: null }); }
+    },
+    acceptTargets(added) {
+      set({
+        targets: [...get().targets, ...added],
+        trims: { ...get().trims, ...Object.fromEntries(added.map((t) => [t.id, [0, t.frames] as Trim])) },
+      });
+      if (added[0] && !get().targetId) get().selectTarget(added[0].id);
+    },
+    acceptSources(added) {
+      set({ sources: [...get().sources, ...added] });
+      if (added[0]) change(get().targetId, { sourceId: added[0].id });
+    },
+    async useResult(name) {
+      try {
+        const target = await api.useResult(name);
+        get().acceptTargets([target]);
+        return target;
+      } catch (error) { fail(error); return null; }
+    },
+    async swapResult(name) {
+      const target = await get().useResult(name);
+      if (!target) return;
+      get().selectTarget(target.id);
+      get().setPage("studio");
+    },
+    updateEdit(edit) {
+      const before = get().edits.find((other) => other.id === edit.id);
+      if (before && ["done", "error", "cancelled"].includes(before.state)) return; // an answer that came late
+      set({ edits: before ? get().edits.map((other) => (other.id === edit.id ? edit : other)) : [...get().edits, edit] });
+      if (edit.state === "done") {
+        get().toast(`${edit.result} is ready 🎉`, "success");
+        announce(`${edit.name} is ready 🎉`, get().prefs);
+        api.results().then((results) => set({ results })).catch(fail);
+      } else if (edit.state === "error") get().toast(edit.message, "error");
     },
     async removeTarget(id) {
       try {

@@ -33,6 +33,7 @@ def detect_fps(target_path: str) -> float:
                     durations = []
                     for i in range(n):
                         img.seek(i)
+                        img.load()  # the duration is only known after this
                         d = img.info.get('duration', None)
                         durations.append(d)
                     print(f"[detect_fps] WebP '{os.path.basename(target_path)}': "
@@ -42,7 +43,7 @@ def detect_fps(target_path: str) -> float:
                     cleaned = [(d if d and d > 0 else 100) for d in durations]
                     avg_ms = sum(cleaned) / len(cleaned)
                     fps = round(1000.0 / avg_ms, 2)
-                    print(f"[detect_fps] avg_ms={avg_ms:.1f} → fps={fps}")
+                    print(f"[detect_fps] avg_ms={avg_ms:.1f}, fps={fps}")
                     return fps
         except Exception as exc:
             print(f"[detect_fps] WebP duration read failed: {exc}")

@@ -1,0 +1,71 @@
+/* Editor files panel: uploads, saved results and drop zone. */
+.edit-bin .panel-head { padding: 12px 12px 8px; gap: 6px; }
+.edit-bin .panel-head h2 { white-space: nowrap; }
+.bin-clear.btn { min-height: 28px; padding: 0 8px; font-size: 12px; }
+
+.bin-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; container: bin / inline-size; }
+.bin-top { flex: none; display: grid; gap: 6px; padding: 0 10px 8px; }
+.bin-upload.btn, .bin-all.btn { width: 100%; min-height: 34px; padding: 0 10px; gap: 6px; font-size: 12px; }
+.edit-bin .segmented { width: 100%; }
+.edit-bin .segmented button { min-height: 32px; padding: 4px 5px; font-size: 12px; line-height: 1.15; gap: 4px; }
+.bin-hint { font-size: 12px; line-height: 1.35; color: var(--ink-2); }
+
+.bin-progress { position: relative; overflow: hidden; padding: 7px 10px 9px; border-radius: var(--radius-s); background: var(--raise); font-size: 12px; color: var(--ink-2); }
+.bin-progress::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: linear-gradient(90deg, transparent, var(--accent), transparent); transform: translateX(-100%); animation: bin-sweep 1.3s var(--ease) infinite; }
+@keyframes bin-sweep { to { transform: translateX(100%); } }
+
+.bin-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 2px 10px 12px; }
+@container page (max-width: 1050px) {
+  .bin-scroll { max-height: 420px; }
+}
+
+.bin-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.bin-card {
+  position: relative; display: grid; grid-template-columns: 44px minmax(0, 1fr); grid-template-areas: "thumb info" "foot foot";
+  align-items: center; gap: 4px 8px; min-width: 0; padding: 5px 6px; border: 1px solid var(--line); border-radius: var(--radius-s);
+  background: var(--raise); transition: background 0.2s, border-color 0.2s;
+}
+.bin-card:hover { background: var(--raise-2); }
+.bin-card[data-in-edit="true"] { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.bin-card[data-busy="true"] { opacity: 0.78; }
+
+.bin-thumb { grid-area: thumb; width: 44px; height: 34px; overflow: hidden; border-radius: calc(var(--radius-s) - 3px); background: var(--raise-2); }
+.bin-thumb :is(img, video) { display: block; width: 100%; height: 100%; object-fit: cover; }
+
+.bin-info { grid-area: info; display: grid; gap: 1px; min-width: 0; }
+.bin-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 12px/1.25 var(--font-body); color: var(--ink); }
+.bin-meta { font-size: 12px; line-height: 1.25; color: var(--ink-2); overflow-wrap: anywhere; }
+.bin-count {
+  justify-self: start; margin-top: 2px; padding: 1px 6px; border-radius: 999px; font: 600 12px/1.25 var(--font-body);
+  background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--ink);
+}
+
+.bin-foot { grid-area: foot; display: flex; justify-content: flex-end; }
+.bin-add.btn { position: static; min-height: 24px; padding: 0 9px; gap: 5px; font-size: 12px; }
+/* Stretches the single real Add button across the card so clicking anywhere adds it. */
+.bin-add.btn::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.bin-add.btn:focus-visible { outline: none; }
+.bin-add.btn:focus-visible::after { outline: 2px solid var(--accent); outline-offset: 2px; }
+.bin-add.btn:hover:not(:disabled), .bin-add.btn:active:not(:disabled) { transform: none; }
+
+.bin-empty { display: grid; justify-items: center; gap: 6px; padding: 20px 12px; border: 1px dashed var(--line); border-radius: var(--radius-s); text-align: center; color: var(--ink-2); font-size: 12px; line-height: 1.4; }
+.bin-empty-emoji { font-size: 24px; line-height: 1.2; }
+
+.bin-body[data-over="true"] { outline: 2px dashed var(--accent); outline-offset: -4px; border-radius: calc(var(--radius) - 2px); }
+.bin-drop-note {
+  position: absolute; inset: 8px; z-index: 5; display: grid; place-items: center; pointer-events: none;
+  border-radius: var(--radius-s); background: color-mix(in srgb, var(--panel) 88%, var(--accent));
+  border: 2px dashed var(--accent); color: var(--ink); font: 650 13px/1.3 var(--font-body); text-align: center; padding: 12px;
+}
+
+@container bin (max-width: 220px) {
+  .edit-bin .segmented button { flex-direction: column; gap: 2px; padding: 5px 4px; }
+}
+@container bin (min-width: 280px) {
+  .bin-list { grid-template-columns: repeat(auto-fill, minmax(126px, 1fr)); gap: 8px; }
+  .bin-card { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+  .bin-thumb { width: 100%; height: auto; aspect-ratio: 16 / 10; }
+  .bin-info { flex: 1; align-content: start; gap: 2px; }
+  .bin-foot { margin-top: auto; }
+  .bin-add.btn { width: 100%; min-height: 28px; }
+}

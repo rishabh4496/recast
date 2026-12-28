@@ -1,6 +1,6 @@
 import type {
-  About, Catalogue, Faceset, Job, JobRequest, Preset, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage,
-  Paint, Target, TargetFace,
+  About, Catalogue, EditJob, EditPart, EditRequest, Faceset, Job, JobRequest, Preset, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage,
+  Paint, Sound, Target, TargetFace,
 } from "./types";
 
 export class ApiError extends Error {
@@ -63,6 +63,15 @@ export const api = {
   results: () => get<Result[]>("/api/results"),
   deleteResult: (name: string) => send<void>("DELETE", `/api/results/${encodeURIComponent(name)}`),
   deleteResults: () => send<void>("DELETE", "/api/results"),
+  /** Puts a result among the photos and videos. */
+  useResult: (name: string) => send<Target>("POST", `/api/results/${encodeURIComponent(name)}/use`),
+
+  startEdit: (edit: EditRequest) => send<EditJob>("POST", "/api/edits", edit),
+  cancelEdit: (id: string) => send<EditJob>("POST", `/api/edits/${id}/cancel`),
+  addSounds: (files: File[]) => upload<Sound[]>("/api/editor/sounds", files),
+  /** One frame with the turn and crop of its part. Only the answer to `to` is filled in. */
+  saveFrame: (part: EditPart, frame: number, to: "photo" | "target" | "face") =>
+    send<{ result?: string; target?: Target; sources?: Source[] }>("POST", "/api/editor/frame", { part, frame, to }),
 
   facesets: () => get<Faceset[]>("/api/facesets"),
   /** With `source_id` the set starts with the pictures of that face card. */
@@ -98,6 +107,7 @@ export const frameUrl = (targetId: string, frame: number, width?: number) =>
 export const facesetFileUrl = (id: string) => `/api/facesets/${id}/file`;
 /** The original upload, for <video>. */
 export const fileUrl = (targetId: string) => `/api/targets/${targetId}/file`;
+export const soundUrl = (id: string) => `/api/editor/sounds/${id}/file`;
 export const resultUrl = (name: string, download = false) =>
   `/api/results/${encodeURIComponent(name)}${download ? "?download=true" : ""}`;
 
