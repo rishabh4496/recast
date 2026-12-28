@@ -43,6 +43,7 @@ def manager(mode="all", targets=()):
     m = pm.ProcessMgr(None)
     m.input_face_datas = [object()]
     m.target_face_datas = list(targets)
+    m._unused_models = lambda: set()    # would load the models to find out
     m.options = SimpleNamespace(
         swap_mode=mode, selected_index=0, face_distance_threshold=0.5,
         show_face_masking=False, max_num_reuse_frame=15, frame_processing=False)
@@ -92,6 +93,18 @@ class FaceSelection(unittest.TestCase):
 
 
 class PerFrameMasks(unittest.TestCase):
+    def test_colours_meet_at_the_edge(self):
+        size = 512
+        y, x = np.mgrid[:size, :size]
+        matte = np.clip((200 - np.hypot(x - 256, y - 256)) / 40 + 0.5, 0, 1).astype(np.float32)
+        original = np.full((size, size, 3), (120, 140, 180), np.uint8)
+        face = np.full((size, size, 3), (100, 130, 200), np.uint8)
+        face[200:210, 200:300] = 20         # a detail, which has to stay
+        matched = pm.ProcessMgr.match_edges(face, original, matte).astype(int)
+        np.testing.assert_allclose(matched[256, 60], original[0, 0], atol=2)
+        self.assertGreater(matched[256, 256].min() - matched[205, 250].max(), 60)
+        np.testing.assert_array_equal(pm.ProcessMgr.match_edges(face, original, matte * 0), face)
+
     def test_automatic_mask_is_kept(self):
         seen = {}
         with mock.patch.object(core, "release_resources"), mock.patch.object(core, "limit_resources"), \
@@ -153,6 +166,11 @@ class VideoJobs(unittest.TestCase):
         m = manager()
         m.process_frame = mock.Mock(side_effect=ValueError("boom"))
         self.assertIn("boom", str(self.run_video(m)))
+
+    def test_missing_model_stops_the_job(self):
+        m = manager()
+        m._unused_models = mock.Mock(side_effect=RuntimeError("no model"))
+        self.assertIn("no model", str(self.run_video(m)))
 
     def test_failing_video_writer_stops_the_job(self):
         m = manager()

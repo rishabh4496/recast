@@ -23,10 +23,10 @@ SEARCH_EVERY = 4        # frames between searches of the whole picture
 LAG = 12                # frames held back
 BRIDGE = 3              # longest gap that is filled without seeing the face
 MIN_FRAMES = 3          # a real face shows up at least this often within the lag
-RESEARCH = 0.45         # share of the detection threshold when we know where to look
+RESEARCH = 1.0          # share of the detection threshold when we know where to look (see any_angle.CONFIRM)
 MAX_UNSURE = 25         # frames in a row that only the less strict search may carry
 SAME_PERSON = 0.75      # ArcFace cosine distance that rules out the same person
-FRONTAL = 45            # degrees of yaw or pitch up to which identity can be trusted
+FRONTAL = 40            # degrees of yaw or pitch up to which identity can be trusted
 WINDOWS = (2, 4, 7)     # half widths of the smoothing window
 
 
@@ -255,6 +255,8 @@ class Tracker:
         face = type(track.faces[source])(track.faces[source])
         back = np.linalg.inv(np.vstack([matrix, [0, 0, 1]]))[:2]
         face['align'] = matrix
+        near = [track.faces[i].get('visible', 1.0) for i in run if abs(i - index) <= 1]
+        face['visible'] = float(np.mean(near)) if near else 1.0
         face['kps'] = self._upright(track, run, index, 'kps', back)
         for name in ('landmark_2d_106', 'landmark_68'):
             if face.get(name) is not None:

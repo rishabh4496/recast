@@ -25,6 +25,7 @@ ROLL_PENALTY = 0.3         # quality = score - penalty * |roll| / 90
 CROP = 384                 # upright cut-out: the face takes about half of it
 FACE_SCALE = 1.75          # size of the 112 px ArcFace template inside the cut-out
 CONFIRM = 0.6              # share of the detection threshold needed in the cut-out
+SIDEWAYS = (45.0, 65.0)    # yaw over which the 68 landmarks lose their say to the detector
 
 TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
                      [41.5493, 92.3655], [70.7299, 92.2041]], dtype=np.float64)
@@ -156,16 +157,30 @@ def measure(analyser, frame, points, threshold, skip=()):
         if abs(roll_of(step)) < 8 and 0.85 < scale_of(step) < 1.18:
             break
 
+    # Every way of looking has its own small error, so averaging them is
+    # steadier than the best one: the detector, the detector on the mirrored
+    # face, and the 68 landmarks. The last ones are unreliable in profile, and
+    # collapse on a deeply bowed head, which shows in their size.
+    mirrored = _with_mirror(model, crop, found, threshold * CONFIRM)
+    if mirrored is None and score < TURNED_MIN_SCORE * threshold / 0.5:
+        return None     # an ear or a hand looks like a face from one side only
+    found = found if mirrored is None else mirrored
+    visible = _visible(found)
+    if not visible:
+        return None
     outline = _outline(analyser, crop)
     if outline is not None:
-        better = five_of(outline)
-        # Both models look at the same upright face. If they disagree a lot,
-        # the detector is the one that has just confirmed that there is a face.
-        if np.hypot(*(better - found).T).mean() < 0.15 * 112 * FACE_SCALE:
-            found, points = better, move(better, back)
+        other = five_of(outline)
+        if np.hypot(*(other - found).T).mean() < 0.15 * 112 * FACE_SCALE:
+            low, high = SIDEWAYS
+            share = 0.5 * np.clip((high - abs(yaw_of(outline))) / (high - low), 0, 1)
+            apart = abs(np.log(scale_of(similarity(other, TEMPLATE)) / scale_of(similarity(found, TEMPLATE))))
+            share *= np.clip((0.2 - apart) / 0.12, 0, 1)
+            found = found * (1 - share) + other * share
         else:
             outline = None
-    face = Face(bbox=box.astype(np.float32), kps=found.astype(np.float32), det_score=score)
+    points = move(found, back)
+    face = Face(bbox=box.astype(np.float32), kps=found.astype(np.float32), det_score=score, visible=visible)
     for name, other in analyser.models.items():
         if name != 'detection' and name not in skip:
             other.get(crop, face)
@@ -181,6 +196,29 @@ def measure(analyser, frame, points, threshold, skip=()):
         solid = face.landmark_3d_68
         face.landmark_3d_68 = np.column_stack([move(solid[:, :2], back), solid[:, 2] * scale_of(back)]).astype(np.float32)
     return face
+
+
+def _with_mirror(model, crop, found, threshold):
+    """`found` averaged with what the detector sees in the mirrored cut-out, None if it does not agree."""
+    hits = [points for _, _, points in _detect(model, np.ascontiguousarray(crop[:, ::-1]), threshold)]
+    hits = [np.column_stack([CROP - 1 - p[:, 0], p[:, 1]])[[1, 0, 2, 4, 3]] for p in hits]
+    apart = [np.hypot(*(p - found).T).mean() for p in hits]
+    if not hits or min(apart) > 0.1 * 112 * FACE_SCALE:
+        return None
+    return (found + hits[int(np.argmin(apart))]) / 2
+
+
+def _visible(points):
+    """1 up to a full profile, falling to 0 while the head turns further away.
+
+    From there on the detector still reports a face, but only cheek and ear are
+    left of it, and a swap would paint an eye onto them. Both eyes are then in
+    the same place and the nose hardly sticks out in front of them any more.
+    """
+    upright = move(points, similarity(points, TEMPLATE))
+    nose = upright[2, 0] - upright[[0, 1], 0].mean()
+    eyes = (upright[1, 0] - upright[0, 0]) * np.sign(nose)
+    return float(max(np.clip((abs(nose) - 10.5) / 2, 0, 1), np.clip((abs(eyes) - 5) / 5, 0, 1)))
 
 
 def _outline(analyser, crop):
@@ -200,10 +238,14 @@ def five_of(outline):
 
 
 def yaw_of(outline):
-    """Rough degrees an upright face is turned to the side, + is towards the right of the picture."""
+    """Rough degrees an upright face is turned to the side, + is towards the right of the picture.
+
+    The nose reaches the outline of the cheek at about 60 degrees, so more than
+    that cannot be told apart. The scale was measured on a turning 3D head.
+    """
     left, right = outline[:17, 0].min(), outline[:17, 0].max()
     nose = (outline[30, 0] - left) / max(right - left, 1e-6)
-    return float(np.degrees(np.arcsin(np.clip(2 * nose - 1, -1, 1))))
+    return float(np.degrees(np.arcsin(np.clip(2 * nose - 1, -1, 1)))) * 0.7
 
 
 def find_faces(analyser, frame, threshold, lenient=False, skip=()):

@@ -5,6 +5,7 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -112,6 +113,46 @@ class Geometry(unittest.TestCase):
             np.testing.assert_allclose(points, real, atol=0.6)
         np.testing.assert_allclose(max(strong, key=lambda h: h[0])[1], real, atol=0.6)
         self.assertEqual(len(aa._best_per_place(strong + weak)), 1)
+
+
+class Measuring(unittest.TestCase):
+    """One upright look at a face, with a detector that says what it is told."""
+
+    def look(self, points, mirrored, score=0.9):
+        def upright(p, flip):
+            p = (np.asarray(p, float) - 56) * aa.FACE_SCALE + aa.CROP / 2
+            return np.column_stack([aa.CROP - 1 - p[:, 0], p[:, 1]])[[1, 0, 2, 4, 3]] if flip else p
+
+        def forward(image, threshold):
+            flip = image[0, 0, 0] == 0      # the marked corner has moved to the other side
+            p = mirrored if flip else points
+            if p is None:
+                return [np.zeros((0, 1))], [np.zeros((0, 4))], [np.zeros((0, 5, 2))]
+            p = upright(p, flip)
+            return [np.array([[score]])], [np.concatenate([p.min(0), p.max(0)])[None]], [p[None]]
+
+        analyser = SimpleNamespace(models={}, det_model=SimpleNamespace(forward=forward, nms=lambda boxes: [0]))
+        frame = np.zeros((aa.CROP, aa.CROP, 3), np.uint8)
+        frame[:, :100] = 255
+        return aa.measure(analyser, frame, aa._CROP_TEMPLATE, 0.5)
+
+    def test_both_views_are_averaged(self):
+        found = self.look(aa.TEMPLATE + [2, 0], aa.TEMPLATE - [2, 0])
+        np.testing.assert_allclose(found.kps, aa._CROP_TEMPLATE, atol=0.01)
+        self.assertEqual(found.visible, 1)
+
+    def test_weak_hit_needs_the_mirrored_view(self):
+        self.assertIsNone(self.look(aa.TEMPLATE, None, score=0.45))
+        self.assertIsNone(self.look(aa.TEMPLATE, aa.TEMPLATE + [25, 0], score=0.45))
+        self.assertIsNotNone(self.look(aa.TEMPLATE, aa.TEMPLATE, score=0.45))
+        self.assertIsNotNone(self.look(aa.TEMPLATE, None, score=0.9))
+
+    def test_swap_ends_where_the_face_does(self):
+        def side(eyes, nose):   # eyes this far apart, nose this far in front of them
+            return np.array([[56 - eyes / 2, 51.6], [56 + eyes / 2, 51.6], [56 + nose, 71.7], [55, 92.3], [57, 92.3]])
+        seen = [aa._visible(side(*pose)) for pose in ((35, 0), (20, 16), (1, 14.5), (-1, 9))]
+        self.assertEqual(seen[:3], [1, 1, 1])
+        self.assertEqual(seen[3], 0)
 
 
 class Following(unittest.TestCase):

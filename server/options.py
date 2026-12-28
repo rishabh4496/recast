@@ -50,7 +50,7 @@ class SwapOptions(BaseModel):
     no_face: Literal["keep", "retry_rotated", "skip", "skip_if_other_person", "repeat_last"] = "retry_rotated"
 
     # models and quality
-    swapper: Literal["inswapper", "hyperswap", "alphaface"] = "inswapper"
+    swapper: Literal["inswapper", "hyperswap", "alphaface"] = "hyperswap"
     enhancer: Literal["none", "gpen", "gfpgan", "codeformer", "restoreformer", "dmdnet"] = "gpen"
     enhancer_blend: Unit = 0.8
     resolution: Literal[128, 256, 512] = 256

@@ -19,7 +19,9 @@ const MASKS: Record<string, ModelCopy> = {
 };
 
 const SWAPPERS: Record<string, ModelCopy> = {
-  inswapper: { emoji: "🪪", name: "InSwapper", line: "Puts the source face onto the target." },
+  inswapper: { emoji: "🪪", name: "InSwapper", line: "Closest likeness to the source face." },
+  hyperswap: { emoji: "✨", name: "HyperSwap", line: "Sharper skin and keeps the light of the scene." },
+  alphaface: { emoji: "🅰️", name: "AlphaFace", line: "Strong likeness at 256 px, slower." },
 };
 
 const copies = { enhancers: ENHANCERS, masks: MASKS, swappers: SWAPPERS };

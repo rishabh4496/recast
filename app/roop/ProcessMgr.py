@@ -33,6 +33,8 @@ from tqdm import tqdm
 from roop.ffmpeg_writer import FFMPEG_VideoWriter
 import roop.globals
 
+EDGE_SHIFT = 35     # most a colour (0-255) may move to meet the picture around the face
+
 
 
 # Poor man's enum to be able to compare to int
@@ -539,10 +541,8 @@ class ProcessMgr():
         """Find the faces, follow them, and hand each frame to a swap worker."""
         looking = not self.options.frame_processing and (len(self.input_face_datas) > 0 or self.options.show_face_masking)
         turned = getattr(roop.globals, 'autorotate_faces', False)
-        skip = self._unused_models()
-        tracker = Tracker((lambda picture, points: measure_face(picture, points, RESEARCH, skip)) if turned else None,
-                          getattr(roop.globals, 'det_score_threshold', 0.5))
         searches, number = deque(), 0
+        frame = ()      # until the first one arrives
 
         def look(frame):
             with _gpu_turn():
@@ -556,6 +556,9 @@ class ProcessMgr():
         with ThreadPoolExecutor(threads, thread_name_prefix='swap') as swappers, \
              ThreadPoolExecutor(2, thread_name_prefix='find') as finders:
             try:
+                skip = self._unused_models()
+                tracker = Tracker((lambda picture, points: measure_face(picture, points, RESEARCH, skip)) if turned else None,
+                                  getattr(roop.globals, 'det_score_threshold', 0.5))
                 while True:
                     frame = frames.get()
                     if frame is not None and roop.globals.processing:
@@ -1106,7 +1109,8 @@ class ProcessMgr():
         mask_offsets = [0, 0, 0, 0, 20.0, 10.0] if inputface is None else inputface.mask_offsets
         face_lm = target_face.landmark_2d_106 if hasattr(target_face, 'landmark_2d_106') and target_face.landmark_2d_106 is not None else None
         outline = target_face.get('landmark_68') if isinstance(target_face, dict) else None
-        result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, _exclude_mask_crop)
+        result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, _exclude_mask_crop,
+                                 target_face.get('visible', 1.0) if isinstance(target_face, dict) else 1.0)
 
         # ── Inner-mouth (teeth / tongue) blend ───────────────────────────────
         # Blends the original target frame back into the inner-lip opening so
@@ -1149,8 +1153,9 @@ class ProcessMgr():
         return blended_image.astype(np.uint8)
 
 
-    def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, exclude_mask=None):
-        """Blend the upright 512 px face back into `target_img` (changed in place)."""
+    def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, exclude_mask=None, strength=1.0):
+        """Blend the upright 512 px face back into `target_img` (changed in place).
+        `strength` below 1 lets the original show through a face that turns away."""
         size = 512
         factor = size / fake_face.shape[0]
         # Pixel centres, not corners, have to land on each other when resizing.
@@ -1191,6 +1196,8 @@ class ProcessMgr():
             em = cv2.resize((exclude_mask * 255.0).clip(0, 255).astype(np.uint8), (size, size), interpolation=cv2.INTER_LINEAR)
             img_matte *= 1 - self.blur_area(em, mask_offsets[4]).astype(np.float32) / 255
 
+        fake_face = self.match_edges(fake_face, warp_shrinking(target_img, to_face, (size, size), cv2.BORDER_REPLICATE), img_matte)
+
         # ── Only the part of the frame that the face covers ──────────────────
         back = cv2.invertAffineTransform(to_face)
         corners = move([[0, 0], [size, 0], [size, size], [0, size]], back)
@@ -1201,7 +1208,7 @@ class ProcessMgr():
             return target_img
         back = back - [[0, 0, x0], [0, 0, y0]]
         region = target_img[y0:y1, x0:x1]
-        matte = warp_shrinking(img_matte, back, (x1 - x0, y1 - y0))
+        matte = warp_shrinking(img_matte * np.float32(strength), back, (x1 - x0, y1 - y0))
         face = warp_shrinking(fake_face, back, (x1 - x0, y1 - y0), cv2.BORDER_REPLICATE)
 
         under = region.astype(np.float32)
@@ -1217,6 +1224,27 @@ class ProcessMgr():
             blended = cv2.addWeighted(blended, 0.6, overlay, 0.4, 0)
         target_img[y0:y1, x0:x1] = blended
         return target_img
+
+
+    @staticmethod
+    def match_edges(face, original, matte):
+        """Shift the light and colour of `face` so that it meets `original` along
+        the edge of the matte. The shift spreads smoothly over the whole face,
+        which hides the seam and keeps every detail."""
+        small = (64, 64)
+        cover = cv2.resize(matte, small, interpolation=cv2.INTER_AREA)
+        edge = 4 * cover * (1 - cover)
+        if edge.sum() < 1:
+            return face
+        gap = cv2.resize(original, small, interpolation=cv2.INTER_AREA).astype(np.float32) \
+            - cv2.resize(face, small, interpolation=cv2.INTER_AREA)
+        # Hair or a hand at the edge must not darken the face.
+        gap = np.clip(gap, -EDGE_SHIFT, EDGE_SHIFT)
+        known = np.dstack([gap * edge[:, :, None], edge])
+        spread = sum(cv2.GaussianBlur(known, (0, 0), sigma, borderType=cv2.BORDER_CONSTANT) / sigma ** 0.5
+                     for sigma in (1.5, 4, 10, 25))
+        shift = cv2.resize(spread[:, :, :3] / (spread[:, :, 3:] + 1e-6), face.shape[1::-1], interpolation=cv2.INTER_LINEAR)
+        return np.clip(face + shift, 0, 255).astype(np.uint8)
 
 
     @staticmethod
@@ -1249,10 +1277,9 @@ class ProcessMgr():
         yaw/pitch — unlike the ellipse, which can bleed past the face edge on
         profile shots.
 
-        A forehead extension is added because the 106-pt model only reaches
-        the eyebrow line; we project upward by ~60 % of the brow-to-chin
-        distance so the full forehead is covered on frontal faces without
-        over-extending on profiles.
+        The landmarks end at the eyebrows, so a round forehead of 55 % of the
+        brow-to-chin distance is added. Its shape leaves out the temples, where
+        the swap models like to paint hair that is not there.
         """
         mask = np.zeros(frame_shape[:2], dtype=np.uint8)
         pts = landmarks_2d.astype(np.int32)
@@ -1263,9 +1290,6 @@ class ProcessMgr():
         chin_y    = int(np.max(pts[:, 1]))
         face_h    = max(1, chin_y - top_brow_y)
 
-        # Extend upward to cover the forehead.
-        forehead_y = max(0, top_brow_y - int(face_h * 0.6))
-
         # Horizontal extent of the top of the face (near brow line).
         top_zone = pts[pts[:, 1] < top_brow_y + int(face_h * 0.15)]
         if len(top_zone) >= 2:
@@ -1275,11 +1299,10 @@ class ProcessMgr():
             left_x  = int(np.min(pts[:, 0]))
             right_x = int(np.max(pts[:, 0]))
 
-        forehead_pts = np.array([
-            [left_x,                    forehead_y],
-            [(left_x + right_x) // 2,  forehead_y],
-            [right_x,                   forehead_y],
-        ], dtype=np.int32)
+        middle, half = (left_x + right_x) / 2, (right_x - left_x) / 2
+        around = np.linspace(0, np.pi, 13)
+        forehead_pts = np.column_stack([middle + half * np.cos(around),
+                                        top_brow_y - face_h * 0.55 * np.sin(around)]).astype(np.int32)
 
         all_pts = np.vstack([pts, forehead_pts])
         hull    = cv2.convexHull(all_pts)

@@ -87,6 +87,10 @@ export function AboutSection() {
             <dt>InSwapper model</dt>
             <dd>Its weights are for non-commercial use only.</dd>
           </div>
+          <div className="set-row">
+            <dt>HyperSwap and AlphaFace models</dt>
+            <dd>For research and personal use only.</dd>
+          </div>
         </dl>
       </div>
     </section>
