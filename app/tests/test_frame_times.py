@@ -17,6 +17,7 @@ import roop.frame_times as ft
 import roop.globals as g
 import roop.ProcessMgr as pm
 import roop.util_ffmpeg as ffmpeg
+from roop.parts import Parts
 from tests.test_parts import numbered, number_of
 
 FRAMES, RATE = 150, 48000
@@ -138,6 +139,36 @@ class UnevenTest(unittest.TestCase):
                 self.assertTrue(ok, number)
                 self.assertEqual(number_of(frame), number)
                 capture.release()
+
+    def test_a_file_that_claims_a_wild_frame_rate(self):
+        """As some recorders write it: 10000 frames per second, and far more frames than there are."""
+        path = self.root / "wild.mkv"
+        run("-f", "concat", "-safe", 0, "-i", self.root / "list.txt", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", path)
+        capture = cv2.VideoCapture(str(path))
+        self.assertGreater(capture.get(cv2.CAP_PROP_FPS), 1000)
+        capture.release()
+        sets = 0
+        for number in (1, 20, 75, FRAMES - 1):
+            capture = mock.Mock(wraps=cv2.VideoCapture(str(path)))
+            ft.go_to(capture, number, str(path))
+            self.assertEqual(number_of(capture.read()[1]), number)
+            sets = max(sets, capture.set.call_count)
+            capture.release()
+        self.assertLess(sets, 15)
+
+    def test_a_single_odd_pause(self):
+        """The file's own frame rate does not give it away."""
+        path = self.root / "pause.mp4"
+        run("-f", "lavfi", "-i", "testsrc=s=128x128:r=30:d=2", "-vf", "settb=1/30000,setpts='(N+if(eq(N,30),0.6,0))/(30*TB)'", "-fps_mode", "passthrough",
+            "-pix_fmt", "yuv420p", "-video_track_timescale", 30000, path)
+        self.assertIsNotNone(ft.real_times(path, 60, 30))
+
+    def test_frames_at_the_same_time_stay_in_order(self):
+        parts = Parts(self.root, "same")
+        for start in (1.0, 1.0):
+            parts.state["parts"].append({"frames": 3, "dropped": [], "start": start, "last": start + 0.5, "steps": [2500, 2500]})
+        parts.state["frames"] = 6
+        self.assertGreater(np.diff(parts._edges(30, 0)[0]).min(), 0)
 
     def test_an_even_pace_is_left_alone(self):
         for fps in ("30000/1001", "25"):

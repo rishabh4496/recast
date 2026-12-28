@@ -102,11 +102,14 @@ def open_target(target_id, name, path: Path):
     from roop.frame_times import player_times
     frames = get_video_frame_total(str(path))
     fps = detect_fps(str(path)) or 0
+    times = player_times(path, frames, fps) if frames > 0 else None
+    if times:       # some files claim more frames than they have, or 1000 per second
+        frames = min(frames, len(times))
+        pace = (len(times) - 1) / (times[-1] - times[0]) if times[-1] > times[0] else fps
+        fps = pace if fps > 1.5 * pace else fps
     if frames < 1 or not 0 < fps < 1000:
         raise MediaError(f"{name} is not a readable video")
-    target = Target(target_id, name, path, "video", 0, 0, frames, fps, times=player_times(path, frames, fps))
-    if target.times:  # OpenCV can count more frames than the file has (WebM estimates them); the timed frames are the real ones
-        target.frames = min(frames, len(target.times))
+    target = Target(target_id, name, path, "video", 0, 0, frames, fps, times=times)
     target.height, target.width = target.frame(0).shape[:2]
     return target
 

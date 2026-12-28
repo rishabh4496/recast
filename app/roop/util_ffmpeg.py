@@ -128,6 +128,8 @@ def restore_audio(silent_video: str, original_video: str, spans: list, final_vid
     counted from its first picture. The result ends with the picture, whether
     the sound is shorter or longer. True on success, also without any sound.
     """
+    if not spans:
+        return False
     delay = _picture_delay(original_video)
     spans = [(first + delay, last + delay) for first, last in spans]
     length = ['-t', f'{sum(last - first for first, last in spans):.6f}']

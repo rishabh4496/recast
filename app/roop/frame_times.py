@@ -4,7 +4,6 @@ Phones and screen recorders do not take pictures at an even pace, so frame 300
 of a video with 30 frames per second may come at 11 seconds instead of 10. A
 jump of OpenCV reckons with the even pace and lands on another frame.
 """
-import json
 import math
 import os
 import subprocess
@@ -25,14 +24,6 @@ def _ffprobe(path, *what):
 
 @lru_cache(maxsize=64)
 def _frame_times(path, _changed):
-    if path.lower().endswith((".mp4", ".mov", ".m4v")):
-        # These files tell when all frames last equally long, which saves reading all of a big one.
-        try:
-            stream = json.loads(_ffprobe(path, "-show_entries", "stream=r_frame_rate,avg_frame_rate", "-of", "json"))["streams"][0]
-            if stream["r_frame_rate"] == stream["avg_frame_rate"] != "0/0":
-                return None
-        except (ValueError, LookupError):
-            return None
     times = []
     for line in _ffprobe(path, "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0").splitlines():
         time, _, flags = line.partition(b",")
@@ -54,7 +45,7 @@ def real_times(path, frames, fps):
     if path.lower().endswith((".gif", ".webp")) or not fps:
         return None
     times = _frame_times(path, os.stat(path).st_mtime_ns)
-    if times is None or len(times) < 2:
+    if len(times) < 2:
         return None
     even = times[0] + np.arange(len(times)) / fps
     if len(times) == frames and np.abs(times - even).max() <= min(0.002, 0.05 / fps):
@@ -86,12 +77,13 @@ def go_to(capture, number, path, last=None):
     times = times - times[0]
     last = min(max(number, last or 0), len(times) - 1)
     before = number - 1     # the only way to know where a jump landed is to read a picture
-    aim = int(times[before] * fps)
+    aim, back = int(times[before] * fps), 8
     while aim > 1:
+        back *= 2       # some files claim to be far longer than they are
         capture.set(cv2.CAP_PROP_POS_FRAMES, aim)
         if not capture.grab():
             capture.open(path)      # after the end it would miss a frame
-            aim = min(aim, frames) - 16
+            aim = min(aim, frames) - back
             continue
         at = int(np.abs(times - capture.get(cv2.CAP_PROP_POS_MSEC) / 1000).argmin())
         # OpenCV reckons which frame this is, and reads no further when it believes to be at the end.
@@ -99,7 +91,7 @@ def go_to(capture, number, path, last=None):
         alone = np.count_nonzero(np.abs(times - times[at]) < 1e-4) == 1      # or it may be the other one
         if at <= before and alone and last + ahead <= frames:
             break
-        aim -= max(at - before, 0) + 16
+        aim -= max(at - before, 0) + back
         if at <= before and alone:      # to where it is less far ahead
             fitting = np.flatnonzero(times[:at] * fps - np.arange(at) <= frames - last)
             aim = min(aim, int(times[fitting[-1]] * fps)) if len(fitting) else 0

@@ -192,7 +192,8 @@ class Parts:
             before += part["frames"]
         if not uneven:
             return even + times[0][0], False
-        times = np.concatenate(times)
+        room = np.arange(self.frames) * UNIT        # a frame cannot be shown for no time at all
+        times = np.maximum.accumulate(np.concatenate(times) - room) + room
         return np.append(times, times[-1] + 1 / fps), True
 
     def join(self, run_ffmpeg, target, fps, frame_start=0):
