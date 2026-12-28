@@ -8,6 +8,7 @@ import { LayoutSection } from "./LayoutSection";
 import { LookSection } from "./LookSection";
 import { ModelsSection } from "./ModelsSection";
 import { NotifySection } from "./NotifySection";
+import { PhoneSection } from "./PhoneSection";
 import { PresetsSection } from "./PresetsSection";
 import "./settings.css";
 
@@ -17,6 +18,7 @@ const SECTIONS = [
   { id: "notify", emoji: "🔔", label: "When a swap is done", Section: NotifySection },
   { id: "engine", emoji: "⚡", label: "Engine", Section: EngineSection },
   { id: "files", emoji: "📁", label: "Files", Section: FilesSection },
+  { id: "phone", emoji: "📱", label: "Phone", Section: PhoneSection },
   { id: "presets", emoji: "🎛️", label: "Presets", Section: PresetsSection },
   { id: "models", emoji: "🧠", label: "Models", Section: ModelsSection },
   { id: "keys", emoji: "⌨️", label: "Keyboard", Section: KeysSection },

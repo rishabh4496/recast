@@ -1,5 +1,6 @@
 import type {
-  About, Catalogue, EditJob, EditPart, EditRequest, Faceset, Job, JobRequest, Preset, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage,
+  FacesetCheck, Me, Night, Pairing, PhoneAccess, ProblemScan, SharedFolder, SharedList,
+  About, Catalogue, EditJob, EditPart, EditRequest, Faceset, Job, JobRequest, Preset, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage, SwapOptions,
   Paint, Sound, Target, TargetFace,
 } from "./types";
 
@@ -62,7 +63,10 @@ export const api = {
   resumeJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/resume`),
   forgetJob: (id: string) => send<void>("DELETE", `/api/jobs/${id}`),
   orderJobs: (ids: string[]) => send<Queue>("PUT", "/api/jobs/order", { ids }),
-  pauseQueue: (paused: boolean) => send<Queue>("PUT", "/api/queue", { paused }),
+  /** `now` also stops the running job, which goes on where it was once the queue does. */
+  pauseQueue: (paused: boolean, now = false) => send<Queue>("PUT", "/api/queue", { paused, now }),
+  /** The same as a draft job, in full quality. */
+  fullJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/full`),
   cancelJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/cancel`),
   results: () => get<Result[]>("/api/results"),
   deleteResult: (name: string) => send<void>("DELETE", `/api/results/${encodeURIComponent(name)}`),
@@ -93,6 +97,46 @@ export const api = {
   /** Puts the set among the source faces. */
   useFaceset: (id: string) => send<Source>("POST", `/api/facesets/${id}/use`),
 
+  checkFaceset: (id: string, signal?: AbortSignal) =>
+    request(`/api/facesets/${id}/check`, { signal }).then((r) => r.json() as Promise<FacesetCheck>),
+
+  /** Starts to look for bad frames; the answers come as events. */
+  findProblems: (name: string) => send<ProblemScan>("POST", `/api/results/${encodeURIComponent(name)}/problems`),
+  stopProblems: (name: string) => send<void>("DELETE", `/api/results/${encodeURIComponent(name)}/problems`),
+  /** Swaps only these stretches again and puts them into a copy of the result. */
+  redoProblems: (name: string, ranges: [number, number][], options: SwapOptions) =>
+    send<Job>("POST", `/api/results/${encodeURIComponent(name)}/problems/redo`, { ranges, options }),
+
+  night: () => get<Night>("/api/night"),
+  changeNight: (patch: Partial<Pick<Night, "after" | "stop_at" | "stop_how" | "start_at" | "keep_awake">>) => send<Night>("PUT", "/api/night", patch),
+  /** Calls off the countdown before sleep or shut down. */
+  stayAwake: () => send<Night>("POST", "/api/night/cancel"),
+
+  me: () => get<Me>("/api/phone/me"),
+  phones: () => get<PhoneAccess>("/api/phone"),
+  switchPhones: (on: boolean) => send<PhoneAccess>("PUT", "/api/phone", { on }),
+  /** A new code for one phone, good for a few minutes. `address`: one of PhoneAccess.addresses. */
+  startPairing: (address?: string) => send<Pairing>("POST", "/api/phone/pairing", { address }),
+  stopPairing: () => send<void>("DELETE", "/api/phone/pairing"),
+  renamePhone: (id: string, name: string) => send<PhoneAccess>("PATCH", `/api/phone/devices/${id}`, { name }),
+  removePhone: (id: string) => send<PhoneAccess>("DELETE", `/api/phone/devices/${id}`),
+  /** On the phone: trade the code for access. The server answers with a cookie as well. */
+  pair: (code: string, name: string) => send<{ token: string; device: { id: string; name: string } }>("POST", "/api/phone/pair", { code, name }),
+  /** On the phone: give the access back. */
+  unpair: () => send<void>("POST", "/api/phone/unpair"),
+
+  sharedFolders: () => get<SharedFolder[]>("/api/shared"),
+  /** Common folders that could be shared, for the computer itself. */
+  shareIdeas: () => get<{ name: string; path: string }[]>("/api/shared/ideas"),
+  /** Opens the folder window of Windows on the computer. Null when it was closed without a choice. */
+  pickFolder: () => send<{ path: string | null }>("POST", "/api/shared/pick"),
+  shareFolder: (path: string) => send<SharedFolder[]>("POST", "/api/shared", { path }),
+  unshareFolder: (id: string) => send<SharedFolder[]>("DELETE", `/api/shared/${id}`),
+  sharedList: (id: string, path = "", offset = 0) => get<SharedList>(`/api/shared/${id}/list?${new URLSearchParams({ path, offset: String(offset) })}`),
+  /** Puts a shared file among the photos and videos, or among the source faces. */
+  openShared: (id: string, path: string, as: "target" | "source") =>
+    send<{ target?: Target; sources?: Source[] }>("POST", `/api/shared/${id}/open`, { path, as }),
+
   presets: () => get<Preset[]>("/api/presets"),
   addPreset: (preset: Omit<Preset, "id">) => send<Preset>("POST", "/api/presets", preset),
   changePreset: ({ id, ...preset }: Preset) => send<Preset>("PUT", `/api/presets/${id}`, preset),
@@ -114,6 +158,14 @@ export const fileUrl = (targetId: string) => `/api/targets/${targetId}/file`;
 export const soundUrl = (id: string) => `/api/editor/sounds/${id}/file`;
 export const resultUrl = (name: string, download = false) =>
   `/api/results/${encodeURIComponent(name)}${download ? "?download=true" : ""}`;
+
+/** One frame of a result as a JPEG. */
+export const resultFrameUrl = (name: string, frame: number, width?: number) =>
+  `/api/results/${encodeURIComponent(name)}/frames/${frame}${width ? `?width=${Math.round(width)}` : ""}`;
+/** A small picture of a shared file, or the file itself. */
+export const sharedThumbUrl = (id: string, path: string) => `/api/shared/${id}/thumb?${new URLSearchParams({ path })}`;
+export const sharedFileUrl = (id: string, path: string, download = false) =>
+  `/api/shared/${id}/file?${new URLSearchParams({ path, ...(download ? { download: "true" } : {}) })}`;
 
 /** Live events, reconnecting for as long as the page is open. */
 export function listen(onEvent: (event: ServerEvent) => void, onConnection: (connected: boolean) => void) {

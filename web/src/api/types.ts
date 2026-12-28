@@ -67,16 +67,17 @@ export type Job = {
   fps: number; elapsed: number; seconds_left: number | null; targets: string[]; results: string[]; created: number;
   items: { target_id: string; name: string; kind: Target["kind"]; start: number; end: number }[];
   batch: string | null; // jobs started together share this name
+  kind: "swap" | "draft" | "redo"; // a quick try, or only the bad frames of an earlier result again
   can_resume: boolean; kept: number; // stopped or failed, but can go on after the first `kept` frames
 };
 /** `order` holds the ids of the waiting jobs, next one first. */
 export type Queue = { paused: boolean; order: string[] };
-export type Result = { name: string; size: number; created: number; kind: "image" | "video" };
+export type Result = { name: string; size: number; created: number; kind: "image" | "video"; draft: boolean };
 
 export type Selection = {
   options: SwapOptions; source_ids: string[]; assignments: { face_id: string; source_id: string }[];
 };
-export type JobRequest = Selection & { targets: { target_id: string; start: number; end: number; paint?: Paint[] }[]; batch?: string };
+export type JobRequest = Selection & { targets: { target_id: string; start: number; end: number; paint?: Paint[] }[]; batch?: string; draft?: boolean };
 
 /** Pictures of one person, saved on disk. The first picture is the cover. */
 export type Faceset = { id: string; name: string; created: number; updated: number; pictures: { id: string; url: string }[] };
@@ -105,8 +106,71 @@ export type EditRequest = {
 export type EditJob = { id: string; name: string; state: JobState; message: string; progress: number; result: string | null; created: number };
 export type Sound = { id: string; name: string; duration: number };
 
+/** How good one picture of a face set is. Angles are in degrees, the other numbers 0 to 1. */
+export type PictureCheck = {
+  id: string; grade: "good" | "ok" | "poor";
+  sharpness: number; light: number; size: number; // `size`: how large the face is, 1 is large enough
+  yaw: number; pitch: number; roll: number; // yaw below 0: the person looks to the left side of the picture
+  view: "front" | "left" | "right" | "up" | "down" | "unknown";
+  likeness: number; // to the rest of the set; low means that it may be somebody else
+  duplicate_of: string | null; // id of a nearly identical, better picture
+  notes: string[]; // short, for people: "Blurry", "Too dark"
+};
+export type FacesetCheck = {
+  id: string; score: number; // 0 to 100 for the whole set
+  pictures: PictureCheck[];
+  views: Record<"front" | "left" | "right" | "up" | "down", number>; // usable pictures per view
+  advice: string[]; // what to add or remove, most useful first
+};
+
+/** A stretch of a result that looks wrong. `end` is exclusive, frames count from the start of the result. */
+export type Problem = {
+  id: string; kind: "missing" | "unswapped" | "likeness" | "flicker"; start: number; end: number;
+  score: number; // 0 to 1, how bad
+  note: string;
+};
+export type ProblemScan = {
+  result: string; state: "running" | "done" | "cancelled" | "error"; message: string; progress: number;
+  frames: number; fps: number; problems: Problem[];
+  compared: boolean; // looked at together with the original
+  can_redo: boolean; why_not: string | null; // why single stretches cannot be swapped again
+  options: SwapOptions | null; // what the result was made with
+};
+
+/** What happens to the queue at night. Times are seconds since the epoch. */
+export type Night = {
+  after: "nothing" | "sleep" | "shutdown"; // when everything in the queue is done; goes back to nothing afterwards
+  stop_at: number | null; stop_how: "finish" | "now"; // pause then: after the running job, or at once
+  start_at: number | null; // let a paused queue go on then
+  countdown: { action: "sleep" | "shutdown"; at: number } | null; // can still be called off
+  keep_awake: boolean; // Windows does not go to sleep while Recast works
+  can: { sleep: boolean; shutdown: boolean };
+};
+
+/** Recast on phones in the home network. Only a page on the computer itself can see or change this. */
+export type PhoneAccess = {
+  on: boolean; available: boolean; error: string | null;
+  addresses: string[]; // "https://192.168.1.5:8601", the most likely one first
+  fingerprint: string; // SHA-256 of the certificate, "AB:CD:…"
+  devices: { id: string; name: string; created: number; last_seen: number; online: boolean }[];
+  pairing: Pairing | null;
+};
+/** `url` holds everything a phone needs, `qr` shows it as a picture (data URL). `code` can be typed instead. */
+export type Pairing = { code: string; url: string; qr: string; expires: number };
+/** Who is asking: the computer itself, or a phone. */
+export type Me = { local: boolean; device: { id: string; name: string } | null; computer: string };
+
+/** A folder of the computer that phones may look into. `path` is only sent to the computer itself. */
+export type SharedFolder = { id: string; name: string; path?: string; missing: boolean };
+export type SharedFile = { name: string; kind: "folder" | "image" | "video" | "faceset"; size: number; modified: number };
+export type SharedList = { folder: string; path: string; entries: SharedFile[]; total: number; offset: number };
+
 export type ServerEvent =
-  | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue; edits: EditJob[] }
+  | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue; edits: EditJob[]; night?: Night; problems?: ProblemScan[] }
+  | { type: "night"; night: Night }
+  | { type: "problems"; scan: ProblemScan }
+  | { type: "problems_removed"; result: string }
+  | { type: "phone" } // something about the phones changed, ask again
   | { type: "edit"; edit: EditJob }
   | { type: "queue"; queue: Queue }
   | { type: "job_removed"; id: string }

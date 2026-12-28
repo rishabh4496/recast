@@ -44,7 +44,7 @@ class FakeEngine(Engine):
         self.seen, self.paints = (options, face_sets, target_faces), paints
         return frame
 
-    def run(self, items, output_dir, options, face_sets, target_faces, on_progress):
+    def run(self, items, output_dir, options, face_sets, target_faces, on_progress, draft=False):
         for path, _, _, _, self.paints in items:
             self.ran.append(path.stem)
             on_progress(1)

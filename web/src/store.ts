@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
-  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, Paint, Preset, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
+  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, Night, Paint, Preset, ProblemScan, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
 } from "./api/types";
 import { usefulPaint } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
@@ -62,6 +62,9 @@ type State = {
   comparing: boolean;
   livePreview: boolean; preview: Preview;
   edits: EditJob[]; // files made by the editor
+  night: Night | null;
+  problems: Record<string, ProblemScan>; // result name -> what is wrong with it
+  phonesChanged: number; // counts up when something about the phones is new
   jobs: Job[]; results: Result[]; viewing: string | null; // result shown on the stage instead of the target
   uploading: "sources" | "targets" | null; findingFaces: boolean;
   themeId: ThemeId; calm: boolean; // calm: little or no motion
@@ -123,15 +126,23 @@ type Actions = {
   deletePreset(id: string): Promise<void>;
 
   /** One job per clip, in list order. Clips that miss something are named in a message, and nothing starts. */
-  startBatch(targetIds: string[], name?: string): Promise<boolean>;
+  startBatch(targetIds: string[], name?: string, draft?: boolean): Promise<boolean>;
   startJob(scope: "current" | "all"): Promise<void>;
+  startDraft(): Promise<void>; // a quick try of the video on the stage
+  fullJob(id: string): Promise<void>; // what a draft job did, in full quality
   cancelJob(id: string): Promise<void>;
   retryJob(id: string): Promise<void>;
   resumeJob(id: string): Promise<void>; // go on where it stopped
   setComparing(on: boolean): void; // the window that tries all models on the frame of the stage
   forgetJob(id: string): Promise<void>;
   moveJob(id: string, to: number): Promise<void>; // among the waiting jobs
-  setPaused(paused: boolean): Promise<void>;
+  setPaused(paused: boolean, now?: boolean): Promise<void>; // `now`: do not wait for the running job
+  changeNight(patch: Parameters<typeof api.changeNight>[0]): Promise<void>;
+  stayAwake(): Promise<void>;
+  findProblems(name: string): Promise<void>;
+  stopProblems(name: string): Promise<void>;
+  /** True when the job is in the queue. */
+  redoProblems(name: string, ranges: [number, number][], options: SwapOptions): Promise<boolean>;
 
   loadFacesets(): Promise<void>;
   /** Run a change to the face sets, then update the list. Returns null after telling the user about an error. */
@@ -260,7 +271,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     options: null, shared: null, setups: {}, skipped: {},
     presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
     prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, preview: NO_PREVIEW,
-    edits: [], jobs: [], results: [], viewing: null, uploading: null, findingFaces: false,
+    night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, uploading: null, findingFaces: false,
     themeId: themes.some((t) => t.id === savedTheme) ? savedTheme : themes[0].id,
     calm: saved("calm", matchMedia("(prefers-reduced-motion: reduce)").matches),
     toasts: [],
@@ -284,10 +295,17 @@ export const useStore = create<State & Actions>()((set, get) => {
           if (event.type === "job") return updateJob(event.job);
           if (event.type === "edit") return get().updateEdit(event.edit);
           if (event.type === "queue") return set({ queue: event.queue });
+          if (event.type === "night") return set({ night: event.night });
+          if (event.type === "problems") return set({ problems: { ...get().problems, [event.scan.result]: event.scan } });
+          if (event.type === "problems_removed") return set({ problems: Object.fromEntries(Object.entries(get().problems).filter(([name]) => name !== event.result)) });
+          if (event.type === "phone") return set({ phonesChanged: get().phonesChanged + 1 });
           if (event.type === "job_removed") return set({ jobs: get().jobs.filter((job) => job.id !== event.id) });
           set({ engine: event.engine });
           if (event.type === "hello") {
-            set({ jobs: event.jobs, queue: event.queue, edits: event.edits });
+            set({
+              jobs: event.jobs, queue: event.queue, edits: event.edits, night: event.night ?? null, phonesChanged: get().phonesChanged + 1,
+              problems: Object.fromEntries((event.problems ?? []).map((scan) => [scan.result, scan])),
+            });
             load().catch(fail);
           } else touch();
         },
@@ -581,7 +599,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       } catch (error) { fail(error); }
     },
 
-    async startBatch(ids, name) {
+    async startBatch(ids, name, draft) {
       const chosen = get().targets.filter((target) => ids.includes(target.id));
       if (!chosen.length) { get().toast("Add a photo or video first 🎬"); return false; }
       const taken = new Set(get().jobs.map((job) => job.batch));
@@ -593,7 +611,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         if (missing) { get().toast(chosen.length > 1 ? `${target.name}: ${missing}` : missing); return false; }
         const [start, end] = get().trims[target.id];
         const paint = usefulPaint(get().paint[target.id]);
-        jobs.push({ ...selectionFor(get(), target.id)!, targets: [{ target_id: target.id, start, end, ...(paint.length ? { paint } : {}) }], ...(batch ? { batch } : {}) });
+        jobs.push({ ...selectionFor(get(), target.id)!, targets: [{ target_id: target.id, start, end, ...(paint.length ? { paint } : {}) }], ...(batch ? { batch } : {}), ...(draft ? { draft } : {}) });
       }
       set({ playing: false });
       try {
@@ -605,6 +623,13 @@ export const useStore = create<State & Actions>()((set, get) => {
       const { targets, targetId } = get();
       if (scope === "all") await get().startBatch(targets.map((target) => target.id), "Swap all");
       else await get().startBatch(targetId ? [targetId] : []);
+    },
+    async startDraft() {
+      const { targetId } = get();
+      if (targetId) await get().startBatch([targetId], undefined, true);
+    },
+    async fullJob(id) {
+      try { updateJob(await api.fullJob(id)); } catch (error) { fail(error); }
     },
     async cancelJob(id) {
       try { updateJob(await api.cancelJob(id)); } catch (error) { fail(error); }
@@ -628,8 +653,23 @@ export const useStore = create<State & Actions>()((set, get) => {
       set({ queue: { ...before, order } });
       try { set({ queue: await api.orderJobs(order) }); } catch (error) { set({ queue: before }); fail(error); }
     },
-    async setPaused(paused) {
-      try { set({ queue: await api.pauseQueue(paused) }); } catch (error) { fail(error); }
+    async changeNight(patch) {
+      try { set({ night: await api.changeNight(patch) }); } catch (error) { fail(error); }
+    },
+    async stayAwake() {
+      try { set({ night: await api.stayAwake() }); } catch (error) { fail(error); }
+    },
+    async findProblems(name) {
+      try { const scan = await api.findProblems(name); set({ problems: { ...get().problems, [name]: scan } }); } catch (error) { fail(error); }
+    },
+    async stopProblems(name) {
+      try { await api.stopProblems(name); } catch (error) { fail(error); }
+    },
+    async redoProblems(name, ranges, options) {
+      try { updateJob(await api.redoProblems(name, ranges, options)); return true; } catch (error) { fail(error); return false; }
+    },
+    async setPaused(paused, now) {
+      try { set({ queue: await api.pauseQueue(paused, now) }); } catch (error) { fail(error); }
     },
 
     async loadFacesets() {

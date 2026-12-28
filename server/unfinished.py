@@ -51,7 +51,7 @@ def prepare(job, folder):
         items.append((Target(path=path, **{name: getattr(target, name) for name in TARGET}), start, end, paints))
     faces = job.face_sets, job.target_faces, [paints for *_, paints in items]
     _write(folder / FACES_FILE, lambda file: _Pickler(file, pickle.HIGHEST_PROTOCOL).dump(faces))
-    info = {"id": job.id, "created": job.created, "batch": job.batch, "message": "Did not start yet",
+    info = {"id": job.id, "created": job.created, "batch": job.batch, "kind": job.kind, "message": "Did not start yet",
             "options": job.options.model_dump(mode="json"),
             "items": [{"file": target.path.name, "start": start, "end": end, **{name: getattr(target, name) for name in TARGET}}
                       for target, start, end, _ in items]}
@@ -109,7 +109,7 @@ def _restore(folder):
         if not path.is_file():
             raise FileNotFoundError(path)
         items.append((Target(path=path, **{name: item[name] for name in TARGET}), item["start"], item["end"], []))
-    job = Job(items, SwapOptions.model_validate(info["options"]), [], [], info["batch"], id=info["id"], state="cancelled",
+    job = Job(items, SwapOptions.model_validate(info["options"]), [], [], info["batch"], info.get("kind", "swap"), id=info["id"], state="cancelled",
               message=info["message"], created=info["created"], folder=folder)
     job.done = job.kept = kept_frames(job, folder)
     return job

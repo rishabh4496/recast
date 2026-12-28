@@ -41,7 +41,7 @@ class ResumeEngine(FakeEngine):
         self.seen_job_data = []
         self.fail_next = False
 
-    def run(self, items, output_dir, options, face_sets, target_faces, on_progress):
+    def run(self, items, output_dir, options, face_sets, target_faces, on_progress, draft=False):
         done = 0
         self.seen_job_data.append((face_sets, target_faces, [item[4] for item in items]))
         for path, start, end, fps, paints in items:
@@ -283,7 +283,7 @@ class ResumeTest(unittest.TestCase):
         """The other results are out already, so going on would never end well."""
         run = self.engine.run
 
-        def lose_one(items, output_dir, *rest):
+        def lose_one(items, output_dir, *rest, **_):
             run(items, output_dir, *rest)
             Path(output_dir, items[0][0].name).unlink()
             return 0
@@ -299,7 +299,7 @@ class ResumeTest(unittest.TestCase):
         state = next((self.data / "jobs" / job["id"] / "parts").iterdir()) / "state.json"
         state.write_text(json.dumps({"frames": 9, "parts": [], "done": True}), "utf-8")
         self.engine.release.set()
-        self.engine.run = lambda *_: 0      # everything is done and the file has gone out already
+        self.engine.run = lambda *_, **__: 0      # everything is done and the file has gone out already
         self.client.post(f"/api/jobs/{job['id']}/resume")
         self.assertEqual(self.wait_job(self.client, job["id"])["state"], "done")
 

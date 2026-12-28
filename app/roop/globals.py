@@ -23,6 +23,7 @@ det_score_threshold = 0.5
 no_face_action = 1
 
 processing = False
+draft = False  # videos are read at half their size
 
 g_current_face_analysis = None
 g_desired_face_analysis = None

@@ -6,6 +6,7 @@ import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from .media import clean_name, save_result
 from .options import SwapOptions
@@ -21,6 +22,8 @@ class Job:
     face_sets: list
     target_faces: list
     batch: str | None = None  # jobs started together share this name
+    kind: str = "swap"  # swap, draft or redo
+    finish: Callable | None = field(default=None, repr=False)   # finish(job, {target id: file}) hands out the results its own way
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     state: str = "queued"  # queued, running, done, cancelled or error
     message: str = "Waiting"
@@ -37,6 +40,12 @@ class Job:
     resuming: bool = False
     finishing: bool = False
     kept: int = 0
+    made: list = field(default_factory=list)  # [(result name, target id, start, end)]
+
+    @property
+    def lasts(self):
+        """Whether it can go on after a stop. A `finish` function cannot be saved."""
+        return self.has_video and self.finish is None
 
     @property
     def total(self):
@@ -48,7 +57,7 @@ class Job:
 
     @property
     def can_resume(self):
-        return self.state in {"cancelled", "error"} and self.has_video and self.folder is not None and self.folder.is_dir()
+        return self.state in {"cancelled", "error"} and self.lasts and self.folder is not None and self.folder.is_dir()
 
     def info(self, can_resume=None):
         elapsed = (self.finished or time.time()) - self.started if self.started else 0
@@ -66,7 +75,7 @@ class Job:
                 "targets": [target.name for target, *_ in self.items],
                 "items": [{"target_id": t.id, "name": t.name, "kind": t.kind, "start": start, "end": end}
                           for t, start, end, _ in self.items],
-                "batch": self.batch, "results": self.results, "created": self.created}
+                "batch": self.batch, "kind": self.kind, "results": self.results, "created": self.created}
 
 
 class JobQueue:
@@ -84,7 +93,7 @@ class JobQueue:
 
     def add(self, *jobs):
         for job in jobs:
-            if job.has_video:
+            if job.lasts:
                 folder = self.work_dir / job.id
                 try:
                     prepare(job, folder)
@@ -100,7 +109,7 @@ class JobQueue:
                 self.publish({"type": "job", "job": info})
             self._changed()
 
-    def pause(self, paused):
+    def pause(self, paused, now=False):
         """A paused queue finishes the running job, but starts no other one."""
         with self.lock:
             self.paused = paused
@@ -204,7 +213,7 @@ class JobQueue:
                         job.done = kept
                 elif state == "done":
                     job.kept = job.done = job.total
-            if job.has_video and state in {"cancelled", "error"}:
+            if job.lasts and state in {"cancelled", "error"}:
                 mark(folder, "Stopped" if message == "Stopped" else "Interrupted")
             else:
                 shutil.rmtree(folder, ignore_errors=True)
@@ -216,7 +225,7 @@ class JobQueue:
     def resume(self, job):
         """Load heavy state outside the queue lock, then publish once."""
         with self.lock:
-            if job.state not in {"cancelled", "error"} or not job.has_video or not job.folder:
+            if job.state not in {"cancelled", "error"} or not job.lasts or not job.folder:
                 return False
             if job.resuming or job in self.waiting:
                 return False
@@ -263,21 +272,29 @@ class JobQueue:
         # A video that is done but has no file was handed out just before the computer went off.
         handed_out = {target.id for target, *_ in job.items if is_done(target, folder) and not result_of(target, folder)}
         failed = self.engine.run([(t.path, start, end, t.fps, paints) for t, start, end, paints in job.items], folder,
-                                 job.options, job.face_sets, job.target_faces, progress)
+                                 job.options, job.face_sets, job.target_faces, progress, draft=job.kind == "draft")
         with self.lock:
             if job.cancelled:
                 return "cancelled", "Stopped"
             job.finishing = True    # too late to stop: the results are handed out
         stamp = time.strftime("%Y%m%d-%H%M%S")
         missing = []
-        for target, *_ in job.items:
+        if job.finish:
+            job.message = "Putting it together"
+            self._tell(job)
+            job.results += job.finish(job, {target.id: result_of(target, folder) for target, *_ in job.items})
+            job.done = job.total
+            return "done", "Finished"
+        word = "draft" if job.kind == "draft" else "recast"
+        for target, start, end, _ in job.items:
             made = result_of(target, folder)
             if made is None:
                 if target.id not in handed_out:
                     missing.append(target.name)
                 continue
-            result = save_result(made, self.store.output, f"{clean_name(target.name)[0]} recast {stamp}{made.suffix}")
+            result = save_result(made, self.store.output, f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}")
             job.results.append(result.name)
+            job.made.append((result.name, target.id, start, end))
         if missing:
             shutil.rmtree(folder, ignore_errors=True)   # the results are out, so there is nothing to go on with
             return "error", f"No result for: {', '.join(missing)}"

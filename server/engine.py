@@ -26,6 +26,8 @@ mimetypes.add_type("video/webm", ".webm")
 
 FACE_MODELS = ["landmark_3d_68", "landmark_2d_106", "detection", "recognition"]
 MAX_FACESET_IMAGES = 200
+# What a draft leaves out. It shows whether the right faces are found and swapped, not how fine the result gets.
+DRAFT = {"enhancer": "none", "resolution": 128, "swap_steps": 1, "video_format": "mp4", "video_codec": "h264_nvenc", "video_quality": 28}
 MAX_FACESET_IMAGE_BYTES = 50 * 1024 * 1024
 
 
@@ -232,7 +234,7 @@ class Engine:
                 expression_strength=options.expression_strength, expression_preset=self._expression(options),
                 match_light=options.match_light), paints, number)
 
-    def run(self, items, output_dir, options: SwapOptions, face_sets, target_faces, on_progress):
+    def run(self, items, output_dir, options: SwapOptions, face_sets, target_faces, on_progress, draft=False):
         """Swap whole files. `items` is [(path, start, end, fps, paints)] with `end` exclusive.
 
         Results land in `output_dir` under the name of their input file. A video goes on
@@ -241,6 +243,8 @@ class Engine:
         """
         core, g = self.core, self.g
         manager = None
+        if draft:
+            options = options.model_copy(update=DRAFT)
 
         def progress(position, **_):
             nonlocal manager
@@ -251,7 +255,7 @@ class Engine:
 
         with self.lock:
             self._apply(options, face_sets, target_faces)
-            g.output_path = str(output_dir)
+            g.output_path, g.draft = str(output_dir), draft
             try:
                 core.batch_process_regular(
                     [core.ProcessEntry(str(path), start, end, fps, paints) for path, start, end, fps, paints in items],
@@ -264,7 +268,7 @@ class Engine:
                 core.release_resources()  # a failed job may have left the graphics memory full
                 raise
             finally:
-                g.processing = False
+                g.processing = g.draft = False
                 self._cancel.clear()
         return manager.num_failed_frames if manager else 0
 

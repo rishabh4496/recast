@@ -133,6 +133,12 @@ def _detect_face_in_roi(frame: np.ndarray, last_bbox: np.ndarray):
 REUSE_LAST = object()   # 'show the last swapped frame again', known only when writing in order
 
 
+def draft_size(width, height):
+    """Half the size, in even numbers, but not so small that faces get lost."""
+    scale = min(1, max(0.5, 360 / min(width, height)))
+    return tuple(max(2, 2 * round(side * scale / 2)) for side in (width, height))
+
+
 def create_queue(temp_frame_paths: List[str]) -> Queue[str]:
     queue: Queue[str] = Queue()
     for frame_path in temp_frame_paths:
@@ -374,8 +380,17 @@ class ProcessMgr():
         out.put(None)
 
 
+    @classmethod
+    def _frames(cls, source_video, frame_start, frame_end, counted_from=None):
+        """Each frame with its time in seconds, at half its size for a draft."""
+        for frame, time in cls._full_frames(source_video, frame_start, frame_end, counted_from):
+            if roop.globals.draft:
+                frame = cv2.resize(frame, draft_size(frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_AREA)
+            yield frame, time
+
+
     @staticmethod
-    def _frames(source_video, frame_start, frame_end, counted_from=None):
+    def _full_frames(source_video, frame_start, frame_end, counted_from=None):
         """Each frame with its time in seconds. `counted_from`: get to `frame_start` by reading every frame since this one, not by a jump."""
         if source_video.lower().endswith('.webp'):  # animated, OpenCV cannot decode it
             import roop.capturer as capturer
@@ -548,6 +563,8 @@ class ProcessMgr():
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             cap.release()
+            if roop.globals.draft:
+                width, height = draft_size(width, height)
 
         processed_resolution = None
         for p in self.processors:

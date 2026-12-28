@@ -21,7 +21,8 @@ from fastapi import FastAPI, HTTPException, Query, Response, UploadFile, WebSock
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from . import media
+from . import files, media, night, problems, quality, remote
+from .context import Context
 from .editor import MADE, Edit, Editor, FrameRequest, change_picture, probe, write_picture
 from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
 from .facesets import Facesets
@@ -35,7 +36,7 @@ VERSION = "0.2.0"
 ROOT = Path(__file__).resolve().parent.parent
 MAX_PICTURE = 100 * 1024 * 1024
 # Only files with a name that Recast gave them are results; the output folder may hold other things.
-RESULT_NAME = re.compile(r".+ (recast|edited) \d{8}-\d{6}( \(\d+\))?\.\w+")
+RESULT_NAME = re.compile(r".+ (recast|draft|edited) \d{8}-\d{6}( \(\d+\))?\.\w+")
 
 
 def is_local(host):
@@ -54,11 +55,12 @@ def allowed(headers):
 
 
 class LocalOnly:
+    """Everybody else comes in through remote.py, which checks who they are and puts `recast.device` in the scope."""
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] in ("http", "websocket"):
+        if scope["type"] in ("http", "websocket") and "recast.device" not in scope:
             headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
             if not allowed(headers):
                 if scope["type"] == "websocket":
@@ -151,6 +153,7 @@ class JobTarget(BaseModel):
 class JobRequest(Selection):
     targets: Annotated[list[JobTarget], Field(min_length=1, max_length=200)]
     batch: Annotated[str, Field(max_length=80)] | None = None
+    draft: bool = False     # a quick look: half the size, no enhancer
 
 
 class JobBatch(BaseModel):
@@ -163,6 +166,7 @@ class Order(BaseModel):
 
 class Pause(BaseModel):
     paused: bool
+    now: bool = False   # also stop the running job; it goes on where it was when the queue does
 
 
 class NewFaceset(BaseModel):
@@ -197,6 +201,15 @@ def create_app(engine=None, data_dir=None):
         engine.threads, engine.keep_models = saved.settings.threads, saved.settings.keep_models
     apply_settings()
 
+    async def call(functions):
+        for function in functions:
+            try:
+                answer = function()
+                if asyncio.iscoroutine(answer):
+                    await answer
+            except Exception:   # one feature less, but the rest works
+                traceback.print_exc()
+
     @asynccontextmanager
     async def lifespan(app):
         shutil.rmtree(uploads, ignore_errors=True)
@@ -206,6 +219,7 @@ def create_app(engine=None, data_dir=None):
         hub.loop = asyncio.get_running_loop()
         app.state.jobs = JobQueue(engine, work, saved, hub.publish, restored)
         app.state.editor = Editor(work, saved, hub.publish)
+        await call(ctx.on_start)
 
         def start():
             try:
@@ -215,6 +229,7 @@ def create_app(engine=None, data_dir=None):
             hub.publish({"type": "engine", "engine": engine_info()})
         threading.Thread(target=start, name="engine-start", daemon=True).start()
         yield
+        await call(ctx.on_stop)
         await asyncio.to_thread(app.state.editor.close)
         await asyncio.to_thread(app.state.jobs.close)
 
@@ -318,18 +333,27 @@ def create_app(engine=None, data_dir=None):
         for upload in files:
             _, name, path = store(upload, None if (upload.filename or "").lower().endswith(".fsz") else MAX_PICTURE)
             try:
-                if path.suffix == ".fsz":
-                    found = engine.source_from_faceset(path)
-                else:
-                    frame = read_image(path.read_bytes())
-                    if frame is None:
-                        raise MediaError(f"{name} is not a readable picture")
-                    found = engine.sources_from_image(frame)
+                added += read_sources(path, name)
             finally:
                 shutil.rmtree(path.parent, ignore_errors=True)
-            if not found:
-                raise HTTPException(422, f"No face found in {name}")
-            added += [Source(name, face_set, thumb) for face_set, thumb in found]
+        sources.update((source.id, source) for source in added)
+        return [source.info() for source in added]
+
+    def read_sources(path: Path, name):
+        if path.suffix.lower() == ".fsz":
+            found = engine.source_from_faceset(path)
+        else:
+            frame = read_image(path.read_bytes())
+            if frame is None:
+                raise MediaError(f"{name} is not a readable picture")
+            found = engine.sources_from_image(frame)
+        if not found:
+            raise HTTPException(422, f"No face found in {name}")
+        return [Source(name, face_set, thumb) for face_set, thumb in found]
+
+    def sources_from_file(path: Path, name):
+        engine.require_ready()
+        added = read_sources(path, name)
         sources.update((source.id, source) for source in added)
         return [source.info() for source in added]
 
@@ -454,7 +478,9 @@ def create_app(engine=None, data_dir=None):
             items.append((target, item.start, end, paints(target, item.paint)))
         if len({target.id for target, *_ in items}) != len(items):
             raise HTTPException(422, "The same file is in this job twice")
-        return Job(items, request.options, face_sets, faces, request.batch)
+        if request.draft and any(target.kind == "image" for target, *_ in items):
+            raise HTTPException(422, "A draft is for videos. A photo is quick anyway")
+        return Job(items, request.options, face_sets, faces, request.batch, "draft" if request.draft else "swap")
 
     @app.post("/api/jobs", status_code=202)
     def add_job(request: JobRequest):
@@ -485,14 +511,25 @@ def create_app(engine=None, data_dir=None):
 
     @app.put("/api/queue")
     def pause_queue(pause: Pause):
-        app.state.jobs.pause(pause.paused)
+        app.state.jobs.pause(pause.paused, pause.now)
         return app.state.jobs.state()
 
     @app.post("/api/jobs/{job_id}/retry", status_code=202)
     def retry_job(job_id: str):
         """The same job again, with the settings it had."""
-        engine.require_ready()
         old = find(app.state.jobs.jobs, job_id, "job")
+        return start_again(old, old.kind)
+
+    @app.post("/api/jobs/{job_id}/full", status_code=202)
+    def full_job(job_id: str):
+        """What was tried as a draft, now for real."""
+        old = find(app.state.jobs.jobs, job_id, "job")
+        if old.kind != "draft":
+            raise HTTPException(409, "This job is not a draft")
+        return start_again(old, "swap")
+
+    def start_again(old, kind):
+        engine.require_ready()
         if old.folder and not old.face_sets:
             try:
                 load(old)
@@ -507,7 +544,7 @@ def create_app(engine=None, data_dir=None):
                         raise HTTPException(409, "A file of this job has been removed")
                     current = target
                 items.append((current, start, end, item_paints))
-            job = Job(items, old.options, old.face_sets, old.target_faces, old.batch)
+            job = Job(items, old.options, old.face_sets, old.target_faces, old.batch, kind, old.finish)
             app.state.jobs.add(job)
         return job.info()
 
@@ -549,7 +586,8 @@ def create_app(engine=None, data_dir=None):
     def list_results():
         files = [(path, path.stat()) for path in result_files()]
         return [{"name": path.name, "size": stat.st_size, "created": stat.st_mtime,
-                 "kind": "image" if path.suffix in media.IMAGES else "video"}
+                 "kind": "image" if path.suffix in media.IMAGES else "video",
+                 "draft": RESULT_NAME.fullmatch(path.name)[1] == "draft"}
                 for path, stat in sorted(files, key=lambda item: -item[1].st_mtime)]
 
     @app.delete("/api/results", status_code=204)
@@ -562,6 +600,22 @@ def create_app(engine=None, data_dir=None):
         path = result_path(name)
         return FileResponse(path, media_type=mimetypes.guess_type(name)[0], filename=name,
                             content_disposition_type="attachment" if download else "inline")
+
+    opened = {}     # result name -> (when it was written, Target), the last few
+
+    def open_result(name):
+        path = result_path(name)
+        written = path.stat().st_mtime_ns
+        if name not in opened or opened[name][0] != written:
+            opened[name] = written, media.open_target(name, name, path)
+            while len(opened) > 20:
+                opened.pop(next(iter(opened)), None)
+        return opened[name][1]
+
+    @app.get("/api/results/{name}/frames/{index}")
+    def result_frame(name: str, index: int, width: Annotated[int | None, Query(ge=16, le=4096)] = None):
+        return Response(media.jpeg(open_result(name).frame(index), width), media_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=3600"})
 
     @app.delete("/api/results/{name}", status_code=204)
     def delete_result(name: str):
@@ -811,7 +865,8 @@ def create_app(engine=None, data_dir=None):
         hub.clients.add(client)
 
         async def send():
-            await socket.send_json({"type": "hello", "engine": engine_info(), "jobs": list_jobs(), "queue": queue_state(), "edits": list_edits()})
+            await socket.send_json({"type": "hello", "engine": engine_info(), "jobs": list_jobs(), "queue": queue_state(), "edits": list_edits(),
+                                    **{name: answer() for name, answer in ctx.hello.items()}})
             while True:
                 await socket.send_json(await client.get())
         sender = asyncio.create_task(send())
@@ -824,8 +879,18 @@ def create_app(engine=None, data_dir=None):
             hub.clients.discard(client)
             sender.cancel()
 
+    ctx = Context(app, engine, data, saved, facesets, sources, targets, hub.publish, find, lambda path, name: open_copy(path, name),
+                  sources_from_file, result_path, open_result)
+    for module in (quality, problems, night, files, remote):
+        module.add_routes(ctx)
+
     dist = ROOT / "web" / "dist"
     if dist.is_dir():
+        @app.get("/pair", include_in_schema=False)
+        def pair_page():
+            """Where the QR code leads. The page finds the code behind the # of its address."""
+            return FileResponse(dist / "index.html")
+
         from fastapi.staticfiles import StaticFiles
         app.mount("/", StaticFiles(directory=dist, html=True))
     return app
