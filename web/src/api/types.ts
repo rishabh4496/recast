@@ -20,7 +20,7 @@ export type SwapOptions = {
   auto_rotate: boolean;
   no_face: "keep" | "retry_rotated" | "skip" | "skip_if_other_person" | "repeat_last";
   swapper: "inswapper" | "hyperswap" | "alphaface";
-  enhancer: "none" | "gpen" | "gfpgan" | "codeformer" | "restoreformer" | "dmdnet";
+  enhancer: "none" | "gpen_zero" | "gpen_256" | "gpen" | "gpen_1024" | "gfpgan" | "codeformer" | "restoreformer" | "dmdnet";
   enhancer_blend: number; // 0 to 1
   resolution: 128 | 256 | 512;
   swap_steps: number; // 1 to 5

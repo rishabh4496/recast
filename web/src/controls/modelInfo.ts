@@ -5,7 +5,10 @@ export type ModelCopy = { emoji: string; name: string; line: string };
 
 const ENHANCERS: Record<string, ModelCopy> = {
   none: { emoji: "🪞", name: "None", line: "The raw swap, fastest." },
-  gpen: { emoji: "🌿", name: "GPEN", line: "Crisp and natural, a good default." },
+  gpen_zero: { emoji: "💎", name: "GPEN Zero", line: "GPEN 256 and 1024 in one: quick on small faces, finest on close-ups, and true to the swap." },
+  gpen_256: { emoji: "⚡", name: "GPEN 256", line: "The fastest. Fine for small faces, soft in close-ups." },
+  gpen: { emoji: "🌿", name: "GPEN 512", line: "Crisp and natural, a good default." },
+  gpen_1024: { emoji: "🔬", name: "GPEN 1024", line: "The most skin detail, for close-ups." },
   gfpgan: { emoji: "🧼", name: "GFPGAN", line: "Smooth and clean." },
   codeformer: { emoji: "🛠️", name: "CodeFormer", line: "Rebuilds badly damaged or blurry faces." },
   restoreformer: { emoji: "🔎", name: "RestoreFormer", line: "Strong detail, can look sharpened." },

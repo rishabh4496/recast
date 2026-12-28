@@ -46,6 +46,10 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(Path(self.dir.name, "ok.onnx").read_bytes(), BODY)
         self.assertEqual(Handler.hits, 1)
 
+    def test_file_can_get_another_name(self):
+        conditional_download(self.dir.name, [f"{self.base}/ok.onnx"], ["mine.onnx"])
+        self.assertEqual(os.listdir(self.dir.name), ["mine.onnx"])
+
     def test_interrupted_download_leaves_nothing_behind(self):
         with self.assertRaises(OSError):
             conditional_download(self.dir.name, [f"{self.base}/cut.onnx"])

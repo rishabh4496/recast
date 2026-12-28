@@ -257,6 +257,9 @@ def start() -> None:
     print('Headless batch processing is not implemented - falling through to UI.')
 
 
+GPEN_MODELS = {'GPEN': '512', 'GPEN 256': '256', 'GPEN 1024': '1024', 'GPEN Zero': 'zero'}
+
+
 def get_processing_plugins(masking_engine, swap_model='inswapper'):
     """Build the processor dict for ProcessOptions."""
     processors = {"faceswap": {"model": swap_model}}
@@ -269,8 +272,8 @@ def get_processing_plugins(masking_engine, swap_model='inswapper'):
         processors.update({"codeformer": {}})
     elif roop.globals.selected_enhancer == 'DMDNet':
         processors.update({"dmdnet": {}})
-    elif roop.globals.selected_enhancer == 'GPEN':
-        processors.update({"gpen": {}})
+    elif roop.globals.selected_enhancer in GPEN_MODELS:
+        processors.update({"gpen": {"model": GPEN_MODELS[roop.globals.selected_enhancer]}})
     elif roop.globals.selected_enhancer == 'Restoreformer++':
         processors.update({"restoreformer++": {}})
     return processors

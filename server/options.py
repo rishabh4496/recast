@@ -13,7 +13,10 @@ Blend = Annotated[float, Field(ge=0, le=200)]
 # choice -> (engine name, model files, download size in MB)
 ENHANCERS = {
     "none": (None, [], 0),
+    "gpen_zero": ("GPEN Zero", ["GPEN-BFR-256.onnx", "GPEN-BFR-1024.onnx"], 361),
+    "gpen_256": ("GPEN 256", ["GPEN-BFR-256.onnx"], 76),
     "gpen": ("GPEN", ["GPEN-BFR-512.onnx"], 284),
+    "gpen_1024": ("GPEN 1024", ["GPEN-BFR-1024.onnx"], 285),
     "gfpgan": ("GFPGAN", ["GFPGANv1.4.onnx"], 340),
     "codeformer": ("Codeformer", ["CodeFormer/CodeFormerv0.1.onnx"], 377),
     "restoreformer": ("Restoreformer++", ["restoreformer_plus_plus.onnx"], 294),
@@ -51,7 +54,7 @@ class SwapOptions(BaseModel):
 
     # models and quality
     swapper: Literal["inswapper", "hyperswap", "alphaface"] = "hyperswap"
-    enhancer: Literal["none", "gpen", "gfpgan", "codeformer", "restoreformer", "dmdnet"] = "gpen"
+    enhancer: Literal["none", "gpen_zero", "gpen_256", "gpen", "gpen_1024", "gfpgan", "codeformer", "restoreformer", "dmdnet"] = "gpen"
     enhancer_blend: Unit = 0.8
     resolution: Literal[128, 256, 512] = 256
     swap_steps: Annotated[int, Field(ge=1, le=5)] = 1

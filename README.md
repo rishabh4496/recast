@@ -155,7 +155,10 @@ Applied after the swap to sharpen and restore quality, especially around the eye
 
 | Enhancer | Notes |
 |---|---|
-| GPEN | Fast, good general quality (default) |
+| GPEN Zero | GPEN 256 for small faces, GPEN 1024 for large ones; adds only fine detail and keeps the swap's shape, light and likeness |
+| GPEN 256 | Fastest, soft in close-ups |
+| GPEN 512 | Good general quality (default) |
+| GPEN 1024 | Most skin detail, for close-ups |
 | GFPGAN | Good for natural skin tone |
 | CodeFormer | Strong detail recovery, slower |
 | DMDNet | Sharpest output, best for high-res targets |

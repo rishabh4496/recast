@@ -7,6 +7,8 @@ equivalent graph is written to models/fast/ and reused from then on:
   stay in 32 bits.
 * inswapper: hand-written instance normalisation becomes the built-in operator,
   and several tiles can be swapped in one run.
+* GPEN: written anew with the same result, see gpen_graph.py. Its input `face`
+  and output `result` are 8-bit BGR pictures.
 * xseg: the CUDA provider has no transposed convolution with uneven padding and
   silently ran six of them on the CPU. Even padding plus a crop gives the same
   result and stays on the GPU.
@@ -19,23 +21,33 @@ import threading
 import numpy as np
 import onnxruntime
 import roop.globals
+from roop.gpen_graph import lean_gpen
 from roop.utilities import create_inference_session, resolve_relative_path
 
 # Raise this when a rewrite below changes, so old files are built again.
-_VERSION = 1
+_VERSION = 2
 _BUILD_LOCK = threading.Lock()
 
 
 def open_model(name: str, sess_options=None):
     """Session for models/<name>, the fast version if this computer can use it."""
     original = resolve_relative_path(f'../models/{name}')
-    providers = roop.globals.execution_providers
+    providers = [_quick_start(p) for p in roop.globals.execution_providers]
     if name in _REWRITES and _only_cuda(providers):
         try:
             return create_inference_session(_fast_file(original, name), sess_options, providers)
         except Exception as exc:
             print(f'[fast_models] Using the original {name}: {exc!r}')
     return create_inference_session(original, sess_options, providers)
+
+
+def _quick_start(provider):
+    """Let CUDA choose its convolutions by rule. Trying them all holds up the first
+    face by 2 to 6 seconds per model and finds nothing faster for these."""
+    name, options = provider if isinstance(provider, tuple) else (provider, {})
+    if name != 'CUDAExecutionProvider':
+        return provider
+    return name, {'cudnn_conv_algo_search': 'HEURISTIC', **options}
 
 
 def _only_cuda(providers) -> bool:
@@ -72,17 +84,13 @@ def _inswapper(model):
     return _to_16_bit(model, keep_32=lambda node: node.op_type == 'InstanceNormalization')
 
 
-def _gpen(model):
-    # The first style layer averages squares of numbers in the thousands.
-    return _to_16_bit(model, keep_32=lambda node: node.name.startswith('/generator/style/style.0/'))
-
-
 def _xseg(model):
     _even_transposed_padding(model)
     return model  # masks change visibly in 16 bits, and it is quick enough in 32
 
 
-_REWRITES = {'inswapper_128.onnx': _inswapper, 'GPEN-BFR-512.onnx': _gpen, 'xseg.onnx': _xseg}
+_REWRITES = {'inswapper_128.onnx': _inswapper, 'xseg.onnx': _xseg,
+             **{f'GPEN-BFR-{size}.onnx': lean_gpen for size in (256, 512, 1024)}}
 
 
 def _fuse_instance_norm(model):

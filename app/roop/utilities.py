@@ -412,12 +412,11 @@ def is_video(video_path: str) -> bool:
     return False
 
 
-def conditional_download(download_directory_path: str, urls: List[str]) -> None:
+def conditional_download(download_directory_path: str, urls: List[str], names: List[str] = None) -> None:
+    """Fetch what is missing. `names` are the file names to use instead of the ones in the links."""
     os.makedirs(download_directory_path, exist_ok=True)
-    for url in urls:
-        download_file_path = os.path.join(
-            download_directory_path, os.path.basename(url)
-        )
+    for i, url in enumerate(urls):
+        download_file_path = os.path.join(download_directory_path, names[i] if names else os.path.basename(url))
         if not os.path.exists(download_file_path):
             _download_file(url, download_file_path)
 

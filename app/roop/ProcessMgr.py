@@ -5,7 +5,7 @@ import psutil
 
 from roop.ProcessOptions import ProcessOptions
 
-from roop.any_angle import TEMPLATE, move, similarity, warp_shrinking
+from roop.any_angle import TEMPLATE, move, scale_of, similarity, warp_shrinking
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.face_util import get_all_faces_auto, get_face_analyser, measure_face, rotate_anticlockwise, rotate_clockwise
 from roop.utilities import compute_cosine_distance, get_device, str_to_class
@@ -1154,9 +1154,11 @@ class ProcessMgr():
 
 
     def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, exclude_mask=None, strength=1.0):
-        """Blend the upright 512 px face back into `target_img` (changed in place).
+        """Blend the upright face back into `target_img` (changed in place).
         `strength` below 1 lets the original show through a face that turns away."""
         size = 512
+        if enhanced is not None and enhanced.shape[0] > size and fake_face.shape[0] / scale_of(M) > size:
+            size = enhanced.shape[0]        # large enough in the picture to show the extra detail
         factor = size / fake_face.shape[0]
         # Pixel centres, not corners, have to land on each other when resizing.
         to_face = M * factor + [[0, 0, (factor - 1) / 2]] * 2
@@ -1164,7 +1166,7 @@ class ProcessMgr():
             fake_face = cv2.resize(fake_face, (size, size), interpolation=cv2.INTER_CUBIC)
         if enhanced is not None:
             if enhanced.shape[0] != size:
-                enhanced = cv2.resize(enhanced, (size, size), interpolation=cv2.INTER_AREA)
+                enhanced = cv2.resize(enhanced, (size, size), interpolation=cv2.INTER_AREA if enhanced.shape[0] > size else cv2.INTER_CUBIC)
             fake_face = cv2.addWeighted(enhanced, self.options.blend_ratio, fake_face, 1.0 - self.options.blend_ratio, 0)
 
         # ── Mask, in the upright face ────────────────────────────────────────
