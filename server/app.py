@@ -2,28 +2,37 @@
 import asyncio
 import mimetypes
 import os
+import re
 import shutil
+import sys
 import threading
 import time
 import traceback
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
+from importlib import metadata
 from pathlib import Path
-from typing import Annotated
-from urllib.parse import urlsplit
+from typing import Annotated, Literal
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from . import media
-from .engine import Engine, EngineBusy, EngineError, read_image
+from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
+from .facesets import Facesets
 from .jobs import Job, JobQueue
 from .media import MediaError
-from .options import SwapOptions, catalogue
+from .options import MODELS_DIR, SwapOptions, catalogue
+from .settings import PresetData, Store
 
+VERSION = "0.2.0"
 ROOT = Path(__file__).resolve().parent.parent
 MAX_PICTURE = 100 * 1024 * 1024
+# Only files with a name that Recast gave them are results; the output folder may hold other things.
+RESULT_NAME = re.compile(r".+ recast \d{8}-\d{6}( \(\d+\))?\.\w+")
 
 
 def is_local(host):
@@ -73,11 +82,12 @@ class Hub:
 
 
 class Source:
-    def __init__(self, name, face_set, thumb):
+    def __init__(self, name, face_set, thumb, faceset_id=None):
         self.id, self.name, self.face_set, self.thumb = uuid.uuid4().hex, name, face_set, media.jpeg(thumb, 256)
+        self.faceset_id = faceset_id  # the saved face set it came from
 
     def info(self):
-        return {"id": self.id, "name": self.name, "pictures": len(self.face_set.faces),
+        return {"id": self.id, "name": self.name, "pictures": len(self.face_set.faces), "faceset_id": self.faceset_id,
                 "thumb": f"/api/sources/{self.id}/thumb"}
 
 
@@ -107,26 +117,60 @@ class JobTarget(BaseModel):
 
 class JobRequest(Selection):
     targets: Annotated[list[JobTarget], Field(min_length=1, max_length=200)]
+    batch: Annotated[str, Field(max_length=80)] | None = None
+
+
+class JobBatch(BaseModel):
+    jobs: Annotated[list[JobRequest], Field(min_length=1, max_length=200)]
 
 
 class Order(BaseModel):
     ids: list[str]
 
 
+class Pause(BaseModel):
+    paused: bool
+
+
+class NewFaceset(BaseModel):
+    name: Annotated[str, Field(min_length=1, max_length=60)]
+    source_id: str | None = None  # start with the pictures of this face card
+
+
+class FacesetChange(BaseModel):
+    name: Annotated[str, Field(min_length=1, max_length=60)] | None = None
+    pictures: list[str] | None = None  # the same pictures in another order; the first one is the cover
+
+
+class FoundFace(BaseModel):
+    target_id: str
+    face_id: str
+
+
+def folder_size(folder):
+    files = [f.stat().st_size for f in Path(folder).rglob("*") if f.is_file()] if Path(folder).is_dir() else []
+    return {"count": len(files), "bytes": sum(files)}
+
+
 def create_app(engine=None, data_dir=None):
     engine = engine or Engine()
     data = Path(data_dir or os.environ.get("RECAST_DATA") or ROOT / "data")
-    uploads, work, output = data / "uploads", data / "jobs", data / "output"
+    uploads, work = data / "uploads", data / "jobs"
+    saved, facesets = Store(data), Facesets(data / "facesets", engine)
     hub, sources, targets = Hub(), {}, {}
+
+    def apply_settings():
+        engine.threads, engine.keep_models = saved.settings.threads, saved.settings.keep_models
+    apply_settings()
 
     @asynccontextmanager
     async def lifespan(app):
         for folder in (uploads, work):  # left over from the last run, nothing refers to them any more
             shutil.rmtree(folder, ignore_errors=True)
-        for folder in (uploads, work, output):
+        for folder in (uploads, work, data / "output"):
             folder.mkdir(parents=True, exist_ok=True)
         hub.loop = asyncio.get_running_loop()
-        app.state.jobs = JobQueue(engine, work, output, hub.publish)
+        app.state.jobs = JobQueue(engine, work, saved, hub.publish)
 
         def start():
             try:
@@ -273,6 +317,25 @@ def create_app(engine=None, data_dir=None):
             added.append(target.info())
         return added
 
+    @app.post("/api/targets/{target_id}/copy", status_code=201)
+    def copy_target(target_id: str):
+        """The same file once more, so that it can be swapped in another way too."""
+        target = find(targets, target_id, "file")
+        file_id = uuid.uuid4().hex
+        path = uploads / file_id / f"{file_id}{target.path.suffix}"
+        path.parent.mkdir()
+        try:
+            os.link(target.path, path)  # takes no extra space
+        except OSError:
+            shutil.copyfile(target.path, path)
+        stem, ext = os.path.splitext(target.name)
+        stem = re.sub(r" \(\d+\)$", "", stem)
+        names = {t.name for t in targets.values()}
+        name = next(n for i in range(2, 100000) if (n := f"{stem} ({i}){ext}") not in names)
+        copy = replace(target, id=file_id, name=name, path=path, faces={})
+        targets[copy.id] = copy
+        return copy.info()
+
     @app.delete("/api/targets/{target_id}", status_code=204)
     def delete_target(target_id: str):
         target = find(targets, target_id, "file")
@@ -298,7 +361,7 @@ def create_app(engine=None, data_dir=None):
         found = []
         for face, thumb in engine.find_faces(target.frame(frame)):
             face_id = uuid.uuid4().hex
-            target.faces[face_id] = (face, media.jpeg(thumb, 256))
+            target.faces[face_id] = (face, media.jpeg(thumb, 256), frame)
             found.append({"id": face_id, "box": [round(float(v), 1) for v in face.bbox[:4]],
                           "score": round(float(face.det_score), 3), "thumb": f"/api/targets/{target_id}/faces/{face_id}/thumb"})
         return found
@@ -322,9 +385,7 @@ def create_app(engine=None, data_dir=None):
     def list_jobs():
         return [job.info() for job in app.state.jobs.jobs.values()]
 
-    @app.post("/api/jobs", status_code=202)
-    def add_job(request: JobRequest):
-        engine.require_ready()
+    def make_job(request: JobRequest):
         face_sets, faces = choose(request)
         items = []
         for item in request.targets:
@@ -335,7 +396,53 @@ def create_app(engine=None, data_dir=None):
             items.append((target, item.start, end))
         if len({target.id for target, _, _ in items}) != len(items):
             raise HTTPException(422, "The same file is in this job twice")
-        return app.state.jobs.add(Job(items, request.options, face_sets, faces)).info()
+        return Job(items, request.options, face_sets, faces, request.batch)
+
+    @app.post("/api/jobs", status_code=202)
+    def add_job(request: JobRequest):
+        engine.require_ready()
+        job = make_job(request)
+        app.state.jobs.add(job)
+        return job.info()
+
+    @app.post("/api/jobs/batch", status_code=202)
+    def add_jobs(request: JobBatch):
+        """Several jobs, each with its own settings. Either all of them are added or none."""
+        engine.require_ready()
+        jobs = [make_job(item) for item in request.jobs]
+        app.state.jobs.add(*jobs)
+        return [job.info() for job in jobs]
+
+    @app.put("/api/jobs/order")
+    def order_jobs(order: Order):
+        if not app.state.jobs.reorder(order.ids):
+            raise HTTPException(409, "The queue has changed")
+        return app.state.jobs.state()
+
+    @app.get("/api/queue")
+    def queue_state():
+        return app.state.jobs.state()
+
+    @app.put("/api/queue")
+    def pause_queue(pause: Pause):
+        app.state.jobs.pause(pause.paused)
+        return app.state.jobs.state()
+
+    @app.post("/api/jobs/{job_id}/retry", status_code=202)
+    def retry_job(job_id: str):
+        """The same job again, with the settings it had."""
+        engine.require_ready()
+        old = find(app.state.jobs.jobs, job_id, "job")
+        if any(target.id not in targets for target, _, _ in old.items):
+            raise HTTPException(409, "A file of this job has been removed")
+        job = Job(old.items, old.options, old.face_sets, old.target_faces, old.batch)
+        app.state.jobs.add(job)
+        return job.info()
+
+    @app.delete("/api/jobs/{job_id}", status_code=204)
+    def forget_job(job_id: str):
+        if not app.state.jobs.forget(find(app.state.jobs.jobs, job_id, "job")):
+            raise HTTPException(409, "Stop this job first")
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
@@ -349,17 +456,26 @@ def create_app(engine=None, data_dir=None):
 
     # ── results ──────────────────────────────────────────────────────────────
     def result_path(name):
-        path = output / name
-        if path.name != name or path.parent != output or not path.is_file():
+        path = saved.output / name
+        if path.name != name or not RESULT_NAME.fullmatch(name) or not path.is_file():
             raise HTTPException(404, "This result does not exist any more")
         return path
 
+    def result_files():
+        folder = saved.output
+        return [path for path in folder.iterdir() if RESULT_NAME.fullmatch(path.name) and path.is_file()] if folder.is_dir() else []
+
     @app.get("/api/results")
     def list_results():
-        files = [(path, path.stat()) for path in output.iterdir() if path.is_file()]
+        files = [(path, path.stat()) for path in result_files()]
         return [{"name": path.name, "size": stat.st_size, "created": stat.st_mtime,
                  "kind": "image" if path.suffix in media.IMAGES else "video"}
                 for path, stat in sorted(files, key=lambda item: -item[1].st_mtime)]
+
+    @app.delete("/api/results", status_code=204)
+    def delete_results():
+        for path in result_files():
+            path.unlink(missing_ok=True)
 
     @app.get("/api/results/{name}")
     def get_result(name: str, download: bool = False):
@@ -371,6 +487,156 @@ def create_app(engine=None, data_dir=None):
     def delete_result(name: str):
         result_path(name).unlink()
 
+    # ── face sets ────────────────────────────────────────────────────────────
+    def faceset(key):
+        find(facesets.sets, key, "face set")
+        return key
+
+    @app.get("/api/facesets")
+    def list_facesets():
+        return facesets.list()
+
+    @app.post("/api/facesets", status_code=201)
+    def add_faceset(new: NewFaceset):
+        crops = find(sources, new.source_id, "source face").face_set.ref_images if new.source_id else []
+        return facesets.info(facesets.create(new.name, crops))
+
+    @app.post("/api/facesets/import", status_code=201)
+    def import_facesets(files: list[UploadFile]):
+        """One new face set per .fsz file."""
+        engine.require_ready()
+        found = []
+        for upload in files:
+            stem, ext = media.clean_name(upload.filename)
+            if ext != ".fsz":
+                raise MediaError(f"{stem}{ext} is not a .fsz file")
+            crops = facesets.main_faces(stem + ext, upload.file.read())
+            if not crops:
+                raise HTTPException(422, f"No face found in {stem}{ext}")
+            found.append((stem, crops))
+        return [facesets.info(facesets.create(stem[:60], crops)) for stem, crops in found]
+
+    @app.patch("/api/facesets/{key}")
+    def change_faceset(key: str, change: FacesetChange):
+        facesets.change(faceset(key), change.name, change.pictures)
+        return facesets.info(key)
+
+    @app.delete("/api/facesets/{key}", status_code=204)
+    def delete_faceset(key: str):
+        facesets.delete(faceset(key))
+
+    @app.post("/api/facesets/{key}/pictures")
+    def add_faceset_pictures(key: str, files: list[UploadFile]):
+        """Adds the largest face of each picture. `skipped` names the files without a face."""
+        engine.require_ready()
+        faceset(key)
+        crops, skipped = [], []
+        for upload in files:
+            data = upload.file.read(MAX_PICTURE + 1)
+            found = [] if len(data) > MAX_PICTURE else facesets.main_faces(upload.filename or "", data)
+            crops += found
+            if not found:
+                skipped.append(upload.filename)
+        if crops:
+            facesets.add(faceset(key), crops)
+        return {"faceset": facesets.info(key), "added": len(crops), "skipped": skipped}
+
+    @app.post("/api/facesets/{key}/faces")
+    def add_faceset_face(key: str, found: FoundFace):
+        """Adds a face that /api/targets/{id}/faces has found in a photo or video."""
+        target = find(targets, found.target_id, "file")
+        face, _, frame = find(target.faces, found.face_id, "face")
+        facesets.add(faceset(key), [crop_face(target.frame(frame), face, 0.5)])
+        return facesets.info(key)
+
+    @app.get("/api/facesets/{key}/pictures/{picture}")
+    def faceset_picture(key: str, picture: str, width: Annotated[int | None, Query(ge=16, le=4096)] = None):
+        if picture not in find(facesets.sets, key, "face set")["pictures"]:
+            raise HTTPException(404, "This picture does not exist any more")
+        frame = read_image(facesets.file(key, picture).read_bytes())
+        return Response(media.jpeg(frame, width), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.delete("/api/facesets/{key}/pictures/{picture}")
+    def delete_faceset_picture(key: str, picture: str):
+        if picture not in find(facesets.sets, key, "face set")["pictures"]:
+            raise HTTPException(404, "This picture does not exist any more")
+        facesets.remove_picture(key, picture)
+        return facesets.info(key)
+
+    @app.get("/api/facesets/{key}/file")
+    def export_faceset(key: str):
+        name, content = facesets.export(faceset(key))
+        return Response(content, media_type="application/octet-stream",
+                        headers={"Content-Disposition": f"attachment; filename*=utf-8''{quote(name)}"})
+
+    @app.post("/api/facesets/{key}/use", status_code=201)
+    def use_faceset(key: str):
+        """Puts the face set among the source faces."""
+        engine.require_ready()
+        source = Source(facesets.sets[faceset(key)]["name"], *facesets.source(key), key)
+        sources[source.id] = source
+        return source.info()
+
+    # ── presets, settings and housekeeping ───────────────────────────────────
+    @app.get("/api/presets")
+    def list_presets():
+        return saved.presets
+
+    @app.post("/api/presets", status_code=201)
+    def add_preset(preset: PresetData):
+        return saved.put_preset(preset)
+
+    @app.put("/api/presets/{key}")
+    def change_preset(key: str, preset: PresetData):
+        find({p.id: p for p in saved.presets}, key, "preset")
+        return saved.put_preset(preset, key)
+
+    @app.delete("/api/presets/{key}", status_code=204)
+    def delete_preset(key: str):
+        saved.delete_preset(key)
+
+    def settings_info():
+        return {**saved.settings.model_dump(), "output_folder": str(saved.output)}
+
+    @app.get("/api/settings")
+    def get_settings():
+        return settings_info()
+
+    @app.patch("/api/settings")
+    def change_settings(patch: dict):
+        try:
+            saved.change(patch)
+        except ValidationError as exc:
+            raise HTTPException(422, exc.errors()[0]["msg"].removeprefix("Value error, "))
+        except OSError:
+            raise HTTPException(422, "This folder cannot be used")
+        apply_settings()
+        return settings_info()
+
+    @app.get("/api/storage")
+    def storage():
+        results = result_files()
+        return {"results": {"count": len(results), "bytes": sum(path.stat().st_size for path in results)},
+                "uploads": folder_size(uploads), "facesets": {**folder_size(data / "facesets"), "count": len(facesets.sets)},
+                "models": folder_size(MODELS_DIR), "free": shutil.disk_usage(data).free}
+
+    @app.post("/api/open/{what}", status_code=204)
+    def open_folder(what: Literal["results", "facesets", "models"]):
+        folder = {"results": saved.output, "facesets": data / "facesets", "models": Path(MODELS_DIR)}[what]
+        if not hasattr(os, "startfile"):
+            raise HTTPException(501, f"Open this folder yourself: {folder}")
+        os.startfile(folder)
+
+    @app.get("/api/about")
+    def about():
+        def version(name):
+            try:
+                return metadata.version(name)
+            except metadata.PackageNotFoundError:
+                return None
+        return {"version": VERSION, "python": sys.version.split()[0], "torch": version("torch"),
+                "onnxruntime": version("onnxruntime-gpu") or version("onnxruntime"), "provider": engine.provider}
+
     # ── live events ──────────────────────────────────────────────────────────
     @app.websocket("/api/events")
     async def events(socket: WebSocket):
@@ -379,7 +645,7 @@ def create_app(engine=None, data_dir=None):
         hub.clients.add(client)
 
         async def send():
-            await socket.send_json({"type": "hello", "engine": engine_info(), "jobs": list_jobs()})
+            await socket.send_json({"type": "hello", "engine": engine_info(), "jobs": list_jobs(), "queue": queue_state()})
             while True:
                 await socket.send_json(await client.get())
         sender = asyncio.create_task(send())

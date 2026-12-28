@@ -1,0 +1,96 @@
+"""What Recast remembers between starts: app settings and saved presets, as JSON files."""
+import json
+import os
+import threading
+import uuid
+from pathlib import Path
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+
+from .options import SwapOptions
+
+
+class AppSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    threads: Annotated[int, Field(ge=1, le=8)] = 2
+    keep_models: bool = True  # faster next swap, but the graphics memory stays in use
+    output_dir: str = ""  # empty: data/output
+
+    @field_validator("output_dir")
+    @classmethod
+    def full_path(cls, value):
+        value = value.strip().strip('"')
+        if value and not Path(value).is_absolute():
+            raise ValueError("Give the whole folder path, for example D:\\Videos\\Recast")
+        return value
+
+
+class PresetData(BaseModel):
+    name: Annotated[str, Field(min_length=1, max_length=60)]
+    emoji: Annotated[str, Field(max_length=16)] = "🎛️"
+    options: SwapOptions
+
+
+class Preset(PresetData):
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex)
+
+
+def write_json(path: Path, data):
+    """Never leaves a half-written file behind."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    os.replace(temp, path)
+
+
+def read_json(path: Path, fallback):
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return fallback
+
+
+class Store:
+    def __init__(self, folder: Path):
+        self.folder, self.lock = folder, threading.Lock()
+        try:
+            self.settings = AppSettings.model_validate(read_json(folder / "settings.json", {}))
+        except ValidationError:
+            self.settings = AppSettings()
+        self.presets = []
+        saved = read_json(folder / "presets.json", [])
+        for item in saved if isinstance(saved, list) else []:
+            try:
+                self.presets.append(TypeAdapter(Preset).validate_python(item))
+            except ValidationError:
+                pass  # made by a version with other options
+
+    @property
+    def output(self):
+        return Path(self.settings.output_dir) if self.settings.output_dir else self.folder / "output"
+
+    def change(self, patch: dict):
+        with self.lock:
+            settings = AppSettings.model_validate({**self.settings.model_dump(), **patch})
+            if settings.output_dir:
+                Path(settings.output_dir).mkdir(parents=True, exist_ok=True)
+            write_json(self.folder / "settings.json", settings.model_dump())
+            self.settings = settings
+            return settings
+
+    def _save_presets(self, presets):
+        write_json(self.folder / "presets.json", [preset.model_dump() for preset in presets])
+        self.presets = presets
+
+    def put_preset(self, data: PresetData, key=None):
+        """Add a preset, or replace the one with id `key`."""
+        with self.lock:
+            preset = Preset(**data.model_dump(), **({"id": key} if key else {}))
+            self._save_presets([preset if p.id == key else p for p in self.presets] if key else [*self.presets, preset])
+            return preset
+
+    def delete_preset(self, key):
+        with self.lock:
+            self._save_presets([preset for preset in self.presets if preset.id != key])

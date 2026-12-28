@@ -165,6 +165,41 @@ def release_resources() -> None:
             pass
 
 
+def _hand_over(old, progress):
+    """A new ProcessMgr that starts with the models the old one has already loaded."""
+    new = ProcessMgr(progress)
+    if old is not None:
+        new.processors, old.processors = old.processors, []
+        old.release_resources()
+    return new
+
+
+def _start_manager(progress) -> None:
+    """Get process_mgr ready for a batch. With keep_models it takes over the preview's models."""
+    global process_mgr, _preview_process_mgr
+
+    if not roop.globals.keep_models:
+        release_resources()
+        process_mgr = ProcessMgr(progress)
+        return
+    with _preview_lock:
+        if process_mgr is None:
+            process_mgr, _preview_process_mgr = _preview_process_mgr, None
+        process_mgr = _hand_over(process_mgr, progress)
+
+
+def _finish_manager() -> None:
+    """The other way round: the preview goes on with the models of the batch."""
+    global process_mgr, _preview_process_mgr
+
+    if not roop.globals.keep_models:
+        release_resources()
+        return
+    with _preview_lock:
+        if process_mgr is not None:
+            _preview_process_mgr, process_mgr = _hand_over(process_mgr, None), None
+
+
 def pre_check() -> bool:
     if sys.version_info < (3, 9):
         update_status('Python version is not supported - please upgrade to 3.9 or higher.')
@@ -375,10 +410,8 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
                           expression_preset=None) -> None:
     global clip_text, process_mgr
 
-    release_resources()
     limit_resources()
-    if process_mgr is None:
-        process_mgr = ProcessMgr(progress)
+    _start_manager(progress)
     # imagemask is a JSON string produced by the canvas masking modal
     # (keys: "include" and/or "exclude", values: grayscale PNG data-URLs).
     # ProcessMgr.initialize decodes it into include_mask / exclude_mask arrays.
@@ -420,10 +453,8 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
 def batch_process_with_options(files:list[ProcessEntry], options, progress):
     global clip_text, process_mgr
 
-    release_resources()
     limit_resources()
-    if process_mgr is None:
-        process_mgr = ProcessMgr(progress)
+    _start_manager(progress)
     process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
     roop.globals.keep_frames = False
     roop.globals.wait_after_extraction = False
@@ -623,7 +654,7 @@ def batch_process(files:list[ProcessEntry], use_new_method) -> None:
 def end_processing(msg:str):
     update_status(msg)
     roop.globals.target_folder_path = None
-    release_resources()
+    _finish_manager()
 
 
 def destroy() -> None:

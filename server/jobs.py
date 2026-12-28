@@ -1,5 +1,4 @@
 """A queue that swaps files one job at a time on a background thread."""
-import queue
 import shutil
 import threading
 import time
@@ -20,6 +19,7 @@ class Job:
     options: SwapOptions
     face_sets: list
     target_faces: list
+    batch: str | None = None  # jobs started together share this name
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     state: str = "queued"  # queued, running, done, cancelled or error
     message: str = "Waiting"
@@ -45,24 +45,46 @@ class Job:
                 "fps": round(fps, 2), "elapsed": round(elapsed, 1),
                 "seconds_left": None if left is None else round(left, 1),
                 "targets": [target.name for target, _, _ in self.items],
-                "results": self.results, "created": self.created}
+                "items": [{"target_id": t.id, "name": t.name, "kind": t.kind, "start": start, "end": end}
+                          for t, start, end in self.items],
+                "batch": self.batch, "results": self.results, "created": self.created}
 
 
 class JobQueue:
-    def __init__(self, engine, work_dir: Path, output_dir: Path, publish):
-        self.engine, self.work_dir, self.output_dir, self.publish = engine, work_dir, output_dir, publish
+    def __init__(self, engine, work_dir: Path, store, publish):
+        self.engine, self.work_dir, self.store, self.publish = engine, work_dir, store, publish
         self.jobs = {}
-        self.lock = threading.Lock()
-        self.queue = queue.Queue()
+        self.waiting = []  # in the order they will run
+        self.paused = self.closing = False
+        self.lock = threading.Condition()
         self.thread = threading.Thread(target=self._work, name="jobs", daemon=True)
         self.thread.start()
 
-    def add(self, job):
+    def state(self):
+        return {"paused": self.paused, "order": [job.id for job in list(self.waiting)]}
+
+    def add(self, *jobs):
         with self.lock:
-            self.jobs[job.id] = job
-        self._tell(job)
-        self.queue.put(job)
-        return job
+            for job in jobs:
+                self.jobs[job.id] = job
+                self._tell(job)
+            self.waiting += jobs
+            self._changed()
+
+    def pause(self, paused):
+        """A paused queue finishes the running job, but starts no other one."""
+        with self.lock:
+            self.paused = paused
+            self._changed()
+
+    def reorder(self, ids):
+        """False when the queue has changed in the meantime."""
+        with self.lock:
+            if sorted(ids) != sorted(job.id for job in self.waiting):
+                return False
+            self.waiting.sort(key=lambda job: ids.index(job.id))
+            self._changed()
+            return True
 
     def cancel(self, job):
         with self.lock:
@@ -73,30 +95,53 @@ class JobQueue:
             if running:
                 job.message = "Stopping"
             else:
+                self.waiting.remove(job)
                 job.state, job.message, job.finished = "cancelled", "Stopped", time.time()
+                self._changed()
         if running:
             self.engine.cancel()
         self._tell(job)
+
+    def forget(self, job):
+        """Drop a finished job from the list; its results stay."""
+        with self.lock:
+            if job.state not in FINISHED:
+                return False
+            self.jobs.pop(job.id, None)
+        self.publish({"type": "job_removed", "id": job.id})
+        return True
 
     def uses(self, target):
         return any(job.state not in FINISHED and any(t is target for t, _, _ in job.items)
                    for job in list(self.jobs.values()))
 
     def close(self):
+        with self.lock:
+            self.closing = True
+            self.lock.notify_all()
         for job in list(self.jobs.values()):
             self.cancel(job)
-        self.queue.put(None)
         self.thread.join(30)
+
+    def _changed(self):
+        self.publish({"type": "queue", "queue": self.state()})
+        self.lock.notify_all()
+
+    def _next(self):
+        with self.lock:
+            self.lock.wait_for(lambda: self.closing or (self.waiting and not self.paused))
+            if self.closing:
+                return None
+            job = self.waiting.pop(0)
+            job.state, job.message, job.started = "running", "Loading the models", time.time()
+            self._changed()
+            return job
 
     def _tell(self, job):
         self.publish({"type": "job", "job": job.info()})
 
     def _work(self):
-        while (job := self.queue.get()) is not None:
-            with self.lock:
-                if job.cancelled:
-                    continue
-                job.state, job.message, job.started = "running", "Loading the models", time.time()
+        while (job := self._next()) is not None:
             self._tell(job)
             folder = self.work_dir / job.id
             state, message = "error", "Something went wrong"
@@ -138,7 +183,7 @@ class JobQueue:
             if made is None:
                 missing.append(target.name)
                 continue
-            result = save_result(made, self.output_dir, f"{clean_name(target.name)[0]} recast {stamp}{made.suffix}")
+            result = save_result(made, self.store.output, f"{clean_name(target.name)[0]} recast {stamp}{made.suffix}")
             job.results.append(result.name)
         if missing:
             return "error", f"No result for: {', '.join(missing)}"

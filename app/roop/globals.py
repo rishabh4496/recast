@@ -11,6 +11,7 @@ cuda_device_id = 0
 frame_processors: List[str] = []
 keep_fps = None
 keep_frames = None
+keep_models = False  # keep models loaded between batches
 autorotate_faces = None
 skip_audio = None
 wait_after_extraction = None

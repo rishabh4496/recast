@@ -53,6 +53,7 @@ class Engine:
         self.state = "starting"  # starting, ready or error
         self.message = "Starting"
         self.provider = None
+        self.threads, self.keep_models = 2, True
         self._cancel = threading.Event()
 
     # ── start ────────────────────────────────────────────────────────────────
@@ -80,7 +81,6 @@ class Engine:
         g.CFG.output_template = "{file}"
         g.log_level = "error"
         g.keep_frames = g.wait_after_extraction = False  # waiting would block on the console
-        g.execution_threads = g.CFG.max_threads
         g.max_memory = None
         g.execution_providers = core.decode_execution_providers(["cuda" if util.has_cuda_device() else "cpu"])
         first = g.execution_providers[0]
@@ -133,28 +133,40 @@ class Engine:
         return [(self._face_set([(face, crop_face(frame, face, 0.5))]), thumb)
                 for face, thumb in self.find_faces(frame)]
 
-    def source_from_faceset(self, path):
-        """A .fsz file is a zip of pictures of one person."""
-        pairs, thumb = [], None
+    def main_face(self, frame):
+        """The largest face in a picture, or None."""
+        found = [face for face, _ in self.find_faces(frame)]
+        return max(found, key=lambda face: (face.bbox[2] - face.bbox[0]) * (face.bbox[3] - face.bbox[1]), default=None)
+
+    def read_faceset(self, file):
+        """[(face, picture)] of a .fsz file, a zip of pictures of one person."""
         try:
-            with zipfile.ZipFile(path) as archive:
+            with zipfile.ZipFile(file) as archive:
                 names = [i for i in archive.infolist() if i.filename.lower().endswith(".png")]
                 if len(names) > MAX_FACESET_IMAGES or any(i.file_size > MAX_FACESET_IMAGE_BYTES for i in names):
                     raise EngineError("This faceset is too large")
-                for info in names:
-                    frame = read_image(archive.read(info))
-                    if frame is None:
-                        continue
-                    for face, crop in self.find_faces(frame):
-                        pairs.append((face, frame))
-                        thumb = crop if thumb is None else thumb
+                frames = (read_image(archive.read(info)) for info in names)
+                return self._main_faces(frame for frame in frames if frame is not None)
         except zipfile.BadZipFile:
             raise EngineError("This is not a valid faceset file")
-        return [(self._face_set(pairs), thumb)] if pairs else []
+
+    def _main_faces(self, frames):
+        found = ((self.main_face(frame), frame) for frame in frames)
+        return [(face, frame) for face, frame in found if face is not None]
+
+    def source_from_faceset(self, path):
+        return self._one_source(self.read_faceset(path))
+
+    def source_from_pictures(self, frames):
+        return self._one_source(self._main_faces(frames))
+
+    def _one_source(self, pairs):
+        return [(self._face_set(pairs), crop_face(pairs[0][1], pairs[0][0]))] if pairs else []
 
     # ── swapping ─────────────────────────────────────────────────────────────
     def _apply(self, options: SwapOptions, face_sets, target_faces):
         g = self.g
+        g.execution_threads, g.keep_models = self.threads, self.keep_models
         g.selected_enhancer = ENHANCERS[options.enhancer][0]
         g.distance_threshold = options.max_face_distance
         g.blend_ratio = options.enhancer_blend
@@ -223,6 +235,9 @@ class Engine:
                     options.swap_steps, progress, 0, use_3d_recon=options.match_pose,
                     use_source_bank=options.source_bank, inner_mouth_blend=options.inner_mouth_blend,
                     expression_strength=options.expression_strength, expression_preset=self._expression(options))
+            except Exception:
+                core.release_resources()  # a failed job may have left the graphics memory full
+                raise
             finally:
                 g.processing = False
                 self._cancel.clear()

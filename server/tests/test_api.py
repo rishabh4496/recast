@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from server.app import create_app
 from server.engine import Engine, EngineError
+from server.facesets import Facesets
+from server.settings import Store
 
 PICTURE = cv2.imencode(".png", np.full((80, 120, 3), 90, np.uint8))[1].tobytes()
 LOCAL = "http://127.0.0.1:8600"
@@ -20,7 +22,7 @@ LOCAL = "http://127.0.0.1:8600"
 class FakeEngine(Engine):
     def __init__(self):
         super().__init__()
-        self.release, self.seen, self.fail = threading.Event(), None, None
+        self.release, self.seen, self.fail, self.ran = threading.Event(), None, None, []
         self.release.set()
 
     def _start(self):
@@ -30,7 +32,7 @@ class FakeEngine(Engine):
         return [SimpleNamespace(bbox=np.array([10, 10, 60, 60.0]), det_score=0.9)] if frame.mean() > 10 else []
 
     def _face_set(self, pairs):
-        return SimpleNamespace(faces=[f for f, _ in pairs])
+        return SimpleNamespace(faces=[f for f, _ in pairs], ref_images=[i for _, i in pairs])
 
     def preview(self, frame, options, face_sets, target_faces):
         self.seen = (options, face_sets, target_faces)
@@ -38,6 +40,7 @@ class FakeEngine(Engine):
 
     def run(self, items, output_dir, options, face_sets, target_faces, on_progress):
         for path, *_ in items:
+            self.ran.append(path.stem)
             on_progress(1)
             while not self.release.wait(0.01):
                 if self._cancel.is_set():
@@ -109,6 +112,79 @@ class ApiTest(unittest.TestCase):
         self.engine.release.set()
         self.assertEqual(self.wait(self.start())["state"], "done", "the queue must still work")
 
+    def test_queue_order_pause_and_retry(self):
+        source, target = self.ready()
+        copy = self.client.post(f"/api/targets/{target}/copy").json()
+        self.assertEqual(copy["name"], "Ünï (2).png")
+        self.client.put("/api/queue", json={"paused": True})
+        body = [{"source_ids": [source], "targets": [{"target_id": t}], "batch": "Evening"} for t in (target, copy["id"])]
+        first, second = [job["id"] for job in self.client.post("/api/jobs/batch", json={"jobs": body}).json()]
+        self.assertEqual(self.client.get("/api/queue").json(), {"paused": True, "order": [first, second]})
+        self.assertEqual(self.client.put("/api/jobs/order", json={"ids": [second]}).status_code, 409)
+        self.assertEqual(self.client.put("/api/jobs/order", json={"ids": [second, first]}).json()["order"], [second, first])
+        self.assertEqual(self.client.delete(f"/api/jobs/{first}").status_code, 409)
+        self.client.put("/api/queue", json={"paused": False})
+        for key in (first, second):
+            self.assertEqual(self.wait({"id": key})["state"], "done")
+        self.assertEqual(self.engine.ran, [copy["id"], target])
+        again = self.client.post(f"/api/jobs/{first}/retry").json()
+        self.assertEqual((again["batch"], self.wait(again)["state"]), ("Evening", "done"))
+        self.assertEqual(self.client.delete(f"/api/jobs/{first}").status_code, 204)
+        body[1]["targets"][0]["end"] = 9
+        count = len(self.client.get("/api/jobs").json())
+        self.assertEqual(self.client.post("/api/jobs/batch", json={"jobs": body}).status_code, 422)
+        self.assertEqual(len(self.client.get("/api/jobs").json()), count, "all or nothing")
+
+    def test_facesets(self):
+        source, target = self.ready()
+        key = self.client.post("/api/facesets", json={"name": "Ünï?", "source_id": source}).json()["id"]
+        black = cv2.imencode(".png", np.zeros((80, 80, 3), np.uint8))[1].tobytes()
+        answer = self.client.post(f"/api/facesets/{key}/pictures", files=[("files", ("a.png", PICTURE)), ("files", ("b.png", black))]).json()
+        self.assertEqual((answer["added"], answer["skipped"]), (1, ["b.png"]))
+        face = self.client.post(f"/api/targets/{target}/faces").json()[0]["id"]
+        info = self.client.post(f"/api/facesets/{key}/faces", json={"target_id": target, "face_id": face}).json()
+        pictures = [p["id"] for p in info["pictures"]]
+        self.assertEqual(len(pictures), 3)
+        self.assertEqual(self.client.get(info["pictures"][0]["url"] + "?width=32").headers["content-type"], "image/jpeg")
+        info = self.client.patch(f"/api/facesets/{key}", json={"name": "Anna", "pictures": pictures[::-1]}).json()
+        self.assertEqual((info["name"], [p["id"] for p in info["pictures"]]), ("Anna", pictures[::-1]))
+        self.assertEqual(self.client.patch(f"/api/facesets/{key}", json={"pictures": ["x"]}).status_code, 422)
+        self.assertEqual(len(self.client.delete(f"/api/facesets/{key}/pictures/{pictures[0]}").json()["pictures"]), 2)
+        self.assertEqual(self.client.delete(f"/api/facesets/{key}/pictures/nope").status_code, 404)
+        used = self.client.post(f"/api/facesets/{key}/use").json()
+        self.assertEqual((used["name"], used["pictures"], used["faceset_id"]), ("Anna", 2, key))
+        file = self.client.get(f"/api/facesets/{key}/file")
+        self.assertIn("Anna.fsz", file.headers["content-disposition"])
+        copy = self.client.post("/api/facesets/import", files=[("files", ("Bea.fsz", file.content))]).json()[0]
+        self.assertEqual((copy["name"], len(copy["pictures"])), ("Bea", 2))
+        self.assertEqual(self.client.delete(f"/api/facesets/{key}").status_code, 204)
+        kept = Facesets(Path(self.dir.name, "facesets"), self.engine).list()
+        self.assertEqual(([s["name"] for s in kept], self.client.get("/api/facesets").json()), (["Bea"], kept))
+
+    def test_settings_and_presets_are_remembered(self):
+        folder = str(Path(self.dir.name, "elsewhere"))
+        for bad in ({"threads": 99}, {"unknown": 1}, {"output_dir": "just a name"}):
+            self.assertEqual(self.client.patch("/api/settings", json=bad).status_code, 422, bad)
+        self.client.patch("/api/settings", json={"threads": 4, "output_dir": folder})
+        self.assertEqual(self.engine.threads, 4)
+        self.client.post("/api/presets", json={"name": "Film", "options": {"enhancer": "none"}})
+        Path(folder, "holiday.png").write_bytes(PICTURE)
+        self.wait(self.start())
+        names = [r["name"] for r in self.client.get("/api/results").json()]
+        self.assertEqual(len(names), 1, "other files in the folder are not results")
+        self.assertEqual(self.client.delete("/api/results/holiday.png").status_code, 404)
+        self.assertEqual(self.client.delete("/api/results").status_code, 204)
+        self.assertEqual([p.name for p in Path(folder).iterdir()], ["holiday.png"])
+        again = Store(Path(self.dir.name))
+        self.assertEqual((again.settings.threads, again.presets[0].name, again.presets[0].options.enhancer), (4, "Film", "none"))
+        key = again.presets[0].id
+        self.client.put(f"/api/presets/{key}", json={"name": "Cinema", "options": {}})
+        self.assertEqual(self.client.get("/api/presets").json()[0]["name"], "Cinema")
+        self.client.delete(f"/api/presets/{key}")
+        self.assertEqual(self.client.get("/api/presets").json(), [])
+        self.assertEqual(self.client.get("/api/storage").json()["results"]["count"], 0)
+        self.assertIn("version", self.client.get("/api/about").json())
+
     def test_target_in_use_cannot_be_deleted(self):
         self.engine.release.clear()
         self.start()
@@ -121,7 +197,9 @@ class ApiTest(unittest.TestCase):
             self.start()
             states = []
             while not states or states[-1] != "done":
-                states.append(socket.receive_json()["job"]["state"])
+                event = socket.receive_json()
+                if event["type"] == "job":
+                    states.append(event["job"]["state"])
             self.assertEqual([states[0], states[-1]], ["queued", "done"])
 
     def test_selected_face_goes_to_the_assigned_source(self):
