@@ -69,59 +69,60 @@ def _whole(video: str) -> list:
     return ['-t', f'{frames / fps:.6f}'] if frames > 0 and fps > 0 else ['-shortest']
 
 
+def _cut_sound(video: str, first: int, frames: int, skipped: list, fps: float, file) -> list:
+    """Write the sound of `frames` frames to `file`, without that of the skipped ones,
+    and return the ffmpeg options that read it. Empty if there is no sound."""
+    decoder = subprocess.Popen(
+        ['ffmpeg', '-v', 'error', '-ss', f'{first / fps:.6f}', '-i', video, '-t', f'{frames / fps:.6f}', '-map', '0:a:0',
+         '-af', 'aresample=async=1:first_pts=0', '-c:a', 'pcm_s16le', '-f', 'wav', '-'],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=0x08000000 if os.name == 'nt' else 0)
+    with decoder:
+        head = decoder.stdout.read(24 + 4)
+        if len(head) < 28:
+            return []
+        channels, rate = int.from_bytes(head[22:24], 'little'), int.from_bytes(head[24:28], 'little')
+        while not head.endswith(b'data'):
+            byte = decoder.stdout.read(1)
+            if not byte:
+                return []
+            head += byte
+        decoder.stdout.read(4)
+        at, left_out = 0, set(skipped)
+        for number in range(frames):
+            end = round((number + 1) / fps * rate)
+            sound = decoder.stdout.read((end - at) * channels * 2)
+            at = end
+            if number not in left_out:
+                file.write(sound)
+    return ['-f', 's16le', '-ar', str(rate), '-ac', str(channels), '-i', file.name]
+
+
 def restore_audio_dropping_frames(
         intermediate_video: str, original_video: str,
         skipped_frame_indices: list, fps: float,
         trim_frame_start, trim_frame_end, final_video: str) -> bool:
-    """Like restore_audio(), but removes audio segments matching skipped video frames.
-
-    When SKIP_FRAME drops frames from the video, the corresponding audio windows
-    are cut out so the shorter video and its audio track stay in sync.
-
-    skipped_frame_indices — 0-based frame indices (relative to trim_frame_start)
-                            that were dropped from the output video.
-    fps                   — frames per second of the source video.
-    """
+    """Like restore_audio(), but leaves out the sound of the frames that were left
+    out of the video, so that both stay in step. `skipped_frame_indices` counts
+    from `trim_frame_start`, `fps` is the frame rate of the original."""
     if not skipped_frame_indices:
         return restore_audio(intermediate_video, original_video,
                              trim_frame_start, trim_frame_end, final_video)
+    path = f'{final_video}.pcm'
+    try:
+        with open(path, 'wb') as file:
+            first = trim_frame_start or 0
+            sound = _cut_sound(original_video, first, trim_frame_end - first, skipped_frame_indices, fps, file)
+        if not sound:
+            return run_ffmpeg(['-i', intermediate_video, '-c', 'copy', final_video])
+        return run_ffmpeg(['-i', intermediate_video, *sound, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy',
+                           '-c:a', _sound_codec(final_video), *_whole(intermediate_video), final_video])
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
 
-    offset  = int(trim_frame_start) if trim_frame_start else 0
-    t_start = offset / fps
-    t_end   = (int(trim_frame_end) / fps) if trim_frame_end else None
 
-    # Step 1: atrim extracts the right segment from the original audio and
-    #         resets its timestamps to 0 so frame-index arithmetic works cleanly.
-    atrim_args = f'start={t_start:.6f}'
-    if t_end is not None:
-        atrim_args += f':end={t_end:.6f}'
-    atrim_chain = f'atrim={atrim_args},asetpts=PTS-STARTPTS'
-
-    # Step 2: aselect drops the audio windows that correspond to skipped frames
-    #         (after timestamp reset, n/fps is the start of frame n).
-    skip_parts = '+'.join(
-        f'between(t,{n / fps:.6f},{(n + 1) / fps:.6f})'
-        for n in sorted(skipped_frame_indices)
-    )
-    aselect_chain = f"aselect='not({skip_parts})',asetpts=N/SR/TB"
-
-    filter_complex = (
-        f'[1:a]{atrim_chain}[_atrimmed];'
-        f'[_atrimmed]{aselect_chain}[aout]'
-    )
-
-    commands = [
-        '-i', intermediate_video,
-        '-i', original_video,
-        '-filter_complex', filter_complex,
-        '-map', '0:v:0',
-        '-map', '[aout]',
-        '-c:v', 'copy',
-        '-c:a', 'aac',
-        *_whole(intermediate_video),
-        final_video,
-    ]
-    return run_ffmpeg(commands)
+def _sound_codec(video: str) -> str:
+    return 'libopus' if video.lower().endswith('.webm') else 'aac'
 
 
 def restore_audio(intermediate_video: str, original_video: str, trim_frame_start, trim_frame_end, final_video: str) -> bool:
@@ -158,5 +159,4 @@ def restore_audio(intermediate_video: str, original_video: str, trim_frame_start
                final_video]
         )
     # Not every container can hold every audio format, so convert it if copying fails.
-    converted = 'libopus' if final_video.lower().endswith('.webm') else 'aac'
-    return mux('-c', 'copy') or mux('-c:v', 'copy', '-c:a', converted)
+    return mux('-c', 'copy') or mux('-c:v', 'copy', '-c:a', _sound_codec(final_video))

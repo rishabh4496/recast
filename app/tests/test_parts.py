@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -197,6 +198,21 @@ class PartsTest(unittest.TestCase):
                 length = float(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=duration",
                                                "-of", "csv=p=0", result], capture_output=True, text=True).stdout)
                 self.assertAlmostEqual(length, min(seconds, 3), delta=0.05)
+
+    def test_sound_leaves_out_exactly_the_skipped_frames(self):
+        """Also hundreds of separate ones, which are too many for a filter of ffmpeg."""
+        fps, frames, rate = 24000 / 1001, 900, 48000
+        samples = np.arange(round(frames / fps * rate), dtype=np.int64).astype(np.int16)
+        source, cut = str(Path(self.dir.name, "sound.wav")), Path(self.dir.name, "cut.pcm")
+        with wave.open(source, "wb") as file:
+            file.setparams((1, 2, rate, 0, "NONE", ""))
+            file.writeframes(samples.tobytes())
+        skipped = list(range(1, 700, 3))
+        with cut.open("wb") as file:
+            self.assertIn("48000", ffmpeg._cut_sound(source, 0, frames, skipped, fps, file))
+        edges = [round(number / fps * rate) for number in range(frames + 1)]
+        expected = np.concatenate([samples[edges[n]:edges[n + 1]] for n in range(frames) if n not in set(skipped)])
+        np.testing.assert_array_equal(np.frombuffer(cut.read_bytes(), np.int16), expected)
 
     def test_people_keep_their_faces(self):
         """Somebody left before the stop, so the one who stayed is alone on the left now."""

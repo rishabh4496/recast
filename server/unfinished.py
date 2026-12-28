@@ -11,7 +11,6 @@ import os
 import pickle
 import shutil
 import traceback
-from pathlib import Path
 
 from .media import Target
 from .options import SwapOptions
