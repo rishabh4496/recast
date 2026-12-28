@@ -3,14 +3,16 @@ import os
 import platform
 import ssl
 import threading
-import urllib.request
+import time
 import torch
 import cv2
 
 from typing import List, Any
-from tqdm import tqdm
 from scipy.spatial import distance
 from datetime import datetime
+from roop.downloads import (DownloadStopped, _active_downloads, _active_downloads_lock, _download_file,
+                            _download_locks, _download_locks_guard, active_downloads, conditional_download,
+                            download_listeners)
 
 import roop.template_parser as template_parser
 
@@ -154,43 +156,6 @@ def is_video(video_path: str) -> bool:
         mimetype, _ = mimetypes.guess_type(video_path)
         return bool(mimetype and mimetype.startswith("video/"))
     return False
-
-
-def conditional_download(download_directory_path: str, urls: List[str], names: List[str] = None) -> None:
-    """Fetch what is missing. `names` are the file names to use instead of the ones in the links."""
-    os.makedirs(download_directory_path, exist_ok=True)
-    for i, url in enumerate(urls):
-        download_file_path = os.path.join(download_directory_path, names[i] if names else os.path.basename(url))
-        if not os.path.exists(download_file_path):
-            _download_file(url, download_file_path)
-
-
-def _download_file(url: str, destination: str) -> None:
-    """Download to a .part file and rename it only once it is complete, so an
-    interrupted download is never mistaken for a finished one."""
-    part_path = f"{destination}.part"
-    try:
-        with urllib.request.urlopen(url, timeout=60) as response, open(part_path, "wb") as part:
-            total = int(response.headers.get("Content-Length") or 0)
-            received = 0
-            with tqdm(
-                total=total or None,
-                desc=f"Downloading {os.path.basename(destination)}",
-                unit="B",
-                unit_scale=True,
-                unit_divisor=1024,
-            ) as progress:
-                while chunk := response.read(1024 * 1024):
-                    part.write(chunk)
-                    received += len(chunk)
-                    progress.update(len(chunk))
-        if total and received != total:
-            raise IOError(f"Incomplete download of {url}: got {received} of {total} bytes")
-        os.replace(part_path, destination)
-    except BaseException:
-        if os.path.exists(part_path):
-            os.remove(part_path)
-        raise
 
 
 def resolve_relative_path(path: str) -> str:

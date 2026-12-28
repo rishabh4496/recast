@@ -55,6 +55,32 @@ export type SwapOptions = {
 };
 
 export type ModelInfo = { id: string; installed: boolean; download_mb: number };
+export type ModelKind = "swappers" | "enhancers" | "masks";
+export type ModelRef = { kind: ModelKind; id: string };
+export type ModelDownload = {
+  state: "waiting" | "downloading" | "building";
+  done: number; // bytes
+  total: number; // bytes
+  speed: number; // bytes per second
+};
+export type ManagedModel = {
+  kind: ModelKind;
+  id: string;
+  installed: boolean;
+  bytes: number;
+  download_mb: number; // still to download
+  standard: boolean; // belongs to the standard setup, cannot be deleted
+  takes_along: ModelRef[]; // other models removed too because they share a file
+  busy: string | null; // why it cannot be deleted now
+  download: ModelDownload | null;
+  error: string | null;
+};
+export type ModelsState = {
+  models: ManagedModel[];
+  face_finder: { bytes: number };
+  leftovers: { bytes: number; count: number };
+  disk: { models: number; free: number };
+};
 export type Catalogue = {
   defaults: SwapOptions;
   swappers: ModelInfo[]; enhancers: ModelInfo[]; masks: ModelInfo[];
@@ -175,4 +201,5 @@ export type ServerEvent =
   | { type: "queue"; queue: Queue }
   | { type: "job_removed"; id: string }
   | { type: "engine"; engine: EngineInfo }
+  | { type: "models"; models: ModelsState }
   | { type: "job"; job: Job };

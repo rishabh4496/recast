@@ -1,0 +1,251 @@
+/* Models manager page. Every class is prefixed mod- and uses theme tokens only. */
+
+.mod-section { min-width: 0; }
+
+/* Disk overview */
+.mod-disk { gap: 12px; }
+.mod-disk-head {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 10px 14px;
+}
+.mod-disk-title { display: grid; gap: 3px; min-width: 0; }
+.mod-disk-title h3:focus { outline: none; }
+.mod-disk-numbers { font-size: 13px; color: var(--ink-2); }
+.mod-disk-numbers strong { color: var(--ink); font-weight: 700; }
+
+.mod-disk-bar {
+  display: flex; width: 100%; height: 14px; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--raise-2);
+}
+.mod-disk-seg {
+  flex: 0 0 auto; height: 100%; min-width: 0;
+  transition: width 0.35s var(--ease);
+}
+.mod-disk-seg + .mod-disk-seg { box-shadow: inset 1px 0 0 var(--panel); }
+
+.mod-seg-swappers { background: var(--accent); }
+.mod-seg-enhancers { background: var(--ok); }
+.mod-seg-masks { background: var(--hot); }
+.mod-seg-finder { background: var(--ink-3); }
+.mod-seg-leftovers {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--bad),
+    var(--bad) 4px,
+    color-mix(in srgb, var(--bad) 45%, var(--panel)) 4px,
+    color-mix(in srgb, var(--bad) 45%, var(--panel)) 8px
+  );
+}
+
+.mod-disk-legend {
+  list-style: none; margin: 0; padding: 0;
+  display: flex; flex-wrap: wrap; gap: 6px 16px;
+}
+.mod-legend-item {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--ink-2);
+}
+.mod-legend-item[data-empty] { opacity: 0.6; }
+.mod-legend-dot {
+  flex: none; width: 10px; height: 10px; border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent);
+}
+.mod-legend-label { color: var(--ink); font-weight: 600; }
+.mod-legend-size { color: var(--ink-2); }
+
+/* Filter toolbar */
+.mod-toolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 10px 14px;
+}
+.mod-filter { max-width: 100%; min-width: 0; }
+.mod-filter .segmented { flex-wrap: wrap; }
+.mod-filter .segmented button { flex: 0 1 auto; white-space: nowrap; }
+.mod-summary {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 13px; color: var(--ink-2);
+}
+
+/* Model cards */
+.mod-grid {
+  list-style: none; margin: 0; padding: 0;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  gap: 10px; align-items: stretch;
+}
+.mod-card {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 13px 14px;
+  border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise);
+  transition: border-color 0.2s var(--ease);
+}
+.mod-card[data-state="working"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.mod-card[data-confirming],
+.mod-card[data-error] {
+  border-color: color-mix(in srgb, var(--bad) 55%, var(--line));
+}
+
+.mod-card-top {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start;
+}
+.mod-card-emoji { font-size: 24px; line-height: 1.15; }
+.mod-card-heading { display: grid; gap: 3px; min-width: 0; }
+.mod-card-title-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0;
+}
+.mod-card-name {
+  margin: 0; font: 650 14px/1.25 var(--font-body); color: var(--ink); overflow-wrap: anywhere;
+}
+.mod-card-line {
+  font-size: 12px; line-height: 1.4; color: var(--ink-2); overflow-wrap: anywhere;
+}
+
+.mod-chip {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+  font: 650 11px/1.3 var(--font-body); white-space: nowrap;
+}
+.mod-chip-use {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--ink);
+}
+
+.mod-card-meta {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 6px 10px;
+}
+.mod-badge { font-variant-numeric: tabular-nums; }
+.mod-badge-ready { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); }
+.mod-badge-idle { color: var(--ink-2); background: var(--raise-2); }
+.mod-badge-working {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.mod-card-size { font-size: 12px; color: var(--ink-2); font-weight: 600; }
+
+/* Progress bar */
+.mod-progress-wrap { display: grid; gap: 6px; }
+.mod-progress {
+  position: relative; width: 100%; height: 10px; overflow: hidden;
+  border-radius: 999px; background: var(--raise-2);
+}
+.mod-progress-fill {
+  position: relative; display: block; height: 100%; border-radius: inherit;
+  background: var(--accent); overflow: hidden;
+  transition: width 0.25s linear;
+}
+.mod-progress-shimmer::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--accent-ink) 35%, transparent) 50%,
+    transparent 100%
+  );
+  transform: translateX(-100%);
+  animation: mod-shimmer 1.6s ease-in-out infinite;
+}
+@keyframes mod-shimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+
+.mod-progress-endless {
+  position: absolute; top: 0; bottom: 0; width: 38%;
+  background: var(--accent); border-radius: inherit;
+  animation: mod-indeterminate 1.4s ease-in-out infinite;
+}
+@keyframes mod-indeterminate {
+  0% { left: -38%; }
+  100% { left: 100%; }
+}
+
+.mod-progress-waiting {
+  width: 100%;
+  background: color-mix(in srgb, var(--accent) 35%, var(--raise-2));
+  animation: mod-wait 1.8s ease-in-out infinite;
+}
+@keyframes mod-wait {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.9; }
+}
+
+.mod-progress-meta {
+  display: flex; flex-wrap: wrap; gap: 3px 12px;
+  font-size: 12px; line-height: 1.3; color: var(--ink-2);
+}
+.mod-progress-note { font-size: 12px; line-height: 1.4; color: var(--ink-2); }
+
+/* Errors */
+.mod-card-error {
+  display: grid; gap: 8px; padding: 9px 10px;
+  border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--line));
+  border-radius: calc(var(--radius-s) * 0.85);
+  background: color-mix(in srgb, var(--bad) 9%, transparent);
+}
+.mod-card-error p {
+  display: flex; align-items: flex-start; gap: 6px;
+  font-size: 12px; line-height: 1.4; color: var(--ink); overflow-wrap: anywhere;
+}
+.mod-card-error p > span:first-child { flex: none; }
+.mod-card-error .btn { justify-self: start; min-height: 30px; padding: 0 10px; }
+
+/* Inline delete confirmation */
+.mod-confirm {
+  margin-top: auto; display: grid; gap: 6px; padding: 10px 11px;
+  border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line));
+  border-radius: calc(var(--radius-s) * 0.85);
+  background: color-mix(in srgb, var(--bad) 8%, transparent);
+}
+.mod-confirm-title {
+  display: flex; align-items: flex-start; gap: 6px;
+  font-size: 13px; font-weight: 650; line-height: 1.4; color: var(--ink);
+}
+.mod-confirm-title > span:first-child { flex: none; }
+.mod-confirm-note { font-size: 12px; line-height: 1.4; color: var(--ink-2); }
+.mod-confirm .mod-card-actions { margin-top: 4px; }
+
+/* Footer & actions */
+.mod-card-foot {
+  margin-top: auto; display: grid; gap: 6px; padding-top: 2px;
+}
+.mod-standard {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; color: var(--ink-2);
+}
+.mod-card-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
+}
+.mod-card-actions .btn {
+  min-height: 32px; padding: 0 11px; font-size: 12px;
+}
+.mod-busy-note {
+  font-size: 12px; line-height: 1.35; color: var(--ink-2); overflow-wrap: anywhere;
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .mod-progress-shimmer::after,
+  .mod-progress-endless,
+  .mod-progress-waiting {
+    animation: none;
+  }
+  .mod-progress-shimmer::after { display: none; }
+  .mod-progress-endless { left: 0; width: 100%; opacity: 0.65; }
+  .mod-disk-seg,
+  .mod-progress-fill { transition: none; }
+}
+
+[data-calm] .mod-progress-shimmer::after { display: none; }
+[data-calm] .mod-progress-endless { left: 0; width: 100%; opacity: 0.65; }
+
+/* Narrow screens including 320px */
+@container page (max-width: 480px) {
+  .mod-disk-head .btn { width: 100%; }
+  .mod-filter { width: 100%; }
+  .mod-filter .segmented { width: 100%; }
+  .mod-filter .segmented button { flex: 1 1 auto; }
+  .mod-card { padding: 11px 12px; }
+  .mod-card-actions .btn { flex: 1 1 auto; }
+}

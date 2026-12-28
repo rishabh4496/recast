@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
-  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, Night, Paint, Preset, ProblemScan, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
+  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, ProblemScan, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
 } from "./api/types";
 import { usefulPaint } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
@@ -37,7 +37,7 @@ export type Brush = { kind: Stroke["kind"]; size: number; visible: boolean };
 export type PaintFaces = { key: string; faces: TargetFace[]; state: "finding" | "ready" | "failed"; error?: string };
 
 type State = {
-  connected: boolean; engine: EngineInfo; gpu: Gpu | null; catalogue: Catalogue | null;
+  connected: boolean; engine: EngineInfo; gpu: Gpu | null; catalogue: Catalogue | null; modelsState: ModelsState | null;
   sources: Source[]; sourceId: string | null;
   targets: Target[]; targetId: string | null;
   frame: number; // current frame of the current target, from 0
@@ -149,6 +149,8 @@ type Actions = {
   changeFacesets<T>(change: () => Promise<T>): Promise<T | null>;
   useFaceset(id: string): Promise<void>;
   changeSettings(patch: Partial<Omit<ServerSettings, "output_folder">>): Promise<void>;
+  setModelsState(modelsState: ModelsState): void;
+  refreshCatalogue(): Promise<void>;
   view(result: string | null): void;
   deleteResult(name: string): Promise<void>;
   deleteResults(): Promise<void>;
@@ -194,6 +196,16 @@ const savedPrefs = (() => {
 let toastId = 0;
 let previewTimer = 0;
 let previewRequest: AbortController | null = null;
+let catalogueTicket = 0;
+
+const installedKey = (data: ModelsState) =>
+  data.models.map((model) => `${model.kind}/${model.id}:${model.installed ? 1 : 0}`).sort().join(",");
+
+const catalogueDiffers = (catalogue: Catalogue | null, data: ModelsState) =>
+  !!catalogue && data.models.some((model) => {
+    const entry = catalogue[model.kind].find((item) => item.id === model.id);
+    return entry !== undefined && entry.installed !== model.installed;
+  });
 
 export const useStore = create<State & Actions>()((set, get) => {
   const fail = (error: unknown) => {
@@ -272,7 +284,7 @@ export const useStore = create<State & Actions>()((set, get) => {
   };
 
   return {
-    connected: false, engine: { state: "starting", message: "Connecting", provider: null }, gpu: null, catalogue: null,
+    connected: false, engine: { state: "starting", message: "Connecting", provider: null }, gpu: null, catalogue: null, modelsState: null,
     sources: [], sourceId: null, targets: [], targetId: null, frame: 0, playing: false, trims: {},
     people: {}, peopleFrame: {}, assignments: {},
     paint: {}, paintPast: {}, paintFuture: {}, paintMode: false, brush: { kind: "original", size: 0.08, visible: true }, paintFaces: null, paintPeople: {}, paintPerson: null,
@@ -307,6 +319,7 @@ export const useStore = create<State & Actions>()((set, get) => {
           if (event.type === "problems") return set({ problems: { ...get().problems, [event.scan.result]: event.scan } });
           if (event.type === "problems_removed") return set({ problems: Object.fromEntries(Object.entries(get().problems).filter(([name]) => name !== event.result)) });
           if (event.type === "phone") return set({ phonesChanged: get().phonesChanged + 1 });
+          if (event.type === "models") return get().setModelsState(event.models);
           if (event.type === "job_removed") return set({ jobs: get().jobs.filter((job) => job.id !== event.id) });
           set({ engine: event.engine });
           if (event.type === "hello") {
@@ -717,6 +730,19 @@ export const useStore = create<State & Actions>()((set, get) => {
         set({ settings: await api.changeSettings(patch) });
         if (patch.output_dir !== undefined) set({ results: await api.results(), viewing: null });
       } catch (error) { fail(error); }
+    },
+    setModelsState(next) {
+      const before = get().modelsState;
+      set({ modelsState: next });
+      const changed = before ? installedKey(before) !== installedKey(next) : catalogueDiffers(get().catalogue, next);
+      if (changed) void get().refreshCatalogue();
+    },
+    async refreshCatalogue() {
+      const ticket = ++catalogueTicket;
+      try {
+        const catalogue = await api.options();
+        if (ticket === catalogueTicket) set({ catalogue });
+      } catch { /* keep the previous catalogue until the next answer */ }
     },
     view: (viewing) => set({ viewing, playing: false }),
     async deleteResult(name) {

@@ -6,17 +6,16 @@ import onnxruntime
 
 from roop.blend import FILE as HYPERSWAP_ZERO, make_hyperswap_zero
 from roop.fast_models import open_model
+from roop.model_files import URLS, fetch as fetch_files
 from roop.typing import Face
-from roop.utilities import conditional_download, resolve_relative_path
-
-ASSETS = 'https://github.com/facefusion/facefusion-assets/releases/download/'
+from roop.utilities import resolve_relative_path
 
 # file, download, picture size, (mean, std) of the input picture, of the output picture
 MODELS = {
-    'inswapper': ('inswapper_128.onnx', 'https://huggingface.co/countfloyd/deepfake/resolve/main/inswapper_128.onnx', 128, (0.0, 1.0), (0.0, 1.0)),
+    'inswapper': ('inswapper_128.onnx', URLS['inswapper_128.onnx'], 128, (0.0, 1.0), (0.0, 1.0)),
     'hyperswap_zero': (HYPERSWAP_ZERO, None, 256, (0.5, 0.5), (0.5, 0.5)),  # made here, see roop/blend.py
-    'hyperswap': ('hyperswap_1a_256.onnx', ASSETS + 'models-3.3.0/hyperswap_1a_256.onnx', 256, (0.5, 0.5), (0.5, 0.5)),
-    'alphaface': ('alphaface_256.onnx', ASSETS + 'models-3.9.0/alphaface_256.onnx', 256, (0.0, 1.0), (0.0, 1.0)),
+    'hyperswap': ('hyperswap_1a_256.onnx', URLS['hyperswap_1a_256.onnx'], 256, (0.5, 0.5), (0.5, 0.5)),
+    'alphaface': ('alphaface_256.onnx', URLS['alphaface_256.onnx'], 256, (0.0, 1.0), (0.0, 1.0)),
 }
 
 
@@ -26,7 +25,7 @@ def fetch(name):
     if file == HYPERSWAP_ZERO:
         make_hyperswap_zero()
     else:
-        conditional_download(resolve_relative_path('../models'), [url], [file])
+        fetch_files(file)
 
 
 class FaceSwapInsightFace():

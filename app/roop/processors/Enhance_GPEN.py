@@ -4,16 +4,15 @@ import numpy as np
 from roop.any_angle import scale_of
 from roop.fast_models import open_model
 from roop.gpen_graph import MIX_AT
+from roop.model_files import URLS, fetch as fetch_files
 from roop.typing import Face, Frame, FaceSet
-from roop.utilities import conditional_download, resolve_relative_path
-
-ASSETS = 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/'
+from roop.utilities import resolve_relative_path
 
 # picture size -> (file, download)
 FILES = {
-    256: ('GPEN-BFR-256.onnx', ASSETS + 'gpen_bfr_256.onnx'),
-    512: ('GPEN-BFR-512.onnx', 'https://huggingface.co/countfloyd/deepfake/resolve/main/GPEN-BFR-512.onnx'),
-    1024: ('GPEN-BFR-1024.onnx', ASSETS + 'gpen_bfr_1024.onnx'),
+    256: ('GPEN-BFR-256.onnx', URLS['GPEN-BFR-256.onnx']),
+    512: ('GPEN-BFR-512.onnx', URLS['GPEN-BFR-512.onnx']),
+    1024: ('GPEN-BFR-1024.onnx', URLS['GPEN-BFR-1024.onnx']),
 }
 MODELS = {'256': [256], '512': [512], '1024': [1024], 'zero': [256, 1024]}
 
@@ -45,7 +44,7 @@ class Enhance_GPEN():
         for size in MODELS[model]:
             if size not in self.sessions:
                 file, url = FILES[size]
-                conditional_download(resolve_relative_path('../models'), [url], [file])
+                fetch_files(file)
                 self.sessions[size] = open_model(file)
 
 

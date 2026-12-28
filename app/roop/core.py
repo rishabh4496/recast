@@ -190,11 +190,25 @@ def pre_check() -> bool:
     from roop.processors.Enhance_GPEN import FILES
     from roop.processors.FaceSwapInsightFace import fetch
     from roop.processors.Mask_XSegZero import fetch as fetch_masks
+    from roop import model_files
+    import zipfile
+
+    model_folder = util.resolve_relative_path('../models')
+    buffalo = os.path.join(model_folder, 'buffalo_l')
+    required = ('det_10g.onnx', 'w600k_r50.onnx', '2d106det.onnx', '1k3d68.onnx')
+    if not all(os.path.isfile(os.path.join(buffalo, file)) for file in required):
+        model_files.fetch('buffalo_l.zip')
+        packed = os.path.join(model_folder, 'buffalo_l.zip')
+        try:
+            with zipfile.ZipFile(packed) as archive:
+                archive.extractall(buffalo)
+        finally:
+            os.remove(packed)   # of no use any more, and a broken one must not be tried again
+        if not all(os.path.isfile(os.path.join(buffalo, file)) for file in required):
+            raise IOError('The buffalo_l model archive is incomplete.')
     fetch('hyperswap_zero')
     fetch_masks()
-    for file, url in [FILES[256], FILES[1024],
-                      ('hrffa.onnx', 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.9.0/hrffa.onnx')]:
-        util.conditional_download(util.resolve_relative_path('../models'), [url], [file])
+    model_files.fetch(FILES[256][0], FILES[1024][0], 'hrffa.onnx')
 
     print_cuda_info()  # Debug CUDA during pre-check
 

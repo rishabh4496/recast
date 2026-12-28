@@ -21,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Query, Response, UploadFile, WebSock
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from . import files, media, night, problems, quality, remote
+from . import ROOT, VERSION, data_folder, files, media, models, night, problems, quality, remote
 from .context import Context
 from .editor import MADE, Edit, Editor, FrameRequest, change_picture, probe, write_picture
 from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
@@ -32,8 +32,6 @@ from .options import MODELS_DIR, SwapOptions, catalogue
 from .settings import PresetData, Store
 from .unfinished import load, restore_all
 
-VERSION = "0.2.0"
-ROOT = Path(__file__).resolve().parent.parent
 MAX_PICTURE = 100 * 1024 * 1024
 # Only files with a name that Recast gave them are results; the output folder may hold other things.
 RESULT_NAME = re.compile(r".+ (recast|draft|edited) \d{8}-\d{6}( \(\d+\))?\.\w+")
@@ -191,7 +189,7 @@ def folder_size(folder):
 
 def create_app(engine=None, data_dir=None):
     engine = engine or Engine()
-    data = Path(data_dir or os.environ.get("RECAST_DATA") or ROOT / "data")
+    data = Path(data_dir) if data_dir else data_folder()
     uploads, work = data / "uploads", data / "jobs"
     saved, facesets = Store(data), Facesets(data / "facesets", engine)
     hub, sources, targets, sounds = Hub(), {}, {}, {}
@@ -887,7 +885,8 @@ def create_app(engine=None, data_dir=None):
 
     ctx = Context(app, engine, data, saved, facesets, sources, targets, hub.publish, find, lambda path, name: open_copy(path, name),
                   sources_from_file, result_path, open_result)
-    for module in (quality, problems, night, files, remote):
+    app.state.context = ctx     # for terminal.py
+    for module in (quality, problems, night, files, remote, models):
         module.add_routes(ctx)
 
     dist = ROOT / "web" / "dist"

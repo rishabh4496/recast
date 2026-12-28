@@ -13,21 +13,18 @@ import numpy as np
 import onnxruntime
 
 from roop.fast_models import open_model
+from roop.model_files import URLS, fetch as fetch_files
 from roop.typing import Frame
-from roop.utilities import conditional_download, resolve_relative_path
+from roop.utilities import resolve_relative_path
 
-FILES = {
-    'xseg.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/main/xseg.onnx',
-    'xseg_2.onnx': 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.1.0/xseg_2.onnx',
-}
+FILES = {name: URLS[name] for name in ('xseg.onnx', 'xseg_2.onnx')}
 SOFT = 0.3          # how much of the probability range around one half is a soft edge
 _LOCK = threading.Lock()
 
 
 def fetch() -> None:
     with _LOCK:
-        for file, url in FILES.items():
-            conditional_download(resolve_relative_path('../models'), [url], [file])
+        fetch_files(*FILES)
 
 
 class Mask_XSegZero():

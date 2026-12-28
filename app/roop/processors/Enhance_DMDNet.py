@@ -12,7 +12,8 @@ from torchvision.transforms.functional import normalize
 
 from roop.typing import Face, Frame, FaceSet
 from roop.any_angle import warp_shrinking
-from roop.utilities import resolve_relative_path, conditional_download
+from roop.model_files import fetch as fetch_files
+from roop.utilities import resolve_relative_path
 
 
 THREAD_LOCK_DMDNET = threading.Lock()
@@ -127,7 +128,7 @@ class Enhance_DMDNet():
 
 
     def create(self, devicename):
-        conditional_download(resolve_relative_path('../models'), ['https://github.com/csxmli2016/DMDNet/releases/download/v1/DMDNet.pth'])
+        fetch_files('DMDNet.pth')
         self.torchdevice = torch.device(devicename)
         model_dmdnet = DMDNet().to(self.torchdevice)
         weights = torch.load(resolve_relative_path('../models/DMDNet.pth'))

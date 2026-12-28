@@ -14,10 +14,10 @@ import threading
 
 import numpy as np
 
-from roop.utilities import conditional_download, resolve_relative_path
+from roop import model_files
 
 FILE = 'hyperswap_zero_256.onnx'
-SOURCE = 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/'
+SOURCE = model_files.URLS['hyperswap_1a_256.onnx'].removesuffix('hyperswap_1a_256.onnx')
 # The blend is only right for exactly these files.
 PARTS = {
     'hyperswap_1a_256.onnx': 'c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add',
@@ -26,27 +26,37 @@ PARTS = {
 }
 KEEP = 'hyperswap_1a_256.onnx'  # stays, it is the plain HyperSwap of the model list
 _LOCK = threading.Lock()
+build_listeners = []
+
+
+def _building(path, state):
+    for listener in tuple(build_listeners):
+        listener(path, state)
 
 
 def make_hyperswap_zero(folder=None, source=SOURCE, parts=None) -> str:
     """Path of the blended model, made first if it is not there yet."""
-    folder = folder or resolve_relative_path('../models')
+    folder = folder or model_files.MODELS_DIR
     parts = PARTS if parts is None else parts
     path = os.path.join(folder, FILE)
     with _LOCK:
         if os.path.isfile(path):
             return path
         files = []
+        names = list(parts)
+        model_files.fetch(*names, folder=folder, urls={name: source + name for name in names})
         for name, checksum in parts.items():
-            conditional_download(folder, [source + name])
             files.append(os.path.join(folder, name))
             if _sha256(files[-1]) != checksum:
                 raise IOError(f'{name} is not the published file. Delete it from {folder} and try again.')
         print('[blend] Making HyperSwap Zero, this happens once...')
         unfinished = path + '.part'
         try:
+            _building(path, 'building')
             average(files, unfinished)
+            _building(path, 'building')
             os.replace(unfinished, path)
+            _building(path, 'done')
         finally:
             if os.path.exists(unfinished):
                 os.remove(unfinished)

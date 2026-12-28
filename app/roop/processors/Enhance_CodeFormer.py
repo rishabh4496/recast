@@ -5,7 +5,8 @@ import onnxruntime
 import roop.globals
 
 from roop.typing import Face, Frame, FaceSet
-from roop.utilities import resolve_relative_path, conditional_download, create_inference_session
+from roop.model_files import fetch as fetch_files
+from roop.utilities import resolve_relative_path, create_inference_session
 
 
 # THREAD_LOCK = threading.Lock()
@@ -29,7 +30,7 @@ class Enhance_CodeFormer():
         if self.model_codeformer is None:
             # replace Mac mps with cpu for the moment
             self.devicename = self.plugin_options["devicename"].replace('mps', 'cpu')
-            conditional_download(resolve_relative_path('../models/CodeFormer'), ['https://huggingface.co/countfloyd/deepfake/resolve/main/CodeFormerv0.1.onnx'])
+            fetch_files('CodeFormer/CodeFormerv0.1.onnx')
             model_path = resolve_relative_path('../models/CodeFormer/CodeFormerv0.1.onnx')
             self.model_codeformer = create_inference_session(model_path, None, roop.globals.execution_providers)
             self.model_inputs = self.model_codeformer.get_inputs()
