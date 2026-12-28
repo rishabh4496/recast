@@ -7,6 +7,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import urllib.request
 import torch
 import tempfile
@@ -464,6 +465,30 @@ def resolve_relative_path(path: str) -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), path))
 
 
+class LockedSession:
+    """An onnxruntime session that runs one request at a time.
+
+    Workers share the models. Taking turns per model lets different models and
+    all processor work overlap, and keeps the graphics memory for a model's
+    intermediate results needed only once, however many workers there are.
+    """
+
+    def __init__(self, session):
+        self._session = session
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+    def run(self, *args, **kwargs):
+        with self._lock:
+            return self._session.run(*args, **kwargs)
+
+    def run_with_iobinding(self, *args, **kwargs):
+        with self._lock:
+            return self._session.run_with_iobinding(*args, **kwargs)
+
+
 def create_inference_session(model_path: str, sess_options, providers) -> Any:
     """Thin wrapper around onnxruntime.InferenceSession that logs when the
     TensorRT execution provider is compiling a fresh engine for a model.
@@ -493,7 +518,7 @@ def create_inference_session(model_path: str, sess_options, providers) -> Any:
         else:
             print(f"[TensorRT] '{model_name}' loaded from cached engine ({elapsed:.1f}s).")
 
-    return session
+    return LockedSession(session)
 
 
 def get_device() -> str:

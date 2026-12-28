@@ -4,8 +4,8 @@ import onnxruntime
 import threading
 import roop.globals
 
+from roop.fast_models import open_model
 from roop.typing import Frame
-from roop.utilities import resolve_relative_path, create_inference_session
 
 THREAD_LOCK_CLIP = threading.Lock()
 
@@ -26,9 +26,8 @@ class Mask_XSeg():
 
         self.plugin_options = plugin_options
         if self.model_xseg is None:
-            model_path = resolve_relative_path('../models/xseg.onnx')
             onnxruntime.set_default_logger_severity(3)
-            self.model_xseg = create_inference_session(model_path, None, roop.globals.execution_providers)
+            self.model_xseg = open_model('xseg.onnx')
             self.model_inputs = self.model_xseg.get_inputs()
             self.model_outputs = self.model_xseg.get_outputs()
 

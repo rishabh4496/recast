@@ -5,8 +5,9 @@ import numpy as np
 import onnx
 import onnxruntime
 
+from roop.fast_models import open_model
 from roop.typing import Face, Frame
-from roop.utilities import resolve_relative_path, create_inference_session
+from roop.utilities import resolve_relative_path
 
 
 
@@ -45,11 +46,12 @@ class FaceSwapInsightFace():
             #cuda_options = {"arena_extend_strategy": "kSameAsRequested", 'cudnn_conv_algo_search': 'DEFAULT'}            
             sess_options = onnxruntime.SessionOptions()
             sess_options.enable_cpu_mem_arena = False
-            self.model_swap_insightface = create_inference_session(model_path, sess_options, roop.globals.execution_providers)
+            self.model_swap_insightface = open_model('inswapper_128.onnx', sess_options)
 
 
 
-    def Run(self, source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
+    def Run(self, source_face: Face, target_face: Face, tiles) -> np.ndarray:
+        """Swap several 128 px tiles (N, 3, 128, 128) of one face."""
         latent = source_face.normed_embedding.reshape((1,-1))
         latent = np.dot(latent, self.emap)
         latent /= np.linalg.norm(latent)
@@ -61,10 +63,12 @@ class FaceSwapInsightFace():
         #    Device:[DeviceType:0 ...] to Device:[DeviceType:0 ...]"
         # run() handles all device transfers internally and works correctly
         # across CPU, CUDA, and TensorRT execution providers.
-        ort_outs = self.model_swap_insightface.run(
-            None, {"target": temp_frame, "source": latent}
-        )
-        return ort_outs[0][0]
+        session = self.model_swap_insightface
+        latent = latent.astype(np.float32)
+        # The original model file takes one tile at a time, the fast one any number.
+        if session.get_inputs()[0].shape[0] == 1:
+            return np.concatenate([session.run(None, {"target": tile[None], "source": latent})[0] for tile in tiles])
+        return session.run(None, {"target": tiles, "source": np.repeat(latent, len(tiles), axis=0)})[0]
 
 
     def Release(self):

@@ -8,8 +8,9 @@ from roop.typing import Frame, Face
 import cv2
 import numpy as np
 from skimage import transform as trans
+from roop.any_angle import find_faces, measure
 from roop.capturer import get_video_frame
-from roop.utilities import resolve_relative_path, conditional_download
+from roop.utilities import LockedSession, resolve_relative_path, conditional_download
 
 FACE_ANALYSER = None
 THREAD_LOCK_ANALYSER = threading.Lock()
@@ -53,6 +54,8 @@ def get_face_analyser() -> Any:
                 det_size=(640, 640) if roop.globals.default_det_size else (320, 320),
                 det_thresh=desired_thresh,
             )
+            for model in FACE_ANALYSER.models.values():
+                model.session = LockedSession(model.session)
     return FACE_ANALYSER
 
 
@@ -106,31 +109,6 @@ def get_all_faces(frame: Frame) -> Any:
         return None
 
 
-# ---------------------------------------------------------------------------
-# Orientation-robust detection
-#
-# The face detector (and the landmark / recognition models downstream of it)
-# are NOT rotation invariant.  A face lying on its side or upside down is
-# detected with low confidence, with garbage landmarks, or not at all -- so
-# anything that only "corrects" rotation AFTER a plain detection (the old
-# behaviour) is working from the worst possible measurements.  Manually
-# rotating the media first works so much better because the detector then
-# sees an upright face.
-#
-# get_all_faces_any_orientation() reproduces that automatically: it runs the
-# (cheap) detector on the frame rotated by 0/90/180/270 degrees, keeps the
-# view in which each face looks most upright, runs the expensive models
-# (landmarks, embedding, ...) only on that upright view, and maps every
-# coordinate back into the ORIGINAL frame.  Any face is therefore within 45
-# degrees of upright in at least one view, whatever angle it is at and
-# whatever it did on the previous frame (no temporal state is needed).
-# ---------------------------------------------------------------------------
-_ORIENT_EXTRA_MIN_SCORE = 0.6    # stricter confidence for the 90/180/270 views
-_ORIENT_MAX_VIEW_ROLL = 70.0     # reject 90/180/270 hits that still look sideways
-_ORIENT_ROLL_PENALTY = 0.3       # quality = det_score - penalty * |roll|/90
-_ORIENT_NMS_IOU = 0.3
-
-
 def rotate_image_k90(image, k):
     """Lossless rotation by k * 90 degrees counter-clockwise (pure pixel moves)."""
     k = int(k) % 4
@@ -139,136 +117,22 @@ def rotate_image_k90(image, k):
     return np.ascontiguousarray(np.rot90(image, k))
 
 
-def _unrotate_points_k90(pts, k, orig_w, orig_h):
-    """Map points (N, >=2) from an image that was rotated by k * 90 degrees CCW
-    back into the coordinate space of the original (orig_w x orig_h) image.
-    Extra columns (e.g. the z of 3D landmarks) are passed through untouched."""
-    out = np.array(pts, dtype=np.float32, copy=True)
-    k = int(k) % 4
-    if k == 0:
-        return out
-    x = out[:, 0].copy()
-    y = out[:, 1].copy()
-    if k == 1:
-        out[:, 0] = orig_w - 1 - y
-        out[:, 1] = x
-    elif k == 2:
-        out[:, 0] = orig_w - 1 - x
-        out[:, 1] = orig_h - 1 - y
-    else:
-        out[:, 0] = y
-        out[:, 1] = orig_h - 1 - x
-    return out
-
-
-def _unrotate_bbox_k90(bbox, k, orig_w, orig_h):
-    pts = _unrotate_points_k90(np.array([[bbox[0], bbox[1]], [bbox[2], bbox[3]]]), k, orig_w, orig_h)
-    return np.array([pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max()], dtype=np.float32)
-
-
-def _unrotate_face_k90(face, k, orig_w, orig_h):
-    """In-place: express every spatial attribute of `face` in original-frame
-    coordinates.  Embedding is rotation independent."""
-    face.bbox = _unrotate_bbox_k90(face.bbox, k, orig_w, orig_h)
-    if face.kps is not None:
-        face.kps = _unrotate_points_k90(face.kps, k, orig_w, orig_h)
-    if getattr(face, 'landmark_2d_106', None) is not None:
-        face.landmark_2d_106 = _unrotate_points_k90(face.landmark_2d_106, k, orig_w, orig_h)
-    if getattr(face, 'landmark_3d_68', None) is not None:
-        face.landmark_3d_68 = _unrotate_points_k90(face.landmark_3d_68, k, orig_w, orig_h)
-    return face
-
-
-def _boxes_overlap(a, b):
-    iw = min(a[2], b[2]) - max(a[0], b[0])
-    ih = min(a[3], b[3]) - max(a[1], b[1])
-    if iw <= 0 or ih <= 0:
-        return False
-    inter = iw * ih
-    area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
-    area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
-    iou = inter / (area_a + area_b - inter)
-    return iou > _ORIENT_NMS_IOU or inter / min(area_a, area_b) > 0.6
-
-
-def get_all_faces_any_orientation(frame: Frame) -> Any:
-    return _retry_with_border(_detect_any_orientation, frame)
-
-
-def _detect_any_orientation(frame: Frame) -> Any:
-    """Like get_all_faces(), but finds faces at ANY in-plane angle.
-
-    Returned Face objects are in original-frame coordinates (bbox, kps,
-    landmark_2d_106, landmark_3d_68) but their landmarks / embedding were
-    computed on the view in which the face is closest to upright, so they are
-    as accurate as if the media had been rotated by hand beforehand.
-    """
+def get_all_faces_any_orientation(frame: Frame, lenient=False, skip=()) -> Any:
+    """Faces at ANY angle, see any_angle.py. [] if there are none, None on an error."""
     try:
-        if frame is None:
-            return None
-        analyser = get_face_analyser()
-        det_model = getattr(analyser, 'det_model', None)
-        if det_model is None:
-            return get_all_faces(frame)
-
-        from insightface.app.common import Face as InsightFace
-
-        h, w = frame.shape[:2]
-        det_thresh = float(getattr(roop.globals, 'det_score_threshold', 0.5))
-        views = {}
-        cands = []
-        for k in range(4):
-            img = rotate_image_k90(frame, k)
-            views[k] = img
-            bboxes, kpss = det_model.detect(img, max_num=0, metric='default')
-            if bboxes is None or bboxes.shape[0] == 0:
-                continue
-            for i in range(bboxes.shape[0]):
-                score = float(bboxes[i, 4])
-                kps_r = None if kpss is None else np.array(kpss[i], dtype=np.float32)
-                roll = 0.0
-                if kps_r is not None:
-                    roll = estimate_roll_angle(kps_r)
-                if k != 0:
-                    # Sideways views are only trusted when the face really
-                    # looks upright in them and the detector is confident.
-                    if kps_r is None or score < max(det_thresh, _ORIENT_EXTRA_MIN_SCORE):
-                        continue
-                    if abs(roll) > _ORIENT_MAX_VIEW_ROLL:
-                        continue
-                quality = score - _ORIENT_ROLL_PENALTY * min(abs(roll), 90.0) / 90.0
-                cands.append({
-                    'k': k,
-                    'score': score,
-                    'quality': quality,
-                    'bbox_r': np.array(bboxes[i, 0:4], dtype=np.float32),
-                    'bbox': _unrotate_bbox_k90(bboxes[i, 0:4], k, w, h),
-                    'kps_r': kps_r,
-                })
-
-        cands.sort(key=lambda c: c['quality'], reverse=True)
-        kept = []
-        for c in cands:
-            if any(_boxes_overlap(c['bbox'], kc['bbox']) for kc in kept):
-                continue
-            kept.append(c)
-
-        faces = []
-        for c in kept:
-            k = c['k']
-            face = InsightFace(bbox=c['bbox_r'], kps=c['kps_r'], det_score=c['score'])
-            for taskname, model in analyser.models.items():
-                if taskname == 'detection':
-                    continue
-                model.get(views[k], face)
-            if k:
-                _unrotate_face_k90(face, k, w, h)
-            faces.append(face)
-        views.clear()
-        return sorted(faces, key=lambda x: x.bbox[0])
+        return find_faces(get_face_analyser(), frame, _det_threshold(), lenient, skip)
     except Exception as exc:
         print(f"[face_util] Face detection failed: {exc!r}")
         return None
+
+
+def measure_face(frame: Frame, points, strictness=1.0, skip=()) -> Any:
+    """The face near five given points, measured upright, or None."""
+    return measure(get_face_analyser(), frame, points, _det_threshold() * strictness, skip)
+
+
+def _det_threshold():
+    return float(getattr(roop.globals, 'det_score_threshold', 0.5))
 
 
 def get_first_face_any_orientation(frame: Frame) -> Any:
@@ -279,11 +143,11 @@ def get_first_face_any_orientation(frame: Frame) -> Any:
         return None
 
 
-def get_all_faces_auto(frame: Frame) -> Any:
+def get_all_faces_auto(frame: Frame, lenient=False, skip=()) -> Any:
     """get_all_faces(), upgraded to any-orientation detection when the
     'Auto rotate tilted Faces' option is on."""
     if getattr(roop.globals, 'autorotate_faces', False):
-        return get_all_faces_any_orientation(frame)
+        return get_all_faces_any_orientation(frame, lenient, skip)
     return get_all_faces(frame)
 
 

@@ -1,0 +1,192 @@
+"""Find and measure faces at any angle.
+
+The detector and the models behind it only work well on upright faces, so every
+face goes through two steps:
+
+1. Scan: the detector looks at a small copy of the frame turned by 0, 90, 180
+   and 270 degrees. Any face is within 45 degrees of upright in one of them.
+2. Measure: each hit is cut out turned upright and at one fixed size, straight
+   from the full frame, and detected again there. That gives landmarks that do
+   not depend on how the head is turned in the picture or how big it is, and
+   rejects things that only look like a face from one side.
+
+All coordinates are returned in the original frame.
+"""
+import cv2
+import numpy as np
+from insightface.app.common import Face
+
+SCAN = 640                 # detector input for the whole frame
+CLOSE_UP_BORDER = 0.6      # border, relative to the longer side, for faces that fill the frame
+TURNED_MIN_SCORE = 0.6     # the turned views need more confidence
+TURNED_MAX_ROLL = 70.0     # and a face that looks upright in them
+ROLL_PENALTY = 0.3         # quality = score - penalty * |roll| / 90
+
+CROP = 384                 # upright cut-out: the face takes about half of it
+FACE_SCALE = 1.75          # size of the 112 px ArcFace template inside the cut-out
+CONFIRM = 0.6              # share of the detection threshold needed in the cut-out
+
+TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
+                     [41.5493, 92.3655], [70.7299, 92.2041]], dtype=np.float64)
+_CROP_TEMPLATE = (TEMPLATE - 56) * FACE_SCALE + CROP / 2
+
+
+# ── geometry ─────────────────────────────────────────────────────────────────
+def similarity(points, template):
+    """Least-squares scale, rotation and shift (never a mirror image) as a 2x3 matrix."""
+    p, q = np.asarray(points, np.float64), np.asarray(template, np.float64)
+    pc, qc = p.mean(0), q.mean(0)
+    x, y = p - pc, q - qc
+    size = (x ** 2).sum()
+    if size < 1e-9:
+        return np.array([[1.0, 0, qc[0] - pc[0]], [0, 1.0, qc[1] - pc[1]]])
+    a = (x * y).sum() / size
+    b = (x[:, 0] * y[:, 1] - x[:, 1] * y[:, 0]).sum() / size
+    m = np.array([[a, -b], [b, a]])
+    return np.hstack([m, (qc - m @ pc)[:, None]])
+
+
+def scale_of(matrix):
+    return float(np.hypot(matrix[0, 0], matrix[1, 0]))
+
+
+def roll_of(matrix):
+    """Degrees the matrix turns the picture clockwise on screen."""
+    return float(np.degrees(np.arctan2(matrix[1, 0], matrix[0, 0])))
+
+
+def move(points, matrix):
+    points = np.asarray(points, np.float64)
+    return points @ matrix[:, :2].T + matrix[:, 2]
+
+
+def warp_shrinking(image, matrix, size, border=cv2.BORDER_CONSTANT):
+    """warpAffine that averages when it shrinks. Plain bilinear sampling skips
+    pixels then, which shimmers from frame to frame."""
+    scale = scale_of(matrix)
+    if scale >= 0.6:
+        return cv2.warpAffine(image, matrix, size, borderMode=border)
+    # Only the part of the picture that lands in the result matters.
+    back = cv2.invertAffineTransform(matrix)
+    corners = move([[0, 0], [size[0], 0], [size[0], size[1]], [0, size[1]]], back)
+    h, w = image.shape[:2]
+    margin = 2 / scale
+    x0, y0 = np.clip(np.floor(corners.min(0) - margin), 0, [w - 1, h - 1]).astype(int)
+    x1, y1 = np.clip(np.ceil(corners.max(0) + margin), [x0 + 1, y0 + 1], [w, h]).astype(int)
+    part = image[y0:y1, x0:x1]
+    new_w, new_h = max(1, round((x1 - x0) * scale)), max(1, round((y1 - y0) * scale))
+    small = cv2.resize(part, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    fx, fy = (x1 - x0) / new_w, (y1 - y0) / new_h
+    # small pixel centre -> full pixel centre
+    grow = np.array([[fx, 0, x0 + fx / 2 - 0.5], [0, fy, y0 + fy / 2 - 0.5], [0, 0, 1]])
+    return cv2.warpAffine(small, (np.vstack([matrix, [0, 0, 1]]) @ grow)[:2], size, borderMode=border)
+
+
+# ── detector ─────────────────────────────────────────────────────────────────
+def _detect(model, image, threshold):
+    """[(score, box, five points)], best first, in pixels of `image` (sides are multiples of 32)."""
+    scores, boxes, points = (np.concatenate(part) for part in model.forward(image, threshold))
+    if not len(scores):
+        return []
+    scores = scores.ravel()
+    order = scores.argsort()[::-1]
+    keep = model.nms(np.column_stack([boxes, scores])[order])
+    return [(float(scores[i]), boxes[i].astype(np.float64), points[i].astype(np.float64)) for i in order[keep]]
+
+
+def _scan(model, frame, border, threshold):
+    """Hits of the four turned views in frame coordinates: (strong ones, uncertain ones)."""
+    h, w = frame.shape[:2]
+    longest = max(h, w)
+    fit = SCAN / (longest * (1 + 2 * border))
+    small_w, small_h = max(1, round(w * fit)), max(1, round(h * fit))
+    small = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA if fit < 0.5 else cv2.INTER_LINEAR)
+    x0, y0 = ((SCAN - small_w) // 2, (SCAN - small_h) // 2) if border else (0, 0)
+    square = np.zeros((SCAN, SCAN, 3), np.uint8)
+    square[y0:y0 + small_h, x0:x0 + small_w] = small
+
+    strong, weak = [], []
+    for turns in range(4):
+        view = np.ascontiguousarray(np.rot90(square, turns)) if turns else square
+        for score, _, points in _detect(model, view, threshold):
+            roll = abs(roll_of(similarity(points, TEMPLATE)))
+            for _ in range(turns):  # undo one counter-clockwise quarter turn at a time
+                points = np.column_stack([SCAN - 1 - points[:, 1], points[:, 0]])
+            points = (points - [x0, y0]) * [w / small_w, h / small_h]
+            centre = points.mean(0)
+            if border and not (0 <= centre[0] < w and 0 <= centre[1] < h):
+                continue
+            hit = (score - ROLL_PENALTY * min(roll, 90) / 90, points)
+            sure = turns == 0 or (score >= max(threshold, TURNED_MIN_SCORE) and roll <= TURNED_MAX_ROLL)
+            (strong if sure else weak).append(hit)
+    return strong, weak
+
+
+def _same_place(a, b):
+    """Whether two sets of five points sit on the same face."""
+    size = min(np.ptp(a, 0).max(), np.ptp(b, 0).max())
+    return np.hypot(*(a.mean(0) - b.mean(0))) < 0.75 * size
+
+
+def _best_per_place(hits):
+    kept = []
+    for quality, points in sorted(hits, key=lambda hit: -hit[0]):
+        if not any(_same_place(points, other) for other in kept):
+            kept.append(points)
+    return kept
+
+
+# ── measuring ────────────────────────────────────────────────────────────────
+def measure(analyser, frame, points, threshold, skip=()):
+    """The face near `points`, measured upright, or None if there is none."""
+    model = analyser.det_model
+    for attempt in range(3):
+        matrix = similarity(points, _CROP_TEMPLATE)
+        if not 1e-3 < scale_of(matrix) < 100:
+            return None
+        crop = warp_shrinking(frame, matrix, (CROP, CROP))
+        hits = [hit for hit in _detect(model, crop, threshold * CONFIRM)
+                if _same_place(hit[2], _CROP_TEMPLATE)]
+        if not hits:
+            return None
+        score, box, found = max(hits, key=lambda hit: hit[0])
+        step = similarity(found, _CROP_TEMPLATE)
+        back = cv2.invertAffineTransform(matrix)
+        points = move(found, back)
+        if abs(roll_of(step)) < 8 and 0.85 < scale_of(step) < 1.18:
+            break
+
+    face = Face(bbox=box.astype(np.float32), kps=found.astype(np.float32), det_score=score)
+    for name, other in analyser.models.items():
+        if name != 'detection' and name not in skip:
+            other.get(crop, face)
+    corners = move([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]], back)
+    face.bbox = np.concatenate([corners.min(0), corners.max(0)]).astype(np.float32)
+    face.kps = points.astype(np.float32)
+    if face.landmark_2d_106 is not None:
+        face.landmark_2d_106 = move(face.landmark_2d_106, back).astype(np.float32)
+    if face.landmark_3d_68 is not None:
+        solid = face.landmark_3d_68
+        face.landmark_3d_68 = np.column_stack([move(solid[:, :2], back), solid[:, 2] * scale_of(back)]).astype(np.float32)
+    return face
+
+
+def find_faces(analyser, frame, threshold, lenient=False, skip=()):
+    """All faces from left to right. `lenient` also accepts less certain sideways hits."""
+    guesses = []
+    for border in (0, CLOSE_UP_BORDER):
+        strong, weak = _scan(analyser.det_model, frame, border, threshold)
+        guesses += weak
+        faces = _measured(analyser, frame, strong, threshold, skip)
+        if faces:
+            return faces
+    return _measured(analyser, frame, guesses, threshold, skip) if lenient else []
+
+
+def _measured(analyser, frame, hits, threshold, skip):
+    faces = []
+    for points in _best_per_place(hits):
+        face = measure(analyser, frame, points, threshold, skip)
+        if face is not None and not any(_same_place(face.kps, other.kps) for other in faces):
+            faces.append(face)
+    return sorted(faces, key=lambda face: face.bbox[0])

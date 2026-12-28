@@ -1,0 +1,191 @@
+"""The maths of faces at any angle and of following them. No models, no GPU.
+
+    app/env/Scripts/python -m unittest tests.test_any_angle      (from the app folder)
+"""
+import sys
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import roop.any_angle as aa
+from roop import face_track as ft
+
+PICTURE = np.zeros((4, 4, 3), np.uint8)
+ANNA, BEN = np.eye(512, dtype=np.float32)[:2]
+
+
+class Face(dict):
+    __getattr__ = dict.get
+
+
+def face(x, y, turn=0.0, size=100.0, who=ANNA, score=0.9, yaw=0.0):
+    """A face with its centre at x, y, turned clockwise by `turn` degrees."""
+    back = np.linalg.inv(np.vstack([ft._matrix([x, y, np.radians(turn), np.log(size / 112)]), [0, 0, 1]]))[:2]
+    return Face(kps=aa.move(aa.TEMPLATE, back).astype(np.float32), embedding=who, det_score=score, pose=(0, yaw, 0))
+
+
+class World:
+    """Faces that really are there, as {name: function(frame) -> face or None}."""
+
+    def __init__(self, count, **people):
+        self.count, self.people = count, people
+        self.now = 0
+
+    def at(self, index):
+        return [f for f in (p(index) for p in self.people.values()) if f is not None]
+
+    def track(self, searched=lambda i, f: True, researched=lambda i, f: True, every=1, noise=0.0):
+        rng = np.random.default_rng(0)
+        pictures = [np.full((2, 2, 3), i, np.uint8) for i in range(self.count)]
+
+        def shaken(f):
+            return Face(f, kps=f['kps'] + rng.normal(0, noise, (5, 2)).astype(np.float32))
+
+        def research(picture, points):
+            index = int(picture[0, 0, 0])
+            near = [f for f in self.at(index) if researched(index, f) and aa._same_place(f['kps'], points)]
+            return shaken(min(near, key=lambda f: np.hypot(*(f['kps'].mean(0) - points.mean(0))))) if near else None
+
+        tracker, out = ft.Tracker(research), []
+        for i, picture in enumerate(pictures):
+            tracker.add(picture, [shaken(f) for f in self.at(i) if searched(i, f)] if i % every == 0 else None)
+            out += tracker.ready()
+        out += tracker.ready(end=True)
+        assert [int(p[0, 0, 0]) for p, _ in out] == list(range(self.count)), "every frame once, in order"
+        return [found for _, found in out]
+
+
+class Geometry(unittest.TestCase):
+    def test_similarity_recovers_every_turn(self):
+        for turn in range(-180, 181, 15):
+            f = face(300, 200, turn, 150)
+            matrix = aa.similarity(f['kps'], aa.TEMPLATE)
+            np.testing.assert_allclose(aa.move(f['kps'], matrix), aa.TEMPLATE, atol=1e-3)
+            self.assertAlmostEqual(aa.scale_of(matrix), 112 / 150, places=4)
+            self.assertAlmostEqual((aa.roll_of(matrix) + turn + 180) % 360, 180, places=2)
+
+    def test_never_mirrors(self):
+        mirrored = aa.TEMPLATE * [-1, 1]
+        self.assertGreater(np.linalg.det(aa.similarity(mirrored, aa.TEMPLATE)[:, :2]), 0)
+
+    def test_pose_and_back(self):
+        f = face(50, 60, 170, 90)
+        np.testing.assert_allclose(ft._matrix(ft._pose(f)), aa.similarity(f['kps'], aa.TEMPLATE), atol=1e-4)
+
+    def test_shrinking_keeps_the_place(self):
+        """A blob lands on the same spot whether or not the picture is reduced first."""
+        picture = np.zeros((900, 900), np.uint8)
+        cv2.circle(picture, (600, 300), 60, 255, -1)
+        for scale in (0.9, 0.5, 0.17):
+            for turn in (0, 35, 180):
+                a = np.radians(turn)
+                m = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]) * scale
+                m = np.hstack([m, (100 - m @ [600, 300])[:, None]])
+                small = aa.warp_shrinking(picture, m, (200, 200)).astype(float)
+                y, x = np.mgrid[:200, :200]
+                self.assertAlmostEqual((x * small).sum() / small.sum(), 100, delta=0.15)
+                self.assertAlmostEqual((y * small).sum() / small.sum(), 100, delta=0.15)
+
+    def test_turned_views_map_back(self):
+        """One face in the frame, seen in all four views, ends up in one place."""
+        frame = np.zeros((360, 640, 3), np.uint8)
+        real = face(400, 150, 90, 80)['kps']
+
+        class Model:
+            views = 0
+
+            def forward(self, image, threshold):
+                turns, self.views = self.views, self.views + 1
+                points = real.astype(float).copy()
+                for _ in range(turns):  # a counter-clockwise quarter turn of a 640 px square
+                    points = np.column_stack([points[:, 1], 639 - points[:, 0]])
+                box = np.concatenate([points.min(0) - 20, points.max(0) + 20])
+                return [np.array([[0.9]])], [box[None]], [points[None]]
+
+            def nms(self, boxes):
+                return [0]
+        strong, weak = aa._scan(Model(), frame, 0, 0.5)
+        for _, points in strong + weak:
+            np.testing.assert_allclose(points, real, atol=0.6)
+        np.testing.assert_allclose(max(strong, key=lambda h: h[0])[1], real, atol=0.6)
+        self.assertEqual(len(aa._best_per_place(strong + weak)), 1)
+
+
+class Following(unittest.TestCase):
+    def assert_same_person(self, frames, who, expect):
+        numbers = set()
+        for i in expect:
+            found = [(t, f) for t, f in frames[i] if f['embedding'] is who]
+            self.assertEqual(len(found), 1, f"frame {i}")
+            numbers.add(found[0][0].number)
+        self.assertEqual(len(numbers), 1, "one person, one track")
+
+    def test_full_turn_is_one_track(self):
+        """Through the jump from 180 to -180 degrees, and placed exactly."""
+        world = World(80, anna=lambda i: face(300, 300, i * 9))
+        frames = world.track(every=4)
+        self.assert_same_person(frames, ANNA, range(80))
+        for i, found in enumerate(frames):
+            true = aa.similarity(world.at(i)[0]['kps'], aa.TEMPLATE)
+            centre = aa.move([[56, 56]], np.linalg.inv(np.vstack([true, [0, 0, 1]]))[:2])
+            self.assertLess(np.abs(aa.move(centre, found[0][1]['align']) - 56).max(), 0.5)
+
+    def test_missed_frames_are_bridged(self):
+        world = World(60, anna=lambda i: face(100 + 5 * i, 200))
+        gone = {20, 21, 40, 41, 42}
+        frames = world.track(lambda i, f: i not in gone, lambda i, f: i not in gone)
+        self.assert_same_person(frames, ANNA, range(60))
+        np.testing.assert_allclose(frames[41][0][1]['kps'], world.at(41)[0]['kps'], atol=1.0)
+
+    def test_long_absence_is_not_painted_over(self):
+        away = range(20, 32)
+        frames = World(60, anna=lambda i: None if i in away else face(100, 200)).track()
+        self.assertEqual([i for i, f in enumerate(frames) if not f], list(away))
+
+    def test_blip_is_ignored(self):
+        """Something looks like a face for two frames."""
+        frames = World(40, anna=lambda i: face(100, 200),
+                       clock=lambda i: face(500, 200, who=BEN) if i in (12, 13) else None).track()
+        self.assertTrue(all(len(f) == 1 for f in frames))
+
+    def test_new_face_is_followed_backwards(self):
+        """The search only catches it from frame 25 on, it was there from 18."""
+        world = World(60, anna=lambda i: face(100, 200) if i >= 18 else None)
+        frames = world.track(searched=lambda i, f: i >= 25, every=5)
+        self.assertEqual([i for i, f in enumerate(frames) if f], list(range(18, 60)))
+
+    def test_people_who_cross_keep_their_tracks(self):
+        world = World(80, anna=lambda i: face(100 + 5 * i, 200, who=ANNA), ben=lambda i: face(500 - 5 * i, 215, who=BEN))
+        frames = world.track()
+        self.assert_same_person(frames, ANNA, [*range(30), *range(50, 80)])
+        self.assert_same_person(frames, BEN, [*range(30), *range(50, 80)])
+
+    def test_another_person_after_a_cut_is_another_track(self):
+        frames = World(60, both=lambda i: face(200, 200, who=ANNA if i < 30 else BEN)).track()
+        self.assertNotEqual(frames[29][0][0].number, frames[30][0][0].number)
+        self.assertIs(frames[29][0][1]['embedding'], ANNA)
+        self.assertIs(frames[30][0][1]['embedding'], BEN)
+
+    def test_still_head_is_held_still(self):
+        """Measuring noise of 1 % of the face must shrink at least 2.5 times."""
+        frames = World(80, anna=lambda i: face(300, 300, 30)).track(noise=1.0)
+        raw = World(80, anna=lambda i: face(300, 300, 30))
+        rng = np.random.default_rng(1)
+        noisy = np.array([ft._pose(Face(kps=f['kps'] + rng.normal(0, 1.0, (5, 2)))) for i in range(80) for f in raw.at(i)])
+        held = np.array([ft._pose(Face(kps=aa.move(aa.TEMPLATE, np.linalg.inv(np.vstack([f[0][1]['align'], [0, 0, 1]]))[:2]))) for f in frames])
+        shake = lambda poses: np.sqrt((np.diff(poses, 2, axis=0)[5:-5] ** 2).mean(0))
+        self.assertTrue((shake(held) < shake(noisy) / 2.5).all(), (shake(held), shake(noisy)))
+
+    def test_quick_movement_is_not_dragged(self):
+        """A head that shakes fast must not lag or be flattened out."""
+        world = World(80, anna=lambda i: face(300 + 40 * np.sin(i / 2), 300, 25 * np.sin(i / 2.5)))
+        frames = world.track()
+        off = [np.abs(f[0][1]['kps'] - world.at(i)[0]['kps']).max() for i, f in enumerate(frames)]
+        self.assertLess(max(off), 3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

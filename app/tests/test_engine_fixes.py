@@ -56,18 +56,15 @@ class CloseUpFaces(unittest.TestCase):
         def fake(frame):
             pad = (frame.shape[0] - 200) // 2
             return [face(pad + 20, pad + 30, pad + 180, pad + 190)] if pad else []
-        with mock.patch.object(face_util, inner, fake, create=True):
+        with mock.patch.object(face_util, inner, fake):
             return wrapper(FRAME)
 
     def test_face_is_found_and_mapped_back(self):
-        for wrapper, inner in ((face_util.get_all_faces, "_detect_upright"),
-                               (face_util.get_all_faces_any_orientation, "_detect_any_orientation")):
-            with self.subTest(wrapper.__name__):
-                found = self.detect(wrapper, inner)
-                self.assertEqual(len(found or []), 1)
-                self.assertEqual(found[0].bbox.tolist(), [20, 30, 180, 190])
-                self.assertEqual(found[0].kps.tolist(), [[20, 30], [180, 190]])
-                self.assertEqual(found[0].landmark_3d_68.tolist(), [[20, 30, 7]])
+        found = self.detect(face_util.get_all_faces, "_detect_upright")
+        self.assertEqual(len(found or []), 1)
+        self.assertEqual(found[0].bbox.tolist(), [20, 30, 180, 190])
+        self.assertEqual(found[0].kps.tolist(), [[20, 30], [180, 190]])
+        self.assertEqual(found[0].landmark_3d_68.tolist(), [[20, 30, 7]])
 
 
 class FaceSelection(unittest.TestCase):
@@ -79,7 +76,7 @@ class FaceSelection(unittest.TestCase):
         m.last_found_bboxes = np.array([[10, 10, 90, 90], [110, 10, 190, 90]], np.float32)
         with mock.patch.object(pm, "get_all_faces_auto", return_value=[]), \
              mock.patch.object(pm, "_detect_face_in_roi", side_effect=lambda f, b: face(*b)):
-            swapped, _ = m.swap_faces(FRAME, FRAME.copy())
+            _, swapped, _ = m.swap_faces(FRAME)
         self.assertEqual(swapped, 2)
 
     def run_dissimilar(self, faces, mode="selected"):
@@ -133,6 +130,7 @@ class VideoJobs(unittest.TestCase):
 
     def run_video(self, m):
         g.processing, g.video_encoder, g.video_quality = True, "libx264", 20
+        m.find_faces = lambda frame, skip=(): []
         out, error = str(Path(self.dir.name, "out.mp4")), []
 
         def work():
@@ -148,7 +146,7 @@ class VideoJobs(unittest.TestCase):
 
     def test_good_video_finishes(self):
         m = manager()
-        m.process_frame = lambda f: f
+        m.process_frame = lambda f, chosen: f
         self.assertEqual(self.run_video(m), [])
 
     def test_crash_in_a_frame_stops_the_job(self):
@@ -158,7 +156,7 @@ class VideoJobs(unittest.TestCase):
 
     def test_failing_video_writer_stops_the_job(self):
         m = manager()
-        m.process_frame = lambda f: f
+        m.process_frame = lambda f, chosen: f
         with mock.patch.object(FFMPEG_VideoWriter, "write_frame", side_effect=IOError("disk full")):
             self.assertIn("disk full", str(self.run_video(m)))
 

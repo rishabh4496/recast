@@ -5,25 +5,30 @@ import psutil
 
 from roop.ProcessOptions import ProcessOptions
 
-from roop.face_util import get_first_face, get_all_faces, get_first_face_auto, get_all_faces_auto, rotate_anticlockwise, rotate_clockwise, clamp_cut_values, unrotate_image_any, estimate_roll_angle, find_upright_rotation
+from roop.any_angle import TEMPLATE, move, similarity, warp_shrinking
+from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
+from roop.face_util import get_all_faces_auto, measure_face, rotate_anticlockwise, rotate_clockwise
 from roop.utilities import compute_cosine_distance, get_device, str_to_class
-import roop.vr_util as vr
 
 from typing import Any, List, Callable
 from roop.typing import Frame, Face
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from threading import Thread, Lock
-from queue import Queue
+from collections import deque
+from queue import Full, Queue
 
-# Serialises GPU inference across all worker threads.
-# TensorRT and the CUDA execution provider are NOT safe for concurrent use
-# from multiple Python threads on the same InferenceSession: concurrent
-# cudaMemcpyAsync calls corrupt the CUDA context, producing error 999.
-# All frame-level work that touches the GPU (swap + enhance) is guarded by
-# this lock so at most one thread executes GPU ops at a time.
-# CPU-bound work (file I/O, face detection on CPU, progress updates) is
-# still parallelised freely between acquisitions of the lock.
+# TensorRT is not safe to use from several threads at once: concurrent copies
+# corrupt its CUDA context (error 999). Whole frames take turns there. Plain
+# CUDA only needs one run at a time per model, see utilities.LockedSession.
 _gpu_lock = Lock()
+
+
+def _gpu_turn():
+    names = [p[0] if isinstance(p, tuple) else p for p in roop.globals.execution_providers]
+    return _gpu_lock if 'TensorrtExecutionProvider' in names else nullcontext()
+
+
 from tqdm import tqdm
 from roop.ffmpeg_writer import FFMPEG_VideoWriter
 import roop.globals
@@ -116,6 +121,9 @@ def _detect_face_in_roi(frame: np.ndarray, last_bbox: np.ndarray):
     return face
 
 
+REUSE_LAST = object()   # 'show the last swapped frame again', known only when writing in order
+
+
 def create_queue(temp_frame_paths: List[str]) -> Queue[str]:
     queue: Queue[str] = Queue()
     for frame_path in temp_frame_paths:
@@ -156,11 +164,7 @@ class ProcessMgr():
         self.options = None
         self.num_threads = 1
         self.current_index = 0
-        self.processing_threads = 1
-        self.buffer_wait_time = 0.1
         self.lock = Lock()
-        self.frames_queue = None
-        self.processed_queue = None
         self.videowriter = None
         self.progress_gradio = None
         self.total_frames = 0
@@ -172,7 +176,7 @@ class ProcessMgr():
         # Per-faceset canvas masks: {faceset_idx (int): {'exclude_mask': arr, 'include_mask': arr,
         #                                                  'ref_kps': arr, 'is_canonical': bool}}
         self.face_masks = {}
-        self.num_faces_in_frame = 0     # faces detected in the current frame, swapped or not
+        self.first_track = None         # the person 'first' mode stays with in a video
         self.num_failed_frames = 0      # frames written unswapped because of a GPU error
         self.worker_error = None        # first exception raised in a video worker thread
 
@@ -196,6 +200,7 @@ class ProcessMgr():
         self.skipped_frame_indices = []
         self.num_failed_frames = 0
         self.worker_error = None
+        self.first_track = None
         self.options = options
         devicename = get_device()
 
@@ -407,13 +412,7 @@ class ProcessMgr():
             temp_frame = cv2.imdecode(np.fromfile(f, dtype=np.uint8), cv2.IMREAD_COLOR)
             if temp_frame is not None:
                 try:
-                    # Acquire the GPU lock before any GPU-bound work.
-                    # Multiple worker threads share the same ONNX sessions; concurrent
-                    # cudaMemcpyAsync calls from different threads corrupt TensorRT's
-                    # CUDA context (error 999).  Serialising here is safe: each thread
-                    # reads its own frame from disk, then takes the lock only for the
-                    # GPU-bound portion (swap + enhance).
-                    with _gpu_lock:
+                    with _gpu_turn():
                         if self.options.frame_processing:
                             frame = temp_frame
                             for p in self.processors:
@@ -445,122 +444,157 @@ class ProcessMgr():
                 update()
 
 
-    def read_frames_thread(self, cap, frame_start, frame_end, num_threads):
-        num_frame = 0
-        total_num = frame_end - frame_start
-        if frame_start > 0:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_start)
-
-        while True and roop.globals.processing:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            self.frames_queue[num_frame % num_threads].put(frame, block=True)
-            num_frame += 1
-            if num_frame == total_num:
-                break
-
-        for i in range(num_threads):
-            self.frames_queue[i].put(None)
+    def _read_frames(self, source_video, frame_start, frame_end, out):
+        """Decode into the queue `out`, ending with None."""
+        try:
+            for frame in self._frames(source_video, frame_start, frame_end):
+                while roop.globals.processing:
+                    try:
+                        out.put(frame, timeout=0.2)
+                        break
+                    except Full:
+                        continue
+                else:
+                    break
+        except Exception as exc:
+            self._fail(exc)
+        out.put(None)
 
 
-    def read_frames_webp_thread(self, bgr_frames, frame_start, frame_end, num_threads):
-        """Feed pre-decoded BGR frames (from animated webp via PIL) into the processing queue."""
-        subset = bgr_frames[frame_start:frame_end] if frame_end > frame_start else bgr_frames[frame_start:]
-        for num_frame, frame in enumerate(subset):
-            if not roop.globals.processing:
-                break
-            self.frames_queue[num_frame % num_threads].put(frame, block=True)
-        for i in range(num_threads):
-            self.frames_queue[i].put(None)
-
-
-    def process_videoframes(self, threadindex, progress) -> None:
-        while True:
-            frame = self.frames_queue[threadindex].get()
-            if frame is None:
-                self.processing_threads -= 1
-                self.processed_queue[threadindex].put((False, None))
-                return
-            else:
-                try:
-                    with _gpu_lock:
-                        if self.options.frame_processing:
-                            out = frame
-                            for p in self.processors:
-                                out = p.Run(out)
-                            resimg = out
-                        else:
-                            resimg = self.process_frame(frame)
-                except Exception as exc:
-                    err_str = str(exc)
-                    if isinstance(exc, RuntimeError) and ('CUDA' in err_str or 'cuda' in err_str or 'onnxruntime' in err_str.lower()):
-                        print(f'[ProcessMgr] GPU error on video frame {threadindex} — writing original: {err_str[:200]}')
-                        resimg = frame  # fall back to unmodified frame
-                        self.num_failed_frames += 1
-                    else:
-                        self._fail(exc)
-                        resimg = None
-                self.processed_queue[threadindex].put((True, resimg))
-                del frame
-                progress()
+    @staticmethod
+    def _frames(source_video, frame_start, frame_end):
+        if source_video.lower().endswith('.webp'):  # animated, OpenCV cannot decode it
+            import roop.capturer as capturer
+            capturer._load_animated_webp(source_video)
+            yield from (capturer._awebp_frames or [])[frame_start:frame_end if frame_end > frame_start else None]
+            return
+        cap = cv2.VideoCapture(source_video)
+        try:
+            if frame_start > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_start)
+            number = frame_start
+            while frame_end <= frame_start or number < frame_end:
+                ret, frame = cap.read()
+                if not ret:
+                    return
+                yield frame
+                number += 1
+        finally:
+            cap.release()
 
 
     def _fail(self, exc):
-        """Remember the first worker error and wind the job down. The worker
-        itself must keep emptying its queue: a thread that just died would leave
-        the reader, the other workers and the writer waiting on it forever."""
+        """Remember the first error and wind the job down. Whoever fails goes on
+        emptying its queue, or the other threads would wait for it forever."""
         with self.lock:
             if self.worker_error is None:
                 self.worker_error = exc
         roop.globals.processing = False
 
 
-    def write_frames_thread(self):
-        nextindex = 0
-        num_producers = self.num_threads
-
-        while True:
-            process, frame = self.processed_queue[nextindex % self.num_threads].get()
-            frame_idx = nextindex          # 0-based index of this frame in the output
-            nextindex += 1
-            if frame is not None:
-                if self.worker_error is None:
-                    try:
-                        self.videowriter.write_frame(frame)
-                    except Exception as exc:
-                        self._fail(exc)
-                del frame
-            elif process == False:
-                num_producers -= 1
-                if num_producers < 1:
-                    return
+    def _process_video_frame(self, frame, chosen):
+        """The finished picture, None to drop the frame, or REUSE_LAST."""
+        if not roop.globals.processing:
+            return frame
+        try:
+            with _gpu_turn():
+                if not self.options.frame_processing:
+                    return self.process_frame(frame, chosen)
+                for p in self.processors:
+                    frame = p.Run(frame)
+                return frame
+        except Exception as exc:
+            err_str = str(exc)
+            if isinstance(exc, RuntimeError) and ('CUDA' in err_str or 'cuda' in err_str or 'onnxruntime' in err_str.lower()):
+                print(f'[ProcessMgr] GPU error, keeping the original frame: {err_str[:200]}')
+                with self.lock:
+                    self.num_failed_frames += 1
             else:
-                # process=True, frame=None → SKIP_FRAME dropped this frame
-                self.skipped_frame_indices.append(frame_idx)
+                self._fail(exc)
+            return frame
+
+
+    def _write_frames(self, results, progress):
+        """Write finished frames in order. `results` holds futures, then None."""
+        index = 0
+        last, reused = None, 0
+        while (future := results.get()) is not None:
+            source, frame = future.result()
+            if frame is REUSE_LAST:
+                reused += 1
+                frame = last if last is not None and reused <= self.options.max_num_reuse_frame else source
+            elif frame is not source:
+                last, reused = frame, 0
+            if frame is None:
+                self.skipped_frame_indices.append(index)
+            elif self.worker_error is None and roop.globals.processing:
+                try:
+                    self.videowriter.write_frame(frame)
+                except Exception as exc:
+                    self._fail(exc)
+            index += 1
+            progress()
+
+
+    def _swap_frames(self, frames, results, threads):
+        """Find the faces, follow them, and hand each frame to a swap worker."""
+        looking = not self.options.frame_processing and (len(self.input_face_datas) > 0 or self.options.show_face_masking)
+        turned = getattr(roop.globals, 'autorotate_faces', False)
+        skip = self._unused_models()
+        tracker = Tracker((lambda picture, points: measure_face(picture, points, RESEARCH, skip)) if turned else None,
+                          getattr(roop.globals, 'det_score_threshold', 0.5))
+        searches, number = deque(), 0
+
+        def look(frame):
+            with _gpu_turn():
+                return self.find_faces(frame, skip)
+
+        def hand_over(end=False):
+            for picture, tracked in tracker.ready(end):
+                chosen = self._choose_tracked(tracked, tracker)
+                results.put(swappers.submit(lambda f=picture, c=chosen: (f, self._process_video_frame(f, c))))
+
+        with ThreadPoolExecutor(threads, thread_name_prefix='swap') as swappers, \
+             ThreadPoolExecutor(2, thread_name_prefix='find') as finders:
+            try:
+                while True:
+                    frame = frames.get()
+                    if frame is not None and roop.globals.processing:
+                        if not looking:
+                            results.put(swappers.submit(lambda f=frame: (f, self._process_video_frame(f, []))))
+                            continue
+                        # Upright detection cannot follow a face, so it looks every time.
+                        due = not turned or number % SEARCH_EVERY == 0
+                        searches.append((frame, finders.submit(look, frame) if due else None))
+                        number += 1
+                    while searches and (frame is None or len(searches) > 3) and roop.globals.processing:
+                        picture, found = searches.popleft()
+                        tracker.add(picture, found.result() if found else None)
+                        hand_over()
+                    if frame is None:
+                        break
+                if roop.globals.processing:
+                    hand_over(end=True)
+            except Exception as exc:
+                self._fail(exc)
+                while frame is not None:
+                    frame = frames.get()
+            finally:
+                results.put(None)
 
 
     def run_batch_inmem(self, source_video, target_video, frame_start, frame_end, fps, threads:int = 1, skip_audio=False):
-        # Animated WebP: OpenCV cannot decode it — use PIL-based reader instead
-        is_awebp = source_video.lower().endswith('.webp')
-        cap = None
-        awebp_frames = None
-
-        if is_awebp:
-            from roop.capturer import _load_animated_webp
-            import roop.capturer as _capturer_mod
-            _load_animated_webp(source_video)
-            awebp_frames = _capturer_mod._awebp_frames or []
-            if awebp_frames:
-                height, width = awebp_frames[0].shape[:2]
-            else:
-                width, height = 0, 0
-            frame_count = len(awebp_frames[frame_start:frame_end]) if frame_end > frame_start else len(awebp_frames[frame_start:])
+        if source_video.lower().endswith('.webp'):
+            frames = list(self._frames(source_video, frame_start, frame_end))
+            height, width = frames[0].shape[:2] if frames else (0, 0)
+            frame_count = len(frames)
+            del frames
         else:
             cap = cv2.VideoCapture(source_video)
-            frame_count = (frame_end - frame_start) + 1
+            frame_count = frame_end - frame_start
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            cap.release()
 
         processed_resolution = None
         for p in self.processors:
@@ -573,43 +607,22 @@ class ProcessMgr():
 
         self.total_frames = frame_count
         self.num_threads = threads
-        self.processing_threads = self.num_threads
-        self.frames_queue = []
-        self.processed_queue = []
-        for _ in range(threads):
-            self.frames_queue.append(Queue(1))
-            self.processed_queue.append(Queue(1))
-
         self.videowriter = FFMPEG_VideoWriter(target_video, (width, height), fps, codec=roop.globals.video_encoder, crf=roop.globals.video_quality, audiofile=None)
 
-        if is_awebp:
-            readthread = Thread(target=self.read_frames_webp_thread, args=(awebp_frames, frame_start, frame_end, threads))
-        else:
-            readthread = Thread(target=self.read_frames_thread, args=(cap, frame_start, frame_end, threads))
-        readthread.start()
-
-        writethread = Thread(target=self.write_frames_thread)
-        writethread.start()
-
+        # Both queues are short: they bound how many pictures are in memory.
+        frames, results = Queue(4), Queue(threads + 2)
         progress_bar_format = '{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]'
         with tqdm(total=self.total_frames, desc='Processing', unit='frames', dynamic_ncols=True, bar_format=progress_bar_format) as progress:
-            with ThreadPoolExecutor(thread_name_prefix='swap_proc', max_workers=self.num_threads) as executor:
-                futures = []
-                for threadindex in range(threads):
-                    future = executor.submit(self.process_videoframes, threadindex, lambda: self.update_progress(progress))
-                    futures.append(future)
-                for future in as_completed(futures):
-                    future.result()
+            reader = Thread(target=self._read_frames, args=(source_video, frame_start, frame_end, frames))
+            writer = Thread(target=self._write_frames, args=(results, lambda: self.update_progress(progress)))
+            reader.start()
+            writer.start()
+            self._swap_frames(frames, results, threads)
+            writer.join()
+            reader.join()
 
-        readthread.join()
-        writethread.join()
-        if cap is not None:
-            cap.release()
         return_code = self.videowriter.close()
         self.videowriter = None  # FIX: null out so GC can collect
-
-        self.frames_queue.clear()
-        self.processed_queue.clear()
         if self.worker_error is not None:
             raise RuntimeError(f'Video processing failed: {self.worker_error}') from self.worker_error
         if return_code:
@@ -628,117 +641,141 @@ class ProcessMgr():
             self.progress_gradio((progress.n, self.total_frames), desc='Processing', total=self.total_frames, unit='frames')
 
 
-    def process_frame(self, frame:Frame):
+    def process_frame(self, frame:Frame, chosen=None):
+        """Swap one frame. In a video `chosen` holds the [(face set, face)] to
+        swap and the number of faces in the picture, found beforehand."""
         if len(self.input_face_datas) < 1 and not self.options.show_face_masking:
             return frame
-        temp_frame = frame.copy()
-        num_swapped, temp_frame = self.swap_faces(frame, temp_frame)
+        in_video = chosen is not None
+        if in_video:
+            pairs, num_faces = chosen or ([], 0)
+            num_swapped = len(pairs)
+            result = self._swap_chosen(frame, pairs) if pairs else frame
+        else:
+            num_faces, num_swapped, result = self.swap_faces(frame)
         if num_swapped > 0:
             self.num_frames_no_face = 0
-            self.last_swapped_frame = temp_frame.copy()
-            return temp_frame
-        if roop.globals.no_face_action == eNoFaceAction.USE_LAST_SWAPPED:
+            self.last_swapped_frame = None if in_video else result.copy()
+            return result
+        action = roop.globals.no_face_action
+        if action == eNoFaceAction.USE_LAST_SWAPPED:
+            if in_video:
+                return REUSE_LAST
             if self.last_swapped_frame is not None and self.num_frames_no_face < self.options.max_num_reuse_frame:
                 self.num_frames_no_face += 1
                 return self.last_swapped_frame.copy()
-            return frame
-        elif roop.globals.no_face_action == eNoFaceAction.USE_ORIGINAL_FRAME:
-            return frame
-        if roop.globals.no_face_action == eNoFaceAction.SKIP_FRAME_IF_DISSIMILAR:
+        elif action == eNoFaceAction.SKIP_FRAME_IF_DISSIMILAR:
             # Drop frames that only show other people, keep frames without anyone.
-            return None if self.num_faces_in_frame > 0 else frame
-        if roop.globals.no_face_action == eNoFaceAction.SKIP_FRAME:
+            return None if num_faces > 0 else frame
+        elif action == eNoFaceAction.SKIP_FRAME:
             return None
-        else:
+        elif action == eNoFaceAction.RETRY_ROTATED and not getattr(roop.globals, 'autorotate_faces', False):
             return self.retry_rotated(frame)
+        return frame
 
     def retry_rotated(self, frame):
-        copyframe = frame.copy()
-        copyframe = rotate_clockwise(copyframe)
-        temp_frame = copyframe.copy()
-        num_swapped, temp_frame = self.swap_faces(copyframe, temp_frame)
-        if num_swapped > 0:
-            return rotate_anticlockwise(temp_frame)
-        
-        copyframe = frame.copy()
-        copyframe = rotate_anticlockwise(copyframe)
-        temp_frame = copyframe.copy()
-        num_swapped, temp_frame = self.swap_faces(copyframe, temp_frame)
-        if num_swapped > 0:
-            return rotate_clockwise(temp_frame)
-        del copyframe
+        """Only for upright detection: the search at any angle has looked there already."""
+        for turn, back in ((rotate_clockwise, rotate_anticlockwise), (rotate_anticlockwise, rotate_clockwise)):
+            _, num_swapped, result = self.swap_faces(np.ascontiguousarray(turn(frame)))
+            if num_swapped > 0:
+                return np.ascontiguousarray(back(result))
         return frame
 
 
-    def swap_faces(self, frame, temp_frame):
-        num_faces_found = 0
-        self.num_faces_in_frame = 0
+    def _unused_models(self):
+        """Analysis that nothing needs with the current options."""
+        needed = {'recognition'}  # keeps the tracks of different people apart
+        if any(getattr(self.options, name, False) for name in ('use_3d_recon', 'use_source_bank', 'use_frontalization')):
+            needed.add('landmark_3d_68')
+        return {'recognition', 'landmark_3d_68'} - needed
 
-        if self.options.swap_mode == "first":
-            # get_*_auto: any-orientation detection when 'Auto rotate tilted Faces' is on
-            face = get_first_face_auto(frame)
-            # Temporal hint: if detection failed, retry in the last-known face region
-            if face is None and self.last_found_bboxes is not None:
-                face = _detect_face_in_roi(frame, self.last_found_bboxes[0])
-            if face is None:
-                return num_faces_found, frame
-            self.last_found_bboxes = np.array([face.bbox])   # cache for next frame
-            self.num_faces_in_frame = 1
-            num_faces_found += 1
-            temp_frame = self.process_face(self.options.selected_index, face, temp_frame)
-            del face
 
+    def find_faces(self, frame, skip=()):
+        lenient = roop.globals.no_face_action == eNoFaceAction.RETRY_ROTATED
+        return get_all_faces_auto(frame, lenient=lenient, skip=skip) or []
+
+
+    def swap_faces(self, frame):
+        """(faces in the picture, faces swapped, picture) for a picture on its own."""
+        faces = self.find_faces(frame, self._unused_models())
+        # Temporal hint: if detection failed, retry each last-known face region
+        if not faces and self.last_found_bboxes is not None:
+            faces = [f for f in (_detect_face_in_roi(frame, bbox) for bbox in self.last_found_bboxes) if f is not None]
+        if not faces:
+            return 0, 0, frame
+        self.last_found_bboxes = np.array([f.bbox for f in faces])
+        pairs = self._choose(faces)
+        return len(faces), len(pairs), self._swap_chosen(frame, pairs) if pairs else frame
+
+
+    def _choose(self, faces):
+        """[(face set, face)] to swap. `faces` go from left to right."""
+        mode, chosen = self.options.swap_mode, self.options.selected_index
+        if mode == "first":
+            return [(chosen, faces[0])]
+        if mode == "all":
+            return [(chosen, face) for face in faces]
+        if mode == "all_input":
+            return list(enumerate(faces[:len(self.input_face_datas)]))
+        distances = [[compute_cosine_distance(target.embedding, face.embedding) for face in faces]
+                     for target in self.target_face_datas]
+        return [(index, faces[i]) for index, i in self._match(distances)]
+
+
+    def _match(self, distances):
+        """[(face set, column)] for distances[target][person]: every target goes
+        to the most similar person, and every person is used once."""
+        single = len(self.target_face_datas) == 1
+        pairs, used = [], set()
+        ranked = sorted((d, t, p) for t, row in enumerate(distances) for p, d in enumerate(row))
+        done = set()
+        for distance, target, person in ranked:
+            if distance > self.options.face_distance_threshold or target in done or person in used:
+                continue
+            index = self.options.selected_index if single else target
+            if index < len(self.input_face_datas):
+                pairs.append((index, person))
+                done.add(target)
+                used.add(person)
+        return pairs
+
+
+    def _choose_tracked(self, tracked, tracker):
+        """Like _choose, but decided per person: ([(face set, face)], faces in the picture)."""
+        mode = self.options.swap_mode
+        if not tracked:
+            return [], 0
+        if mode == "all":
+            pairs = self._choose([face for _, face in tracked])
+        elif mode == "first":
+            # Stay with the same person when others walk past on the left.
+            if self.first_track not in tracker.tracks:
+                self.first_track = min(tracked, key=lambda pair: pair[1].bbox[0])[0]
+            pairs = [(self.options.selected_index, face) for track, face in tracked if track is self.first_track]
+        elif mode == "all_input":
+            for track, _ in sorted(tracked, key=lambda pair: pair[1].bbox[0]):
+                if track.choice is None:
+                    taken = {t.choice for t in tracker.tracks}
+                    track.choice = next(i for i in range(len(tracker.tracks) + 1) if i not in taken)
+            pairs = [(track.choice, face) for track, face in tracked if track.choice < len(self.input_face_datas)]
         else:
-            faces = get_all_faces_auto(frame)
-            # Temporal hint: if detection failed, retry each last-known face region
-            if not faces and self.last_found_bboxes is not None:
-                recovered = []
-                for bbox in self.last_found_bboxes:
-                    f = _detect_face_in_roi(frame, bbox)
-                    if f is not None:
-                        recovered.append(f)
-                if recovered:
-                    faces = recovered
-            if not faces:
-                return num_faces_found, frame
-            self.num_faces_in_frame = len(faces)
-            # Cache bboxes from all found faces for next frame
-            self.last_found_bboxes = np.array([f.bbox for f in faces])
+            # The identity of a track comes from its well visible frames, so it
+            # still holds when the head is turned too far to recognise.
+            known = [track.identity if track.identity is not None else face.embedding for track, face in tracked]
+            distances = [[compute_cosine_distance(target.embedding, one) - (0.1 if track.choice == t else 0)
+                          for (track, _), one in zip(tracked, known)] for t, target in enumerate(self.target_face_datas)]
+            pairs = []
+            for index, person in self._match(distances):
+                track, face = tracked[person]
+                track.choice = int(np.argmin([row[person] for row in distances]))
+                pairs.append((index, face))
+        return pairs, len(tracked)
 
-            if self.options.swap_mode == "all":
-                for face in faces:
-                    num_faces_found += 1
-                    temp_frame = self.process_face(self.options.selected_index, face, temp_frame)
 
-            elif self.options.swap_mode == "all_input":
-                for i, face in enumerate(faces):
-                    num_faces_found += 1
-                    if i < len(self.input_face_datas):
-                        temp_frame = self.process_face(i, face, temp_frame)
-                    else:
-                        break
-
-            elif self.options.swap_mode == "selected":
-                num_targetfaces = len(self.target_face_datas)
-                use_index = num_targetfaces == 1
-                for i, tf in enumerate(self.target_face_datas):
-                    for face in faces:
-                        if compute_cosine_distance(tf.embedding, face.embedding) <= self.options.face_distance_threshold:
-                            if i < len(self.input_face_datas):
-                                if use_index:
-                                    temp_frame = self.process_face(self.options.selected_index, face, temp_frame)
-                                else:
-                                    temp_frame = self.process_face(i, face, temp_frame)
-                                num_faces_found += 1
-                            if num_faces_found == num_targetfaces:
-                                break
-
-            for face in faces:
-                del face
-            faces.clear()
-
-        if num_faces_found == 0:
-            return num_faces_found, frame
+    def _swap_chosen(self, frame, pairs):
+        temp_frame = frame.copy()
+        for index, face in pairs:
+            temp_frame = self.process_face(index, face, temp_frame)
 
         # ── Apply manual include / exclude masks ────────────────────────────
         # Canonical masks and ref_kps warp masks are applied inside process_face.
@@ -766,93 +803,21 @@ class ProcessMgr():
 
             temp_frame = self.simple_blend_with_mask(temp_frame, frame, combined)
 
-        return num_faces_found, temp_frame
-
-
-    def rotation_action(self, original_face:Face, frame:Frame):
-        (height, width) = frame.shape[:2]
-
-        bounding_box_width = original_face.bbox[2] - original_face.bbox[0]
-        bounding_box_height = original_face.bbox[3] - original_face.bbox[1]
-        horizontal_face = bounding_box_width > bounding_box_height
-
-        center_x = width // 2.0
-        start_x = original_face.bbox[0]
-        end_x = original_face.bbox[2]
-        bbox_center_x = start_x + (bounding_box_width // 2.0)
-
-        forehead_x = original_face.landmark_2d_106[72][0]
-        chin_x = original_face.landmark_2d_106[0][0]
-
-        if horizontal_face:
-            if chin_x < forehead_x:
-                return "rotate_anticlockwise"
-            elif forehead_x < chin_x:
-                return "rotate_clockwise"
-            if bbox_center_x >= center_x:
-                return "rotate_anticlockwise"
-            if bbox_center_x < center_x:
-                return "rotate_clockwise"
-
-        return None
-
-
-    def auto_rotate_frame(self, original_face, frame:Frame):
-        target_face = original_face
-        original_frame = frame
-        rotation_action = self.rotation_action(original_face, frame)
-        if rotation_action == "rotate_anticlockwise":
-            frame = rotate_anticlockwise(frame)
-        elif rotation_action == "rotate_clockwise":
-            frame = rotate_clockwise(frame)
-        return target_face, frame, rotation_action
-
-
-    def auto_unrotate_frame(self, frame:Frame, rotation_action):
-        if rotation_action == "rotate_anticlockwise":
-            return rotate_clockwise(frame)
-        elif rotation_action == "rotate_clockwise":
-            return rotate_anticlockwise(frame)
-        return frame
+        return temp_frame
 
 
     def process_face(self, face_index, target_face:Face, frame:Frame):
-        from roop.face_util import align_crop
-
-        # Capture full-frame dimensions before any rotation rebind.
-        # 'frame' may be reassigned to a smaller rotcutframe below when
-        # autorotate_faces is active.  mask_ref_kps are always in the
-        # original full-frame coordinate space, so the warp path needs these.
+        # Every step below works in the upright face, whatever its angle in the
+        # picture: one warp out of the untouched frame and one back into it.
         orig_fh, orig_fw = frame.shape[:2]
+        # The options that bring back original details need the picture as it was.
+        original = frame
+        if self.options.restore_original_mouth or getattr(self.options, 'inner_mouth_blend', 0.0) > 0:
+            original = frame.copy()
 
         enhanced_frame = None
         # inputface is assigned after pose computation below (supports source bank)
         inputface = None
-
-        rotation_action = None
-        rotation_M = None
-        rotation_orig_size = None
-        if roop.globals.autorotate_faces:
-            rough_angle = 0.0
-            if hasattr(target_face, 'kps') and target_face.kps is not None:
-                rough_angle = estimate_roll_angle(target_face.kps)
-            (startX, startY, endX, endY) = target_face["bbox"].astype("int")
-            width = endX - startX
-            height = endY - startY
-            # Padding just needs to comfortably cover the face; rotate_image_any
-            # expands its own canvas so no content is clipped regardless.
-            offs = int(max(width, height) * 0.4)
-            rotcutframe, startX, startY, endX, endY = self.cutout(frame, startX - offs, startY - offs, endX + offs, endY + offs)
-            # Anchor on THIS face's centre (in cutout coords) so a neighbour that
-            # falls inside the padded crop is never mistaken for it on re-detection.
-            anchor = ((target_face["bbox"][0] + target_face["bbox"][2]) / 2.0 - startX,
-                      (target_face["bbox"][1] + target_face["bbox"][3]) / 2.0 - startY)
-            rotated, rotface, rotation_M, rotation_orig_size, _angle = find_upright_rotation(get_first_face, rotcutframe, rough_angle, anchor=anchor)
-            if rotated is not None:
-                saved_frame = frame.copy()
-                frame = rotated
-                target_face = rotface
-                rotation_action = "rotate_angle"
 
         # ── Model output size (inswapper uses 128 × 128) ─────────────────────
         swap_p = next((p for p in self.processors if p.type == 'swap'), None)
@@ -864,7 +829,9 @@ class ProcessMgr():
             subsample_size = model_output_size
         subsample_total = subsample_size // model_output_size
 
-        aligned_img, M = align_crop(frame, target_face.kps, subsample_size)
+        # A tracked face brings its smoothed position along.
+        M = self.crop_matrix(target_face, subsample_size)
+        aligned_img = warp_shrinking(frame, M, (subsample_size, subsample_size))
         fake_frame = aligned_img
         target_face.matrix = M
 
@@ -987,17 +954,13 @@ class ProcessMgr():
 
         for p in self.processors:
             if p.type == 'swap':
-                swap_result_frames = []
-                subsample_frames = self.implode_pixel_boost(aligned_for_swap, model_output_size, subsample_total)
-                for sliced_frame in subsample_frames:
-                    for _ in range(0, self.options.num_swap_steps):
-                        sliced_frame = self.prepare_crop_frame(sliced_frame)
-                        sliced_frame = p.Run(inputface, target_face, sliced_frame)
-                        sliced_frame = self.normalize_swap_frame(sliced_frame)
-                    swap_result_frames.append(sliced_frame)
-                fake_frame = self.explode_pixel_boost(swap_result_frames, model_output_size, subsample_total, subsample_size)
-                fake_frame = fake_frame.astype(np.uint8)
-                scale_factor = 0.0
+                tiles = self.implode_pixel_boost(aligned_for_swap, model_output_size, subsample_total)
+                tiles = tiles[..., ::-1].transpose(0, 3, 1, 2).astype(np.float32) / 255.0
+                for _ in range(0, self.options.num_swap_steps):
+                    tiles = np.rint(p.Run(inputface, target_face, tiles) * 255.0).clip(0, 255) / 255.0
+                    tiles = tiles.astype(np.float32)
+                tiles = np.rint(tiles * 255.0).astype(np.uint8).transpose(0, 2, 3, 1)[..., ::-1]
+                fake_frame = self.explode_pixel_boost(tiles, model_output_size, subsample_total, subsample_size)
                 # ── Defrontalize after swap (Option 2) ────────────────────────
                 if M_frontal is not None:
                     try:
@@ -1008,7 +971,7 @@ class ProcessMgr():
             elif p.type == 'mask':
                 fake_frame = self.process_mask(p, aligned_img, fake_frame)
             else:
-                enhanced_frame, scale_factor = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
+                enhanced_frame, _ = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
 
         # ── Resolve manual include / exclude mask (canonical crop-space) ──────
         # combined=1 → original pixels wanted   [exclude / red paint]
@@ -1138,18 +1101,9 @@ class ProcessMgr():
             except Exception as e:
                 print(f"[ProcessMgr] Expression warp failed: {e}")
 
-        upscale = 512
-        orig_width = fake_frame.shape[1]
-        if orig_width != upscale:
-            fake_frame = cv2.resize(fake_frame, (upscale, upscale), cv2.INTER_CUBIC)
         mask_offsets = [0, 0, 0, 0, 20.0, 10.0] if inputface is None else inputface.mask_offsets
-
         face_lm = target_face.landmark_2d_106 if hasattr(target_face, 'landmark_2d_106') and target_face.landmark_2d_106 is not None else None
-        if enhanced_frame is None:
-            scale_factor = int(upscale / orig_width)
-            result = self.paste_upscale(fake_frame, fake_frame, target_face.matrix, frame, scale_factor, mask_offsets, face_landmarks=face_lm, exclude_mask=_exclude_mask_crop)
-        else:
-            result = self.paste_upscale(fake_frame, enhanced_frame, target_face.matrix, frame, scale_factor, mask_offsets, face_landmarks=face_lm, exclude_mask=_exclude_mask_crop)
+        result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm, _exclude_mask_crop)
 
         # ── Inner-mouth (teeth / tongue) blend ───────────────────────────────
         # Blends the original target frame back into the inner-lip opening so
@@ -1162,65 +1116,24 @@ class ProcessMgr():
             if _inner_mask is not None:
                 _m3 = _inner_mask[:, :, np.newaxis]
                 result = (result.astype(np.float32) * (1.0 - _imb * _m3) +
-                          frame.astype(np.float32) * (_imb * _m3)).astype(np.uint8)
+                          original.astype(np.float32) * (_imb * _m3)).astype(np.uint8)
 
         if self.options.restore_original_mouth:
-            mouth_cutout, mouth_bb, mouth_polygon = self.create_mouth_mask(target_face, frame, mask_offsets)
+            mouth_cutout, mouth_bb, mouth_polygon = self.create_mouth_mask(target_face, original, mask_offsets)
             result = self.apply_mouth_area(result, mouth_cutout, mouth_bb, mouth_polygon, mask_offsets[5])
 
-        if rotation_action is not None:
-            fake_frame = unrotate_image_any(result, rotation_M, rotation_orig_size)
-            result = self.paste_simple(fake_frame, saved_frame, startX, startY)
-        
         return result
 
 
-    def cutout(self, frame:Frame, start_x, start_y, end_x, end_y):
-        if start_x < 0:
-            start_x = 0
-        if start_y < 0:
-            start_y = 0
-        if end_x > frame.shape[1]:
-            end_x = frame.shape[1]
-        if end_y > frame.shape[0]:
-            end_y = frame.shape[0]
-        return frame[start_y:end_y, start_x:end_x], start_x, start_y, end_x, end_y
+    @staticmethod
+    def crop_matrix(face, size):
+        """Frame -> upright crop of `size` pixels, a multiple of 128."""
+        align = face.get('align') if isinstance(face, dict) else None
+        if align is None:
+            align = similarity(face.kps, TEMPLATE)
+        # The swap models expect the 112 px template with 8 px more on each side.
+        return (align + [[0, 0, 8], [0, 0, 0]]) * (size / 128)
 
-    def paste_simple(self, src:Frame, dest:Frame, start_x, start_y):
-        end_x = start_x + src.shape[1]
-        end_y = start_y + src.shape[0]
-        start_x, end_x, start_y, end_y = clamp_cut_values(start_x, end_x, start_y, end_y, dest)
-        crop_w = end_x - start_x
-        crop_h = end_y - start_y
-        if crop_w <= 0 or crop_h <= 0:
-            return dest
-        src_crop = src[0:crop_h, 0:crop_w]
-
-        # Feather the border instead of a hard rectangle copy. `src` is only
-        # pixel-identical to `dest` at the very edge when it came straight
-        # from the source frame (e.g. the 90-degree rotate path, which uses
-        # exact transpose/flip -- no resampling). The continuous-angle
-        # auto-rotate path resamples the whole patch twice (forward rotate +
-        # inverse un-rotate), which very slightly blurs it relative to the
-        # untouched surrounding frame; a hard edge there shows up as a
-        # visible rectangle outline. Fading to `dest` over the outer ~12% of
-        # the patch removes that seam while the actual swapped face --
-        # comfortably inside the padded crop -- is unaffected.
-        feather = max(1, int(min(crop_w, crop_h) * 0.12))
-        if feather > 1 and crop_w > 2 * feather and crop_h > 2 * feather:
-            ramp = np.linspace(0.0, 1.0, feather, dtype=np.float32)
-            mask = np.ones((crop_h, crop_w), dtype=np.float32)
-            mask[:feather, :] *= ramp[:, None]
-            mask[-feather:, :] *= ramp[::-1][:, None]
-            mask[:, :feather] *= ramp[None, :]
-            mask[:, -feather:] *= ramp[None, ::-1]
-            mask3 = mask[:, :, np.newaxis]
-            dest_region = dest[start_y:end_y, start_x:end_x].astype(np.float32)
-            blended = src_crop.astype(np.float32) * mask3 + dest_region * (1.0 - mask3)
-            dest[start_y:end_y, start_x:end_x] = blended.astype(dest.dtype)
-        else:
-            dest[start_y:end_y, start_x:end_x] = src_crop
-        return dest
 
     def simple_blend_with_mask(self, image1, image2, mask):
         # mask may be 2-D (H×W) or 3-D (H×W×3); normalise to H×W×1 so it
@@ -1233,15 +1146,22 @@ class ProcessMgr():
         return blended_image.astype(np.uint8)
 
 
-    def paste_upscale(self, fake_face, upsk_face, M, target_img, scale_factor, mask_offsets, face_landmarks=None, exclude_mask=None):
-        M_scale = M * scale_factor
-        IM = cv2.invertAffineTransform(M_scale)
+    def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, exclude_mask=None):
+        """Blend the upright 512 px face back into `target_img` (changed in place)."""
+        size = 512
+        factor = size / fake_face.shape[0]
+        # Pixel centres, not corners, have to land on each other when resizing.
+        to_face = M * factor + [[0, 0, (factor - 1) / 2]] * 2
+        if factor != 1:
+            fake_face = cv2.resize(fake_face, (size, size), interpolation=cv2.INTER_CUBIC)
+        if enhanced is not None:
+            if enhanced.shape[0] != size:
+                enhanced = cv2.resize(enhanced, (size, size), interpolation=cv2.INTER_AREA)
+            fake_face = cv2.addWeighted(enhanced, self.options.blend_ratio, fake_face, 1.0 - self.options.blend_ratio, 0)
 
-        img_matte = np.zeros((upsk_face.shape[0], upsk_face.shape[1]), dtype=np.uint8)
-
-        w = img_matte.shape[1]
-        h = img_matte.shape[0]
-
+        # ── Mask, in the upright face ────────────────────────────────────────
+        img_matte = np.zeros((size, size), dtype=np.uint8)
+        w = h = size
         top = int(mask_offsets[0] * h)
         bottom = int(h - (mask_offsets[1] * h))
         left = int(mask_offsets[2] * w)
@@ -1253,61 +1173,53 @@ class ProcessMgr():
         ay = max(1, (bottom - top) // 2)
         cv2.ellipse(img_matte, (cx, cy), (ax, ay), 0, 0, 360, 255, -1)
 
-        img_matte = cv2.warpAffine(img_matte, IM, (target_img.shape[1], target_img.shape[0]), flags=cv2.INTER_LINEAR, borderValue=0.0)
-        img_matte[:1, :] = img_matte[-1:, :] = img_matte[:, :1] = img_matte[:, -1:] = 0
-
-        # Constrain mask to actual face outline using landmark convex hull.
-        # For angled/profile faces this prevents the warped ellipse from covering
-        # background regions where the swap model put grey fill pixels.
+        # Keep to the outline of the face, or a turned face would get the swap
+        # painted onto the background next to it.
         if face_landmarks is not None:
-            lm_mask = self.create_landmark_mask(face_landmarks, target_img.shape, mask_offsets[4])
+            lm_mask = self.create_landmark_mask(move(face_landmarks, to_face), (size, size), mask_offsets[4])
             img_matte = np.minimum(img_matte, lm_mask)
+        img_matte[:1, :] = img_matte[-1:, :] = img_matte[:, :1] = img_matte[:, -1:] = 0
+        img_matte = self.blur_area(img_matte, mask_offsets[4]).astype(np.float32) / 255
+        # The blur may reach the border of the square, which must stay invisible.
+        img_matte *= self._border_fade(size)
 
-        img_matte = self.blur_area(img_matte, mask_offsets[4])
-        img_matte = img_matte.astype(np.float32) / 255
-
-        # Save 2D mask before reshape — used by show_face_area_overlay
-        mask_2d = img_matte.copy() if self.options.show_face_area_overlay else None
-
-        img_matte = np.reshape(img_matte, [img_matte.shape[0], img_matte.shape[1], 1])
-        paste_face = cv2.warpAffine(upsk_face, IM, (target_img.shape[1], target_img.shape[0]), borderMode=cv2.BORDER_REPLICATE)
-        if upsk_face is not fake_face:
-            fake_face = cv2.warpAffine(fake_face, IM, (target_img.shape[1], target_img.shape[0]), borderMode=cv2.BORDER_REPLICATE)
-            paste_face = cv2.addWeighted(paste_face, self.options.blend_ratio, fake_face, 1.0 - self.options.blend_ratio, 0)
-
-        paste_face = img_matte * paste_face
-        paste_face = paste_face + (1 - img_matte) * target_img.astype(np.float32)
-
-        # ── Manual exclude/include mask ───────────────────────────────────────
-        # Applied last, directly against the pristine target_img — never the
-        # resampled crop — so user-excluded regions stay full quality. Warped
-        # through the same IM used for the swap mask and feathered with the
-        # same face_mask_blend edge setting (mask_offsets[4]) so the falloff
-        # matches the rest of the face mask / the UI's edge blend control.
+        # Parts the user painted out keep the untouched original.
         if exclude_mask is not None:
-            em = exclude_mask
-            if em.shape[:2] != (h, w):
-                em = cv2.resize((em * 255.0).clip(0, 255).astype(np.uint8), (w, h),
-                                 interpolation=cv2.INTER_LINEAR)
-            else:
-                em = (em * 255.0).clip(0, 255).astype(np.uint8)
-            em_full = cv2.warpAffine(em, IM, (target_img.shape[1], target_img.shape[0]),
-                                      flags=cv2.INTER_LINEAR, borderValue=0.0)
-            em_full[:1, :] = em_full[-1:, :] = em_full[:, :1] = em_full[:, -1:] = 0
-            em_full = self.blur_area(em_full, mask_offsets[4])
-            em_full = (em_full.astype(np.float32) / 255)[:, :, np.newaxis]
-            paste_face = paste_face * (1 - em_full) + target_img.astype(np.float32) * em_full
+            em = cv2.resize((exclude_mask * 255.0).clip(0, 255).astype(np.uint8), (size, size), interpolation=cv2.INTER_LINEAR)
+            img_matte *= 1 - self.blur_area(em, mask_offsets[4]).astype(np.float32) / 255
+
+        # ── Only the part of the frame that the face covers ──────────────────
+        back = cv2.invertAffineTransform(to_face)
+        corners = move([[0, 0], [size, 0], [size, size], [0, size]], back)
+        frame_h, frame_w = target_img.shape[:2]
+        x0, y0 = np.clip(np.floor(corners.min(0)) - 1, 0, [frame_w, frame_h]).astype(int)
+        x1, y1 = np.clip(np.ceil(corners.max(0)) + 2, 0, [frame_w, frame_h]).astype(int)
+        if x1 <= x0 or y1 <= y0:
+            return target_img
+        back = back - [[0, 0, x0], [0, 0, y0]]
+        region = target_img[y0:y1, x0:x1]
+        matte = warp_shrinking(img_matte, back, (x1 - x0, y1 - y0))
+        face = warp_shrinking(fake_face, back, (x1 - x0, y1 - y0), cv2.BORDER_REPLICATE)
+
+        under = region.astype(np.float32)
+        change = cv2.multiply(cv2.subtract(face.astype(np.float32), under), cv2.merge([matte] * 3))
+        blended = cv2.convertScaleAbs(cv2.add(under, change))
 
         if self.options.show_face_area_overlay:
-            # Gradient overlay: green in the core (mask≈1), yellow/orange at the
-            # edge blend zone (mask≈0.5), invisible outside (mask≈0).
-            # G channel scales with mask strength; R channel peaks mid-transition.
-            overlay = np.zeros_like(target_img, dtype=np.uint8)
-            overlay[:, :, 1] = (mask_2d * 200).astype(np.uint8)
-            overlay[:, :, 2] = np.clip((1.0 - mask_2d) * mask_2d * 4 * 255, 0, 255).astype(np.uint8)
-            paste_face = cv2.addWeighted(paste_face.astype(np.uint8), 0.6, overlay, 0.4, 0)
+            # Green in the core (mask≈1), yellow/orange at the edge blend zone
+            # (mask≈0.5), invisible outside.
+            overlay = np.zeros_like(blended)
+            overlay[:, :, 1] = (matte * 200).astype(np.uint8)
+            overlay[:, :, 2] = np.clip((1.0 - matte) * matte * 4 * 255, 0, 255).astype(np.uint8)
+            blended = cv2.addWeighted(blended, 0.6, overlay, 0.4, 0)
+        target_img[y0:y1, x0:x1] = blended
+        return target_img
 
-        return paste_face.astype(np.uint8)
+
+    @staticmethod
+    def _border_fade(size, width=8):
+        ramp = np.clip(np.minimum(np.arange(size), np.arange(size)[::-1]) / width, 0, 1).astype(np.float32)
+        return np.minimum(ramp[None, :], ramp[:, None])
 
 
     def blur_area(self, img_matte, face_mask_blend):
@@ -1330,10 +1242,9 @@ class ProcessMgr():
     def create_landmark_mask(self, landmarks_2d, frame_shape, blend_amount):
         """Build a binary mask from the convex hull of the 106-pt face landmarks.
 
-        Works in target-frame space so the shape naturally matches the actual
-        visible face area regardless of yaw/pitch — unlike the ellipse which is
-        computed in canonical 512×512 face-space and can bleed past the face
-        edge on profile shots.
+        Expects an upright face. Follows the visible face area regardless of
+        yaw/pitch — unlike the ellipse, which can bleed past the face edge on
+        profile shots.
 
         A forehead extension is added because the 106-pt model only reaches
         the eyebrow line; we project upward by ~60 % of the brow-to-chin
@@ -1382,22 +1293,6 @@ class ProcessMgr():
 
         return mask
 
-
-    def prepare_crop_frame(self, swap_frame):
-        model_mean = [0.0, 0.0, 0.0]
-        model_standard_deviation = [1.0, 1.0, 1.0]
-        swap_frame = swap_frame[:, :, ::-1] / 255.0
-        swap_frame = (swap_frame - model_mean) / model_standard_deviation
-        swap_frame = swap_frame.transpose(2, 0, 1)
-        swap_frame = np.expand_dims(swap_frame, axis=0).astype(np.float32)
-        return swap_frame
-
-
-    def normalize_swap_frame(self, swap_frame):
-        swap_frame = swap_frame.transpose(1, 2, 0)
-        swap_frame = (swap_frame * 255.0).round()
-        swap_frame = swap_frame[:, :, ::-1]
-        return swap_frame
 
     def implode_pixel_boost(self, aligned_face_frame, model_size, pixel_boost_total:int):
         subsample_frame = aligned_face_frame.reshape(model_size, pixel_boost_total, model_size, pixel_boost_total, 3)
