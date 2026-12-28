@@ -35,4 +35,5 @@ app/saved_configs
 
 # Made by Pinokio
 /ENVIRONMENT
+/.geminiignore
 .pinokio-temp
