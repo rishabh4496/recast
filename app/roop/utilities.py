@@ -1,21 +1,12 @@
-import glob
-import json
 import mimetypes
 import os
 import platform
-import shutil
 import ssl
-import subprocess
-import sys
 import threading
 import urllib.request
 import torch
-import tempfile
 import cv2
-import zipfile
-import traceback
 
-from pathlib import Path
 from typing import List, Any
 from tqdm import tqdm
 from scipy.spatial import distance
@@ -24,9 +15,6 @@ from datetime import datetime
 import roop.template_parser as template_parser
 
 import roop.globals
-
-TEMP_FILE = "temp.mp4"
-TEMP_DIRECTORY = "temp"
 
 # monkey patch ssl for mac
 if platform.system().lower() == "darwin":
@@ -67,63 +55,6 @@ def detect_fps(target_path: str) -> float:
     return fps
 
 
-def detect_duration(target_path: str) -> float:
-    """Returns duration in seconds for videos and animated images. Returns 0.0 on failure."""
-    if not target_path:
-        return 0.0
-    # Animated WebP: OpenCV can't read webp at all — derive from per-frame durations,
-    # same fallback approach used by detect_fps.
-    if target_path.lower().endswith('.webp') and is_animated_webp(target_path):
-        try:
-            from PIL import Image
-            with Image.open(target_path) as img:
-                n = getattr(img, 'n_frames', 1)
-                total_ms = 0
-                for i in range(n):
-                    img.seek(i)
-                    d = img.info.get('duration', None)
-                    total_ms += d if d and d > 0 else 100
-                return total_ms / 1000.0
-        except Exception as exc:
-            print(f"[detect_duration] WebP duration read failed: {exc}")
-        return 0.0
-    cap = cv2.VideoCapture(target_path)
-    duration = 0.0
-    if cap.isOpened():
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-        if fps and fps > 0 and frame_count and frame_count > 0:
-            duration = frame_count / fps
-    cap.release()
-    return duration
-
-
-def extract_frame_at(target_path: str, seconds: float):
-    """Grabs a single video frame near the given timestamp for use as a thumbnail.
-
-    Returns an RGB numpy array (ready for gr.Image), or None on failure. The
-    requested timestamp is clamped just inside [0, duration) so seeking to the
-    very end of the file doesn't land past the last decodable frame.
-    """
-    if not target_path or seconds is None:
-        return None
-    cap = cv2.VideoCapture(target_path)
-    if not cap.isOpened():
-        cap.release()
-        return None
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-    duration = (frame_count / fps) if fps and frame_count else 0.0
-    frame_dur = (1.0 / fps) if fps else 0.0
-    ts = max(0.0, min(float(seconds), max(duration - frame_dur, 0.0)))
-    cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
-    ok, frame = cap.read()
-    cap.release()
-    if not ok or frame is None:
-        return None
-    return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-
 def detect_dimensions(target_path: str):
     """Returns (width, height) for images and videos. Returns (0, 0) on failure."""
     if is_image(target_path):
@@ -149,95 +80,6 @@ def detect_dimensions(target_path: str):
     return 0, 0
 
 
-# Gradio wants Images in RGB
-def convert_to_gradio(image):
-    if image is None:
-        return None
-    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
-def sort_filenames_ignore_path(filenames):
-    """Sorts a list of filenames containing a complete path by their filename,
-    while retaining their original path.
-
-    Args:
-      filenames: A list of filenames containing a complete path.
-
-    Returns:
-      A sorted list of filenames containing a complete path.
-    """
-    filename_path_tuples = [
-        (os.path.split(filename)[1], filename) for filename in filenames
-    ]
-    sorted_filename_path_tuples = sorted(filename_path_tuples, key=lambda x: x[0])
-    return [
-        filename_path_tuple[1] for filename_path_tuple in sorted_filename_path_tuples
-    ]
-
-
-def sort_rename_frames(path: str):
-    filenames = os.listdir(path)
-    filenames.sort()
-    for i in range(len(filenames)):
-        of = os.path.join(path, filenames[i])
-        newidx = i + 1
-        new_filename = os.path.join(
-            path, f"{newidx:06d}." + roop.globals.CFG.output_image_format
-        )
-        os.rename(of, new_filename)
-
-
-def get_temp_frame_paths(target_path: str) -> List[str]:
-    temp_directory_path = get_temp_directory_path(target_path)
-    return glob.glob(
-        (
-            os.path.join(
-                glob.escape(temp_directory_path),
-                f"*.{roop.globals.CFG.output_image_format}",
-            )
-        )
-    )
-
-
-def get_temp_frame_paths_from_dir(directory: str) -> List[str]:
-    """Return sorted frame image paths from an arbitrary directory.
-
-    Used to get originals from _frames_orig/ for per-frame mask re-processing.
-    Tries the configured output_image_format first, then falls back to common formats.
-    """
-    if not directory or not os.path.isdir(directory):
-        return []
-    fmt = roop.globals.CFG.output_image_format
-    paths = sorted(glob.glob(os.path.join(glob.escape(directory), f'*.{fmt}')))
-    if not paths:
-        for fallback in ('png', 'jpg', 'jpeg'):
-            paths = sorted(glob.glob(os.path.join(glob.escape(directory), f'*.{fallback}')))
-            if paths:
-                break
-    return paths
-
-
-def get_temp_directory_path(target_path: str) -> str:
-    target_name, _ = os.path.splitext(os.path.basename(target_path))
-    target_directory_path = os.path.dirname(target_path)
-    return os.path.join(target_directory_path, TEMP_DIRECTORY, target_name)
-
-
-def get_temp_output_path(target_path: str) -> str:
-    temp_directory_path = get_temp_directory_path(target_path)
-    return os.path.join(temp_directory_path, TEMP_FILE)
-
-
-def normalize_output_path(source_path: str, target_path: str, output_path: str) -> Any:
-    if source_path and target_path:
-        source_name, _ = os.path.splitext(os.path.basename(source_path))
-        target_name, target_extension = os.path.splitext(os.path.basename(target_path))
-        if os.path.isdir(output_path):
-            return os.path.join(
-                output_path, source_name + "-" + target_name + target_extension
-            )
-    return output_path
-
-
 def get_destfilename_from_path(
     srcfilepath: str, destfilepath: str, extension: str
 ) -> str:
@@ -259,105 +101,6 @@ def replace_template(file_path: str, index: int = 0) -> str:
     )
 
     return os.path.join(roop.globals.output_path, f"{replaced_filename}{ext}")
-
-
-def create_temp(target_path: str) -> None:
-    temp_directory_path = get_temp_directory_path(target_path)
-    Path(temp_directory_path).mkdir(parents=True, exist_ok=True)
-
-
-def move_temp(target_path: str, output_path: str) -> None:
-    temp_output_path = get_temp_output_path(target_path)
-    if os.path.isfile(temp_output_path):
-        if os.path.isfile(output_path):
-            os.remove(output_path)
-        shutil.move(temp_output_path, output_path)
-
-
-def clean_temp(target_path: str) -> None:
-    temp_directory_path = get_temp_directory_path(target_path)
-    parent_directory_path = os.path.dirname(temp_directory_path)
-    if not roop.globals.keep_frames and os.path.isdir(temp_directory_path):
-        shutil.rmtree(temp_directory_path)
-    if os.path.exists(parent_directory_path) and not os.listdir(parent_directory_path):
-        os.rmdir(parent_directory_path)
-
-
-def delete_temp_frames(filename: str) -> None:
-    dir = os.path.dirname(os.path.dirname(filename))
-    shutil.rmtree(dir)
-
-
-def get_frames_output_path(target_path: str) -> str:
-    """Return the directory where extracted frames are saved when keep_frames is enabled.
-    Frames are placed in a <videoname>_frames sub-folder inside the configured output directory."""
-    target_name, _ = os.path.splitext(os.path.basename(target_path))
-    return os.path.join(roop.globals.output_path, f"{target_name}_frames")
-
-
-def move_frames_to_output(target_path: str, fps: float = 0.0) -> None:
-    """Move the extracted temp frames to a persistent sub-folder in the output directory.
-
-    When fps > 0 a meta.json sidecar is written inside the frames folder recording
-    fps and image format alongside the saved frames.
-    """
-    temp_dir = get_temp_directory_path(target_path)
-    frames_out_dir = get_frames_output_path(target_path)
-    if not os.path.isdir(temp_dir):
-        return
-    # Remove any stale frames folder from a previous run before moving
-    if os.path.isdir(frames_out_dir):
-        shutil.rmtree(frames_out_dir)
-    shutil.move(temp_dir, frames_out_dir)
-    # Write metadata sidecar
-    if fps > 0:
-        write_frames_metadata(
-            frames_out_dir,
-            fps=fps,
-            source_name=target_path,
-            image_format=roop.globals.CFG.output_image_format,
-        )
-    # Clean up the now-empty parent temp directory if nothing else uses it
-    parent = os.path.dirname(temp_dir)
-    if os.path.exists(parent) and not os.listdir(parent):
-        os.rmdir(parent)
-
-
-def write_frames_metadata(frames_dir: str, fps: float, source_name: str, image_format: str) -> None:
-    """Write a meta.json sidecar inside *frames_dir* recording fps, source, and image format."""
-    meta = {
-        "fps": fps,
-        "source": os.path.basename(source_name),
-        "source_path": source_name,
-        "image_format": image_format,
-    }
-    try:
-        with open(os.path.join(frames_dir, 'meta.json'), 'w') as fh:
-            json.dump(meta, fh)
-    except Exception as exc:
-        print(f"write_frames_metadata: {exc}")
-
-
-def get_frames_orig_path(target_path: str) -> str:
-    """Return the directory where unswapped original frames are stored when keep_frames is enabled.
-    Stored alongside the processed frames as <videoname>_frames_orig/ in the output directory."""
-    target_name, _ = os.path.splitext(os.path.basename(target_path))
-    return os.path.join(roop.globals.output_path, f"{target_name}_frames_orig")
-
-
-def save_original_frames(target_path: str) -> None:
-    """Copy the extracted temp frames to a _frames_orig/ folder BEFORE run_batch overwrites them.
-
-    Called from core.py when keep_frames is True, or when per-frame masks require
-    access to the unswapped source frames for reprocessing.
-    """
-    temp_dir = get_temp_directory_path(target_path)
-    frames_orig_dir = get_frames_orig_path(target_path)
-    if not os.path.isdir(temp_dir):
-        return
-    if os.path.isdir(frames_orig_dir):
-        shutil.rmtree(frames_orig_dir)
-    shutil.copytree(temp_dir, frames_orig_dir)
 
 
 def has_image_extension(image_path: str) -> bool:
@@ -447,17 +190,6 @@ def _download_file(url: str, destination: str) -> None:
         if os.path.exists(part_path):
             os.remove(part_path)
         raise
-
-
-def get_local_files_from_folder(folder: str) -> List[str]:
-    if not os.path.exists(folder) or not os.path.isdir(folder):
-        return None
-    files = [
-        os.path.join(folder, f)
-        for f in os.listdir(folder)
-        if os.path.isfile(os.path.join(folder, f))
-    ]
-    return files
 
 
 def resolve_relative_path(path: str) -> str:
@@ -559,93 +291,8 @@ def str_to_class(module_name, class_name) -> Any:
         print(f"Module {module_name} does not exist")
     return class_
 
-def is_installed(name:str) -> bool:
-    return shutil.which(name);
-
-# Taken from https://stackoverflow.com/a/68842705
-def get_platform() -> str:
-    if sys.platform == "linux":
-        try:
-            proc_version = open("/proc/version").read()
-            if "Microsoft" in proc_version:
-                return "wsl"
-        except:
-            pass
-    return sys.platform
-
-def open_with_default_app(filename:str):
-    if filename == None:
-        return
-    platform = get_platform()
-    if platform == "darwin":
-        subprocess.call(("open", filename))
-    elif platform in ["win64", "win32"]:        os.startfile(filename.replace("/", "\\"))
-    elif platform == "wsl":
-        subprocess.call("cmd.exe /C start".split() + [filename])
-    else:  # linux variants
-        subprocess.call("xdg-open", filename)
-
-
-def prepare_for_batch(target_files) -> str:
-    print("Preparing temp files")
-    tempfolder = os.path.join(tempfile.gettempdir(), "rooptmp")
-    if os.path.exists(tempfolder):
-        shutil.rmtree(tempfolder)
-    Path(tempfolder).mkdir(parents=True, exist_ok=True)
-    for f in target_files:
-        newname = os.path.basename(f.name)
-        shutil.move(f.name, os.path.join(tempfolder, newname))
-    return tempfolder
-
-
-def zip(files, zipname):
-    with zipfile.ZipFile(zipname, "w") as zip_file:
-        for f in files:
-            zip_file.write(f, os.path.basename(f))
-
-
-def unzip(zipfilename: str, target_path: str):
-    with zipfile.ZipFile(zipfilename, "r") as zip_file:
-        zip_file.extractall(target_path)
-
-
-def mkdir_with_umask(directory):
-    oldmask = os.umask(0)
-    # mode needs octal
-    os.makedirs(directory, mode=0o775, exist_ok=True)
-    os.umask(oldmask)
-
-
-def open_folder(path: str):
-    platform = get_platform()
-    try:
-        if platform == "darwin":
-            subprocess.call(("open", path))
-        elif platform in ["win64", "win32"]:
-            open_with_default_app(path)
-        elif platform == "wsl":
-            subprocess.call("cmd.exe /C start".split() + [path])
-        else:  # linux variants
-            subprocess.Popen(["xdg-open", path])
-    except Exception as e:
-        traceback.print_exc()
-        pass
         # import webbrowser
         # webbrowser.open(url)
-
-
-def create_version_html() -> str:
-    import gradio  # only the legacy UI needs it
-
-    python_version = ".".join([str(x) for x in sys.version_info[0:3]])
-    versions_html = f"""
-python: <span title="{sys.version}">{python_version}</span>
-•
-torch: {getattr(torch, '__long_version__',torch.__version__)}
-•
-gradio: {gradio.__version__}
-"""
-    return versions_html
 
 
 def compute_cosine_distance(emb1, emb2) -> float:

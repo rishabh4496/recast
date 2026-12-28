@@ -11,7 +11,14 @@ export type Target = {
   frames: number; fps: number; duration: number;
 };
 /** A face found in a target. `box` is x1, y1, x2, y2 in target pixels. */
-export type TargetFace = { id: string; box: [number, number, number, number]; score: number; thumb: string };
+export type TargetFace = {
+  id: string; person: string; box: [number, number, number, number]; score: number; thumb: string;
+  to_face: [number, number, number, number, number, number];
+};
+
+export type Stroke = { kind: "original" | "swapped" | "erase"; size: number; points: [number, number][] };
+export type PaintKey = { frame: number; strokes: Stroke[] };
+export type Paint = { person: string; keys: PaintKey[] };
 
 export type SwapOptions = {
   mode: "all" | "first" | "in_order" | "selected";
@@ -65,7 +72,7 @@ export type Result = { name: string; size: number; created: number; kind: "image
 export type Selection = {
   options: SwapOptions; source_ids: string[]; assignments: { face_id: string; source_id: string }[];
 };
-export type JobRequest = Selection & { targets: { target_id: string; start: number; end: number }[]; batch?: string };
+export type JobRequest = Selection & { targets: { target_id: string; start: number; end: number; paint?: Paint[] }[]; batch?: string };
 
 /** Pictures of one person, saved on disk. The first picture is the cover. */
 export type Faceset = { id: string; name: string; created: number; updated: number; pictures: { id: string; url: string }[] };

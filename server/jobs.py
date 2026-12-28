@@ -15,7 +15,7 @@ FINISHED = {"done", "cancelled", "error"}
 
 @dataclass
 class Job:
-    items: list  # [(target, start, end)], end exclusive
+    items: list  # [(target, start, end, paints)], end exclusive
     options: SwapOptions
     face_sets: list
     target_faces: list
@@ -33,7 +33,7 @@ class Job:
 
     @property
     def total(self):
-        return sum(end - start for _, start, end in self.items)
+        return sum(end - start for _, start, end, _ in self.items)
 
     def info(self):
         elapsed = (self.finished or time.time()) - self.started if self.started else 0
@@ -44,9 +44,9 @@ class Job:
                 "total": self.total, "progress": round(self.done / self.total, 4) if self.total else 0,
                 "fps": round(fps, 2), "elapsed": round(elapsed, 1),
                 "seconds_left": None if left is None else round(left, 1),
-                "targets": [target.name for target, _, _ in self.items],
+                "targets": [target.name for target, *_ in self.items],
                 "items": [{"target_id": t.id, "name": t.name, "kind": t.kind, "start": start, "end": end}
-                          for t, start, end in self.items],
+                          for t, start, end, _ in self.items],
                 "batch": self.batch, "results": self.results, "created": self.created}
 
 
@@ -112,7 +112,7 @@ class JobQueue:
         return True
 
     def uses(self, target):
-        return any(job.state not in FINISHED and any(t is target for t, _, _ in job.items)
+        return any(job.state not in FINISHED and any(t is target for t, *_ in job.items)
                    for job in list(self.jobs.values()))
 
     def close(self):
@@ -171,13 +171,13 @@ class JobQueue:
                 last_told = time.monotonic()
                 self._tell(job)
 
-        failed = self.engine.run([(t.path, start, end, t.fps) for t, start, end in job.items], folder,
+        failed = self.engine.run([(t.path, start, end, t.fps, paints) for t, start, end, paints in job.items], folder,
                                  job.options, job.face_sets, job.target_faces, progress)
         if job.cancelled:
             return "cancelled", "Stopped"
         stamp = time.strftime("%Y%m%d-%H%M%S")
         missing = []
-        for target, _, _ in job.items:
+        for target, *_ in job.items:
             # exactly one file per input; "__temp" files are leftovers of a failed step
             made = next((f for f in folder.glob(f"{target.path.stem}.*") if f.stat().st_size), None)
             if made is None:

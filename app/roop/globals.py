@@ -1,31 +1,16 @@
 from settings import Settings
 from typing import List
 
-source_path = None
-target_path = None
 output_path = None
-target_folder_path = None
-startup_args = None
-
 cuda_device_id = 0
-frame_processors: List[str] = []
-keep_fps = None
-keep_frames = None
 keep_models = False  # keep models loaded between batches
 autorotate_faces = None
 skip_audio = None
-wait_after_extraction = None
-many_faces = None
-use_batch = None
-source_face_index = 0
-target_face_index = 0
-face_position = None
 video_encoder = None
 video_quality = None
 max_memory = None
 execution_providers: List[str] = ['CUDAExecutionProvider', 'CPUExecutionProvider']
 execution_threads = None
-headless = None
 log_level = 'debug'
 selected_enhancer = None
 subsample_size = 256
@@ -42,18 +27,9 @@ processing = False
 g_current_face_analysis = None
 g_desired_face_analysis = None
 
-FACE_ENHANCER = 'GPEN'
-
 INPUT_FACESETS = []
 TARGET_FACES = []
 
 
-IMAGE_CHAIN_PROCESSOR = None
-VIDEO_CHAIN_PROCESSOR = None
-BATCH_IMAGE_CHAIN_PROCESSOR = None
-
 CFG: Settings = None
-
-use_3d_recon = False
-
 

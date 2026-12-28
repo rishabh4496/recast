@@ -2,6 +2,7 @@ import { useId, useMemo, useRef, useState, type ChangeEvent, type DragEvent } fr
 import { frameUrl } from "../api/client";
 import type { Target } from "../api/types";
 import { modelCards } from "../controls/modelInfo";
+import { isPainted } from "../paint/strokes";
 import { missingFor, setupFor, useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
 
@@ -117,6 +118,7 @@ function ClipCard({ target, selected, onSelect }: { target: Target; selected: bo
   const sources = useStore((s) => s.sources);
   const catalogue = useStore((s) => s.catalogue);
   const missing = useStore((s) => missingFor(s, target.id));
+  const painted = useStore((s) => isPainted(s.paint[target.id]));
   const hasShared = useStore((s) => Boolean(s.shared));
   const setOwnSetup = useStore((s) => s.setOwnSetup);
   const setSkipped = useStore((s) => s.setSkipped);
@@ -155,6 +157,7 @@ function ClipCard({ target, selected, onSelect }: { target: Target; selected: bo
         </div>
         <div className="bat-clip-state">
           <span className={`bat-setup-badge${own ? " is-own" : ""}`}>{own ? "Own settings" : "Shared settings"}</span>
+          {painted && <span className="bat-painted-chip" role="status">🖌️ Painted</span>}
           <button type="button" className="bat-participation" aria-pressed={!skipped} onClick={() => setSkipped(target.id, !skipped)}>
             <span aria-hidden>{skipped ? "⏭️" : "✅"}</span> {skipped ? "Skipped" : "In batch"}
           </button>

@@ -107,6 +107,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
   onSelectTarget: (id: string) => void;
 }) {
   const playing = useStore((s) => s.playing);
+  const paints = useStore((s) => s.paint[target.id]);
   const trim = useStore((s) => s.trims[target.id]) ?? ([0, target.frames] as Trim);
   const faceFrame = useStore((s) => s.peopleFrame[target.id]);
   const setPlaying = useStore((s) => s.setPlaying);
@@ -138,6 +139,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
   const trimEnd = clamp(trim[1], trimStart + 1, target.frames);
   const isTrimmed = trimStart > 0 || trimEnd < target.frames;
   const aspect = target.height > 0 ? target.width / target.height : 16 / 9;
+  const paintFrames = useMemo(() => [...new Set((paints ?? []).flatMap((item) => item.keys.map((key) => key.frame)))], [paints]);
 
   // Keep viewport width synchronized with the lane container.
   useEffect(() => {
@@ -264,6 +266,8 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
         const next = state.frame + (key === "ArrowRight" ? step : -step);
         state.setFrame(next);
         setView((prev) => ensureFrameVisible(prev, clamp(next, 0, target.frames - 1)));
+      } else if ((key === "[" || key === "]") && state.paintMode) {
+        return; // the size of the brush, see Stage
       } else if (key === "[") {
         event.preventDefault();
         setStartHere();
@@ -530,6 +534,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
           onPointerLeave={leaveTrack}
         >
           <div className="tl-ruler" aria-hidden="true">
+            {paintFrames.map((frame) => <i key={frame} className="tl-paint-pin" style={{ transform: `translate3d(${frameToX(view, frame).toFixed(1)}px, 0, 0) translateX(-50%)` }} />)}
             {ticks.map((tick, index) => (
               <div
                 key={`${tick.major ? "M" : "m"}-${tick.frame}-${index}`}

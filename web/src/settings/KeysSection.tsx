@@ -17,12 +17,16 @@ const GROUPS: KeyGroup[] = [
   {
     title: "Stage", emoji: "🖼️", where: "A photo or video is on the stage.",
     keys: [
+      { keys: "B", what: "Start or stop painting" },
+      { keys: "[ / ]", what: "While painting: smaller or larger brush, also Alt + scroll" },
+      { keys: "Ctrl + Z", what: "Undo the last stroke of paint" },
+      { keys: "Ctrl + Y", what: "Bring it back" },
       { keys: "O (hold)", what: "See the original for a moment" },
       { keys: "+ / -", what: "Zoom in or out" },
       { keys: "0", what: "Fit the picture in the stage" },
       { keys: "1", what: "Show the picture at actual size" },
       { keys: "Scroll or pinch", what: "Zoom around the pointer" },
-      { keys: "Drag", what: "Move around a zoomed picture" },
+      { keys: "Drag", what: "Move around a zoomed picture. While painting, hold Shift or use the middle button" },
       { keys: "Double-click", what: "Zoom in on that spot, or fit again" },
     ],
   },

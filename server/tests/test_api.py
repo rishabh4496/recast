@@ -24,22 +24,26 @@ class FakeEngine(Engine):
         super().__init__()
         self.release, self.seen, self.fail, self.ran = threading.Event(), None, None, []
         self.release.set()
+        self.looks, self.paints = np.array([1.0, 0, 0]), None
 
     def _start(self):
         self.g, self.provider = SimpleNamespace(processing=False), "Fake"
 
     def detect(self, frame):
-        return [SimpleNamespace(bbox=np.array([10, 10, 60, 60.0]), det_score=0.9)] if frame.mean() > 10 else []
+        return [SimpleNamespace(bbox=np.array([10, 10, 60, 60.0]), det_score=0.9, embedding=self.looks)] if frame.mean() > 10 else []
+
+    def square(self, face):
+        return [0.02, 0, -0.2, 0, 0.02, -0.2]
 
     def _face_set(self, pairs):
         return SimpleNamespace(faces=[f for f, _ in pairs], ref_images=[i for _, i in pairs])
 
-    def preview(self, frame, options, face_sets, target_faces):
-        self.seen = (options, face_sets, target_faces)
+    def preview(self, frame, options, face_sets, target_faces, paints=(), number=0):
+        self.seen, self.paints = (options, face_sets, target_faces), paints
         return frame
 
     def run(self, items, output_dir, options, face_sets, target_faces, on_progress):
-        for path, *_ in items:
+        for path, _, _, _, self.paints in items:
             self.ran.append(path.stem)
             on_progress(1)
             while not self.release.wait(0.01):
@@ -211,6 +215,47 @@ class ApiTest(unittest.TestCase):
         body["assignments"] = [{"face_id": face["id"], "source_id": source}]
         self.assertEqual(self.client.post("/api/preview", json=body).status_code, 200)
         self.assertEqual([len(x) for x in self.engine.seen[1:]], [1, 1])
+
+    def test_paint_reaches_the_right_person(self):
+        source, target = self.ready()
+
+        def look(key, *looks):
+            self.engine.looks = np.array(looks, float)
+            face = self.client.post(f"/api/targets/{key}/faces").json()[0]
+            self.assertEqual(len(face["to_face"]), 6)
+            return face["person"]
+        one = look(target, 1, 0, 0)
+        self.assertEqual(look(target, 0.9, 0.3, 0), one)
+        other = look(target, 0, 0, 1)
+        self.assertNotEqual(other, one)
+
+        stroke = {"kind": "original", "size": 0.1, "points": [[0.5, 0.5], [0.6, 0.5]]}
+        paint = [{"person": one, "keys": [{"frame": 0, "strokes": [stroke]}, {"frame": 9, "strokes": []}]},
+                 {"person": other, "keys": [{"frame": 0, "strokes": []}]}]
+        copy = self.client.post(f"/api/targets/{target}/copy").json()["id"]
+        for key in (target, copy):
+            response = self.client.post("/api/preview", json={"source_ids": [source], "target_id": key, "paint": paint})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(len(self.engine.paints), 1, "nothing is painted on the other person")
+            self.assertGreater(self.engine.paints[0].embedding[0], 1)
+            self.assertIsNotNone(self.engine.paints[0].at(8))
+            self.assertIsNone(self.engine.paints[0].at(9))
+        self.engine.paints = None
+        body = {"source_ids": [source], "targets": [{"target_id": target, "paint": paint}]}
+        job = self.wait(self.client.post("/api/jobs", json=body).json())
+        self.assertEqual((job["state"], len(self.engine.paints)), ("done", 1))
+        self.engine.paints = None
+        self.wait(self.client.post(f"/api/jobs/{job['id']}/retry").json())
+        self.assertEqual(len(self.engine.paints), 1, "trying again keeps the paint")
+
+        for wrong, status in (({**paint[0], "person": "nobody"}, 404),
+                              ({"person": one, "keys": [{"frame": 0}, {"frame": 0}]}, 422),
+                              ({"person": one, "keys": [{"strokes": [{**stroke, "kind": "gone"}]}]}, 422),
+                              ({"person": one, "keys": [{"strokes": [{**stroke, "points": []}]}]}, 422)):
+            body["targets"][0]["paint"] = [wrong]
+            self.assertEqual(self.client.post("/api/jobs", json=body).status_code, status)
+        body["targets"][0]["paint"] = [paint[0], paint[0]]
+        self.assertEqual(self.client.post("/api/jobs", json=body).status_code, 422)
 
     def test_bad_input_is_refused(self):
         source, target = self.ready()

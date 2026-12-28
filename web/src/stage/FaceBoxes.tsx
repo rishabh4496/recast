@@ -6,7 +6,7 @@ const NONE: TargetFace[] = [];
 
 /** Brackets around the people found in this frame; click one to give them a face. */
 export function FaceBoxes({ targetId }: { targetId: string }) {
-  const visible = useStore((s) => s.options?.mode === "selected" && !s.playing && s.peopleFrame[targetId] === s.frame);
+  const visible = useStore((s) => s.options?.mode === "selected" && !s.paintMode && !s.playing && s.peopleFrame[targetId] === s.frame);
   const faces = useStore((s) => s.people[targetId] ?? NONE);
   const sources = useStore((s) => s.sources), assignments = useStore((s) => s.assignments), assign = useStore((s) => s.assign);
   const [open, setOpen] = useState<string | null>(null);

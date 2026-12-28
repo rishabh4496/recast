@@ -71,6 +71,7 @@ class Track:
         self.unsure = 0      # frames in a row with a poor score
         self.identity = None
         self.choice = None   # what the caller decided about this person
+        self.paint = None    # and which painted mask belongs to it
 
     @property
     def last(self):

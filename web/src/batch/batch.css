@@ -56,6 +56,7 @@
 .bat-clip-state { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .bat-setup-badge, .bat-ready-chip, .bat-missing, .bat-participation { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--ink-2); font-size: 11px; line-height: 1.2; }
 .bat-setup-badge.is-own { border-color: var(--accent); color: var(--ink); }
+.bat-painted-chip { display: inline-flex; align-items: center; gap: 3px; min-height: 22px; padding: 2px 7px; border: 1px solid var(--accent); border-radius: 999px; background: var(--raise-2); color: var(--ink); font-size: 11px; line-height: 1.2; }
 .bat-ready-chip { border-color: var(--ok); color: var(--ink); }
 .bat-missing { border-color: var(--hot); color: var(--hot-ink); background: var(--hot); }
 .bat-participation { cursor: pointer; }

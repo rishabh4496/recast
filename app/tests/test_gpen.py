@@ -72,7 +72,7 @@ class Zero(unittest.TestCase):
 class Paste(unittest.TestCase):
     def test_close_up_keeps_the_detail_of_1024_pixels(self):
         m = ProcessMgr(None)
-        m.options = SimpleNamespace(blend_ratio=1.0, show_face_area_overlay=False)
+        m.options = SimpleNamespace(blend_ratio=1.0)
         lines = np.zeros((1024, 1024, 3), np.uint8)
         lines[:, ::2] = 255
         frame = np.full((1200, 1200, 3), 128, np.uint8)

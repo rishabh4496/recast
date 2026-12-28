@@ -87,4 +87,5 @@
 .lib-row-text { display: grid; min-width: 0; }
 .lib-row-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 13px/1.25 var(--font-body); }
 .lib-own { font-weight: 650; }
+.lib-painted { font-weight: 650; color: var(--accent); }
 .lib-row-text small { font-size: 12px; color: var(--ink-2); }

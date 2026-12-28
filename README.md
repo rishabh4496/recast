@@ -49,6 +49,13 @@ Recast takes the first free port from 8600 up and prints its address. `--port 90
 **Batch** swaps many files, each with its own settings. **Face sets** keeps several pictures of one person together,
 which gives a better likeness. **Settings** has themes, animations, the output folder and the number of threads.
 
+### Painted masks
+
+**Paint** above the picture (key **B**) lets you decide by hand what gets swapped: **Keep original** for glasses, hair or
+a hand, **New face** where the automatic mask went too far. The paint sticks to the face and follows it through the
+video. When something changes, go to that frame and click **New mask from here**: each mask holds until the next one
+starts. Reloading or closing the page removes the paint.
+
 ### Face swappers
 
 | Model | Notes |

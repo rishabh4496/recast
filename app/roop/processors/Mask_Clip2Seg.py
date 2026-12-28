@@ -30,7 +30,7 @@ class Mask_Clip2Seg():
             conditional_download(resolve_relative_path('../models/CLIP'), ['https://huggingface.co/countfloyd/deepfake/resolve/main/rd64-uni-refined.pth'])
             self.model_clip = CLIPDensePredT(version='ViT-B/16', reduce_dim=64, complex_trans_conv=True)
             self.model_clip.eval();
-            self.model_clip.load_state_dict(torch.load('models/CLIP/rd64-uni-refined.pth', map_location=torch.device('cpu')), strict=False)
+            self.model_clip.load_state_dict(torch.load(resolve_relative_path('../models/CLIP/rd64-uni-refined.pth'), map_location=torch.device('cpu')), strict=False)
 
         device = torch.device(self.plugin_options["devicename"])
         self.model_clip.to(device)
@@ -63,7 +63,7 @@ class Mask_Clip2Seg():
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             transforms.Resize((256, 256)),
         ])
-        img = transform(img1).unsqueeze(0)
+        img = transform(cv2.cvtColor(img1, cv2.COLOR_BGR2RGB)).unsqueeze(0)
 
         prompts = keywords.split(',')
         with THREAD_LOCK_CLIP:

@@ -1,6 +1,6 @@
 import type {
   About, Catalogue, Faceset, Job, JobRequest, Preset, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage,
-  Target, TargetFace,
+  Paint, Target, TargetFace,
 } from "./types";
 
 export class ApiError extends Error {
@@ -45,10 +45,10 @@ export const api = {
   copyTarget: (id: string) => send<Target>("POST", `/api/targets/${id}/copy`),
   deleteTarget: (id: string) => send<void>("DELETE", `/api/targets/${id}`),
   findFaces: (id: string, frame: number) => send<TargetFace[]>("POST", `/api/targets/${id}/faces?frame=${frame}`),
-  preview: async (selection: Selection, target_id: string, frame: number, signal: AbortSignal) => {
+  preview: async (selection: Selection, target_id: string, frame: number, signal: AbortSignal, paint?: Paint[]) => {
     const response = await request("/api/preview", {
       method: "POST", headers: { "Content-Type": "application/json" }, signal,
-      body: JSON.stringify({ ...selection, target_id, frame }),
+      body: JSON.stringify({ ...selection, target_id, frame, ...(paint?.length ? { paint } : {}) }),
     });
     return { blob: await response.blob(), seconds: Number(response.headers.get("X-Swap-Seconds")) };
   },

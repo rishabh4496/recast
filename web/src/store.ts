@@ -1,8 +1,9 @@
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
-  Catalogue, EngineInfo, Faceset, Gpu, Job, JobRequest, Preset, Queue, Result, Selection, ServerSettings, Source, SwapOptions, Target, TargetFace,
+  Catalogue, EngineInfo, Faceset, Gpu, Job, JobRequest, Paint, Preset, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
 } from "./api/types";
+import { usefulPaint } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
 import { LAYOUT, type LayoutSizes } from "./layout/sizes";
 import { themes, type ThemeId } from "./theme/themes";
@@ -30,6 +31,11 @@ const PREFS: Prefs = {
   labels: true, textSize: 1, effect: "mask", effectSpeed: 1, effectStrength: 1, notify: false, chime: true, showResults: true,
 };
 
+/** What painting does. `size` is the diameter, 1 is the whole face square. */
+export type Brush = { kind: Stroke["kind"]; size: number; visible: boolean };
+/** The faces of one frame, `key` is `target:frame`. */
+export type PaintFaces = { key: string; faces: TargetFace[]; state: "finding" | "ready" | "failed"; error?: string };
+
 type State = {
   connected: boolean; engine: EngineInfo; gpu: Gpu | null; catalogue: Catalogue | null;
   sources: Source[]; sourceId: string | null;
@@ -39,6 +45,13 @@ type State = {
   trims: Record<string, Trim>;
   people: Record<string, TargetFace[]>; // faces found per target
   peopleFrame: Record<string, number>; // the frame their boxes belong to
+  paint: Record<string, Paint[]>; // painted masks per target
+  paintPast: Record<string, Paint[][]>; paintFuture: Record<string, Paint[][]>; // for undo and redo
+  paintMode: boolean;
+  brush: Brush;
+  paintFaces: PaintFaces | null; // the faces that can be painted right now
+  paintPeople: Record<string, TargetFace[]>; // everyone met while painting, as first seen
+  paintPerson: string | null; // whose masks the tools show
   assignments: Record<string, string>; // target face id -> source id
   // `options` and `sourceId` are the setup of the clip on the stage. Clips without a setup of their own share one.
   options: SwapOptions | null; // null until the server has sent its defaults
@@ -73,6 +86,12 @@ type Actions = {
   setPlaying(playing: boolean): void;
   setTrim(id: string, trim: Trim): void; // clamped, at least one frame long
   findFaces(): Promise<void>; // in the current frame; also switches to mode "selected"
+  setPaintMode(on: boolean): void;
+  setBrush(patch: Partial<Brush>): void; // the size is clamped
+  findPaintFaces(): Promise<void>; // in the current frame
+  changePaint(change: (paint: Paint[]) => Paint[]): void; // of the clip on the stage; can be undone
+  undoPaint(): void;
+  redoPaint(): void;
   assign(faceId: string, sourceId: string | null): void;
   setOption<K extends keyof SwapOptions>(key: K, value: SwapOptions[K]): void;
   setOptions(patch: Partial<SwapOptions>): void;
@@ -181,6 +200,16 @@ export const useStore = create<State & Actions>()((set, get) => {
     showSetup(get().targetId);
     touch();
   };
+  /** Undo and redo: take the last state from one pile and put the present one on the other. */
+  const stepPaint = (from: "paintPast" | "paintFuture", to: "paintPast" | "paintFuture") => {
+    const { targetId, paint } = get(), state = targetId && get()[from][targetId]?.at(-1);
+    if (!targetId || !state) return;
+    set({
+      [from]: { ...get()[from], [targetId]: get()[from][targetId].slice(0, -1) }, paint: { ...paint, [targetId]: state },
+      [to]: { ...get()[to], [targetId]: [...(get()[to][targetId] ?? []), paint[targetId] ?? []] },
+    } as Partial<State>);
+    touch();
+  };
   /** Setups must not point at faces that are gone. */
   const checkSources = (sources: Source[]) => {
     const fix = (setup: Setup): Setup =>
@@ -214,7 +243,9 @@ export const useStore = create<State & Actions>()((set, get) => {
   return {
     connected: false, engine: { state: "starting", message: "Connecting", provider: null }, gpu: null, catalogue: null,
     sources: [], sourceId: null, targets: [], targetId: null, frame: 0, playing: false, trims: {},
-    people: {}, peopleFrame: {}, assignments: {}, options: null, shared: null, setups: {}, skipped: {},
+    people: {}, peopleFrame: {}, assignments: {},
+    paint: {}, paintPast: {}, paintFuture: {}, paintMode: false, brush: { kind: "original", size: 0.08, visible: true }, paintFaces: null, paintPeople: {}, paintPerson: null,
+    options: null, shared: null, setups: {}, skipped: {},
     presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
     prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, livePreview: true, preview: NO_PREVIEW,
     jobs: [], results: [], viewing: null, uploading: null, findingFaces: false,
@@ -331,6 +362,9 @@ export const useStore = create<State & Actions>()((set, get) => {
         const targets = get().targets.filter((target) => target.id !== id);
         const gone = new Set((get().people[id] ?? []).map((face) => face.id));
         const { [id]: _, ...setups } = get().setups;
+        const without = <T,>(items: Record<string, T>) => Object.fromEntries(Object.entries(items).filter(([key]) => key !== id));
+        const { paint, paintPast, paintFuture, paintPeople } = get();
+        set({ paint: without(paint), paintPast: without(paintPast), paintFuture: without(paintFuture), paintPeople: without(paintPeople) });
         set({ targets, setups, assignments: Object.fromEntries(Object.entries(get().assignments).filter(([face]) => !gone.has(face))) });
         if (get().targetId !== id) return;
         if (targets[0]) get().selectTarget(targets[0].id);
@@ -402,7 +436,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       const request = (previewRequest = new AbortController());
       set({ preview: { ...get().preview, loading: true, error: null } });
       try {
-        const { blob, seconds } = await api.preview(selection, targetId, frame, request.signal);
+        const { blob, seconds } = await api.preview(selection, targetId, frame, request.signal, usefulPaint(get().paint[targetId]));
         if (request !== previewRequest || request.signal.aborted) return;
         const old = get().preview.url;
         set({ preview: { url: URL.createObjectURL(blob), key: `${targetId}:${frame}`, loading: false, error: null, seconds } });
@@ -413,6 +447,44 @@ export const useStore = create<State & Actions>()((set, get) => {
       }
     },
 
+    setPaintMode(on) {
+      if (on && (!get().targetId || get().viewing)) return;
+      if (on && get().playing) get().setPlaying(false);
+      set({ paintMode: on });
+    },
+    setBrush: (patch) => {
+      const brush = { ...get().brush, ...patch };
+      set({ brush: { ...brush, size: clamp(brush.size, 0.01, 0.5) } });
+    },
+    async findPaintFaces() {
+      const { targetId, frame } = get(), key = `${targetId}:${frame}`;
+      if (!targetId) return;
+      set({ paintFaces: { key, faces: [], state: "finding" } });
+      const current = () => get().paintFaces?.key === key;
+      try {
+        const faces = await api.findFaces(targetId, frame);
+        const met = get().paintPeople[targetId] ?? [];
+        const people = [...met, ...faces.filter((face) => !met.some((other) => other.person === face.person))];
+        set({ paintPeople: { ...get().paintPeople, [targetId]: people } });
+        if (current()) set({ paintFaces: { key, faces, state: "ready" } });
+      } catch (error) {
+        if (!current()) return;
+        set({ paintFaces: { key, faces: [], state: "failed", error: error instanceof Error ? error.message : String(error) } });
+      }
+    },
+    changePaint(change) {
+      const { targetId, paint, paintPast, paintFuture } = get();
+      if (!targetId) return;
+      const before = paint[targetId] ?? [], after = change(before);
+      if (after === before) return;
+      set({
+        paint: { ...paint, [targetId]: after }, paintFuture: { ...paintFuture, [targetId]: [] },
+        paintPast: { ...paintPast, [targetId]: [...(paintPast[targetId] ?? []), before].slice(-100) },
+      });
+      touch();
+    },
+    undoPaint() { stepPaint("paintPast", "paintFuture"); },
+    redoPaint() { stepPaint("paintFuture", "paintPast"); },
     setOwnSetup(id, own) {
       const { shared, setups } = get(), { [id]: old, ...rest } = setups;
       if (!shared || own === Boolean(old)) return;
@@ -438,10 +510,11 @@ export const useStore = create<State & Actions>()((set, get) => {
     async duplicateTarget(id) {
       try {
         const copy = await api.copyTarget(id);
-        const { targets, trims, setups, shared } = get(), at = targets.findIndex((target) => target.id === id) + 1;
+        const { targets, trims, setups, shared, paint } = get(), at = targets.findIndex((target) => target.id === id) + 1;
         set({
           targets: [...targets.slice(0, at), copy, ...targets.slice(at)], trims: { ...trims, [copy.id]: trims[id] },
           setups: shared ? { ...setups, [copy.id]: setups[id] ?? shared } : setups,
+          paint: paint[id] ? { ...paint, [copy.id]: paint[id] } : paint, // never changed in place, so both can share it
         });
       } catch (error) { fail(error); }
     },
@@ -472,7 +545,8 @@ export const useStore = create<State & Actions>()((set, get) => {
         const missing = missingFor(get(), target.id);
         if (missing) { get().toast(chosen.length > 1 ? `${target.name}: ${missing}` : missing); return false; }
         const [start, end] = get().trims[target.id];
-        jobs.push({ ...selectionFor(get(), target.id)!, targets: [{ target_id: target.id, start, end }], ...(batch ? { batch } : {}) });
+        const paint = usefulPaint(get().paint[target.id]);
+        jobs.push({ ...selectionFor(get(), target.id)!, targets: [{ target_id: target.id, start, end, ...(paint.length ? { paint } : {}) }], ...(batch ? { batch } : {}) });
       }
       set({ playing: false });
       try {

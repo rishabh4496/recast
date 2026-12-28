@@ -1,4 +1,3 @@
-from typing import Any, List, Callable
 import cv2 
 import numpy as np
 import torch
@@ -6,17 +5,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.nn.utils.spectral_norm as SpectralNorm
 import threading
-from torchvision.ops import roi_align
 
 from math import sqrt
 
 from torchvision.transforms.functional import normalize
 
 from roop.typing import Face, Frame, FaceSet
+from roop.any_angle import warp_shrinking
 from roop.utilities import resolve_relative_path, conditional_download
 
 
 THREAD_LOCK_DMDNET = threading.Lock()
+MAX_REFERENCES = 10     # more pictures cost memory and add little
+MAX_DICTIONARIES = 4    # face sets to remember, they stay on the GPU
 
 
 class Enhance_DMDNet():
@@ -29,6 +30,7 @@ class Enhance_DMDNet():
         self.plugin_options: dict = None
         self.model_dmdnet = None
         self.torchdevice = None
+        self.dictionaries = {}      # id -> (face set, its dictionary); the face set keeps the id taken
 
     def Initialize(self, plugin_options:dict):
         if self.plugin_options is not None:
@@ -50,8 +52,8 @@ class Enhance_DMDNet():
 
 
     def Release(self):
-        del self.model_dmdnet
         self.model_dmdnet = None
+        self.dictionaries = {}
 
 
     # https://stackoverflow.com/a/67174339
@@ -74,137 +76,61 @@ class Enhance_DMDNet():
         
 
 
-    def check_bbox(self, imgs, boxes):
-        boxes = boxes.view(-1, 4, 4)
-        colors = [(0, 255, 0), (0, 255, 0), (255, 255, 0), (255, 0, 0)]
-        i = 0
-        for img, box in zip(imgs, boxes):
-            img = (img + 1)/2 * 255
-            img2 = img.permute(1, 2, 0).float().cpu().flip(2).numpy().copy()
-            for idx, point in enumerate(box):
-                cv2.rectangle(img2, (int(point[0]), int(point[1])), (int(point[2]), int(point[3])), color=colors[idx], thickness=2)
-            cv2.imwrite('dmdnet_{:02d}.png'.format(i), img2)
-            i += 1
+    def locations(self, face: Face, M):
+        """Where the eyes, nose and mouth are in the 512 px crop that M makes."""
+        points = np.asarray(self.landmarks106_to_68(face.landmark_2d_106), dtype=np.float32)
+        return get_component_location(points @ M[:, :2].T + M[:, 2])
 
 
-    def trans_points2d(self, pts, M):
-        new_pts = np.zeros(shape=pts.shape, dtype=np.float32)
-        for i in range(pts.shape[0]):
-            pt = pts[i]
-            new_pt = np.array([pt[0], pt[1], 1.0], dtype=np.float32)
-            new_pt = np.dot(M, new_pt)
-            new_pts[i] = new_pt[0:2]
-
-        return new_pts
+    def specific_dictionary(self, faceset: FaceSet):
+        """Details of the person's own features, taken from all pictures of a face set."""
+        from roop.ProcessMgr import ProcessMgr
+        images, places = [], []
+        for face, image in list(zip(faceset.faces, faceset.ref_images))[:MAX_REFERENCES]:
+            if face.landmark_2d_106 is None:
+                continue
+            M = ProcessMgr.crop_matrix(face, 512)
+            images.append(read_img_tensor(warp_shrinking(image, M, (512, 512))))
+            places.append(self.locations(face, M).unsqueeze(0))
+        if len(images) < 2:
+            return None, None, None
+        with torch.no_grad():
+            return self.model_dmdnet.generate_specific_dictionary(
+                sp_imgs=torch.cat(images).to(self.torchdevice), sp_locs=torch.cat(places))
 
 
     def enhance_face(self, ref_faceset: FaceSet, temp_frame, face: Face):
-        # preprocess
-        start_x, start_y, end_x, end_y = map(int, face['bbox'])
-        lm106 = face.landmark_2d_106
-        lq_landmarks = np.asarray(self.landmarks106_to_68(lm106))
+        if face.landmark_2d_106 is None:
+            return temp_frame
+        factor = 512 / temp_frame.shape[1]
+        if factor != 1:
+            temp_frame = cv2.resize(temp_frame, (512, 512), interpolation=cv2.INTER_AREA if factor < 1 else cv2.INTER_CUBIC)
+        places = self.locations(face, face.matrix * factor)
 
-        if temp_frame.shape[0] != 512 or temp_frame.shape[1] != 512:
-            # scale to 512x512
-            scale_factor = 512 / temp_frame.shape[1]
+        with THREAD_LOCK_DMDNET, torch.no_grad():
+            known = self.dictionaries.get(id(ref_faceset))
+            if known is None:       # the same for every frame
+                if len(self.dictionaries) >= MAX_DICTIONARIES:
+                    self.dictionaries.clear()
+                known = self.dictionaries[id(ref_faceset)] = (ref_faceset, self.specific_dictionary(ref_faceset))
+            sp_256, sp_128, sp_64 = known[1]
+            try:
+                generic, specific = self.model_dmdnet(lq=read_img_tensor(temp_frame).to(self.torchdevice),
+                                                      loc=places.unsqueeze(0), sp_256=sp_256, sp_128=sp_128, sp_64=sp_64)
+            except Exception as e:
+                print(f'Error {e} there may be something wrong with the detected component locations.')
+                return temp_frame
 
-            M = face.matrix * scale_factor
+        result = (generic if specific is None else specific) * 0.5 + 0.5
+        result = np.clip(result.squeeze(0).permute(1, 2, 0).float().cpu().numpy(), 0, 1) * 255.0
+        return cv2.cvtColor(result.astype(np.uint8), cv2.COLOR_RGB2BGR)
 
-            lq_landmarks = self.trans_points2d(lq_landmarks, M)
-            temp_frame = cv2.resize(temp_frame, (512,512), interpolation = cv2.INTER_AREA)
-
-        if temp_frame.ndim == 2:
-            temp_frame = cv2.cvtColor(temp_frame, cv2.COLOR_GRAY2RGB)  # GGG
-        # else:
-        #     temp_frame = cv2.cvtColor(temp_frame, cv2.COLOR_BGR2RGB)  # RGB
-
-        lq = read_img_tensor(temp_frame)
-
-        LQLocs = get_component_location(lq_landmarks)
-        # self.check_bbox(lq, LQLocs.unsqueeze(0))
-
-        # specific, change 1000 to 1 to activate
-        if len(ref_faceset.faces) > 1:
-            SpecificImgs = []
-            SpecificLocs = []
-            for i,face in enumerate(ref_faceset.faces):
-                lm106 = face.landmark_2d_106
-                lq_landmarks = np.asarray(self.landmarks106_to_68(lm106))
-                ref_image = ref_faceset.ref_images[i]
-                if ref_image.shape[0] != 512 or ref_image.shape[1] != 512:
-                    # scale to 512x512
-                    scale_factor = 512 / ref_image.shape[1]
-
-                    M = face.matrix * scale_factor
-
-                    lq_landmarks = self.trans_points2d(lq_landmarks, M)
-                    ref_image = cv2.resize(ref_image, (512,512), interpolation = cv2.INTER_AREA)
-
-                if ref_image.ndim == 2:
-                    temp_frame = cv2.cvtColor(temp_frame, cv2.COLOR_GRAY2RGB)  # GGG
-                # else:
-                #     temp_frame = cv2.cvtColor(temp_frame, cv2.COLOR_BGR2RGB)  # RGB
-
-                ref_tensor = read_img_tensor(ref_image)
-                ref_locs = get_component_location(lq_landmarks)
-                # self.check_bbox(ref_tensor, ref_locs.unsqueeze(0))
-
-                SpecificImgs.append(ref_tensor)
-                SpecificLocs.append(ref_locs.unsqueeze(0))
-
-            SpecificImgs = torch.cat(SpecificImgs, dim=0)
-            SpecificLocs = torch.cat(SpecificLocs, dim=0)
-            # check_bbox(SpecificImgs, SpecificLocs)
-            SpMem256, SpMem128, SpMem64 = self.model_dmdnet.generate_specific_dictionary(sp_imgs = SpecificImgs.to(self.torchdevice), sp_locs = SpecificLocs)
-            SpMem256Para = {}
-            SpMem128Para = {}
-            SpMem64Para = {}
-            for k, v in SpMem256.items():
-                SpMem256Para[k] = v
-            for k, v in SpMem128.items():
-                SpMem128Para[k] = v
-            for k, v in SpMem64.items():
-                SpMem64Para[k] = v
-        else:
-            # generic
-            SpMem256Para, SpMem128Para, SpMem64Para = None, None, None
-
-        with torch.no_grad():
-            with THREAD_LOCK_DMDNET:
-                try:
-                    GenericResult, SpecificResult = self.model_dmdnet(lq = lq.to(self.torchdevice), loc = LQLocs.unsqueeze(0), sp_256 = SpMem256Para, sp_128 = SpMem128Para, sp_64 = SpMem64Para)
-                except Exception as e:
-                    print(f'Error {e} there may be something wrong with the detected component locations.')
-                    return temp_frame
-        
-        if SpecificResult is not None:
-            save_specific = SpecificResult * 0.5 + 0.5
-            save_specific = save_specific.squeeze(0).permute(1, 2, 0).flip(2) # RGB->BGR
-            save_specific = np.clip(save_specific.float().cpu().numpy(), 0, 1) * 255.0
-            temp_frame =  save_specific.astype("uint8")
-            if False:
-                save_generic = GenericResult * 0.5 + 0.5
-                save_generic = save_generic.squeeze(0).permute(1, 2, 0).flip(2) # RGB->BGR
-                save_generic = np.clip(save_generic.float().cpu().numpy(), 0, 1) * 255.0
-                check_lq = lq * 0.5 + 0.5
-                check_lq = check_lq.squeeze(0).permute(1, 2, 0).flip(2) # RGB->BGR
-                check_lq = np.clip(check_lq.float().cpu().numpy(), 0, 1) * 255.0
-                cv2.imwrite('dmdnet_comparison.png', cv2.cvtColor(np.hstack((check_lq, save_generic, save_specific)),cv2.COLOR_RGB2BGR))
-        else:
-            save_generic = GenericResult * 0.5 + 0.5
-            save_generic = save_generic.squeeze(0).permute(1, 2, 0).flip(2) # RGB->BGR
-            save_generic = np.clip(save_generic.float().cpu().numpy(), 0, 1) * 255.0
-            temp_frame =  save_generic.astype("uint8")
-        temp_frame = cv2.cvtColor(temp_frame, cv2.COLOR_RGB2BGR)  # RGB
-        return temp_frame
-
-    
 
     def create(self, devicename):
         conditional_download(resolve_relative_path('../models'), ['https://github.com/csxmli2016/DMDNet/releases/download/v1/DMDNet.pth'])
         self.torchdevice = torch.device(devicename)
         model_dmdnet = DMDNet().to(self.torchdevice)
-        weights = torch.load('./models/DMDNet.pth')
+        weights = torch.load(resolve_relative_path('../models/DMDNet.pth'))
         model_dmdnet.load_state_dict(weights, strict=True)
 
         model_dmdnet.eval()
@@ -218,8 +144,8 @@ class Enhance_DMDNet():
 
 
 
-def read_img_tensor(Img=None): #rgb -1~1 
-    Img = Img.transpose((2, 0, 1))/255.0
+def read_img_tensor(Img): #bgr picture -> rgb -1~1
+    Img = Img[:, :, ::-1].transpose((2, 0, 1))/255.0
     Img = torch.from_numpy(Img).float()
     normalize(Img, [0.5,0.5,0.5], [0.5,0.5,0.5], inplace=True)
     ImgTensor = Img.unsqueeze(0)

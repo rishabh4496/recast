@@ -1,6 +1,6 @@
 class ProcessOptions:
 
-    def __init__(self, processordefines:dict, face_distance,  blend_ratio, swap_mode, selected_index, masking_text, imagemask, num_steps, subsample_size, show_face_area, restore_original_mouth, show_mask=False, use_3d_recon=False,
+    def __init__(self, processordefines:dict, face_distance,  blend_ratio, swap_mode, selected_index, masking_text, num_steps, subsample_size, restore_original_mouth, use_3d_recon=False,
                  use_source_bank=False, use_frontalization=False, frontalization_threshold=25.0, swap_model='inswapper',
                  inner_mouth_blend=0.0, expression_strength=0.0,
                  expression_preset=None, steady_video=False):
@@ -10,10 +10,7 @@ class ProcessOptions:
         self.swap_mode = swap_mode
         self.selected_index = selected_index
         self.masking_text = masking_text
-        self.imagemask = imagemask
         self.num_swap_steps = num_steps
-        self.show_face_area_overlay = show_face_area
-        self.show_face_masking = show_mask
         self.subsample_size = subsample_size
         self.restore_original_mouth = restore_original_mouth
         self.max_num_reuse_frame = 15

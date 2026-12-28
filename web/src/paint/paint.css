@@ -1,0 +1,43 @@
+/* Painted masks: the surface over the picture and its tools */
+.paint-surface { position: absolute; inset: 0; z-index: 3; width: 100%; height: 100%; overflow: visible; --px: calc(1px / var(--zoom, 1)); cursor: none; touch-action: none; }
+.stage[data-dragging] .paint-surface { cursor: grabbing; }
+.paint-surface * { pointer-events: none; }
+.paint-fill-original { fill: #2f9bff; } .paint-fill-swapped { fill: #ff9d2e; }
+.paint-layer { opacity: 0.5; }
+.paint-face polygon { fill: none; stroke: rgb(255 255 255 / 0.65); stroke-width: calc(1.5 * var(--px)); stroke-dasharray: calc(6 * var(--px)) calc(5 * var(--px)); }
+.paint-face .paint-face-back { stroke: rgb(0 0 0 / 0.55); stroke-width: calc(3 * var(--px)); stroke-dasharray: none; }
+.paint-face.is-active polygon:not(.paint-face-back) { stroke: white; stroke-width: calc(2 * var(--px)); stroke-dasharray: none; }
+.paint-face text { fill: white; font: 650 calc(13 * var(--px)) var(--font-body); paint-order: stroke; stroke: rgb(0 0 0 / 0.75); stroke-width: calc(3 * var(--px)); }
+.paint-cursor circle { fill: none; stroke: white; stroke-width: calc(1.5 * var(--px)); } .paint-cursor .paint-cursor-back { stroke: rgb(0 0 0 / 0.7); stroke-width: calc(4 * var(--px)); }
+
+.paint-bar { position: absolute; z-index: 6; left: 50%; bottom: 64px; transform: translateX(-50%); display: grid; gap: 6px; width: max-content; max-width: calc(100% - 24px); padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); backdrop-filter: blur(var(--blur)) saturate(1.3); box-shadow: 0 10px 30px rgb(0 0 0 / 0.22); }
+.paint-row { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 5px; min-width: 0; }
+.paint-tool, .paint-person { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); color: var(--ink-2); font: 650 12px/1 var(--font-body); white-space: nowrap; cursor: pointer; }
+.paint-tool[aria-pressed="true"], .paint-person[aria-pressed="true"] { background: var(--raise-2); color: var(--ink); box-shadow: inset 0 0 0 2px var(--swatch, var(--accent)); }
+.paint-tool.is-original { --swatch: #2f9bff; } .paint-tool.is-swapped { --swatch: #ff9d2e; }
+.paint-person { padding-left: 4px; border-radius: 999px; } .paint-person img { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; }
+.paint-bar .field { width: 150px; gap: 0 6px; font-size: 12px; } .paint-bar .toggle { width: auto; gap: 8px; min-height: 34px; padding-inline: 6px; font-size: 12px; }
+.paint-bar .btn { min-height: 34px; padding: 0 9px; gap: 5px; font-size: 12px; }
+.paint-masks { flex-wrap: nowrap; justify-content: safe center; overflow-x: auto; scrollbar-width: thin; } .paint-masks > * { flex: none; }
+.paint-key { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; background: var(--raise); overflow: hidden; }
+.paint-key button { min-height: 30px; padding: 0 10px; border: 0; background: none; color: var(--ink-2); font: 600 12px/1 var(--font-body); white-space: nowrap; cursor: pointer; }
+.paint-key button:first-child { padding-right: 4px; } .paint-key button:hover { color: var(--ink); }
+.paint-key:has([aria-current="true"]) { border-color: var(--accent); background: var(--raise-2); } .paint-key [aria-current="true"] { color: var(--ink); }
+.paint-end { flex-wrap: nowrap; } .paint-end > :not(.paint-hint) { flex: none; }
+.paint-hint { flex: 1 1 0; min-width: 0; padding-left: 4px; color: var(--ink-2); font: 500 12px/1.35 var(--font-body); text-wrap: pretty; }
+.paint-hint button { margin-left: 8px; border: 0; background: none; color: var(--ink); font: inherit; font-weight: 650; text-decoration: underline; cursor: pointer; }
+
+/* Little room: words go under the emojis, or away where the emoji says enough */
+@container stage (max-width: 760px) {
+  .paint-bar { gap: 4px; padding: 6px 8px; }
+  .paint-hint.is-tip { display: none; }
+  .paint-row { gap: 4px; } .paint-end { justify-content: center; }
+  .paint-row:first-child .btn > span:not(.btn-emoji) { display: none; }
+  .paint-bar .field { width: 104px; }
+  .paint-bar :is(.toggle, .btn), .paint-tool { min-height: 30px; }
+}
+@container stage (max-width: 520px) {
+  .paint-tool { flex-direction: column; gap: 3px; padding: 4px 6px; font-size: 10px; }
+  .paint-row:first-child .btn { padding: 0 4px; } .paint-bar .field { width: 76px; font-size: 10px; }
+  .paint-row:first-child { gap: 2px; }
+}

@@ -2,6 +2,7 @@ import { motion } from "motion/react";
 import { useMemo, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type PointerEvent } from "react";
 import { frameUrl } from "../api/client";
 import type { Source, SwapOptions, TargetFace } from "../api/types";
+import { isPainted } from "../paint/strokes";
 import { useStore, useTarget } from "../store";
 import { Button, IconButton, Panel } from "../ui/ui";
 import "./library.css";
@@ -310,6 +311,7 @@ function Media() {
   const targets = useStore((s) => s.targets);
   const targetId = useStore((s) => s.targetId);
   const setups = useStore((s) => s.setups);
+  const paint = useStore((s) => s.paint);
   const adding = useStore((s) => s.uploading === "targets");
   const addTargets = useStore((s) => s.addTargets);
   const selectTarget = useStore((s) => s.selectTarget);
@@ -342,6 +344,7 @@ function Media() {
                     <strong title={target.name}>{target.name}</strong>
                     <small>{target.kind === "video" ? `🎞️ Video · ${clock(target.duration)}` : "🖼️ Photo"}</small>
                     {setups[target.id] && <small className="lib-own">🎛️ Own settings</small>}
+                    {isPainted(paint[target.id]) && <small className="lib-painted">🖌️ Painted</small>}
                   </span>
                 </button>
                 <IconButton className="lib-tool" emoji="🗑️" text="Remove" label={`Remove ${target.name}`} onClick={() => void removeTarget(target.id)} />

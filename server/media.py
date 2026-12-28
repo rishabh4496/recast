@@ -48,7 +48,8 @@ class Target:
     frames: int
     fps: float
     has_audio: bool = False
-    faces: dict = field(default_factory=dict)  # face id -> (face, thumbnail)
+    faces: dict = field(default_factory=dict)  # face id -> (face, thumbnail, frame)
+    people: dict = field(default_factory=dict)  # person id -> embedding, see Engine.people
 
     def info(self):
         return {"id": self.id, "name": self.name, "kind": self.kind, "width": self.width,

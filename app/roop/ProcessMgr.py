@@ -7,6 +7,7 @@ from roop.ProcessOptions import ProcessOptions
 
 from roop.any_angle import TEMPLATE, move, scale_of, similarity, warp_shrinking
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
+from roop.paint import match as match_paint
 from roop.steady import Link, steady
 from roop.face_util import get_all_faces_auto, get_face_analyser, measure_face, rotate_anticlockwise, rotate_clockwise
 from roop.utilities import compute_cosine_distance, get_device, str_to_class
@@ -152,7 +153,6 @@ class ProcessMgr():
         'dmdnet'            : 'Enhance_DMDNet',
         'gpen'              : 'Enhance_GPEN',
         'restoreformer++'   : 'Enhance_RestoreFormerPPlus',
-        'filter_generic'    : 'Frame_Filter',
     }
 
     def __init__(self, progress):
@@ -161,7 +161,6 @@ class ProcessMgr():
         # and prevented VRAM from being released between runs).
         self.input_face_datas = []
         self.target_face_datas = []
-        self.imagemask = None
         self.processors = []
         self.options = None
         self.num_threads = 1
@@ -175,9 +174,6 @@ class ProcessMgr():
         self.last_found_bboxes = None  # np.ndarray of shape (N, 4) — last detected face bboxes
         self.expression_driving_data = None  # cached output of ExpressionReenactor.prepare_preset()
         self.skipped_frame_indices = []  # 0-based indices of frames dropped by SKIP_FRAME action
-        # Per-faceset canvas masks: {faceset_idx (int): {'exclude_mask': arr, 'include_mask': arr,
-        #                                                  'ref_kps': arr, 'is_canonical': bool}}
-        self.face_masks = {}
         self.first_track = None         # the person 'first' mode stays with in a video
         self.last_links = {}            # (track, face set) -> steady.Link of the latest frame
         self.num_failed_frames = 0      # frames written unswapped because of a GPU error
@@ -229,81 +225,6 @@ class ProcessMgr():
             else:
                 print(f"Not using {module}")
         self.processors = newprocessors
-
-        # ── Parse manual mask JSON (written by the canvas masking modal) ──────
-        # New format: {"0": {"exclude": "data:...", "canonical": true}, "1": {...}}
-        # Old format: {"exclude": "data:...", "canonical": true}  (treated as faceset 0)
-        # face_masks: {faceset_idx (int): {'exclude_mask': arr, 'include_mask': arr,
-        #                                   'ref_kps': arr, 'is_canonical': bool}}
-        self.face_masks = {}
-        mask_src = self.options.imagemask
-        if isinstance(mask_src, str) and mask_src.strip().startswith('{'):
-            try:
-                import json as _json, base64 as _b64
-                raw = _json.loads(mask_src)
-                blend_amount = 20.0
-                if self.input_face_datas and len(self.input_face_datas[0].faces) > 0:
-                    blend_amount = self.input_face_datas[0].faces[0].mask_offsets[4]
-
-                def _decode_mask(data_url):
-                    if not data_url:
-                        return None
-                    try:
-                        _, b64 = data_url.split(',', 1)
-                        arr = np.frombuffer(_b64.b64decode(b64), dtype=np.uint8)
-                        img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
-                        if img is None or not np.any(img):
-                            return None
-                        img = self.blur_area(img, blend_amount)
-                        return img.astype(np.float32) / 255.0
-                    except Exception:
-                        return None
-
-                def _parse_one_faceset_entry(mask_data):
-                    """Decode one faceset's mask dict → face_masks entry, or None."""
-                    exclude_mask = _decode_mask(mask_data.get('exclude'))
-                    include_mask = _decode_mask(mask_data.get('include'))
-                    if exclude_mask is None and include_mask is None:
-                        return None
-                    ref_kps = None
-                    raw_kps = mask_data.get('ref_kps')
-                    if raw_kps:
-                        try:
-                            ref_kps = np.array(raw_kps, dtype=np.float32)
-                        except Exception:
-                            pass
-                    return {
-                        'exclude_mask': exclude_mask,
-                        'include_mask': include_mask,
-                        'ref_kps': ref_kps,
-                        'is_canonical': bool(mask_data.get('canonical', False)),
-                    }
-
-                # Detect format: new = all top-level keys are digit strings.
-                top_keys = list(raw.keys())
-                is_new_format = bool(top_keys) and all(k.isdigit() for k in top_keys)
-                if is_new_format:
-                    for k, v in raw.items():
-                        if isinstance(v, dict):
-                            entry = _parse_one_faceset_entry(v)
-                            if entry is not None:
-                                self.face_masks[int(k)] = entry
-                else:
-                    # Old flat format → treat as faceset 0
-                    entry = _parse_one_faceset_entry(raw)
-                    if entry is not None:
-                        self.face_masks[0] = entry
-
-            except Exception as e:
-                print(f"[ProcessMgr] Failed to parse mask JSON: {e}")
-                self.face_masks = {}
-        # Clear legacy imagemask — we only use face_masks now
-        self.options.imagemask = None
-
-        self.options.frame_processing = False
-        for p in self.processors:
-            if p.type.startswith("frame_"):
-                self.options.frame_processing = True
 
         # ── Pose-aware source crop warping ───────────────────────────────────
         # Cache a 512-px align_crop of each source face for use each frame.
@@ -378,7 +299,8 @@ class ProcessMgr():
                 print(f"[ProcessMgr] Source bank pose precomputation failed: {e}")
 
 
-    def run_batch(self, source_files, target_files, threads:int = 1):
+    def run_batch(self, source_files, target_files, threads:int = 1, paints=None):
+        """Swap pictures. `paints` holds the painted masks per source file."""
         progress_bar_format = '{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]'
         self.total_frames = len(source_files)
         self.num_threads = threads
@@ -388,27 +310,13 @@ class ProcessMgr():
                 queue = create_queue(source_files)
                 queue_per_future = max(len(source_files) // threads, 1)
                 while not queue.empty():
-                    future = executor.submit(self.process_frames, source_files, target_files, pick_queue(queue, queue_per_future), lambda: self.update_progress(progress))
+                    future = executor.submit(self.process_frames, source_files, target_files, pick_queue(queue, queue_per_future), lambda: self.update_progress(progress), paints or {})
                     futures.append(future)
                 for future in as_completed(futures):
                     future.result()
 
-        # If any frames were skipped, renumber the remaining files sequentially
-        # so ffmpeg's %06d frame reader sees no gaps when building the video.
-        if self.skipped_frame_indices and target_files:
-            import glob as _glob
-            frames_dir = os.path.dirname(target_files[0])
-            image_format = roop.globals.CFG.output_image_format
-            existing = sorted(_glob.glob(os.path.join(frames_dir, f'*.{image_format}')))
-            for new_idx, old_path in enumerate(existing, start=1):
-                new_path = os.path.join(frames_dir, f'{new_idx:06d}.{image_format}')
-                if old_path != new_path:
-                    os.rename(old_path, new_path)
-            print(f"[ProcessMgr] Renumbered {len(existing)} frames "
-                  f"({len(self.skipped_frame_indices)} skipped)")
 
-
-    def process_frames(self, source_files: List[str], target_files: List[str], current_files, update: Callable[[], None]) -> None:
+    def process_frames(self, source_files: List[str], target_files: List[str], current_files, update: Callable[[], None], paints) -> None:
         for f in current_files:
             if not roop.globals.processing:
                 return
@@ -416,13 +324,7 @@ class ProcessMgr():
             if temp_frame is not None:
                 try:
                     with _gpu_turn():
-                        if self.options.frame_processing:
-                            frame = temp_frame
-                            for p in self.processors:
-                                frame = p.Run(frame)
-                            resimg = frame
-                        else:
-                            resimg = self.process_frame(temp_frame)
+                        resimg = self.process_frame(temp_frame, paints=paints.get(f, ()))
                 except RuntimeError as exc:
                     # Catch per-frame GPU failures (CUDA error 999, OOM, etc.) so a
                     # single bad frame does not abort the entire batch.  Write the
@@ -468,8 +370,10 @@ class ProcessMgr():
     def _frames(source_video, frame_start, frame_end):
         if source_video.lower().endswith('.webp'):  # animated, OpenCV cannot decode it
             import roop.capturer as capturer
-            capturer._load_animated_webp(source_video)
-            yield from (capturer._awebp_frames or [])[frame_start:frame_end if frame_end > frame_start else None]
+            with capturer._capture_lock:    # a preview may load another file
+                capturer._load_animated_webp(source_video)
+                frames = capturer._awebp_frames or []
+            yield from frames[frame_start:frame_end if frame_end > frame_start else None]
             return
         cap = cv2.VideoCapture(source_video)
         try:
@@ -501,11 +405,7 @@ class ProcessMgr():
             return frame
         try:
             with _gpu_turn():
-                if not self.options.frame_processing:
-                    return self.process_frame(frame, chosen)
-                for p in self.processors:
-                    frame = p.Run(frame)
-                return frame
+                return self.process_frame(frame, chosen)
         except Exception as exc:
             err_str = str(exc)
             if isinstance(exc, RuntimeError) and ('CUDA' in err_str or 'cuda' in err_str or 'onnxruntime' in err_str.lower()):
@@ -539,11 +439,13 @@ class ProcessMgr():
             progress()
 
 
-    def _swap_frames(self, frames, results, threads):
-        """Find the faces, follow them, and hand each frame to a swap worker."""
-        looking = not self.options.frame_processing and (len(self.input_face_datas) > 0 or self.options.show_face_masking)
+    def _swap_frames(self, frames, results, threads, paints=(), first=0):
+        """Find the faces, follow them, and hand each frame to a swap worker.
+        `first` is the number of the first frame in the whole file."""
+        looking = len(self.input_face_datas) > 0
         turned = getattr(roop.globals, 'autorotate_faces', False)
         searches, number = deque(), 0
+        handed = first
         self.last_links = {}
         frame = ()      # until the first one arrives
 
@@ -552,8 +454,12 @@ class ProcessMgr():
                 return self.find_faces(frame, skip)
 
         def hand_over(end=False):
+            nonlocal handed
             for picture, tracked in tracker.ready(end):
                 chosen = self._choose_tracked(tracked, tracker)
+                if paints:
+                    self._paint_tracked(tracked, paints, handed)
+                handed += 1
                 links = self._link_faces(tracked, chosen) if self.options.steady_video else []
                 results.put(swappers.submit(swap, picture, chosen, links))
 
@@ -599,7 +505,8 @@ class ProcessMgr():
                 results.put(None)
 
 
-    def run_batch_inmem(self, source_video, target_video, frame_start, frame_end, fps, threads:int = 1, skip_audio=False):
+    def run_batch_inmem(self, source_video, target_video, frame_start, frame_end, fps, threads:int = 1, skip_audio=False, paints=()):
+        self.skipped_frame_indices = []     # those of the video before would cut the sound of this one
         if source_video.lower().endswith('.webp'):
             frames = list(self._frames(source_video, frame_start, frame_end))
             height, width = frames[0].shape[:2] if frames else (0, 0)
@@ -633,7 +540,7 @@ class ProcessMgr():
             writer = Thread(target=self._write_frames, args=(results, lambda: self.update_progress(progress)))
             reader.start()
             writer.start()
-            self._swap_frames(frames, results, threads)
+            self._swap_frames(frames, results, threads, paints, frame_start)
             writer.join()
             reader.join()
 
@@ -657,10 +564,11 @@ class ProcessMgr():
             self.progress_gradio((progress.n, self.total_frames), desc='Processing', total=self.total_frames, unit='frames')
 
 
-    def process_frame(self, frame:Frame, chosen=None):
+    def process_frame(self, frame:Frame, chosen=None, paints=(), number=0):
         """Swap one frame. In a video `chosen` holds the [(face set, face)] to
-        swap and the number of faces in the picture, found beforehand."""
-        if len(self.input_face_datas) < 1 and not self.options.show_face_masking:
+        swap and the number of faces in the picture, found beforehand. Otherwise
+        `paints` are the painted masks and `number` is that of the frame in its file."""
+        if len(self.input_face_datas) < 1:
             return frame
         in_video = chosen is not None
         if in_video:
@@ -668,7 +576,7 @@ class ProcessMgr():
             num_swapped = len(pairs)
             result = self._swap_chosen(frame, pairs) if pairs else frame
         else:
-            num_faces, num_swapped, result = self.swap_faces(frame)
+            num_faces, num_swapped, result = self.swap_faces(frame, paints, number)
         if num_swapped > 0:
             self.num_frames_no_face = 0
             self.last_swapped_frame = None if in_video else result.copy()
@@ -686,13 +594,13 @@ class ProcessMgr():
         elif action == eNoFaceAction.SKIP_FRAME:
             return None
         elif action == eNoFaceAction.RETRY_ROTATED and not getattr(roop.globals, 'autorotate_faces', False):
-            return self.retry_rotated(frame)
+            return self.retry_rotated(frame, paints, number)
         return frame
 
-    def retry_rotated(self, frame):
+    def retry_rotated(self, frame, paints=(), number=0):
         """Only for upright detection: the search at any angle has looked there already."""
         for turn, back in ((rotate_clockwise, rotate_anticlockwise), (rotate_anticlockwise, rotate_clockwise)):
-            _, num_swapped, result = self.swap_faces(np.ascontiguousarray(turn(frame)))
+            _, num_swapped, result = self.swap_faces(np.ascontiguousarray(turn(frame)), paints, number)
             if num_swapped > 0:
                 return np.ascontiguousarray(back(result))
         return frame
@@ -704,7 +612,8 @@ class ProcessMgr():
         if any(getattr(self.options, name, False) for name in ('use_3d_recon', 'use_source_bank', 'use_frontalization')):
             needed.add('landmark_3d_68')
         if (self.options.restore_original_mouth or getattr(self.options, 'inner_mouth_blend', 0.0) > 0
-                or getattr(self.options, 'expression_strength', 0.0) > 0 or get_face_analyser().landmarker is None):
+                or getattr(self.options, 'expression_strength', 0.0) > 0 or get_face_analyser().landmarker is None
+                or 'dmdnet' in self.options.processors):
             needed.add('landmark_2d_106')
         return {'recognition', 'landmark_3d_68', 'landmark_2d_106'} - needed
 
@@ -714,7 +623,7 @@ class ProcessMgr():
         return get_all_faces_auto(frame, lenient=lenient, skip=skip) or []
 
 
-    def swap_faces(self, frame):
+    def swap_faces(self, frame, paints=(), number=0):
         """(faces in the picture, faces swapped, picture) for a picture on its own."""
         faces = self.find_faces(frame, self._unused_models())
         # Temporal hint: if detection failed, retry each last-known face region
@@ -724,6 +633,8 @@ class ProcessMgr():
             return 0, 0, frame
         self.last_found_bboxes = np.array([f.bbox for f in faces])
         pairs = self._choose(faces)
+        for person, paint in match_paint(paints, [face.get('embedding') for face in faces]).items():
+            faces[person]['paint'] = paints[paint].at(number)
         return len(faces), len(pairs), self._swap_chosen(frame, pairs) if pairs else frame
 
 
@@ -791,6 +702,18 @@ class ProcessMgr():
         return pairs, len(tracked)
 
 
+    @staticmethod
+    def _paint_tracked(tracked, paints, number):
+        """Give every person in frame `number` the mask that was painted on them."""
+        before = {person: track.paint for person, (track, _) in enumerate(tracked)}
+        found = match_paint(paints, [face.get('embedding') if track.identity is None else track.identity
+                                     for track, face in tracked], before)
+        for person, (track, face) in enumerate(tracked):
+            track.paint = found.get(person)
+            if track.paint is not None:
+                face['paint'] = paints[track.paint].at(number)
+
+
     def _link_faces(self, tracked, chosen):
         """Tie each face to swap to the same swap in the frame before, for `steady`."""
         links = {}
@@ -805,46 +728,19 @@ class ProcessMgr():
         temp_frame = frame.copy()
         for index, face in pairs:
             temp_frame = self.process_face(index, face, temp_frame)
-
-        # ── Apply manual include / exclude masks ────────────────────────────
-        # Canonical masks and ref_kps warp masks are applied inside process_face.
-        # This fallback full-frame blend only runs for genuinely legacy masks
-        # (no ref_kps, not canonical) saved before face-crop tracking was added.
-        # Uses faceset-0 entry as the representative mask for the whole frame.
-        _legacy_fm = self.face_masks.get(0)
-        if (_legacy_fm is not None
-                and _legacy_fm.get('ref_kps') is None
-                and not _legacy_fm.get('is_canonical', False)):
-            h, w = frame.shape[:2]
-            combined = np.zeros((h, w), dtype=np.float32)
-
-            exc = _legacy_fm.get('exclude_mask')
-            if exc is not None:
-                if exc.shape[:2] != (h, w):
-                    exc = cv2.resize(exc, (w, h), interpolation=cv2.INTER_LINEAR)
-                combined = np.maximum(combined, exc)
-
-            inc = _legacy_fm.get('include_mask')
-            if inc is not None:
-                if inc.shape[:2] != (h, w):
-                    inc = cv2.resize(inc, (w, h), interpolation=cv2.INTER_LINEAR)
-                combined = combined * (1.0 - inc)
-
-            temp_frame = self.simple_blend_with_mask(temp_frame, frame, combined)
-
         return temp_frame
 
 
     def process_face(self, face_index, target_face:Face, frame:Frame):
         # Every step below works in the upright face, whatever its angle in the
         # picture: one warp out of the untouched frame and one back into it.
-        orig_fh, orig_fw = frame.shape[:2]
         # The options that bring back original details need the picture as it was.
         original = frame
         if self.options.restore_original_mouth or getattr(self.options, 'inner_mouth_blend', 0.0) > 0:
             original = frame.copy()
 
         enhanced_frame = None
+        paint = target_face.get('paint') if isinstance(target_face, dict) else None
         # inputface is assigned after pose computation below (supports source bank)
         inputface = None
 
@@ -998,105 +894,9 @@ class ProcessMgr():
                     except Exception as e:
                         print(f"[ProcessMgr] Defrontalization failed: {e}")
             elif p.type == 'mask':
-                fake_frame = self.process_mask(p, aligned_img, fake_frame)
+                fake_frame = self.process_mask(p, aligned_img, fake_frame, paint)
             else:
                 enhanced_frame, _ = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
-
-        # ── Resolve manual include / exclude mask (canonical crop-space) ──────
-        # combined=1 → original pixels wanted   [exclude / red paint]
-        # combined=0 → swapped pixels wanted
-        #
-        # IMPORTANT: we do NOT blend this into fake_frame/enhanced_frame here.
-        # Doing so previously replaced the excluded area with `aligned_img`,
-        # which had already been downsampled to subsample_size and would later
-        # be upsampled again to the paste resolution (and, for angled faces,
-        # warped a second time) — a double/triple resample that visibly
-        # softened the "excluded" region relative to the true source frame.
-        # Instead we carry `_exclude_mask_crop` (same canonical coordinate
-        # space fake_frame is in right now) through to paste_upscale, which
-        # composites it straight against the pristine, never-resampled
-        # `frame`, with the same edge feathering (mask_offsets[4]) used for
-        # the rest of the face mask.
-        #
-        # Two source modes:
-        #   canonical=True  — mask painted directly on face crop; resize to subsample_size.
-        #   ref_kps         — legacy mask in full-frame coords; warp via M_ref.
-        #                     Uses orig_fh/orig_fw so autorotate_faces doesn't corrupt dims.
-        #
-        # face_index selects the per-faceset mask; falls back to faceset 0 when only
-        # one mask was painted (single-face / "first found" scenarios).
-        _exclude_mask_crop = None
-        _fm = self.face_masks.get(face_index)
-        if _fm is None and self.face_masks:
-            _fm = self.face_masks.get(0)
-        if _fm is not None:
-            _exc_mask  = _fm.get('exclude_mask')
-            _inc_mask  = _fm.get('include_mask')
-            _ref_kps   = _fm.get('ref_kps')
-            _canonical = _fm.get('is_canonical', False)
-            if _canonical:
-                try:
-                    def _resize_to_ss(mask):
-                        if mask is None:
-                            return None
-                        mh, mw = mask.shape[:2]
-                        if (mh, mw) == (subsample_size, subsample_size):
-                            return mask
-                        m8 = cv2.resize((mask * 255.0).clip(0, 255).astype(np.uint8),
-                                        (subsample_size, subsample_size),
-                                        interpolation=cv2.INTER_LINEAR)
-                        return m8.astype(np.float32) / 255.0
-
-                    exc_can = _resize_to_ss(_exc_mask)
-                    inc_can = _resize_to_ss(_inc_mask)
-
-                    combined_can = np.zeros((subsample_size, subsample_size), dtype=np.float32)
-                    if exc_can is not None:
-                        combined_can = np.maximum(combined_can, exc_can)
-                    if inc_can is not None:
-                        combined_can = combined_can * (1.0 - inc_can)
-
-                    if np.any(combined_can > 0):
-                        _exclude_mask_crop = combined_can
-                except Exception as e:
-                    print(f"[ProcessMgr] Canonical mask resolution failed: {e}")
-
-            elif _ref_kps is not None:
-                try:
-                    from roop.face_util import estimate_norm
-                    # Use original (pre-rotation-rebind) frame dimensions so that
-                    # ref_kps — which are always in full-frame coords — map correctly.
-                    fh, fw = orig_fh, orig_fw
-                    M_ref = estimate_norm(_ref_kps, subsample_size)
-
-                    def _to_canonical(mask):
-                        if mask is None:
-                            return None
-                        mh, mw = mask.shape[:2]
-                        m8 = (
-                            cv2.resize((mask * 255.0).clip(0, 255).astype(np.uint8),
-                                       (fw, fh), interpolation=cv2.INTER_LINEAR)
-                            if (mh, mw) != (fh, fw)
-                            else (mask * 255.0).clip(0, 255).astype(np.uint8)
-                        )
-                        c = cv2.warpAffine(m8, M_ref, (subsample_size, subsample_size),
-                                           flags=cv2.INTER_LINEAR,
-                                           borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-                        return c.astype(np.float32) / 255.0
-
-                    exc_can = _to_canonical(_exc_mask)
-                    inc_can = _to_canonical(_inc_mask)
-
-                    combined_can = np.zeros((subsample_size, subsample_size), dtype=np.float32)
-                    if exc_can is not None:
-                        combined_can = np.maximum(combined_can, exc_can)
-                    if inc_can is not None:
-                        combined_can = combined_can * (1.0 - inc_can)
-
-                    if np.any(combined_can > 0):
-                        _exclude_mask_crop = combined_can
-                except Exception as e:
-                    print(f"[ProcessMgr] Warp-based mask resolution failed: {e}")
 
         # ── Expression warp (post-swap, pre-paste) ───────────────────────────
         # Warps the swapped face crop toward the user-supplied expression
@@ -1133,7 +933,7 @@ class ProcessMgr():
         mask_offsets = [0, 0, 0, 0, 20.0, 10.0] if inputface is None else inputface.mask_offsets
         face_lm = target_face.landmark_2d_106 if hasattr(target_face, 'landmark_2d_106') and target_face.landmark_2d_106 is not None else None
         outline = target_face.get('landmark_68') if isinstance(target_face, dict) else None
-        result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, _exclude_mask_crop,
+        result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, paint,
                                  target_face.get('visible', 1.0) if isinstance(target_face, dict) else 1.0,
                                  target_face.get('steady') if isinstance(target_face, dict) else None)
 
@@ -1167,19 +967,9 @@ class ProcessMgr():
         return (align + [[0, 0, 8], [0, 0, 0]]) * (size / 128)
 
 
-    def simple_blend_with_mask(self, image1, image2, mask):
-        # mask may be 2-D (H×W) or 3-D (H×W×3); normalise to H×W×1 so it
-        # broadcasts cleanly against BGR images without needing an explicit loop.
-        if mask.ndim == 2:
-            mask = mask[:, :, np.newaxis]
-        elif mask.shape[2] == 3:
-            mask = mask[:, :, :1]   # collapse to single channel
-        blended_image = image1.astype(np.float32) * (1.0 - mask) + image2.astype(np.float32) * mask
-        return blended_image.astype(np.uint8)
-
-
-    def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, exclude_mask=None, strength=1.0, link=None):
+    def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, paint=None, strength=1.0, link=None):
         """Blend the upright face back into `target_img` (changed in place).
+        `paint` is what the user painted, see roop/paint.py.
         `strength` below 1 lets the original show through a face that turns away,
         `link` holds the face steady over the frames of a video."""
         size = 512
@@ -1219,15 +1009,15 @@ class ProcessMgr():
         # The blur may reach the border of the square, which must stay invisible.
         img_matte *= self._border_fade(size)
 
-        # Parts the user painted out keep the untouched original.
-        if exclude_mask is not None:
-            em = cv2.resize((exclude_mask * 255.0).clip(0, 255).astype(np.uint8), (size, size), interpolation=cv2.INTER_LINEAR)
-            img_matte *= 1 - self.blur_area(em, mask_offsets[4]).astype(np.float32) / 255
-
         original = warp_shrinking(target_img, to_face, (size, size), cv2.BORDER_REPLICATE)
         fake_face = self.match_edges(fake_face, original, img_matte)
         if link is not None:
             fake_face = steady(fake_face, original, link)
+
+        # After the colours have met at the outline of the face, not at the paint.
+        if paint is not None:
+            keep, new = (cv2.resize(mask, (size, size), interpolation=cv2.INTER_LINEAR) for mask in paint)
+            img_matte = np.maximum(img_matte, new * self._border_fade(size)) * (1 - keep)
 
         # ── Only the part of the frame that the face covers ──────────────────
         back = cv2.invertAffineTransform(to_face)
@@ -1246,13 +1036,6 @@ class ProcessMgr():
         change = cv2.multiply(cv2.subtract(face.astype(np.float32), under), cv2.merge([matte] * 3))
         blended = cv2.convertScaleAbs(cv2.add(under, change))
 
-        if self.options.show_face_area_overlay:
-            # Green in the core (mask≈1), yellow/orange at the edge blend zone
-            # (mask≈0.5), invisible outside.
-            overlay = np.zeros_like(blended)
-            overlay[:, :, 1] = (matte * 200).astype(np.uint8)
-            overlay[:, :, 2] = np.clip((1.0 - matte) * matte * 4 * 255, 0, 255).astype(np.uint8)
-            blended = cv2.addWeighted(blended, 0.6, overlay, 0.4, 0)
         target_img[y0:y1, x0:x1] = blended
         return target_img
 
@@ -1361,14 +1144,13 @@ class ProcessMgr():
         final_frame = final_frame.transpose(2, 0, 3, 1, 4).reshape(pixel_boost_size, pixel_boost_size, 3)
         return final_frame
 
-    def process_mask(self, processor, frame:Frame, target:Frame):
+    def process_mask(self, processor, frame:Frame, target:Frame, paint=None):
         img_mask = processor.Run(frame, self.options.masking_text)
         img_mask = cv2.resize(img_mask, (target.shape[1], target.shape[0]))
         img_mask = np.reshape(img_mask, [img_mask.shape[0], img_mask.shape[1], 1])
 
-        if self.options.show_face_masking:
-            result = (1 - img_mask) * frame.astype(np.float32)
-            return np.uint8(result)
+        if paint is not None:       # the user knows better where the new face belongs
+            img_mask = img_mask * (1 - cv2.resize(paint[1], target.shape[1::-1], interpolation=cv2.INTER_LINEAR))[:, :, None]
 
         target = target.astype(np.float32)
         result = (1 - img_mask) * target
@@ -1485,13 +1267,6 @@ class ProcessMgr():
             blended = (color_corrected_mouth * mask + roi * (1 - mask)).astype(np.uint8)
             frame[min_y:max_y, min_x:max_x] = blended
 
-            if self.options.show_face_area_overlay:
-                # Draw a red overlay on the mouth restore region so it's visible
-                # alongside the green face-swap overlay
-                red_overlay = np.zeros_like(frame[min_y:max_y, min_x:max_x])
-                red_overlay[:, :, 2] = 255  # BGR red
-                frame[min_y:max_y, min_x:max_x] = cv2.addWeighted(
-                    frame[min_y:max_y, min_x:max_x], 0.5, red_overlay, 0.5, 0)
         except Exception as e:
             print(f'Error in apply_mouth_area: {e}')
         return frame

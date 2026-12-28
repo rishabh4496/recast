@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import threading
+import uuid
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,6 +51,7 @@ def crop_face(frame, face, padding=0.35):
 class Engine:
     def __init__(self):
         self.lock = threading.Lock()
+        self._naming = threading.Lock()
         self.state = "starting"  # starting, ready or error
         self.message = "Starting"
         self.provider = None
@@ -80,7 +82,6 @@ class Engine:
         g.CFG = Settings(str(APP_DIR / "no-config-file"))  # defaults; the server sends its own options
         g.CFG.output_template = "{file}"
         g.log_level = "error"
-        g.keep_frames = g.wait_after_extraction = False  # waiting would block on the console
         g.max_memory = None
         g.execution_providers = core.decode_execution_providers(["cuda" if util.has_cuda_device() else "cpu"])
         first = g.execution_providers[0]
@@ -118,6 +119,25 @@ class Engine:
         """[(face, thumbnail)] from left to right."""
         with self._turn():
             return [(face, crop_face(frame, face)) for face in self.detect(frame)]
+
+    def people(self, faces, known):
+        """Who is who: an id for each face. `known` is {id: embedding} of the
+        people met before in the same file, and learns the new ones."""
+        from roop.paint import Paint, match
+        with self._naming:      # two requests at once would name the same person twice
+            ids = list(known)
+            found = match([Paint(known[key], []) for key in ids], [face.embedding for face in faces])
+            result = []
+            for index, face in enumerate(faces):
+                key = ids[found[index]] if index in found else uuid.uuid4().hex
+                known[key] = known.get(key, 0) + face.embedding / max(float(np.linalg.norm(face.embedding)), 1e-6)
+                result.append(key)
+        return result
+
+    def square(self, face):
+        """Picture pixels -> the upright square that gets swapped, 0 to 1: a, b, c, d, e, f."""
+        from roop.ProcessMgr import ProcessMgr
+        return [float(v) for v in ProcessMgr.crop_matrix(face, 1).ravel()]
 
     def _face_set(self, pairs):
         from roop.FaceSet import FaceSet
@@ -194,20 +214,25 @@ class Engine:
     def _expression(options):
         return None if options.expression == "none" else options.expression
 
-    def preview(self, frame, options: SwapOptions, face_sets, target_faces):
+    def paint(self, embedding, keys):
+        """What the user painted on one person. `keys` is [(first frame, [(kind, size, points)])]."""
+        from roop.paint import Paint
+        return Paint(embedding, keys)
+
+    def preview(self, frame, options: SwapOptions, face_sets, target_faces, paints=(), number=0):
         from roop.ProcessOptions import ProcessOptions
         with self._turn():
             self._apply(options, face_sets, target_faces)
             return self.core.live_swap(frame, ProcessOptions(
                 self.core.get_processing_plugins(self._mask(options), SWAPPERS[options.swapper][0]), options.max_face_distance,
-                options.enhancer_blend, MODES[options.mode], 0, options.mask_text, None,
-                options.swap_steps, options.resolution, False, options.restore_mouth,
+                options.enhancer_blend, MODES[options.mode], 0, options.mask_text,
+                options.swap_steps, options.resolution, options.restore_mouth,
                 use_3d_recon=options.match_pose, use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0],
                 inner_mouth_blend=options.inner_mouth_blend,
-                expression_strength=options.expression_strength, expression_preset=self._expression(options)))
+                expression_strength=options.expression_strength, expression_preset=self._expression(options)), paints, number)
 
     def run(self, items, output_dir, options: SwapOptions, face_sets, target_faces, on_progress):
-        """Swap whole files. `items` is [(path, start, end, fps)] with `end` exclusive.
+        """Swap whole files. `items` is [(path, start, end, fps, paints)] with `end` exclusive.
 
         Results land in `output_dir` under the name of their input file.
         Returns the number of frames the GPU failed on, which stay unswapped.
@@ -230,8 +255,8 @@ class Engine:
             g.output_path = str(output_dir)
             try:
                 core.batch_process_regular(
-                    [core.ProcessEntry(str(path), start, end, fps) for path, start, end, fps in items],
-                    self._mask(options), options.mask_text, True, None, options.restore_mouth,
+                    [core.ProcessEntry(str(path), start, end, fps, paints) for path, start, end, fps, paints in items],
+                    self._mask(options), options.mask_text, options.restore_mouth,
                     options.swap_steps, progress, 0, use_3d_recon=options.match_pose,
                     use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0], inner_mouth_blend=options.inner_mouth_blend,
                     expression_strength=options.expression_strength, expression_preset=self._expression(options),

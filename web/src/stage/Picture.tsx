@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { fileUrl, frameUrl } from "../api/client";
 import type { Target } from "../api/types";
+import { PaintSurface } from "../paint/PaintSurface";
 import { useStore } from "../store";
 import { FaceBoxes } from "./FaceBoxes";
 import { useView, type Viewport } from "./viewport";
@@ -40,6 +41,7 @@ export function Picture({ target, still, mode, split, onSplit, peek, viewport }:
   target: Target; still: Still | null; mode: Mode; split: number; onSplit(split: number): void; peek: boolean; viewport: Viewport;
 }) {
   const crisp = useView(viewport, isCrisp);
+  const paintMode = useStore((s) => s.paintMode);
   const size = { width: target.width, height: target.height };
   const side = mode === "side";
   return (
@@ -50,6 +52,7 @@ export function Picture({ target, still, mode, split, onSplit, peek, viewport }:
           {target.kind === "video" && <Player key={target.id} target={target} still={still} />}
           {!side && mode !== "original" && <Swap targetId={target.id} hidden={peek} clip={mode === "split" ? `inset(0 0 0 ${split}%)` : undefined} />}
           <FaceBoxes targetId={target.id} />
+          {paintMode && <PaintSurface key={target.id} target={target} />}
           {mode === "split" && <SplitHandle split={split} onSplit={onSplit} />}
           {(side || mode === "split") && <Tag side="left">Original</Tag>}
           {mode === "split" && <Tag side="right">Swapped</Tag>}

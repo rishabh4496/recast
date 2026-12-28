@@ -1,8 +1,9 @@
 import { motion } from "motion/react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { Catalogue, SwapOptions } from "../api/types";
+import { isPainted } from "../paint/strokes";
 import { useStore } from "../store";
-import { Slider, Toggle } from "../ui/ui";
+import { Button, Slider, Toggle } from "../ui/ui";
 import { Expression } from "./Expression";
 import { MaskEditor } from "./MaskEditor";
 import { ModelDeck } from "./ModelDeck";
@@ -215,6 +216,9 @@ function MaskTextInput({ value }: { value: string }) {
 
 export function MaskSection({ options, catalogue }: SectionProps) {
   const setOption = useStore((s) => s.setOption);
+  const targetId = useStore((s) => s.targetId), viewing = useStore((s) => s.viewing);
+  const painted = useStore((s) => Boolean(s.targetId && isPainted(s.paint[s.targetId])));
+  const setPaintMode = useStore((s) => s.setPaintMode);
   return (
     <div className="ctl-section">
       <ModelDeck label="Mask" kind="masks" models={catalogue.masks} value={options.mask}
@@ -226,6 +230,8 @@ export function MaskSection({ options, catalogue }: SectionProps) {
       <Toggle label="Restore the original mouth" emoji="👄" checked={options.restore_mouth}
         hint="Keeps the target's own mouth over the swap, so speech and expressions look natural."
         onChange={(value) => setOption("restore_mouth", value)} />
+      <p className="ctl-caption">{painted ? "This file has painted masks. They come on top of the mask above." : "Paint over glasses, hair or a hand to keep them as they were."}</p>
+      <Button emoji="🖌️" disabled={!targetId || Boolean(viewing)} onClick={() => setPaintMode(true)}>Paint on the picture</Button>
       <MaskEditor options={options} />
     </div>
   );

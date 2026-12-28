@@ -38,14 +38,6 @@ def _load_animated_webp(video_path: str):
     _awebp_frames = frames
 
 
-def get_image_frame(filename: str):
-    try:
-        return cv2.imdecode(np.fromfile(filename, dtype=np.uint8), cv2.IMREAD_COLOR)
-    except:
-        print(f"Exception reading {filename}")
-    return None
-
-
 def get_video_frame(video_path: str, frame_number: int = 0) -> Optional[Frame]:
     global current_video_path, current_capture, current_frame_total
 

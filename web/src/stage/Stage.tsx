@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import type { Target } from "../api/types";
+import { PaintBar } from "../paint/PaintBar";
 import { currentSelection, useRunningJob, useStore, useTarget } from "../store";
 import { Button } from "../ui/ui";
 import { Picture, planeWidth, useStill, type Mode } from "./Picture";
@@ -17,6 +18,12 @@ const MODES: { id: Mode; label: string; emoji: string }[] = [
 const isMedia = (file: File) => /^(image|video)\//.test(file.type) || /\.(mkv|avi|mov|webm|heic|avif)$/i.test(file.name);
 const isTyping = (event: Event) => event.target instanceof Element && event.target.matches("textarea, select, input:not([type=range], [type=checkbox])");
 
+/** Larger or smaller by a step that feels the same at every size. */
+function stepBrush(step: 1 | -1) {
+  const { brush, setBrush } = useStore.getState();
+  setBrush({ size: step > 0 ? Math.max(brush.size * 1.15, brush.size + 0.005) : Math.min(brush.size / 1.15, brush.size - 0.005) });
+}
+
 export function Stage() {
   const [viewport] = useState(() => new Viewport());
   const root = useRef<HTMLElement>(null);
@@ -25,11 +32,22 @@ export function Stage() {
   const calm = useStore((s) => s.calm);
   const drop = useDrop();
   useEffect(() => viewport.attach(root.current!), [viewport]);
+  useEffect(() => { viewport.onBrush = stepBrush; }, [viewport]);
   useEffect(() => { viewport.calm = calm; }, [viewport, calm]);
   useEffect(() => {
     const press = (event: KeyboardEvent) => {
-      if (isTyping(event) || event.ctrlKey || event.metaKey || event.altKey) return;
-      if (event.key === "+" || event.key === "=") viewport.zoomBy(1.4);
+      if (isTyping(event)) return;
+      const state = useStore.getState();
+      const key = event.key.toLowerCase();
+      if (state.paintMode && (event.ctrlKey || event.metaKey) && !event.altKey && (key === "z" || key === "y")) {
+        event.preventDefault();
+        return key === "y" || event.shiftKey ? state.redoPaint() : state.undoPaint();
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (key === "b" && !event.repeat) state.setPaintMode(!state.paintMode);
+      else if (state.paintMode && key === "escape" && !document.querySelector("[role=dialog], dialog[open], .menu-panel, .tl-keys-pop")) state.setPaintMode(false);
+      else if (state.paintMode && (key === "[" || key === "]")) stepBrush(key === "]" ? 1 : -1);
+      else if (event.key === "+" || event.key === "=") viewport.zoomBy(1.4);
       else if (event.key === "-") viewport.zoomBy(1 / 1.4);
       else if (event.key === "0") viewport.fit();
       else if (event.key === "1") viewport.zoomTo(1);
@@ -53,8 +71,14 @@ function Editor({ target, viewport, stage }: { target: Target; viewport: Viewpor
   const [loupe, setLoupe] = useState(false);
   const still = useStill(target);
   const livePreview = useStore((s) => s.livePreview), setLivePreview = useStore((s) => s.setLivePreview);
+  const paintMode = useStore((s) => s.paintMode), setPaintMode = useStore((s) => s.setPaintMode);
   const width = planeWidth(target, mode);
   useEffect(() => viewport.setMedia(width, target.height), [viewport, width, target]);
+  useEffect(() => { if (paintMode) setMode((old) => (old === "original" ? old : "swapped")); }, [paintMode]);
+  const choose = (next: Mode) => {
+    setMode(next);
+    if (next === "split" || next === "side") setPaintMode(false); // painting needs one whole picture
+  };
   useEffect(() => { // hold O to see the original
     const key = (event: KeyboardEvent) => { if (event.key.toLowerCase() === "o" && !isTyping(event)) setPeek(event.type === "keydown"); };
     const release = () => setPeek(false);
@@ -70,13 +94,15 @@ function Editor({ target, viewport, stage }: { target: Target; viewport: Viewpor
       <div className="stage-top">
         <div className="stage-bar stage-ui" role="toolbar" aria-label="Preview tools">
           {MODES.map((item) => (
-            <button key={item.id} type="button" className="stage-tool" aria-pressed={mode === item.id} title={item.label} onClick={() => setMode(item.id)}>
+            <button key={item.id} type="button" className="stage-tool" aria-pressed={mode === item.id} title={item.label} onClick={() => choose(item.id)}>
               <span aria-hidden>{item.emoji}</span><span>{item.label}</span>
             </button>
           ))}
           <i className="stage-gap" />
           <button type="button" className="stage-tool" aria-pressed={peek} title="Hold to see the original (O)" onPointerDown={() => setPeek(true)}
             onPointerUp={() => setPeek(false)} onPointerLeave={() => setPeek(false)}><span aria-hidden>👁️</span><span>Hold</span></button>
+          <button type="button" className="stage-tool" aria-pressed={paintMode} title="Paint what should stay original (B)" onClick={() => setPaintMode(!paintMode)}>
+            <span aria-hidden>🖌️</span><span>Paint</span></button>
           <button type="button" className="stage-tool" aria-pressed={loupe} title="Magnifier: original and swapped" onClick={() => setLoupe(!loupe)}>
             <span aria-hidden>🔍</span><span>Magnify</span></button>
           <button type="button" className="stage-tool" aria-pressed={livePreview} title="Swap the current frame automatically" onClick={() => setLivePreview(!livePreview)}>
@@ -84,6 +110,7 @@ function Editor({ target, viewport, stage }: { target: Target; viewport: Viewpor
           <button type="button" className="stage-tool" title="Full screen" onClick={fullscreen}><span aria-hidden>🖥️</span><span>Full screen</span></button>
         </div>
       </div>
+      {paintMode && <PaintBar target={target} viewport={viewport} />}
       <div className="stage-bottom">
         <p className="stage-bar stage-facts" title={target.name}><strong>{target.name}</strong><span className="mono">{target.width}×{target.height}</span>
           {target.kind === "video" && <span className="mono">{Math.round(target.fps * 100) / 100} fps</span>}</p>

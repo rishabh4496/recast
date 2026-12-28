@@ -10,7 +10,6 @@ if any(arg.startswith('--execution-provider') for arg in sys.argv):
 import warnings
 from typing import List
 import platform
-import signal
 import threading
 import torch
 
@@ -24,30 +23,22 @@ available_providers = ort.get_available_providers()
 print("Available ONNX providers at startup:", available_providers)  # Debug
 
 import pathlib
-import argparse
 
 from time import time
 from roop.utilities import print_cuda_info
 import roop.globals
-import roop.metadata
 import roop.utilities as util
 import roop.util_ffmpeg as ffmpeg
-from settings import Settings
-from roop.face_util import extract_face_images
 from roop.ProcessEntry import ProcessEntry
 from roop.ProcessMgr import ProcessMgr
 from roop.ProcessOptions import ProcessOptions
-from roop.capturer import get_video_frame_total, release_video
+from roop.capturer import get_video_frame_total
 
-
-clip_text = None
-
-call_display_ui = None
 
 process_mgr = None
 _preview_process_mgr = None   # dedicated instance for live_swap — never shared with batch
-# Guards _preview_process_mgr against a race between live_swap() (Gradio runs each
-# preview-frame-changed callback in its own worker thread) and release_resources()
+# Guards _preview_process_mgr against a race between live_swap() (called from a
+# worker thread of the server) and release_resources()
 # (called the instant a batch run starts, e.g. clicking Start). Without this, a
 # preview callback that's already past its "is it None?" check can still have the
 # global nulled out from under it before its next use, raising
@@ -60,18 +51,6 @@ if 'ROCMExecutionProvider' in roop.globals.execution_providers:
 
 warnings.filterwarnings('ignore', category=FutureWarning, module='insightface')
 warnings.filterwarnings('ignore', category=UserWarning, module='torchvision')
-
-
-def parse_args() -> None:
-    signal.signal(signal.SIGINT, lambda signal_number, frame: destroy())
-    roop.globals.headless = False
-
-    program = argparse.ArgumentParser(formatter_class=lambda prog: argparse.HelpFormatter(prog, max_help_position=100))
-    program.add_argument('--server_share', help='Public server', dest='server_share', action='store_true', default=False)
-    program.add_argument('--cuda_device_id', help='Index of the cuda gpu to use', dest='cuda_device_id', type=int, default=0)
-    roop.globals.startup_args = program.parse_args()
-    # Always enable all processors when using GUI
-    roop.globals.frame_processors = ['face_swapper', 'face_enhancer']
 
 
 def encode_execution_providers(execution_providers: List[str]) -> List[str]:
@@ -221,35 +200,10 @@ def pre_check() -> bool:
        update_status('ffmpeg is not installed.')
     return True
 
-def set_display_ui(function):
-    global call_display_ui
-
-    call_display_ui = function
-
-
 def update_status(message: str) -> None:
-    global call_display_ui
-
     print(message)
-    if call_display_ui is not None:
-        call_display_ui(message)
 
 
-
-
-def start() -> None:
-    if roop.globals.headless:
-        print('Headless mode currently unsupported - starting UI!')
-        # faces = extract_face_images(roop.globals.source_path,  (False, 0))
-        # roop.globals.INPUT_FACES.append(faces[roop.globals.source_face_index])
-        # faces = extract_face_images(roop.globals.target_path,  (False, util.has_image_extension(roop.globals.target_path)))
-        # roop.globals.TARGET_FACES.append(faces[roop.globals.target_face_index])
-        # if 'face_enhancer' in roop.globals.frame_processors:
-        #     roop.globals.selected_enhancer = 'GFPGAN'
-       
-    # FIX: was batch_process_regular(None, False, None) — only 3 args for a 10-param function.
-    # Headless mode is unsupported in this fork; log and fall through to UI launch.
-    print('Headless batch processing is not implemented - falling through to UI.')
 
 
 GPEN_MODELS = {'GPEN': '512', 'GPEN 256': '256', 'GPEN 1024': '1024', 'GPEN Zero': 'zero'}
@@ -274,7 +228,7 @@ def get_processing_plugins(masking_engine, swap_model='inswapper'):
     return processors
 
 
-def live_swap(frame, options):
+def live_swap(frame, options, paints=(), number=0):
     global _preview_process_mgr
 
     if frame is None:
@@ -285,141 +239,25 @@ def live_swap(frame, options):
             _preview_process_mgr = ProcessMgr(None)
 
         _preview_process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
-        newframe = _preview_process_mgr.process_frame(frame)
+        newframe = _preview_process_mgr.process_frame(frame, paints=paints, number=number)
     if newframe is None:
         return frame
     return newframe
 
 
-def _parse_per_frame_masks(json_str: str) -> dict:
-    """Parse the JSON string from mask_per_frame_store.
-
-    Supports two formats:
-    - New: {"frame": {"facesetIdx": maskData, ...}, ...}
-    - Old: {"frame": maskData, ...}  — backwards compat, wrapped as {"0": maskData}
-
-    Returns {int_frame_num: {int_faceset_idx: maskData}}.
-    """
-    import json as _json
-    if not json_str:
-        return {}
-    try:
-        raw = _json.loads(json_str)
-        if not isinstance(raw, dict):
-            return {}
-        result = {}
-        for k, v in raw.items():
-            if not k.isdigit() or not isinstance(v, dict):
-                continue
-            frame_num = int(k)
-            # Detect old flat format: has 'exclude', 'include', or 'canonical' at top level
-            is_old_flat = any(x in v for x in ('exclude', 'include', 'canonical'))
-            if is_old_flat:
-                result[frame_num] = {0: v}
-            else:
-                per_faceset = {int(fk): fv for fk, fv in v.items()
-                               if fk.isdigit() and isinstance(fv, dict)}
-                if per_faceset:
-                    result[frame_num] = per_faceset
-        return result
-    except Exception:
-        return {}
-
-
-def _reprocess_custom_mask_frames(temp_frame_paths: list, orig_frame_paths: list,
-                                   per_frame_masks: dict, masking_engine, new_clip_text: str,
-                                   num_swap_steps: int, restore_original_mouth: bool,
-                                   selected_index: int, use_3d_recon: bool,
-                                   use_source_bank: bool = False,
-                                   use_frontalization: bool = False,
-                                   frontalization_threshold: float = 25.0,
-                                   swap_model: str = 'inswapper',
-                                   inner_mouth_blend: float = 0.0,
-                                   expression_strength: float = 0.0,
-                                   expression_preset=None) -> None:
-    """Re-process frames that have a custom per-frame mask.
-
-    Strategy:
-    - temp_frame_paths contains the already-swapped frames (global-mask run).
-    - orig_frame_paths are the pre-swap originals saved by save_original_frames().
-    - For each frame number in per_frame_masks, re-run live_swap on the original
-      with the custom mask and overwrite the corresponding temp frame.
-
-    Frame numbers in per_frame_masks are 1-based to match the UI slider / JS.
-    The temp / orig path lists are 0-based.
-    """
-    if not per_frame_masks or not orig_frame_paths:
-        return
-
-    import cv2 as _cv2
-    import json as _json
-
-    plugins = get_processing_plugins(masking_engine, swap_model=swap_model)
-
-    # per_frame_masks: {int_frame_num: {int_faceset_idx: maskData}}
-    for frame_num_1, faceset_masks in per_frame_masks.items():
-        idx = frame_num_1 - 1          # convert 1-based → 0-based list index
-        if idx < 0 or idx >= len(orig_frame_paths):
-            continue
-        orig_path = orig_frame_paths[idx]
-        out_path  = temp_frame_paths[idx] if idx < len(temp_frame_paths) else orig_path
-
-        orig_bgr = _cv2.imread(orig_path)
-        if orig_bgr is None:
-            print(f"[per-frame mask] could not read original {orig_path}")
-            continue
-
-        # Build combined per-faceset mask JSON: {"0": maskData, "1": maskData, ...}
-        # ProcessMgr.initialize detects digit-string top-level keys as new format.
-        combined_mask = {str(fi): fd for fi, fd in faceset_masks.items()
-                         if isinstance(fd, dict)}
-        mask_json_str = _json.dumps(combined_mask) if combined_mask else None
-
-        options = ProcessOptions(
-            plugins,
-            roop.globals.distance_threshold,
-            roop.globals.blend_ratio,
-            roop.globals.face_swap_mode,
-            selected_index,
-            new_clip_text,
-            mask_json_str,
-            num_swap_steps,
-            roop.globals.subsample_size,
-            False,
-            restore_original_mouth,
-            use_3d_recon=use_3d_recon,
-            use_source_bank=use_source_bank,
-            use_frontalization=use_frontalization,
-            frontalization_threshold=frontalization_threshold,
-            swap_model=swap_model,
-            inner_mouth_blend=inner_mouth_blend,
-            expression_strength=expression_strength,
-            expression_preset=expression_preset,
-        )
-        result = live_swap(orig_bgr, options)
-        if result is not None:
-            _cv2.imwrite(out_path, result)
-            print(f"[per-frame mask] frame {frame_num_1} reprocessed → {os.path.basename(out_path)}")
-
-
-def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip_text:str, use_new_method, imagemask, restore_original_mouth, num_swap_steps, progress, selected_index = 0, use_3d_recon=False, mask_per_frame_json="",
+def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip_text:str, restore_original_mouth, num_swap_steps, progress, selected_index = 0, use_3d_recon=False,
                           use_source_bank=False, use_frontalization=False,
                           frontalization_threshold=25.0, swap_model='inswapper',
                           inner_mouth_blend=0.0, expression_strength=0.0,
                           expression_preset=None, steady_video=False) -> None:
-    global clip_text, process_mgr
-
     limit_resources()
     _start_manager(progress)
-    # imagemask is a JSON string produced by the canvas masking modal
-    # (keys: "include" and/or "exclude", values: grayscale PNG data-URLs).
-    # ProcessMgr.initialize decodes it into include_mask / exclude_mask arrays.
     if len(roop.globals.INPUT_FACESETS) <= selected_index:
         selected_index = 0
     options = ProcessOptions(get_processing_plugins(masking_engine, swap_model=swap_model),
                               roop.globals.distance_threshold, roop.globals.blend_ratio,
-                              roop.globals.face_swap_mode, selected_index, new_clip_text, imagemask, num_swap_steps,
-                              roop.globals.subsample_size, False, restore_original_mouth,
+                              roop.globals.face_swap_mode, selected_index, new_clip_text, num_swap_steps,
+                              roop.globals.subsample_size, restore_original_mouth,
                               use_3d_recon=use_3d_recon,
                               use_source_bank=use_source_bank,
                               use_frontalization=use_frontalization,
@@ -431,41 +269,10 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
                               steady_video=steady_video)
     process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
 
-    # Stash per-frame mask map and batch options on globals so batch_process can access them
-    roop.globals.mask_per_frame = _parse_per_frame_masks(mask_per_frame_json)
-    roop.globals._batch_masking_engine       = masking_engine
-    roop.globals._batch_selected_index       = selected_index
-    roop.globals._batch_clip_text            = new_clip_text
-    roop.globals._batch_num_steps            = num_swap_steps
-    roop.globals._batch_restore_mouth        = restore_original_mouth
-    roop.globals._batch_use_3d_recon         = use_3d_recon
-    roop.globals._batch_use_source_bank      = use_source_bank
-    roop.globals._batch_use_frontalization   = use_frontalization
-    roop.globals._batch_front_threshold      = frontalization_threshold
-    roop.globals._batch_swap_model           = swap_model
-    roop.globals._batch_inner_mouth_blend    = inner_mouth_blend
-    roop.globals._batch_expression_strength  = expression_strength
-    roop.globals._batch_expression_preset    = expression_preset
-
-    batch_process(files, use_new_method)
-    return
-
-def batch_process_with_options(files:list[ProcessEntry], options, progress):
-    global clip_text, process_mgr
-
-    limit_resources()
-    _start_manager(progress)
-    process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
-    roop.globals.keep_frames = False
-    roop.globals.wait_after_extraction = False
-    roop.globals.skip_audio = False
-    batch_process("Files", files, True)
+    batch_process(files)
 
 
-
-def batch_process(files:list[ProcessEntry], use_new_method) -> None:
-    global clip_text, process_mgr
-
+def batch_process(files:list[ProcessEntry]) -> None:
     roop.globals.processing = True
 
     # limit threads for some providers
@@ -503,7 +310,7 @@ def batch_process(files:list[ProcessEntry], use_new_method) -> None:
             origimages.append(f.filename)
             fakeimages.append(f.finalname)
 
-        process_mgr.run_batch(origimages, fakeimages, roop.globals.execution_threads)
+        process_mgr.run_batch(origimages, fakeimages, roop.globals.execution_threads, {f.filename: f.paints for f in imagefiles})
         origimages.clear()
         fakeimages.clear()
 
@@ -519,80 +326,12 @@ def batch_process(files:list[ProcessEntry], use_new_method) -> None:
             update_status(f'Creating {os.path.basename(v.finalname)} with {fps} FPS...')
 
             start_processing = time()
-            _has_per_frame_masks = bool(getattr(roop.globals, 'mask_per_frame', {}))
-            if roop.globals.keep_frames or not use_new_method or _has_per_frame_masks:
-                util.create_temp(v.filename)
-                update_status('Extracting frames...')
-                extraction_ok = ffmpeg.extract_frames(v.filename,v.startframe,v.endframe, fps)
-                if not roop.globals.processing:
-                    end_processing('Processing stopped!')
-                    return
-
-                temp_frame_paths = util.get_temp_frame_paths(v.filename)
-                if not temp_frame_paths:
-                    # Frame extraction produced no output — ffmpeg likely failed above.
-                    # Log and skip this video rather than crashing on temp_frame_paths[0].
-                    update_status(f'Frame extraction failed for {os.path.basename(v.filename)}, skipping...')
-                    continue
-
-                # Save unswapped originals BEFORE run_batch overwrites them in-place.
-                # Needed for both keep_frames mode and per-frame mask re-processing.
-                per_frame_masks = getattr(roop.globals, 'mask_per_frame', {})
-                needs_originals = roop.globals.keep_frames or bool(per_frame_masks)
-                if needs_originals:
-                    util.save_original_frames(v.filename)
-                process_mgr.run_batch(temp_frame_paths, temp_frame_paths, roop.globals.execution_threads)
-                if not roop.globals.processing:
-                    end_processing('Processing stopped!')
-                    return
-
-                # Re-process any frames that have custom per-frame masks.
-                if per_frame_masks:
-                    update_status('Applying per-frame masks...')
-                    orig_paths = util.get_temp_frame_paths_from_dir(util.get_frames_orig_path(v.filename))
-                    _reprocess_custom_mask_frames(
-                        temp_frame_paths, orig_paths, per_frame_masks,
-                        masking_engine=getattr(roop.globals, '_batch_masking_engine', None),
-                        new_clip_text=getattr(roop.globals, '_batch_clip_text', ''),
-                        num_swap_steps=getattr(roop.globals, '_batch_num_steps', 1),
-                        restore_original_mouth=getattr(roop.globals, '_batch_restore_mouth', False),
-                        selected_index=getattr(roop.globals, '_batch_selected_index', 0),
-                        use_3d_recon=getattr(roop.globals, '_batch_use_3d_recon', False),
-                        use_source_bank=getattr(roop.globals, '_batch_use_source_bank', False),
-                        use_frontalization=getattr(roop.globals, '_batch_use_frontalization', False),
-                        frontalization_threshold=getattr(roop.globals, '_batch_front_threshold', 25.0),
-                        swap_model=getattr(roop.globals, '_batch_swap_model', 'inswapper'),
-                        inner_mouth_blend=getattr(roop.globals, '_batch_inner_mouth_blend', 0.0),
-                        expression_strength=getattr(roop.globals, '_batch_expression_strength', 0.0),
-                        expression_preset=getattr(roop.globals, '_batch_expression_preset', None),
-                    )
-
-                if roop.globals.wait_after_extraction and temp_frame_paths:
-                    extract_path = os.path.dirname(temp_frame_paths[0])
-                    util.open_folder(extract_path)
-                    input("Press any key to continue...")
-                    print("Resorting frames to create video")
-                    util.sort_rename_frames(extract_path)                                    
-                
-                ffmpeg.create_video(v.filename, v.finalname, fps)
-                if roop.globals.keep_frames:
-                    util.move_frames_to_output(v.filename, fps=fps)
-                else:
-                    util.delete_temp_frames(temp_frame_paths[0])
-                    # If we saved originals only for per-frame mask re-processing (not keep_frames),
-                    # clean them up now that the video has been compiled.
-                    if per_frame_masks and not roop.globals.keep_frames:
-                        orig_dir = util.get_frames_orig_path(v.filename)
-                        if os.path.isdir(orig_dir):
-                            import shutil as _shutil
-                            _shutil.rmtree(orig_dir, ignore_errors=True)
+            if util.has_extension(v.filename, ['gif']) or util.is_animated_webp(v.filename):
+                skip_audio = True
             else:
-                if util.has_extension(v.filename, ['gif']) or util.is_animated_webp(v.filename):
-                    skip_audio = True
-                else:
-                    skip_audio = roop.globals.skip_audio
-                process_mgr.run_batch_inmem(v.filename, v.finalname, v.startframe, v.endframe, fps,roop.globals.execution_threads, skip_audio)
-                
+                skip_audio = roop.globals.skip_audio
+            process_mgr.run_batch_inmem(v.filename, v.finalname, v.startframe, v.endframe, fps,roop.globals.execution_threads, skip_audio, v.paints)
+
             if not roop.globals.processing:
                 end_processing('Processing stopped!')
                 return
@@ -653,28 +392,4 @@ def batch_process(files:list[ProcessEntry], use_new_method) -> None:
 
 def end_processing(msg:str):
     update_status(msg)
-    roop.globals.target_folder_path = None
     _finish_manager()
-
-
-def destroy() -> None:
-    if roop.globals.target_path:
-        util.clean_temp(roop.globals.target_path)
-    release_resources()        
-    sys.exit()
-
-
-def run() -> None:
-    parse_args()
-    if not pre_check():
-        return
-    roop.globals.CFG = Settings('config.yaml')
-    roop.globals.cuda_device_id = roop.globals.startup_args.cuda_device_id
-    roop.globals.execution_threads = roop.globals.CFG.max_threads
-    roop.globals.video_encoder = roop.globals.CFG.output_video_codec
-    roop.globals.video_quality = roop.globals.CFG.video_quality
-    roop.globals.max_memory = roop.globals.CFG.memory_limit if roop.globals.CFG.memory_limit > 0 else None
-    if roop.globals.startup_args.server_share:
-        roop.globals.CFG.server_share = True
-    import ui.main as main  # legacy Gradio UI; the engine itself must not depend on it
-    main.run()

@@ -14,6 +14,9 @@ export class Viewport {
   box = { width: 1, height: 1 };
   media = { width: 1, height: 1 };
   calm = false;
+  onBrush: (step: 1 | -1) => void = () => {}; // Alt + scroll over the paint
+  private room = 0; // height kept free under the picture
+  private rest = 0; // y of the picture when it fits; not 0 if the tools need more room on one side
   private goal: View = this.view;
   private fitZoom = 1;
   private fitted = true;
@@ -35,10 +38,19 @@ export class Viewport {
     this.fit(true);
   }
   fit(instant = false) {
-    const bars = [...(this.root?.querySelectorAll<HTMLElement>(".stage-bar") ?? [])].map((bar) => bar.offsetHeight + 16);
-    const height = this.box.height - 2 * Math.max(MARGIN.y, ...bars);
+    const bars = (place: string) => Math.max(0, ...[...(this.root?.querySelectorAll<HTMLElement>(`${place} .stage-bar`) ?? [])].map((bar) => bar.offsetHeight + 16));
+    let above = bars(".stage-top"), below = bars(".stage-bottom");
+    if (this.room) below += this.room; else above = below = Math.max(MARGIN.y, above, below);
+    this.rest = (above - below) / 2;
+    const height = Math.max(60, this.box.height - above - below);
     this.fitZoom = clamp(Math.min((this.box.width - 2 * MARGIN.x) / this.media.width, height / this.media.height), 0.02, 2);
-    this.go({ zoom: this.fitZoom, x: 0, y: 0 }, instant);
+    this.go({ zoom: this.fitZoom, x: 0, y: this.rest }, instant);
+  }
+  /** Keep a strip under the picture free for tools. */
+  setRoom(height: number) {
+    if (height === this.room) return;
+    this.room = height;
+    if (this.fitted) this.fit(); // a zoomed picture stays where the user has put it
   }
   /** Zoom so that the point under (x, y), measured from the stage's centre, stays where it is. */
   zoomTo(zoom: number, x = 0, y = 0) {
@@ -51,7 +63,7 @@ export class Viewport {
   private go(goal: View, instant = false, glide = 90) {
     this.fitted = Math.abs(goal.zoom / this.fitZoom - 1) < 0.002;
     const limit = this.limit(goal.zoom);
-    this.goal = { zoom: goal.zoom, x: clamp(goal.x, -limit.x, limit.x), y: clamp(goal.y, -limit.y, limit.y) };
+    this.goal = { zoom: goal.zoom, x: clamp(goal.x, -limit.x, limit.x), y: clamp(goal.y, this.rest - limit.y, this.rest + limit.y) };
     this.glide = glide;
     if (instant || this.calm) {
       cancelAnimationFrame(this.frame);
@@ -94,6 +106,7 @@ export class Viewport {
     const pointers = new Map<number, { x: number; y: number }>();
     let speed = { x: 0, y: 0 }, moved = 0;
     const isUi = (event: Event) => event.target instanceof Element && event.target.closest(".stage-ui") !== null;
+    const isPaint = (event: Event) => event.target instanceof Element && event.target.closest(".paint-surface") !== null;
     const at = (event: MouseEvent) => {
       const box = root.getBoundingClientRect();
       return { x: event.clientX - box.left - box.width / 2, y: event.clientY - box.top - box.height / 2 };
@@ -110,17 +123,19 @@ export class Viewport {
     root.addEventListener("wheel", (event) => {
       if (isUi(event)) return;
       event.preventDefault();
+      if (event.altKey && isPaint(event)) return this.onBrush(event.deltaY + event.deltaX < 0 ? 1 : -1);
       const point = at(event), amount = event.deltaY * (event.deltaMode === 1 ? 32 : 1) * (event.ctrlKey ? 5 : 1);
       this.zoomBy(Math.exp(-clamp(amount, -400, 400) * 0.0018), point.x, point.y);
       tilt(0, 0);
     }, { passive: false, ...on });
     root.addEventListener("dblclick", (event) => {
-      if (isUi(event)) return;
+      if (isUi(event) || isPaint(event)) return; // two quick dabs of the brush
       const point = at(event);
       if (this.fitted) this.zoomTo(Math.max(1, this.fitZoom * 2), point.x, point.y); else this.fit();
     }, on);
     root.addEventListener("pointerdown", (event) => {
-      if (isUi(event) || event.button !== 0) return;
+      if (isUi(event) || event.button > 1 || (event.button === 0 && isPaint(event) && !event.shiftKey)) return;
+      if (event.button === 1) event.preventDefault(); // no automatic scrolling
       root.setPointerCapture(event.pointerId);
       root.focus({ preventScroll: true });
       pointers.set(event.pointerId, at(event));
@@ -132,7 +147,7 @@ export class Viewport {
     root.addEventListener("pointermove", (event) => {
       const point = at(event), before = pointers.get(event.pointerId);
       if (!before) {
-        const flat = this.calm || !this.fitted || event.pointerType === "touch" || isUi(event);
+        const flat = this.calm || !this.fitted || root.querySelector(".paint-surface") !== null || event.pointerType === "touch" || isUi(event);
         return flat ? tilt(0, 0) : tilt(point.x / this.box.width, point.y / this.box.height);
       }
       const old = pointers.size > 1 ? middle() : null;
@@ -146,7 +161,7 @@ export class Viewport {
       const drag = { x: point.x - before.x, y: point.y - before.y };
       speed = { x: speed.x * 0.6 + (drag.x / elapsed) * 0.4, y: speed.y * 0.6 + (drag.y / elapsed) * 0.4 };
       // past the edge the picture resists, and springs back on release
-      const x = this.view.x + drag.x * (Math.abs(this.view.x) > limit.x ? 0.35 : 1), y = this.view.y + drag.y * (Math.abs(this.view.y) > limit.y ? 0.35 : 1);
+      const x = this.view.x + drag.x * (Math.abs(this.view.x) > limit.x ? 0.35 : 1), y = this.view.y + drag.y * (Math.abs(this.view.y - this.rest) > limit.y ? 0.35 : 1);
       this.view = this.goal = { ...this.view, x, y };
       this.apply();
     }, on);

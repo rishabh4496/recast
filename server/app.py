@@ -18,7 +18,7 @@ from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from . import media
 from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
@@ -104,15 +104,44 @@ class Selection(BaseModel):
     assignments: list[Assignment] = Field(default=[], max_length=50)
 
 
+Coordinate = Annotated[float, Field(ge=-5, le=5)]
+
+
+class Stroke(BaseModel):
+    """One stroke of the brush, in the square that TargetFace.to_face leads to."""
+    kind: Literal["original", "swapped", "erase"]  # keep the original, show the new face, or no paint
+    size: Annotated[float, Field(ge=0.001, le=2)]  # diameter of the brush, 1 is the whole square
+    points: Annotated[list[tuple[Coordinate, Coordinate]], Field(min_length=1, max_length=2000)]
+
+
+class PaintKey(BaseModel):
+    frame: Annotated[int, Field(ge=0)] = 0  # counts from the start of the file, also when only a part gets swapped
+    strokes: list[Stroke] = Field(default=[], max_length=500)  # later ones win
+
+
+class Paint(BaseModel):
+    """What is painted on one person. Every key holds until the next one starts."""
+    person: str
+    keys: Annotated[list[PaintKey], Field(min_length=1, max_length=500)]
+
+    @model_validator(mode="after")
+    def one_key_per_frame(self):
+        if len({key.frame for key in self.keys}) != len(self.keys):
+            raise ValueError("two painted masks start at the same frame")
+        return self
+
+
 class PreviewRequest(Selection):
     target_id: str
     frame: Annotated[int, Field(ge=0)] = 0
+    paint: list[Paint] = Field(default=[], max_length=500)
 
 
 class JobTarget(BaseModel):
     target_id: str
     start: Annotated[int, Field(ge=0)] = 0
     end: Annotated[int, Field(ge=1)] | None = None  # exclusive
+    paint: list[Paint] = Field(default=[], max_length=500)
 
 
 class JobRequest(Selection):
@@ -237,6 +266,13 @@ def create_app(engine=None, data_dir=None):
             raise HTTPException(422, "Add a source face first")
         return [find(sources, key, "source face").face_set for key in selection.source_ids], []
 
+    def paints(target, wanted: list[Paint]):
+        if len({one.person for one in wanted}) != len(wanted):
+            raise HTTPException(422, "The same person is painted twice")
+        return [engine.paint(find(target.people, one.person, "painted face"),
+                             [(key.frame, [(s.kind, s.size, s.points) for s in key.strokes]) for key in one.keys])
+                for one in wanted if any(key.strokes for key in one.keys)]
+
     # ── state ────────────────────────────────────────────────────────────────
     @app.get("/api/status")
     def status():
@@ -332,7 +368,7 @@ def create_app(engine=None, data_dir=None):
         stem = re.sub(r" \(\d+\)$", "", stem)
         names = {t.name for t in targets.values()}
         name = next(n for i in range(2, 100000) if (n := f"{stem} ({i}){ext}") not in names)
-        copy = replace(target, id=file_id, name=name, path=path, faces={})
+        copy = replace(target, id=file_id, name=name, path=path, faces={}, people=dict(target.people))
         targets[copy.id] = copy
         return copy.info()
 
@@ -356,15 +392,17 @@ def create_app(engine=None, data_dir=None):
 
     @app.post("/api/targets/{target_id}/faces")
     def target_faces(target_id: str, frame: Annotated[int, Query(ge=0)] = 0):
-        """Find the faces in one frame, so they can be used in `assignments`."""
+        """Find the faces in one frame, so they can be used in `assignments` or painted on.
+        `person` stays the same for the same person in every frame of the file."""
         target = find(targets, target_id, "file")
-        found = []
-        for face, thumb in engine.find_faces(target.frame(frame)):
+        found, answer = engine.find_faces(target.frame(frame)), []
+        for (face, thumb), person in zip(found, engine.people([face for face, _ in found], target.people)):
             face_id = uuid.uuid4().hex
             target.faces[face_id] = (face, media.jpeg(thumb, 256), frame)
-            found.append({"id": face_id, "box": [round(float(v), 1) for v in face.bbox[:4]],
-                          "score": round(float(face.det_score), 3), "thumb": f"/api/targets/{target_id}/faces/{face_id}/thumb"})
-        return found
+            answer.append({"id": face_id, "person": person, "box": [round(float(v), 1) for v in face.bbox[:4]],
+                           "to_face": engine.square(face), "score": round(float(face.det_score), 3),
+                           "thumb": f"/api/targets/{target_id}/faces/{face_id}/thumb"})
+        return answer
 
     @app.get("/api/targets/{target_id}/faces/{face_id}/thumb")
     def target_face_thumb(target_id: str, face_id: str):
@@ -377,7 +415,8 @@ def create_app(engine=None, data_dir=None):
         target = find(targets, request.target_id, "file")
         face_sets, faces = choose(request)
         started = time.perf_counter()
-        frame = engine.preview(target.frame(request.frame), request.options, face_sets, faces)
+        frame = engine.preview(target.frame(request.frame), request.options, face_sets, faces,
+                               paints(target, request.paint), request.frame)
         return Response(media.jpeg(frame, quality=95), media_type="image/jpeg",
                         headers={"X-Swap-Seconds": f"{time.perf_counter() - started:.3f}"})
 
@@ -393,8 +432,8 @@ def create_app(engine=None, data_dir=None):
             end = target.frames if item.end is None else item.end
             if not item.start < end <= target.frames:
                 raise HTTPException(422, f"{target.name} has {target.frames} frames, so {item.start} to {end} is not possible")
-            items.append((target, item.start, end))
-        if len({target.id for target, _, _ in items}) != len(items):
+            items.append((target, item.start, end, paints(target, item.paint)))
+        if len({target.id for target, *_ in items}) != len(items):
             raise HTTPException(422, "The same file is in this job twice")
         return Job(items, request.options, face_sets, faces, request.batch)
 
@@ -433,7 +472,7 @@ def create_app(engine=None, data_dir=None):
         """The same job again, with the settings it had."""
         engine.require_ready()
         old = find(app.state.jobs.jobs, job_id, "job")
-        if any(target.id not in targets for target, _, _ in old.items):
+        if any(target.id not in targets for target, *_ in old.items):
             raise HTTPException(409, "A file of this job has been removed")
         job = Job(old.items, old.options, old.face_sets, old.target_faces, old.batch)
         app.state.jobs.add(job)

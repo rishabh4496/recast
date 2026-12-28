@@ -16,14 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np
 
-import roop.core as core
 import roop.face_util as face_util
 import roop.globals as g
 import roop.ProcessMgr as pm
 import roop.util_ffmpeg as ffmpeg
 from roop.any_angle import TEMPLATE
+from roop.paint import Paint
 from roop.ffmpeg_writer import FFMPEG_VideoWriter
-from settings import Settings
 
 FRAME = np.zeros((200, 200, 3), np.uint8)
 
@@ -48,7 +47,7 @@ def manager(mode="all", targets=()):
     m._unused_models = lambda: set()    # would load the models to find out
     m.options = SimpleNamespace(
         swap_mode=mode, selected_index=0, face_distance_threshold=0.5,
-        show_face_masking=False, max_num_reuse_frame=15, frame_processing=False, steady_video=False)
+        max_num_reuse_frame=15, steady_video=False)
     m.process_face = lambda index, f, frame: frame + 1
     return m
 
@@ -94,7 +93,7 @@ class FaceSelection(unittest.TestCase):
         self.assertEqual(self.run_dissimilar([face(0, 0, 9, 9, (1.0, 0.0))]).max(), 1, "match: swap")
 
 
-class PerFrameMasks(unittest.TestCase):
+class Colours(unittest.TestCase):
     def test_colours_meet_at_the_edge(self):
         size = 512
         y, x = np.mgrid[:size, :size]
@@ -106,28 +105,6 @@ class PerFrameMasks(unittest.TestCase):
         np.testing.assert_allclose(matched[256, 60], original[0, 0], atol=2)
         self.assertGreater(matched[256, 256].min() - matched[205, 250].max(), 60)
         np.testing.assert_array_equal(pm.ProcessMgr.match_edges(face, original, matte * 0), face)
-
-    def test_automatic_mask_is_kept(self):
-        seen = {}
-        with mock.patch.object(core, "release_resources"), mock.patch.object(core, "limit_resources"), \
-             mock.patch.object(core, "ProcessMgr"), mock.patch.object(core, "batch_process"):
-            g.CFG = Settings("missing.yaml")
-            core.batch_process_regular([], "mask_xseg", "", True, None, False, 1, None)
-        with tempfile.TemporaryDirectory() as d, \
-             mock.patch.multiple(core.util, create_temp=mock.DEFAULT, save_original_frames=mock.DEFAULT,
-                                 delete_temp_frames=mock.DEFAULT, detect_fps=lambda f: 25,
-                                 get_temp_frame_paths=lambda f: ["1.png"]), \
-             mock.patch.multiple(core.ffmpeg, extract_frames=mock.DEFAULT, create_video=mock.DEFAULT), \
-             mock.patch.object(core, "process_mgr"), mock.patch.object(core, "end_processing"), \
-             mock.patch.object(core, "_reprocess_custom_mask_frames",
-                               side_effect=lambda *a, **k: seen.update(k)):
-            video = Path(d, "clip.mp4")
-            video.write_bytes(b"x")
-            g.output_path, g.mask_per_frame = d, {1: {0: {}}}
-            core.batch_process([core.ProcessEntry(str(video), 0, 5, 25)], True)
-            g.mask_per_frame = {}
-        self.assertEqual(seen["masking_engine"], "mask_xseg")
-
 
 class VideoJobs(unittest.TestCase):
     @classmethod
@@ -143,14 +120,14 @@ class VideoJobs(unittest.TestCase):
     def tearDownClass(cls):
         cls.dir.cleanup()
 
-    def run_video(self, m, faces=(), threads=2):
+    def run_video(self, m, faces=(), threads=2, start=0, paints=()):
         g.processing, g.video_encoder, g.video_quality = True, "libx264", 20
         m.find_faces = lambda frame, skip=(): list(faces)
         out, error = str(Path(self.dir.name, "out.mp4")), []
 
         def work():
             try:
-                m.run_batch_inmem(self.clip, out, 0, 20, 20, threads)
+                m.run_batch_inmem(self.clip, out, start, 20, 20, threads, paints=paints)
             except Exception as exc:
                 error.append(exc)
         t = threading.Thread(target=work, daemon=True)
@@ -204,6 +181,24 @@ class VideoJobs(unittest.TestCase):
     def test_steady_video_stops_after_a_crash(self):
         self.assertIn("boom", str(self.steady_video(ValueError("boom"))[0]))
 
+    def test_paint_follows_the_person_and_the_frames_of_the_whole_file(self):
+        dot = [("original", 0.2, [(0.5, 0.5)])]
+        for start in (0, 7):        # 7: only the end of the video gets swapped
+            m, seen, lock = manager(), {}, threading.Lock()
+
+            def process_face(index, f, frame):
+                with lock:
+                    seen.setdefault(int(f.kps[0][0] > 90), []).append(f.get('paint') is not None)
+                return frame
+            m.process_face = process_face
+            left, right = face(5, 5, 60, 60, (1.0, 0.0)), face(95, 5, 150, 60, (0.0, 1.0))
+            left.kps = TEMPLATE.astype(np.float32) * 0.5 + 2
+            right.kps = left.kps + [95, 0]
+            paints = [Paint([0.1, 1.0], [(10, dot), (15, [])])]
+            self.assertEqual(self.run_video(m, [left, right], threads=1, start=start, paints=paints), [])
+            self.assertEqual(seen[1], [10 <= i < 15 for i in range(start, 20)])
+            self.assertFalse(any(seen[0]), "nobody painted on the person on the left")
+
     def test_steady_video_with_tensorrt_takes_turns(self):
         with mock.patch.object(g, "execution_providers", ["TensorrtExecutionProvider"]):
             self.assertEqual(self.steady_video()[0], [])
@@ -238,6 +233,43 @@ class VideoJobs(unittest.TestCase):
         args = popen.call_args[0][0]
         self.assertIn("-cq", args)
         self.assertNotIn("-crf", args)
+
+
+class NeededModels(unittest.TestCase):
+    def test_dmdnet_gets_the_points_it_works_with(self):
+        for processors, skipped in (({"gpen": {}}, True), ({"dmdnet": {}}, False)):
+            manager = pm.ProcessMgr(None)
+            manager.options = SimpleNamespace(processors=processors, restore_original_mouth=False)
+            with mock.patch.object(pm, "get_face_analyser", return_value=SimpleNamespace(landmarker=object())):
+                self.assertEqual("landmark_2d_106" in manager._unused_models(), skipped)
+
+
+class Sound(unittest.TestCase):
+    def test_dropped_frames_of_the_video_before_are_forgotten(self):
+        manager = pm.ProcessMgr(None)
+        manager.skipped_frame_indices = [3]
+        with mock.patch.object(pm.cv2, "VideoCapture", side_effect=RuntimeError("far enough")):
+            with self.assertRaises(RuntimeError):
+                manager.run_batch_inmem("b.mp4", "out.mp4", 0, 9, 25)
+        self.assertEqual(manager.skipped_frame_indices, [])
+
+
+class TextMask(unittest.TestCase):
+    def test_model_is_found_from_any_folder_and_sees_real_colours(self):
+        import torch
+        import roop.processors.Mask_Clip2Seg as clip2seg
+        seen = []
+        model = mock.MagicMock(side_effect=lambda img, words: (seen.append(img), [torch.zeros(1, 1, 256, 256)])[1])
+        with mock.patch.object(clip2seg, "CLIPDensePredT", return_value=model), \
+                mock.patch.object(clip2seg, "conditional_download"), \
+                mock.patch.object(clip2seg.torch, "load") as load:
+            mask = clip2seg.Mask_Clip2Seg()
+            mask.Initialize({"devicename": "cpu"})
+            red = np.zeros((64, 64, 3), np.uint8)
+            red[..., 2] = 255       # OpenCV keeps red last
+            mask.Run(red, "hair")
+        self.assertTrue(os.path.isabs(load.call_args[0][0]))
+        self.assertGreater(seen[0][0, 0].mean(), seen[0][0, 2].mean())
 
 
 def tearDownModule():
