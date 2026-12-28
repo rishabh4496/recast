@@ -1,0 +1,384 @@
+package app.recast.phone
+
+import android.content.Intent
+import android.content.res.Configuration
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import java.util.Locale
+import java.util.concurrent.Executors
+import javax.net.ssl.SSLException
+
+class ConnectActivity : AppCompatActivity() {
+    private lateinit var store: SecureStore
+    private val io = Executors.newSingleThreadExecutor()
+
+    private lateinit var titleView: TextView
+    private lateinit var subtitleView: TextView
+    private lateinit var pendingBanner: TextView
+    private lateinit var errorBanner: TextView
+    private lateinit var scanSection: LinearLayout
+    private lateinit var manualSection: LinearLayout
+    private lateinit var codeGroup: LinearLayout
+    private lateinit var manualSubmitButton: Button
+    private lateinit var manualBackButton: Button
+    private lateinit var fingerprintSection: LinearLayout
+    private lateinit var fingerprintShort: TextView
+    private lateinit var fingerprintFull: TextView
+    private lateinit var busySection: LinearLayout
+    private lateinit var busyText: TextView
+    private lateinit var addressInput: EditText
+    private lateinit var codeInput: EditText
+
+    private var updateAddressMode = false
+    private var pendingManualOrigin: Origin? = null
+    private var pendingManualCode: String? = null
+    private var pendingManualFp: String? = null
+
+    private val scanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        when (result.resultCode) {
+            RESULT_OK -> {
+                val raw = result.data?.getStringExtra(ScanActivity.EXTRA_QR_TEXT)
+                val info = Pinning.parsePairingLink(raw)
+                if (info == null) {
+                    showError(getString(R.string.err_invalid_qr))
+                } else {
+                    pairWithComputer(info.origin, info.code, info.fingerprintHex)
+                }
+            }
+            ScanActivity.RESULT_MANUAL -> showManualMode()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_connect)
+        applyBarAppearance()
+
+        store = SecureStore(this)
+        updateAddressMode = intent.getBooleanExtra(EXTRA_UPDATE_ADDRESS, false)
+
+        val root = findViewById<ScrollView>(R.id.connectRoot)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+
+        titleView = findViewById(R.id.connectTitle)
+        subtitleView = findViewById(R.id.connectSubtitle)
+        pendingBanner = findViewById(R.id.pendingBanner)
+        errorBanner = findViewById(R.id.errorBanner)
+        scanSection = findViewById(R.id.scanSection)
+        manualSection = findViewById(R.id.manualSection)
+        codeGroup = findViewById(R.id.codeGroup)
+        manualSubmitButton = findViewById(R.id.manualSubmitButton)
+        manualBackButton = findViewById(R.id.manualBackButton)
+        fingerprintSection = findViewById(R.id.fingerprintSection)
+        fingerprintShort = findViewById(R.id.fingerprintShort)
+        fingerprintFull = findViewById(R.id.fingerprintFull)
+        busySection = findViewById(R.id.busySection)
+        busyText = findViewById(R.id.busyText)
+        addressInput = findViewById(R.id.addressInput)
+        codeInput = findViewById(R.id.codeInput)
+
+        findViewById<Button>(R.id.scanButton).setOnClickListener {
+            hideError()
+            scanLauncher.launch(Intent(this, ScanActivity::class.java))
+        }
+        findViewById<Button>(R.id.manualToggleButton).setOnClickListener {
+            hideError()
+            showManualMode()
+        }
+        manualSubmitButton.setOnClickListener {
+            hideError()
+            if (updateAddressMode) handleUpdateAddress() else handleManualCheck()
+        }
+        manualBackButton.setOnClickListener {
+            hideError()
+            if (updateAddressMode) {
+                finish()
+            } else {
+                showScanMode()
+            }
+        }
+        findViewById<Button>(R.id.trustButton).setOnClickListener {
+            val origin = pendingManualOrigin ?: return@setOnClickListener
+            val code = pendingManualCode ?: return@setOnClickListener
+            val fp = pendingManualFp ?: return@setOnClickListener
+            pairWithComputer(origin, code, fp)
+        }
+        findViewById<Button>(R.id.rejectButton).setOnClickListener {
+            pendingManualOrigin = null
+            pendingManualCode = null
+            pendingManualFp = null
+            showManualMode()
+        }
+
+        if (updateAddressMode) {
+            val current = store.loadConnection()
+            if (current == null) {
+                updateAddressMode = false
+            } else {
+                titleView.setText(R.string.connect_update_title)
+                subtitleView.setText(R.string.connect_update_subtitle)
+                addressInput.setText(current.origin.displayHost)
+                codeGroup.visibility = View.GONE
+                manualSubmitButton.setText(R.string.connect_save_address)
+                manualBackButton.setText(R.string.connect_cancel)
+                showManualMode()
+            }
+        }
+
+        intent.getStringExtra(EXTRA_MESSAGE)?.takeIf { it.isNotBlank() }?.let { showError(it) }
+        refreshPendingBanner()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPendingBanner()
+    }
+
+    override fun onDestroy() {
+        io.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun refreshPendingBanner() {
+        val pendingCount = store.getPendingSharedFiles().size
+        if (pendingCount <= 0) {
+            pendingBanner.visibility = View.GONE
+        } else {
+            pendingBanner.visibility = View.VISIBLE
+            pendingBanner.text = if (pendingCount == 1) {
+                getString(R.string.connect_pending_one)
+            } else {
+                getString(R.string.connect_pending_many, pendingCount)
+            }
+        }
+    }
+
+    private fun handleManualCheck() {
+        val origin = Pinning.parseOrigin(addressInput.text?.toString())
+        if (origin == null) {
+            showError(getString(R.string.err_invalid_address))
+            return
+        }
+        val code = Pinning.normalizeCode(codeInput.text?.toString())
+        if (code == null) {
+            showError(getString(R.string.err_missing_code))
+            return
+        }
+
+        setBusy(getString(R.string.connect_checking_cert))
+        io.execute {
+            try {
+                val fp = PinnedTls.fetchServerCertificateFingerprint(origin)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    pendingManualOrigin = origin
+                    pendingManualCode = code
+                    pendingManualFp = fp
+                    fingerprintShort.text = Pinning.formatFingerprintShort(fp)
+                    fingerprintFull.text = Pinning.formatFingerprintFull(fp)
+                    showFingerprintMode()
+                }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showManualMode()
+                    showError(getString(R.string.err_unreachable))
+                }
+            }
+        }
+    }
+
+    private fun handleUpdateAddress() {
+        val current = store.loadConnection() ?: run {
+            showError(getString(R.string.err_auth_expired))
+            return
+        }
+        val newOrigin = Pinning.parseOrigin(addressInput.text?.toString())
+        if (newOrigin == null) {
+            showError(getString(R.string.err_invalid_address))
+            return
+        }
+
+        setBusy(getString(R.string.connect_connecting))
+        io.execute {
+            try {
+                // Verify the server at the new address presents the SAME pinned certificate.
+                val client = RecastHttpClient(newOrigin, current.fingerprintHex, current.token)
+                client.fetchMe()
+                store.updateOrigin(newOrigin)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    openMainAndFlushPending()
+                }
+            } catch (e: HttpStatusException) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showManualMode()
+                    if (e.statusCode == 401 || e.statusCode == 403) {
+                        showError(getString(R.string.err_auth_expired))
+                    } else {
+                        showError(getString(R.string.err_pair_failed, e.detail ?: "HTTP ${e.statusCode}"))
+                    }
+                }
+            } catch (_: SSLException) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showManualMode()
+                    showError(getString(R.string.err_pin_mismatch))
+                }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showManualMode()
+                    showError(getString(R.string.err_unreachable))
+                }
+            }
+        }
+    }
+
+    private fun pairWithComputer(origin: Origin, code: String, fingerprintHex: String) {
+        setBusy(getString(R.string.connect_connecting))
+        val deviceName = buildDeviceName()
+        io.execute {
+            try {
+                val client = RecastHttpClient(origin, fingerprintHex)
+                val pair = client.pair(code, deviceName)
+                store.saveConnection(
+                    ConnectionConfig(
+                        origin = origin,
+                        fingerprintHex = fingerprintHex,
+                        token = pair.token,
+                        deviceId = pair.deviceId,
+                        deviceName = pair.deviceName.ifBlank { deviceName }
+                    )
+                )
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    openMainAndFlushPending()
+                }
+            } catch (e: HttpStatusException) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showScanMode()
+                    val msg = if (e.statusCode == 400 || e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 404) {
+                        e.detail ?: getString(R.string.err_bad_code)
+                    } else {
+                        getString(R.string.err_pair_failed, e.detail ?: "HTTP ${e.statusCode}")
+                    }
+                    showError(msg)
+                }
+            } catch (_: SSLException) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showScanMode()
+                    showError(getString(R.string.err_pin_mismatch))
+                }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showScanMode()
+                    showError(getString(R.string.err_unreachable))
+                }
+            }
+        }
+    }
+
+    private fun openMainAndFlushPending() {
+        val pending = store.getPendingSharedFiles()
+        if (pending.isNotEmpty()) {
+            UploadService.startForPendingFiles(this)
+        }
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        }
+        startActivity(intent)
+        finish()
+    }
+
+    private fun showScanMode() {
+        busySection.visibility = View.GONE
+        manualSection.visibility = View.GONE
+        fingerprintSection.visibility = View.GONE
+        scanSection.visibility = View.VISIBLE
+    }
+
+    private fun showManualMode() {
+        busySection.visibility = View.GONE
+        scanSection.visibility = View.GONE
+        fingerprintSection.visibility = View.GONE
+        manualSection.visibility = View.VISIBLE
+    }
+
+    private fun showFingerprintMode() {
+        busySection.visibility = View.GONE
+        scanSection.visibility = View.GONE
+        manualSection.visibility = View.GONE
+        fingerprintSection.visibility = View.VISIBLE
+    }
+
+    private fun setBusy(label: String) {
+        scanSection.visibility = View.GONE
+        manualSection.visibility = View.GONE
+        fingerprintSection.visibility = View.GONE
+        busyText.text = label
+        busySection.visibility = View.VISIBLE
+    }
+
+    private fun showError(message: String) {
+        errorBanner.text = message
+        errorBanner.visibility = View.VISIBLE
+    }
+
+    private fun hideError() {
+        errorBanner.visibility = View.GONE
+    }
+
+    private fun buildDeviceName(): String {
+        val manufacturer = Build.MANUFACTURER.orEmpty().trim()
+        val model = Build.MODEL.orEmpty().trim()
+        val raw = if (model.startsWith(manufacturer, ignoreCase = true)) {
+            model
+        } else {
+            "$manufacturer $model".trim()
+        }
+        return raw.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+            .ifBlank { "Android phone" }
+            .take(60)
+    }
+
+    private fun applyBarAppearance() {
+        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !night
+            isAppearanceLightNavigationBars = !night
+        }
+    }
+
+    companion object {
+        const val EXTRA_UPDATE_ADDRESS = "update_address"
+        const val EXTRA_MESSAGE = "message"
+    }
+}

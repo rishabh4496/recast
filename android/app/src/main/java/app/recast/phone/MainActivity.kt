@@ -1,0 +1,611 @@
+package app.recast.phone
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.net.Uri
+import android.net.http.SslError
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import java.io.File
+import java.util.concurrent.Executors
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var store: SecureStore
+    private var connection: ConnectionConfig? = null
+
+    private lateinit var rootLayout: FrameLayout
+    private lateinit var webView: WebView
+    private lateinit var loadingBar: ProgressBar
+    private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var errorOverlay: ScrollView
+    private lateinit var errorContent: LinearLayout
+    private lateinit var errorTitle: TextView
+    private lateinit var errorBody: TextView
+    private lateinit var errorHint: TextView
+    private lateinit var retryButton: Button
+    private lateinit var changeAddressButton: Button
+    private lateinit var bridge: RecastJsBridge
+
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingPhotoUri: Uri? = null
+    private var pendingVideoUri: Uri? = null
+
+    private var pageDark: Boolean? = null   // what the page says about its theme
+    private var mainFrameSslFailed = false
+    private var mainFrameLoadFailed = false
+    private val io = Executors.newSingleThreadExecutor()
+
+    private val notificationPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Notifications stay off if declined; app continues normally. */ }
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback ?: return@registerForActivityResult
+        filePathCallback = null
+
+        val uris = ArrayList<Uri>()
+        if (result.resultCode == RESULT_OK) {
+            val data = result.data
+            if (data != null) {
+                data.clipData?.let { clip ->
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i).uri?.let { uris.add(it) }
+                    }
+                }
+                if (uris.isEmpty()) {
+                    data.data?.let { uris.add(it) }
+                }
+            }
+            if (uris.isEmpty()) {
+                pendingPhotoUri?.takeIf { fileHasContent(it) }?.let { uris.add(it) }
+                pendingVideoUri?.takeIf { fileHasContent(it) }?.let { uris.add(it) }
+            }
+        }
+        pendingPhotoUri = null
+        pendingVideoUri = null
+        callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+
+        store = SecureStore(this)
+        val saved = store.loadConnection()
+        if (saved == null) {
+            openConnectScreen()
+            return
+        }
+        connection = saved
+
+        Notifications.ensureChannels(this)
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
+
+        setContentView(R.layout.activity_main)
+        applyBarAppearance()
+
+        rootLayout = findViewById(R.id.mainRoot)
+        webView = findViewById(R.id.webView)
+        loadingBar = findViewById(R.id.loadingBar)
+        fullscreenContainer = findViewById(R.id.fullscreenContainer)
+        errorOverlay = findViewById(R.id.errorOverlay)
+        errorContent = findViewById(R.id.errorContent)
+        errorTitle = findViewById(R.id.errorTitle)
+        errorBody = findViewById(R.id.errorBody)
+        errorHint = findViewById(R.id.errorHint)
+        retryButton = findViewById(R.id.retryButton)
+        changeAddressButton = findViewById(R.id.changeAddressButton)
+
+        // Let the WebView run edge-to-edge so env(safe-area-inset-*) works for the web page,
+        // while still shrinking above the on-screen keyboard and padding the native error overlay.
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { _, insets ->
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            rootLayout.setPadding(0, 0, 0, imeBottom)
+            errorContent.setPadding(
+                dp(28) + bars.left,
+                dp(36) + bars.top,
+                dp(28) + bars.right,
+                dp(36) + bars.bottom
+            )
+            loadingBar.translationY = bars.top.toFloat()
+            insets
+        }
+
+        retryButton.setOnClickListener {
+            hideErrorOverlay()
+            loadStartPage(openResults = false)
+        }
+        changeAddressButton.setOnClickListener {
+            startActivity(Intent(this, ConnectActivity::class.java).apply {
+                putExtra(ConnectActivity.EXTRA_UPDATE_ADDRESS, true)
+            })
+        }
+        findViewById<Button>(R.id.reconnectButton).setOnClickListener {
+            forgetAndReconnect()
+        }
+
+        configureWebView()
+        setupBackNavigation()
+
+        val openResults = intent.getBooleanExtra(EXTRA_OPEN_RESULTS, false)
+        if (savedInstanceState != null && !openResults) {
+            ensureSessionCookie(saved) {
+                webView.restoreState(savedInstanceState)
+            }
+        } else {
+            loadStartPage(openResults)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val latest = store.loadConnection() ?: run {
+            openConnectScreen()
+            return
+        }
+        connection = latest
+        if (intent.getBooleanExtra(EXTRA_OPEN_RESULTS, false)) {
+            loadStartPage(openResults = true)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyBarAppearance()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::webView.isInitialized) {
+            webView.saveState(outState)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+        }
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) {
+            webView.onPause()
+        }
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        io.shutdownNow()
+        if (::bridge.isInitialized) {
+            bridge.shutdown()
+        }
+        if (::webView.isInitialized) {
+            webView.removeJavascriptInterface(JS_INTERFACE_NAME)
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
+        }
+        super.onDestroy()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView() {
+        CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(webView, false)
+        }
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            allowFileAccess = false
+            allowContentAccess = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            setSupportMultipleWindows(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+        }
+
+        bridge = RecastJsBridge(
+            context = this,
+            webView = webView,
+            configProvider = { connection },
+            onWorkingChanged = { count -> handleWorkingChanged(count) },
+            onDisconnected = { forgetAndReconnect(getString(R.string.connect_disconnected_note)) },
+            onPageTheme = { dark ->
+                pageDark = dark
+                applyBarAppearance()
+            },
+            onNeedNotificationPermission = { maybeAskNotificationPermission() }
+        )
+        webView.addJavascriptInterface(bridge, JS_INTERFACE_NAME)
+
+        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            bridge.saveFromDownloadListener(url, name)
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val url = request.url.toString()
+                val current = connection ?: return true
+                if (Pinning.isSameOrigin(url, current.origin)) {
+                    return false
+                }
+                openExternal(request.url)
+                return true
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                if (url != null && url.startsWith("https://")) {
+                    mainFrameLoadFailed = false
+                    mainFrameSslFailed = false
+                }
+                loadingBar.visibility = View.VISIBLE
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                loadingBar.visibility = View.GONE
+                if (!mainFrameLoadFailed && !mainFrameSslFailed) {
+                    hideErrorOverlay()
+                }
+            }
+
+            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                val current = connection
+                val cert = error.certificate?.x509Certificate
+                val hostMatches = current != null && Pinning.isSameSecureOrigin(error.url, current.origin)
+                val pinMatches = current != null && Pinning.verifyPin(cert, current.fingerprintHex)
+                if (hostMatches && pinMatches) {
+                    handler.proceed()
+                } else {
+                    handler.cancel()
+                    if (current != null && Pinning.isSameSecureOrigin(error.url, current.origin)) {
+                        mainFrameSslFailed = true
+                        showSslErrorOverlay(current.origin.displayHost)
+                    }
+                }
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (!request.isForMainFrame) return
+                mainFrameLoadFailed = true
+                if (!mainFrameSslFailed) {
+                    connection?.let { showUnreachableOverlay(it.origin.displayHost) }
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse
+            ) {
+                if (!request.isForMainFrame) return
+                if (errorResponse.statusCode == 401 || errorResponse.statusCode == 403) {
+                    forgetAndReconnect(getString(R.string.err_auth_expired))
+                }
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                loadingBar.progress = newProgress
+                loadingBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams
+            ): Boolean {
+                this@MainActivity.filePathCallback?.onReceiveValue(null)
+                this@MainActivity.filePathCallback = filePathCallback
+                launchFileChooser(fileChooserParams)
+                return true
+            }
+
+            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                if (customView != null) {
+                    callback.onCustomViewHidden()
+                    return
+                }
+                customView = view
+                customViewCallback = callback
+                fullscreenContainer.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                fullscreenContainer.visibility = View.VISIBLE
+                webView.visibility = View.GONE
+                WindowInsetsControllerCompat(window, window.decorView).apply {
+                    hide(WindowInsetsCompat.Type.systemBars())
+                    systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            }
+
+            override fun onHideCustomView() {
+                exitFullscreenVideo()
+            }
+        }
+    }
+
+    private fun loadStartPage(openResults: Boolean) {
+        val current = connection ?: return
+        val target = if (openResults) {
+            "${current.origin.baseUrl}/?view=phone#results"
+        } else {
+            "${current.origin.baseUrl}/?view=phone"
+        }
+        ensureSessionCookie(current) {
+            mainFrameLoadFailed = false
+            mainFrameSslFailed = false
+            webView.loadUrl(target)
+        }
+    }
+
+    /**
+     * Ensures the `__Host-recast` cookie is present before loading the page (for example right
+     * after pairing or after the computer's IP address changed).
+     */
+    private fun ensureSessionCookie(config: ConnectionConfig, onReady: () -> Unit) {
+        val cm = CookieManager.getInstance()
+        val existing = cm.getCookie(config.origin.baseUrl).orEmpty()
+        if (existing.contains("__Host-recast=")) {
+            onReady()
+            return
+        }
+        val cookieValue = "__Host-recast=${config.token}; Path=/; Secure; HttpOnly; SameSite=Strict"
+        cm.setCookie(config.origin.baseUrl, cookieValue) {
+            cm.flush()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) onReady()
+            }
+        }
+    }
+
+    private fun launchFileChooser(params: WebChromeClient.FileChooserParams) {
+        val allowMultiple = params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val accept = params.acceptTypes?.filter { !it.isNullOrBlank() }.orEmpty()
+        val wantsImage = accept.isEmpty() || accept.any { it.startsWith("image/") || it == "*/*" || it.contains("jpg") || it.contains("png") || it.contains("webp") }
+        val wantsVideo = accept.isEmpty() || accept.any { it.startsWith("video/") || it == "*/*" || it.contains("mp4") || it.contains("webm") || it.contains("mov") }
+
+        val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+            when {
+                accept.size == 1 && accept[0].contains('/') -> type = accept[0]
+                wantsImage && wantsVideo -> {
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+                }
+                wantsImage -> type = "image/*"
+                wantsVideo -> type = "video/*"
+                else -> type = "*/*"
+            }
+        }
+
+        val initialIntents = ArrayList<Intent>()
+        pendingPhotoUri = null
+        pendingVideoUri = null
+
+        if (wantsImage) {
+            createTempMediaUri("photo_", ".jpg")?.let { uri ->
+                val photoIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                    putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                    addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                if (photoIntent.resolveActivity(packageManager) != null) {
+                    pendingPhotoUri = uri
+                    initialIntents.add(photoIntent)
+                }
+            }
+        }
+        if (wantsVideo) {
+            createTempMediaUri("video_", ".mp4")?.let { uri ->
+                val videoIntent = Intent(MediaStore.ACTION_VIDEO_CAPTURE).apply {
+                    putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                    addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                if (videoIntent.resolveActivity(packageManager) != null) {
+                    pendingVideoUri = uri
+                    initialIntents.add(videoIntent)
+                }
+            }
+        }
+
+        val chooser = Intent.createChooser(contentIntent, getString(R.string.chooser_title)).apply {
+            if (initialIntents.isNotEmpty()) {
+                putExtra(Intent.EXTRA_INITIAL_INTENTS, initialIntents.toTypedArray())
+            }
+        }
+
+        try {
+            fileChooserLauncher.launch(chooser)
+        } catch (_: ActivityNotFoundException) {
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
+        }
+    }
+
+    private fun createTempMediaUri(prefix: String, extension: String): Uri? = try {
+        val dir = File(cacheDir, "camera").apply { mkdirs() }
+        val file = File.createTempFile(prefix, extension, dir)
+        FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun fileHasContent(uri: Uri): Boolean = try {
+        contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length > 0 } ?: false
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun exitFullscreenVideo() {
+        val view = customView ?: return
+        customView = null
+        fullscreenContainer.removeView(view)
+        fullscreenContainer.visibility = View.GONE
+        webView.visibility = View.VISIBLE
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            show(WindowInsetsCompat.Type.systemBars())
+        }
+        applyBarAppearance()
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    customView != null -> exitFullscreenVideo()
+                    errorOverlay.visibility != View.VISIBLE && webView.canGoBack() -> webView.goBack()
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        })
+    }
+
+    private fun handleWorkingChanged(count: Int) {
+        if (count > 0) {
+            maybeAskNotificationPermission()
+            JobMonitorService.start(this)
+        } else if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            JobMonitorService.stop(this)    // the page itself says that it is done
+        } else {
+            JobMonitorService.checkNow(this)
+        }
+    }
+
+    private fun maybeAskNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !Notifications.hasNotificationPermission(this)) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun showUnreachableOverlay(displayHost: String) {
+        errorTitle.setText(R.string.unreachable_title)
+        errorBody.text = getString(R.string.unreachable_body, displayHost)
+        errorHint.visibility = View.VISIBLE
+        retryButton.visibility = View.VISIBLE
+        changeAddressButton.visibility = View.VISIBLE
+        errorOverlay.visibility = View.VISIBLE
+        applyBarAppearance()
+    }
+
+    private fun showSslErrorOverlay(displayHost: String) {
+        errorTitle.setText(R.string.unreachable_ssl_title)
+        errorBody.text = getString(R.string.unreachable_ssl_body, displayHost)
+        errorHint.visibility = View.GONE
+        retryButton.visibility = View.GONE
+        changeAddressButton.visibility = View.GONE
+        errorOverlay.visibility = View.VISIBLE
+        applyBarAppearance()
+    }
+
+    private fun hideErrorOverlay() {
+        errorOverlay.visibility = View.GONE
+        applyBarAppearance()
+    }
+
+    private fun forgetAndReconnect(message: String? = null) {
+        JobMonitorService.stop(this)
+        store.clearConnection()
+        connection = null
+        CookieManager.getInstance().removeAllCookies(null)
+        CookieManager.getInstance().flush()
+        openConnectScreen(message)
+    }
+
+    private fun openConnectScreen(message: String? = null) {
+        val intent = Intent(this, ConnectActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+            if (!message.isNullOrBlank()) {
+                putExtra(ConnectActivity.EXTRA_MESSAGE, message)
+            }
+        }
+        startActivity(intent)
+        finish()
+    }
+
+    private fun openExternal(uri: Uri) {
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.external_open_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Follows the page while it shows, and the phone while one of our own screens does. */
+    private fun applyBarAppearance() {
+        val phoneDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val night = pageDark?.takeIf { errorOverlay.visibility != View.VISIBLE } ?: phoneDark
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !night
+            isAppearanceLightNavigationBars = !night
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        const val EXTRA_OPEN_RESULTS = "open_results"
+        private const val JS_INTERFACE_NAME = "RecastApp"
+    }
+}

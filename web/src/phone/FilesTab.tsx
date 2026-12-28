@@ -1,0 +1,375 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, sharedFileUrl, sharedThumbUrl } from "../api/client";
+import type { SharedFile, SharedFolder } from "../api/types";
+import { formatBytes } from "../settings/format";
+import { useStore } from "../store";
+import { Button } from "../ui/ui";
+import { saveFile } from "./bridge";
+import { timeAgo } from "./format";
+import { pushBackStep } from "./history";
+import { Sheet } from "./Sheet";
+
+type Location = { folder: SharedFolder; path: string };
+
+function joinPath(base: string, name: string): string {
+  return base ? `${base}/${name}` : name;
+}
+
+function splitCrumbs(path: string): { label: string; path: string }[] {
+  if (!path) return [];
+  const parts = path.split("/").filter(Boolean);
+  return parts.map((label, index) => ({ label, path: parts.slice(0, index + 1).join("/") }));
+}
+
+export function FilesTab({ onOpenSwap }: { onOpenSwap: () => void }) {
+  const phonesChanged = useStore((s) => s.phonesChanged);
+  const acceptTargets = useStore((s) => s.acceptTargets);
+  const acceptSources = useStore((s) => s.acceptSources);
+  const selectTarget = useStore((s) => s.selectTarget);
+  const toast = useStore((s) => s.toast);
+
+  const [folders, setFolders] = useState<SharedFolder[] | null>(null);
+  const [foldersError, setFoldersError] = useState<string | null>(null);
+
+  const [loc, setLoc] = useState<Location | null>(null);
+  const [entries, setEntries] = useState<SharedFile[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+
+  const [viewing, setViewing] = useState<{ folder: SharedFolder; path: string; entry: SharedFile } | null>(null);
+  const [openingAs, setOpeningAs] = useState<"target" | "source" | null>(null);
+
+  // Track pushed history steps so navigating via UI cleans them up accurately.
+  const backSteps = useRef<(() => void)[]>([]);
+
+  const loadFolders = useCallback(async () => {
+    setFoldersError(null);
+    try {
+      const list = await api.sharedFolders();
+      setFolders(list);
+    } catch (error) {
+      setFoldersError(error instanceof Error ? error.message : "Could not load shared folders.");
+      setFolders([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadFolders();
+  }, [loadFolders, phonesChanged]);
+
+  const loadList = useCallback(async (folder: SharedFolder, path: string, offset = 0, append = false) => {
+    if (append) setLoadingMore(true);
+    else {
+      setLoading(true);
+      setListError(null);
+    }
+    try {
+      const res = await api.sharedList(folder.id, path, offset);
+      setEntries((prev) => (append ? [...prev, ...res.entries] : res.entries));
+      setTotal(res.total);
+    } catch (error) {
+      setListError(error instanceof Error ? error.message : "Could not open this folder.");
+      if (!append) {
+        setEntries([]);
+        setTotal(0);
+      }
+    } finally {
+      setLoading(false);
+      setLoadingMore(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!loc) return;
+    void loadList(loc.folder, loc.path, 0, false);
+  }, [loc, loadList]);
+
+  useEffect(() => {
+    return () => {
+      // Unwind any remaining folder history cleanups when leaving Files tab.
+      while (backSteps.current.length) backSteps.current.pop()?.();
+    };
+  }, []);
+
+  const stepInto = (next: Location) => {
+    const prev = loc;
+    const undo = pushBackStep(() => {
+      backSteps.current.pop();
+      setLoc(prev);
+    });
+    backSteps.current.push(undo);
+    setLoc(next);
+  };
+
+  const goUp = () => {
+    if (!loc) return;
+    if (backSteps.current.length > 0) {
+      window.history.back();
+      return;
+    }
+    if (!loc.path) {
+      setLoc(null);
+      return;
+    }
+    const parts = loc.path.split("/").filter(Boolean);
+    parts.pop();
+    setLoc({ folder: loc.folder, path: parts.join("/") });
+  };
+
+  const jumpToRoot = () => {
+    while (backSteps.current.length) backSteps.current.pop()?.();
+    setLoc(null);
+    setEntries([]);
+    setTotal(0);
+  };
+
+  const jumpToPath = (folder: SharedFolder, path: string) => {
+    if (loc?.folder.id === folder.id && loc.path === path) return;
+    const targetDepth = path ? path.split("/").filter(Boolean).length + 1 : 1;
+    while (backSteps.current.length > targetDepth) backSteps.current.pop()?.();
+    setLoc({ folder, path });
+  };
+
+  const handleOpen = async (as: "target" | "source") => {
+    if (!viewing) return;
+    setOpeningAs(as);
+    try {
+      const res = await api.openShared(viewing.folder.id, viewing.path, as);
+      if (as === "target" && res.target) {
+        acceptTargets([res.target]);
+        selectTarget(res.target.id);
+        toast(`Opened ${res.target.name}`, "success");
+        setViewing(null);
+        onOpenSwap();
+      } else if (as === "source" && res.sources?.length) {
+        acceptSources(res.sources);
+        toast(`Face ready: ${res.sources[0].name}`, "success");
+        setViewing(null);
+        onOpenSwap();
+      }
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "Could not open that file", "error");
+    } finally {
+      setOpeningAs(null);
+    }
+  };
+
+  const crumbs = loc ? splitCrumbs(loc.path) : [];
+
+  return (
+    <div className="ph-tab-content ph-files">
+      {!loc ? (
+        <section className="ph-card ph-files-shell">
+          <header className="ph-card-head">
+            <h2><span aria-hidden>📁</span> Computer files</h2>
+            <button type="button" className="ph-mini-btn" onClick={() => void loadFolders()}>
+              <span aria-hidden>🔄</span> Refresh
+            </button>
+          </header>
+
+          {folders === null ? (
+            <p className="ph-muted ph-center-pad">Loading shared folders…</p>
+          ) : foldersError ? (
+            <div className="ph-empty-inline">
+              <span aria-hidden>⚠️</span>
+              <p>{foldersError}</p>
+              <Button look="soft" emoji="🔄" onClick={() => void loadFolders()}>Try again</Button>
+            </div>
+          ) : folders.length === 0 ? (
+            <div className="ph-empty-inline">
+              <span className="ph-empty-emoji" aria-hidden>📂</span>
+              <h3>No shared folders yet</h3>
+              <p>On your computer, open <strong>Settings → Phone</strong> and share a folder with photos or videos to see it here.</p>
+            </div>
+          ) : (
+            <ul className="ph-folder-list">
+              {folders.map((folder) => (
+                <li key={folder.id}>
+                  <button
+                    type="button"
+                    className={`ph-folder-row${folder.missing ? " is-missing" : ""}`}
+                    disabled={folder.missing}
+                    onClick={() => stepInto({ folder, path: "" })}
+                  >
+                    <span className="ph-folder-icon" aria-hidden>{folder.missing ? "⚠️" : "📁"}</span>
+                    <span className="ph-folder-text">
+                      <strong>{folder.name}</strong>
+                      <small>{folder.missing ? "Folder not found on your computer" : "Tap to browse"}</small>
+                    </span>
+                    <span className="ph-chevron" aria-hidden>›</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      ) : (
+        <section className="ph-card ph-files-shell">
+          <div className="ph-breadcrumb-bar">
+            <button type="button" className="ph-back-btn" aria-label="Go up one folder" onClick={goUp}>
+              ‹ Back
+            </button>
+            <nav className="ph-crumbs" aria-label="Folder path">
+              <button type="button" onClick={jumpToRoot}>Folders</button>
+              <span aria-hidden>/</span>
+              <button
+                type="button"
+                aria-current={crumbs.length === 0 ? "page" : undefined}
+                onClick={() => jumpToPath(loc.folder, "")}
+              >
+                {loc.folder.name}
+              </button>
+              {crumbs.map((crumb, index) => (
+                <span key={crumb.path} className="ph-crumb-seg">
+                  <span aria-hidden>/</span>
+                  <button
+                    type="button"
+                    aria-current={index === crumbs.length - 1 ? "page" : undefined}
+                    onClick={() => jumpToPath(loc.folder, crumb.path)}
+                  >
+                    {crumb.label}
+                  </button>
+                </span>
+              ))}
+            </nav>
+          </div>
+
+          {loading ? (
+            <p className="ph-muted ph-center-pad">Loading files…</p>
+          ) : listError ? (
+            <div className="ph-empty-inline">
+              <span aria-hidden>⚠️</span>
+              <p>{listError}</p>
+              <Button look="soft" emoji="🔄" onClick={() => void loadList(loc.folder, loc.path, 0, false)}>Try again</Button>
+            </div>
+          ) : entries.length === 0 ? (
+            <div className="ph-empty-inline">
+              <span className="ph-empty-emoji" aria-hidden>📭</span>
+              <p>This folder is empty.</p>
+            </div>
+          ) : (
+            <>
+              <div className="ph-files-grid">
+                {entries.map((entry) => {
+                  const fullPath = joinPath(loc.path, entry.name);
+                  if (entry.kind === "folder") {
+                    return (
+                      <button
+                        key={fullPath}
+                        type="button"
+                        className="ph-file-tile ph-tile-folder"
+                        onClick={() => stepInto({ folder: loc.folder, path: fullPath })}
+                      >
+                        <div className="ph-file-thumb ph-thumb-icon">
+                          <span aria-hidden>📁</span>
+                        </div>
+                        <span className="ph-file-name">{entry.name}</span>
+                      </button>
+                    );
+                  }
+                  return (
+                    <button
+                      key={fullPath}
+                      type="button"
+                      className="ph-file-tile"
+                      onClick={() => setViewing({ folder: loc.folder, path: fullPath, entry })}
+                    >
+                      <div className="ph-file-thumb">
+                        <img src={sharedThumbUrl(loc.folder.id, fullPath)} alt="" loading="lazy" />
+                        {entry.kind === "video" && <span className="ph-badge-corner" aria-label="Video">▶</span>}
+                        {entry.kind === "faceset" && <span className="ph-badge-corner" aria-label="Face set">🙂</span>}
+                      </div>
+                      <span className="ph-file-name">{entry.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {entries.length < total && (
+                <div className="ph-load-more">
+                  <Button
+                    look="soft"
+                    disabled={loadingMore}
+                    emoji={loadingMore ? "⏳" : "⬇️"}
+                    onClick={() => void loadList(loc.folder, loc.path, entries.length, true)}
+                  >
+                    {loadingMore ? "Loading…" : `Load more (${total - entries.length} left)`}
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      )}
+
+      {/* Big File Viewer Sheet */}
+      <Sheet
+        open={Boolean(viewing)}
+        onClose={() => setViewing(null)}
+        title={viewing?.entry.name}
+        emoji={viewing?.entry.kind === "video" ? "🎬" : viewing?.entry.kind === "faceset" ? "🙂" : "🖼️"}
+        full
+      >
+        {viewing && (
+          <div className="ph-file-viewer">
+            <div className="ph-viewer-stage">
+              {viewing.entry.kind === "video" ? (
+                <video
+                  src={sharedFileUrl(viewing.folder.id, viewing.path)}
+                  poster={sharedThumbUrl(viewing.folder.id, viewing.path)}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  className="ph-viewer-media"
+                />
+              ) : (
+                <img
+                  src={viewing.entry.kind === "image"
+                    ? sharedFileUrl(viewing.folder.id, viewing.path)
+                    : sharedThumbUrl(viewing.folder.id, viewing.path)}
+                  alt={viewing.entry.name}
+                  className="ph-viewer-media"
+                />
+              )}
+            </div>
+            <p className="ph-viewer-meta">
+              {formatBytes(viewing.entry.size)} · {timeAgo(viewing.entry.modified)}
+            </p>
+            <div className="ph-viewer-actions">
+              {viewing.entry.kind !== "faceset" && (
+                <Button
+                  look="solid"
+                  emoji="🚀"
+                  disabled={openingAs !== null}
+                  onClick={() => void handleOpen("target")}
+                >
+                  {openingAs === "target" ? "Opening…" : "Swap this"}
+                </Button>
+              )}
+              <Button
+                look={viewing.entry.kind === "faceset" ? "solid" : "soft"}
+                emoji="🙂"
+                disabled={openingAs !== null}
+                onClick={() => void handleOpen("source")}
+              >
+                {openingAs === "source" ? "Opening…" : "Use as face"}
+              </Button>
+              <Button
+                look="soft"
+                emoji="⬇️"
+                onClick={() => {
+                  saveFile(sharedFileUrl(viewing.folder.id, viewing.path, true), viewing.entry.name);
+                  toast("Saving to your phone", "info");
+                }}
+              >
+                Save to phone
+              </Button>
+            </div>
+          </div>
+        )}
+      </Sheet>
+    </div>
+  );
+}

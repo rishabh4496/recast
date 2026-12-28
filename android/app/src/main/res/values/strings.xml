@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Recast</string>
+
+    <!-- Connect screen -->
+    <string name="connect_title">Connect to your computer</string>
+    <string name="connect_subtitle">Open Recast on your computer, go to Settings, and turn on phone access.</string>
+    <string name="connect_update_title">Update computer address</string>
+    <string name="connect_update_subtitle">Your computer\'s address changed. Enter the new address below. Its security key stays pinned.</string>
+    <string name="connect_scan">Scan the code</string>
+    <string name="connect_or">or</string>
+    <string name="connect_manual_toggle">Type it by hand</string>
+    <string name="connect_address_label">Computer address</string>
+    <string name="connect_address_hint">192.168.1.5:8601</string>
+    <string name="connect_code_label">Pairing code</string>
+    <string name="connect_code_hint">ABCD2345</string>
+    <string name="connect_check">Check computer</string>
+    <string name="connect_save_address">Connect at new address</string>
+    <string name="connect_cancel">Cancel</string>
+    <string name="connect_back_to_scan">Back to QR code</string>
+    <string name="connect_connecting">Connecting…</string>
+    <string name="connect_checking_cert">Checking the computer\'s security key…</string>
+    <string name="connect_pending_one">1 file is ready to send as soon as you connect.</string>
+    <string name="connect_pending_many">%1$d files are ready to send as soon as you connect.</string>
+    <string name="connect_disconnected_note">This phone is no longer connected to your computer.</string>
+
+    <!-- Fingerprint confirmation -->
+    <string name="fp_title">Check this security key</string>
+    <string name="fp_body">Compare the start and end below with the fingerprint shown in Recast\'s settings on your computer. Only continue if they match.</string>
+    <string name="fp_full_label">Full fingerprint</string>
+    <string name="fp_trust">They match, connect</string>
+    <string name="fp_reject">Cancel</string>
+
+    <!-- Connect errors -->
+    <string name="err_invalid_qr">That QR code is not a Recast pairing code.</string>
+    <string name="err_invalid_address">Enter a valid HTTPS address, like 192.168.1.5:8601.</string>
+    <string name="err_missing_code">Enter the pairing code shown on your computer.</string>
+    <string name="err_unreachable">Could not reach your computer. Check that you are on the same Wi-Fi, Recast is running, and Windows Firewall allows port 8601.</string>
+    <string name="err_pin_mismatch">This computer\'s security key does not match the one you paired with. It may be a different computer or a new certificate.</string>
+    <string name="err_pair_failed">Could not connect: %1$s</string>
+    <string name="err_bad_code">The pairing code was not accepted. It may have expired.</string>
+    <string name="err_auth_expired">This phone\'s access was removed on the computer. Connect again with a new code.</string>
+
+    <!-- Scanner screen -->
+    <string name="scan_hint">Point the camera at the QR code in Recast\'s settings on your computer.</string>
+    <string name="scan_cancel">Close</string>
+    <string name="scan_manual">Type it instead</string>
+    <string name="scan_permission_denied">Camera permission is needed to scan the QR code. You can also type the address and code by hand.</string>
+
+    <!-- Main screen & unreachable -->
+    <string name="unreachable_title">Computer not reachable</string>
+    <string name="unreachable_body">Recast could not reach %1$s.</string>
+    <string name="unreachable_hint">Make sure:\n• Your phone is on the same Wi-Fi as your computer.\n• Recast is running on your computer.\n• Windows Firewall allows Recast on your private network.</string>
+    <string name="unreachable_ssl_title">Security key changed</string>
+    <string name="unreachable_ssl_body">The computer at %1$s showed a different security key than the one this phone expects. Connection blocked for safety.</string>
+    <string name="unreachable_retry">Try again</string>
+    <string name="unreachable_change_address">Address changed</string>
+    <string name="unreachable_reconnect">Connect again</string>
+    <string name="chooser_title">Choose photos, videos, or take one</string>
+    <string name="chooser_photo">Take a photo</string>
+    <string name="chooser_video">Record a video</string>
+    <string name="loading">Loading…</string>
+    <string name="external_open_failed">No app found to open this link.</string>
+    <string name="url_blocked">Blocked a request to a different address.</string>
+    <string name="share_preparing">Preparing file to share…</string>
+    <string name="share_failed">Could not download file to share.</string>
+    <string name="share_chooser_title">Share with</string>
+
+    <!-- Share receiver -->
+    <string name="share_sending_title">Sending to Recast…</string>
+    <string name="share_no_files">No photos or videos were found to send.</string>
+    <string name="share_saved_for_later">Connect to your computer first. Your files are kept and will send right after.</string>
+    <string name="share_copy_failed">Could not read one of the shared files.</string>
+
+    <!-- Notifications -->
+    <string name="channel_downloads">Downloads</string>
+    <string name="channel_downloads_desc">Progress when saving photos and videos to your phone</string>
+    <string name="channel_uploads">Uploads</string>
+    <string name="channel_uploads_desc">Progress when sending shared files to your computer</string>
+    <string name="channel_jobs">Swaps in progress</string>
+    <string name="channel_jobs_desc">Progress and finished alerts for swaps on your computer</string>
+
+    <string name="notif_saving">Saving %1$s…</string>
+    <string name="notif_saved">Saved %1$s</string>
+    <string name="notif_saved_tap">Tap to open in Recast</string>
+    <string name="notif_save_failed">Could not save %1$s</string>
+    <string name="notif_save_failed_body">Check that your computer is reachable and try again.</string>
+
+    <string name="notif_uploading">Sending to Recast (%1$d of %2$d)</string>
+    <string name="notif_uploading_file">%1$s — %2$d%%</string>
+    <string name="notif_uploading_file_unknown">%1$s</string>
+    <string name="notif_upload_done_one">Sent 1 file to Recast</string>
+    <string name="notif_upload_done_many">Sent %1$d files to Recast</string>
+    <string name="notif_upload_done_tap">Tap to open Recast</string>
+    <string name="notif_upload_failed">Could not send files</string>
+
+    <string name="notif_job_running_one">Working on 1 job…</string>
+    <string name="notif_job_running_many">Working on %1$d jobs…</string>
+    <string name="notif_job_queued">Waiting in queue on your computer…</string>
+    <string name="notif_job_progress">%1$d%% done</string>
+    <string name="notif_job_done_title">Swap finished</string>
+    <string name="notif_job_done_body">Tap to see your results.</string>
+    <string name="notif_job_done_many_title">%1$d swaps finished</string>
+    <string name="notif_job_done_error_title">A swap ran into a problem</string>
+    <string name="notif_job_done_error_body">Open Recast to check your results and queue.</string>
+    <string name="notif_job_timeout_title">Still working on your computer</string>
+    <string name="notif_job_timeout_body">Open Recast to check progress.</string>
+    <string name="notif_job_lost_title">Lost touch with your computer</string>
+    <string name="notif_job_lost_body">Open Recast to check your swaps.</string>
+</resources>

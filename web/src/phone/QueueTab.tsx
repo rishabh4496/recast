@@ -1,0 +1,385 @@
+import { useMemo, useState, type CSSProperties } from "react";
+import type { Job, Night } from "../api/types";
+import { useRunningJob, useStore } from "../store";
+import { Button, Segmented, Toggle } from "../ui/ui";
+import { ConfirmSheet } from "./ConfirmSheet";
+import { clockInputToEpoch, epochToClockInput, formatTimeOfDay, timeLeft } from "./format";
+
+const isResumable = (job: Job) => (job.state === "cancelled" || job.state === "error") && job.can_resume;
+const keptPct = (job: Job) => (job.total > 0 ? Math.min(100, Math.round((job.kept / job.total) * 100)) : 0);
+const jobTitle = (job: Job) => job.items[0]?.name ?? (job.targets.join(", ") || "Clip");
+
+function reasonText(job: Job): string {
+  if (job.state === "cancelled") {
+    return job.message === "Interrupted" || job.message === "Did not start yet" ? job.message : "Stopped";
+  }
+  return job.message || "Did not finish";
+}
+
+export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
+  const jobs = useStore((s) => s.jobs);
+  const queue = useStore((s) => s.queue);
+  const night = useStore((s) => s.night);
+  const running = useRunningJob();
+
+  const cancelJob = useStore((s) => s.cancelJob);
+  const moveJob = useStore((s) => s.moveJob);
+  const resumeJob = useStore((s) => s.resumeJob);
+  const retryJob = useStore((s) => s.retryJob);
+  const forgetJob = useStore((s) => s.forgetJob);
+  const fullJob = useStore((s) => s.fullJob);
+  const setPaused = useStore((s) => s.setPaused);
+  const changeNight = useStore((s) => s.changeNight);
+  const stayAwake = useStore((s) => s.stayAwake);
+
+  const [throwAway, setThrowAway] = useState<Job | null>(null);
+
+  const waiting = useMemo(() => {
+    const byId = new Map(jobs.filter((j) => j.state === "queued").map((j) => [j.id, j]));
+    const ordered = queue.order.map((id) => byId.get(id)).filter((j): j is Job => Boolean(j));
+    const extras = [...byId.values()].filter((j) => !queue.order.includes(j.id)).sort((a, b) => a.created - b.created);
+    return [...ordered, ...extras];
+  }, [jobs, queue.order]);
+
+  const unfinished = useMemo(
+    () => jobs.filter(isResumable).sort((a, b) => b.created - a.created),
+    [jobs],
+  );
+
+  const recent = useMemo(
+    () => jobs.filter((j) => (j.state === "done" || (j.state === "error" && !j.can_resume) || (j.state === "cancelled" && !j.can_resume)))
+      .sort((a, b) => b.created - a.created)
+      .slice(0, 8),
+    [jobs],
+  );
+
+  const hasActive = Boolean(running || waiting.length > 0);
+  const nothingAtAll = !running && waiting.length === 0 && unfinished.length === 0 && recent.length === 0;
+
+  return (
+    <div className="ph-tab-content ph-queue">
+      {/* Running Job */}
+      {running && (
+        <section className="ph-card ph-running-card" aria-label="Running job">
+          <div className="ph-running-head">
+            <div>
+              <span className="ph-tag">⚡ Running</span>
+              <h2 className="ph-ellipsis-2">{jobTitle(running)}</h2>
+            </div>
+            <strong className="ph-big-pct mono">{Math.round(running.progress * 100)}%</strong>
+          </div>
+          <div
+            className="ph-progress-track ph-progress-lg"
+            role="progressbar"
+            aria-label="Swap progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(running.progress * 100)}
+          >
+            <span style={{ "--p": Math.min(1, Math.max(0, running.progress)) } as CSSProperties} />
+          </div>
+          <div className="ph-running-stats">
+            <span className="mono">{running.done.toLocaleString()} / {running.total.toLocaleString()}</span>
+            {running.fps > 0 && <span className="mono">{running.fps.toFixed(1)} fps</span>}
+            <span>{timeLeft(running.seconds_left)}</span>
+          </div>
+          <div className="ph-row-actions">
+            <Button
+              look="soft"
+              emoji="⏹️"
+              disabled={running.message === "Stopping"}
+              onClick={() => void cancelJob(running.id)}
+            >
+              {running.message === "Stopping" ? "Stopping…" : "Stop"}
+            </Button>
+          </div>
+        </section>
+      )}
+
+      {/* Queue Controls */}
+      {(hasActive || queue.paused) && (
+        <section className="ph-card">
+          <header className="ph-card-head">
+            <h2><span aria-hidden>🧺</span> Queue controls</h2>
+            {queue.paused && <span className="ph-tag ph-tag-hot">Paused</span>}
+          </header>
+          {queue.paused ? (
+            <div className="ph-pause-controls">
+              <p className="ph-muted ph-small-note">The queue is paused. Waiting swaps will stay put until you go on.</p>
+              <Button look="solid" emoji="▶️" className="ph-wide-btn" onClick={() => void setPaused(false)}>
+                Go on
+              </Button>
+            </div>
+          ) : (
+            <div className="ph-row-actions ph-wrap">
+              <Button look="soft" emoji="⏸️" onClick={() => void setPaused(true, false)}>
+                Pause after this one
+              </Button>
+              <Button look="soft" emoji="⏹️" onClick={() => void setPaused(true, true)}>
+                Pause now
+              </Button>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Empty State */}
+      {nothingAtAll && (
+        <section className="ph-card ph-empty-inline">
+          <span className="ph-empty-emoji" aria-hidden>🧺</span>
+          <h3>The queue is clear</h3>
+          <p>Start a swap and you can watch its progress here.</p>
+          <Button look="solid" emoji="🎬" onClick={onOpenSwap}>Go to Swap</Button>
+        </section>
+      )}
+
+      {/* Waiting Jobs */}
+      {waiting.length > 0 && (
+        <section className="ph-card">
+          <header className="ph-card-head">
+            <h2><span aria-hidden>⏳</span> Waiting ({waiting.length})</h2>
+          </header>
+          <ul className="ph-job-list">
+            {waiting.map((job, index) => (
+              <li key={job.id} className="ph-job-item">
+                <div className="ph-job-info">
+                  <strong className="ph-ellipsis">{jobTitle(job)}</strong>
+                  <small className="ph-muted">
+                    #{index + 1} · {job.kept > 0 ? `continues from ${keptPct(job)}%` : `${job.total.toLocaleString()} ${job.total === 1 ? "frame" : "frames"}`}
+                    {job.kind === "draft" ? " · Draft" : ""}
+                  </small>
+                </div>
+                <div className="ph-job-btns">
+                  <button
+                    type="button"
+                    className="ph-sq-btn"
+                    disabled={index === 0}
+                    aria-label={`Move ${jobTitle(job)} up`}
+                    onClick={() => void moveJob(job.id, index - 1)}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    className="ph-sq-btn"
+                    disabled={index === waiting.length - 1}
+                    aria-label={`Move ${jobTitle(job)} down`}
+                    onClick={() => void moveJob(job.id, index + 1)}
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    className="ph-sq-btn ph-sq-danger"
+                    aria-label={`Cancel ${jobTitle(job)}`}
+                    onClick={() => void cancelJob(job.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* Unfinished Jobs */}
+      {unfinished.length > 0 && (
+        <section className="ph-card">
+          <header className="ph-card-head">
+            <h2><span aria-hidden>⏸️</span> Unfinished ({unfinished.length})</h2>
+          </header>
+          <ul className="ph-job-list">
+            {unfinished.map((job) => (
+              <li key={job.id} className="ph-unfinished-item">
+                <div className="ph-unfinished-top">
+                  <strong className="ph-ellipsis">{jobTitle(job)}</strong>
+                  <span className="mono">{keptPct(job)}%</span>
+                </div>
+                <div className="ph-progress-track">
+                  <span style={{ "--p": keptPct(job) / 100 } as CSSProperties} />
+                </div>
+                <p className={`ph-small-note${job.state === "error" ? " ph-text-bad" : " ph-muted"}`}>
+                  {job.kept > 0 ? `${job.kept.toLocaleString()} of ${job.total.toLocaleString()} done · ` : ""}
+                  {reasonText(job)}
+                </p>
+                <div className="ph-row-actions">
+                  <Button look="solid" emoji="▶️" onClick={() => void resumeJob(job.id)}>Carry on</Button>
+                  <Button look="ghost" emoji="🗑️" onClick={() => setThrowAway(job)}>Throw away</Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* Overnight Plan */}
+      <NightCard night={night} onChange={changeNight} onStayAwake={stayAwake} />
+
+      {/* Recent Finished / Failed */}
+      {recent.length > 0 && (
+        <section className="ph-card">
+          <header className="ph-card-head">
+            <h2><span aria-hidden>🕘</span> Recent</h2>
+            {recent.some((j) => j.state === "done") && (
+              <button
+                type="button"
+                className="ph-mini-btn"
+                onClick={() => recent.filter((j) => j.state === "done").forEach((j) => void forgetJob(j.id))}
+              >
+                Clear done
+              </button>
+            )}
+          </header>
+          <ul className="ph-job-list">
+            {recent.map((job) => (
+              <li key={job.id} className="ph-job-item ph-job-recent">
+                <div className="ph-job-info">
+                  <strong className="ph-ellipsis">
+                    <span aria-hidden>{job.state === "done" ? "✨" : "⚠️"} </span>
+                    {jobTitle(job)}
+                  </strong>
+                  <small className={job.state === "error" ? "ph-text-bad" : "ph-muted"}>
+                    {job.state === "done"
+                      ? `Done${job.kind === "draft" ? " · Draft" : ""}`
+                      : job.message || "Stopped"}
+                  </small>
+                </div>
+                <div className="ph-job-btns">
+                  {job.state === "done" && job.kind === "draft" && (
+                    <button type="button" className="ph-mini-btn" onClick={() => void fullJob(job.id)}>
+                      Full
+                    </button>
+                  )}
+                  {job.state !== "done" && (
+                    <button type="button" className="ph-mini-btn" onClick={() => void retryJob(job.id)}>
+                      Retry
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ph-sq-btn"
+                    aria-label={`Dismiss ${jobTitle(job)}`}
+                    onClick={() => void forgetJob(job.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <ConfirmSheet
+        open={Boolean(throwAway)}
+        title="Throw away unfinished swap?"
+        body={throwAway ? `Discard the saved progress (${keptPct(throwAway)}%) for “${jobTitle(throwAway)}”?` : ""}
+        confirmLabel="Throw away"
+        confirmEmoji="🗑️"
+        danger
+        onConfirm={() => { if (throwAway) void forgetJob(throwAway.id); }}
+        onClose={() => setThrowAway(null)}
+      />
+    </div>
+  );
+}
+
+function NightCard({ night, onChange, onStayAwake }: {
+  night: Night | null;
+  onChange: (patch: Parameters<ReturnType<typeof useStore.getState>["changeNight"]>[0]) => Promise<void>;
+  onStayAwake: () => Promise<void>;
+}) {
+  if (!night) return null;
+
+  const afterOptions: { value: Night["after"]; label: string; emoji: string }[] = [
+    { value: "nothing", label: "Nothing", emoji: "🌙" },
+    ...(night.can.sleep ? [{ value: "sleep" as const, label: "Sleep", emoji: "😴" }] : []),
+    ...(night.can.shutdown ? [{ value: "shutdown" as const, label: "Shut down", emoji: "⏻" }] : []),
+  ];
+
+  return (
+    <section className="ph-card ph-night-card">
+      <header className="ph-card-head">
+        <h2><span aria-hidden>🌙</span> Overnight plan</h2>
+      </header>
+
+      {night.countdown && (
+        <div className="ph-alert ph-alert-hot" role="alert">
+          <div>
+            <strong>
+              {night.countdown.action === "sleep" ? "Computer will sleep" : "Computer will shut down"} at {formatTimeOfDay(night.countdown.at)}
+            </strong>
+          </div>
+          <Button look="solid" emoji="☕" onClick={() => void onStayAwake()}>Stay awake</Button>
+        </div>
+      )}
+
+      <div className="ph-control-group">
+        <span className="ph-sublabel">When the queue finishes</span>
+        <Segmented
+          label="When the queue finishes"
+          value={night.after}
+          options={afterOptions}
+          onChange={(after) => void onChange({ after })}
+        />
+      </div>
+
+      <Toggle
+        label="Keep computer awake while working"
+        emoji="☕"
+        checked={night.keep_awake}
+        onChange={(keep_awake) => void onChange({ keep_awake })}
+      />
+
+      <div className="ph-time-grid">
+        <div className="ph-time-field">
+          <label htmlFor="ph-stop-at">Pause at</label>
+          <div className="ph-time-row">
+            <input
+              id="ph-stop-at"
+              type="time"
+              className="ph-input"
+              value={epochToClockInput(night.stop_at)}
+              onChange={(e) => void onChange({ stop_at: clockInputToEpoch(e.target.value) })}
+            />
+            {night.stop_at && (
+              <button type="button" className="ph-sq-btn" aria-label="Clear pause time" onClick={() => void onChange({ stop_at: null })}>
+                ✕
+              </button>
+            )}
+          </div>
+          {night.stop_at && (
+            <Segmented
+              label="How to pause"
+              value={night.stop_how}
+              options={[
+                { value: "finish", label: "Finish job" },
+                { value: "now", label: "Stop now" },
+              ]}
+              onChange={(stop_how) => void onChange({ stop_how })}
+            />
+          )}
+        </div>
+
+        <div className="ph-time-field">
+          <label htmlFor="ph-start-at">Start again at</label>
+          <div className="ph-time-row">
+            <input
+              id="ph-start-at"
+              type="time"
+              className="ph-input"
+              value={epochToClockInput(night.start_at)}
+              onChange={(e) => void onChange({ start_at: clockInputToEpoch(e.target.value) })}
+            />
+            {night.start_at && (
+              <button type="button" className="ph-sq-btn" aria-label="Clear start time" onClick={() => void onChange({ start_at: null })}>
+                ✕
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,894 @@
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from "react";
+import { frameUrl } from "../api/client";
+import { frameStart } from "../api/timing";
+import type { Catalogue, Faceset, Source, SwapOptions, Target } from "../api/types";
+import { CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
+import { missingFor, useRunningJob, useStore, useTarget } from "../store";
+import { Button, Segmented, Slider, Toggle } from "../ui/ui";
+import { ConfirmSheet } from "./ConfirmSheet";
+import { formatClock } from "./format";
+import { Sheet } from "./Sheet";
+import { uploadWithProgress, type UploadTask } from "./upload";
+
+const MODES: { value: SwapOptions["mode"]; label: string; emoji: string }[] = [
+  { value: "all", label: "All", emoji: "👥" },
+  { value: "first", label: "Main", emoji: "1️⃣" },
+  { value: "in_order", label: "Order", emoji: "🔢" },
+  { value: "selected", label: "Pick", emoji: "🎯" },
+];
+
+const EXPRESSIONS: SwapOptions["expression"][] = [
+  "none", "Happy", "Sad", "Angry", "Surprised", "Fear", "Disgusted", "Pain", "Terror", "Ecstasy",
+];
+
+const pct = (value: number) => `${Math.round(value * 100)}%`;
+
+type UploadState = { kind: "target" | "source"; progress: number; count: number; abort: () => void };
+
+export function SwapTab({ onOpenFiles, onOpenQueue }: {
+  onOpenFiles: () => void;
+  onOpenQueue: () => void;
+}) {
+  const targets = useStore((s) => s.targets);
+  const target = useTarget();
+  const sources = useStore((s) => s.sources);
+  const sourceId = useStore((s) => s.sourceId);
+  const options = useStore((s) => s.options);
+  const catalogue = useStore((s) => s.catalogue);
+  const presets = useStore((s) => s.presets);
+  const frame = useStore((s) => s.frame);
+  const trim = useStore((s) => (s.targetId ? s.trims[s.targetId] : undefined));
+  const people = useStore((s) => (s.targetId ? s.people[s.targetId] : undefined)) ?? [];
+  const assignments = useStore((s) => s.assignments);
+  const findingFaces = useStore((s) => s.findingFaces);
+  const engine = useStore((s) => s.engine);
+  const livePreview = useStore((s) => s.livePreview);
+  const preview = useStore((s) => s.preview);
+  const running = useRunningJob();
+
+  const selectTarget = useStore((s) => s.selectTarget);
+  const removeTarget = useStore((s) => s.removeTarget);
+  const acceptTargets = useStore((s) => s.acceptTargets);
+  const acceptSources = useStore((s) => s.acceptSources);
+  const selectSource = useStore((s) => s.selectSource);
+  const removeSource = useStore((s) => s.removeSource);
+  const setFrame = useStore((s) => s.setFrame);
+  const setTrim = useStore((s) => s.setTrim);
+  const findFaces = useStore((s) => s.findFaces);
+  const assign = useStore((s) => s.assign);
+  const setOption = useStore((s) => s.setOption);
+  const setOptions = useStore((s) => s.setOptions);
+  const resetOptions = useStore((s) => s.resetOptions);
+  const setLivePreview = useStore((s) => s.setLivePreview);
+  const refreshPreview = useStore((s) => s.refreshPreview);
+  const startJob = useStore((s) => s.startJob);
+  const startDraft = useStore((s) => s.startDraft);
+  const toast = useStore((s) => s.toast);
+
+  const missing = useStore((s) => (s.targetId ? missingFor(s, s.targetId) : "Add a photo or video first"));
+
+  const targetInput = useRef<HTMLInputElement>(null);
+  const sourceInput = useRef<HTMLInputElement>(null);
+  const activeUpload = useRef<UploadTask<unknown> | null>(null);
+
+  const [upload, setUpload] = useState<UploadState | null>(null);
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [facesetOpen, setFacesetOpen] = useState(false);
+  const [removeTargetConfirm, setRemoveTargetConfirm] = useState<Target | null>(null);
+  const [removeSourceConfirm, setRemoveSourceConfirm] = useState<Source | null>(null);
+  const [starting, setStarting] = useState(false);
+
+  const handleUpload = async (kind: "target" | "source", fileList: FileList | null) => {
+    const files = fileList ? Array.from(fileList) : [];
+    if (!files.length) return;
+    activeUpload.current?.abort();
+    const url = kind === "target" ? "/api/targets" : "/api/sources";
+    const task = uploadWithProgress<Target[] | Source[]>(url, files, (progress) => {
+      setUpload((cur) => (cur ? { ...cur, progress } : null));
+    });
+    activeUpload.current = task;
+    setUpload({ kind, progress: 0, count: files.length, abort: task.abort });
+    try {
+      const added = await task.promise;
+      if (kind === "target") {
+        const list = added as Target[];
+        acceptTargets(list);
+        if (list[0]) selectTarget(list[0].id);
+        toast(list.length === 1 ? `Added ${list[0].name}` : `Added ${list.length} files`, "success");
+      } else {
+        const list = added as Source[];
+        acceptSources(list);
+        toast(list.length === 1 ? `Face ready: ${list[0].name}` : `Added ${list.length} faces`, "success");
+      }
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "AbortError")) {
+        toast(error instanceof Error ? error.message : "Upload failed", "error");
+      }
+    } finally {
+      if (activeUpload.current === task) {
+        activeUpload.current = null;
+        setUpload(null);
+      }
+    }
+  };
+
+  useEffect(() => () => activeUpload.current?.abort(), []);
+
+  const canSwap = Boolean(target && !missing && engine.state === "ready" && !starting);
+  const previewKey = target ? `${target.id}:${frame}` : null;
+  const hasFreshPreview = Boolean(preview.url && preview.key === previewKey);
+  const showingSwapped = Boolean(!showOriginal && hasFreshPreview && preview.url);
+  const baseFrameUrl = target ? frameUrl(target.id, frame, 800) : "";
+
+  const hintText = useMemo(() => {
+    if (!target) return "Add a photo or video to start";
+    if (engine.state !== "ready") return `Engine: ${engine.message || engine.state}`;
+    if (missing) return missing;
+    if (running) return "Queued right after the running swap";
+    if (target.kind === "video" && trim && target.fps > 0) {
+      const frames = trim[1] - trim[0];
+      return `${((frames / target.fps)).toFixed(1)} s · ${frames} ${frames === 1 ? "frame" : "frames"}`;
+    }
+    return "Ready to swap";
+  }, [target, engine.state, engine.message, missing, running, trim]);
+
+  const onStart = async (draft: boolean) => {
+    if (!canSwap) return;
+    setStarting(true);
+    try {
+      const before = useStore.getState().jobs.length;
+      if (draft) await startDraft();
+      else await startJob("current");
+      if (useStore.getState().jobs.length > before) onOpenQueue();
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const enhancers = useMemo(
+    () => (catalogue ? modelCards("enhancers", catalogue.enhancers) : []),
+    [catalogue],
+  );
+
+  return (
+    <div className="ph-tab-content ph-swap">
+      <input
+        ref={targetInput}
+        type="file"
+        accept="image/*,video/*"
+        multiple
+        hidden
+        onChange={(e: ChangeEvent<HTMLInputElement>) => {
+          void handleUpload("target", e.target.files);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={sourceInput}
+        type="file"
+        accept="image/*"
+        multiple
+        hidden
+        onChange={(e: ChangeEvent<HTMLInputElement>) => {
+          void handleUpload("source", e.target.files);
+          e.target.value = "";
+        }}
+      />
+
+      {upload && (
+        <div className="ph-upload-bar" role="status" aria-live="polite">
+          <div className="ph-upload-top">
+            <span>
+              {upload.kind === "target" ? "Uploading media" : "Uploading face"}
+              {upload.count > 1 ? ` (${upload.count})` : ""}… {Math.round(upload.progress * 100)}%
+            </span>
+            <button type="button" className="ph-link-btn" onClick={upload.abort}>Cancel</button>
+          </div>
+          <div className="ph-progress-track">
+            <span style={{ "--p": upload.progress } as CSSProperties} />
+          </div>
+        </div>
+      )}
+
+      <div className="ph-swap-grid">
+        <div className="ph-swap-stage-col">
+          {/* Preview Card */}
+          <section className="ph-card ph-preview-card" aria-label="Preview">
+            {target ? (
+              <>
+                <div className="ph-preview-frame">
+                  <img
+                    src={showingSwapped ? preview.url! : baseFrameUrl}
+                    alt={showingSwapped ? `Swapped preview of ${target.name}` : `Frame ${frame + 1} of ${target.name}`}
+                    className="ph-preview-img"
+                  />
+                  {preview.loading && (
+                    <div className="ph-preview-pill ph-pill-top-left" role="status">
+                      <span className="ph-dot-pulse" aria-hidden /> Updating…
+                    </div>
+                  )}
+                  {hasFreshPreview && (
+                    <button
+                      type="button"
+                      className="ph-preview-pill ph-pill-top-right"
+                      aria-pressed={showOriginal}
+                      onClick={() => setShowOriginal((v) => !v)}
+                    >
+                      {showOriginal ? "Original" : "Swapped"}
+                    </button>
+                  )}
+                  {preview.seconds !== null && hasFreshPreview && !showOriginal && (
+                    <span className="ph-preview-pill ph-pill-bottom-left mono">
+                      {preview.seconds.toFixed(1)} s
+                    </span>
+                  )}
+                  <span className="ph-preview-pill ph-pill-bottom-right">
+                    {target.kind === "video" ? "🎬 Video" : "🖼️ Photo"}
+                  </span>
+                </div>
+
+                {preview.error && (
+                  <p className="ph-inline-error" role="alert">⚠️ {preview.error}</p>
+                )}
+
+                <div className="ph-preview-tools">
+                  <button
+                    type="button"
+                    className={`ph-chip${livePreview ? " is-active" : ""}`}
+                    aria-pressed={livePreview}
+                    onClick={() => setLivePreview(!livePreview)}
+                  >
+                    <span aria-hidden>{livePreview ? "👁️" : "🙈"}</span> Live preview
+                  </button>
+                  <button
+                    type="button"
+                    className="ph-chip"
+                    disabled={preview.loading || !target || Boolean(missing) || engine.state !== "ready"}
+                    onClick={() => void refreshPreview()}
+                  >
+                    <span aria-hidden>🔄</span> Refresh
+                  </button>
+                </div>
+
+                {target.kind === "video" && target.frames > 1 && (
+                  <div className="ph-scrubber">
+                    <div className="ph-scrubber-meta">
+                      <span className="mono">{formatClock(frameStart(target, frame))}</span>
+                      <span className="mono ph-muted">
+                        Frame {frame + 1} / {target.frames}
+                      </span>
+                      <span className="mono">{formatClock(target.duration)}</span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Choose preview frame"
+                      min={0}
+                      max={Math.max(0, target.frames - 1)}
+                      step={1}
+                      value={frame}
+                      style={{ "--fill": `${(frame / Math.max(1, target.frames - 1)) * 100}%` } as CSSProperties}
+                      onChange={(e) => setFrame(Number(e.target.value))}
+                    />
+                    {trim && (
+                      <div className="ph-trim-row">
+                        <button type="button" className="ph-chip ph-chip-sm" onClick={() => setTrim(target.id, [frame, Math.max(frame + 1, trim[1])])}>
+                          Start here ({trim[0] + 1})
+                        </button>
+                        <button type="button" className="ph-chip ph-chip-sm" onClick={() => setTrim(target.id, [Math.min(trim[0], frame), frame + 1])}>
+                          End here ({trim[1]})
+                        </button>
+                        {(trim[0] > 0 || trim[1] < target.frames) && (
+                          <button type="button" className="ph-chip ph-chip-sm" onClick={() => setTrim(target.id, [0, target.frames])}>
+                            Full clip
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="ph-empty-stage">
+                <span className="ph-empty-emoji" aria-hidden>🎬</span>
+                <h2>Pick a photo or video</h2>
+                <p>Upload from your phone or choose one from your computer’s shared folders.</p>
+                <div className="ph-empty-actions">
+                  <Button look="solid" emoji="📱" onClick={() => targetInput.current?.click()}>From phone</Button>
+                  <Button look="soft" emoji="📁" onClick={onOpenFiles}>From computer</Button>
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+
+        <div className="ph-swap-controls-col">
+          {/* Target Strip */}
+          <section className="ph-card">
+            <header className="ph-card-head">
+              <h2><span aria-hidden>🎬</span> Photo or video</h2>
+              <div className="ph-head-actions">
+                <button type="button" className="ph-mini-btn" onClick={() => targetInput.current?.click()}>
+                  <span aria-hidden>📱</span> Phone
+                </button>
+                <button type="button" className="ph-mini-btn" onClick={onOpenFiles}>
+                  <span aria-hidden>📁</span> Computer
+                </button>
+              </div>
+            </header>
+            {targets.length > 0 ? (
+              <div className="ph-strip" role="list" aria-label="Chosen photos and videos">
+                {targets.map((item) => {
+                  const active = item.id === target?.id;
+                  return (
+                    <div key={item.id} role="listitem" className={`ph-media-chip${active ? " is-active" : ""}`}>
+                      <button type="button" className="ph-media-select" aria-pressed={active} onClick={() => selectTarget(item.id)}>
+                        <img src={frameUrl(item.id, 0, 160)} alt="" loading="lazy" />
+                        <span className="ph-media-name">{item.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ph-media-remove"
+                        aria-label={`Remove ${item.name}`}
+                        onClick={() => setRemoveTargetConfirm(item)}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="ph-muted ph-small-note">Nothing chosen yet.</p>
+            )}
+          </section>
+
+          {/* Source Face Strip */}
+          <section className="ph-card">
+            <header className="ph-card-head">
+              <h2><span aria-hidden>🙂</span> Source face</h2>
+              <div className="ph-head-actions">
+                <button type="button" className="ph-mini-btn" onClick={() => sourceInput.current?.click()}>
+                  <span aria-hidden>📱</span> Phone
+                </button>
+                <button type="button" className="ph-mini-btn" onClick={() => setFacesetOpen(true)}>
+                  <span aria-hidden>🗂️</span> Sets
+                </button>
+              </div>
+            </header>
+            {sources.length > 0 ? (
+              <div className="ph-strip" role="list" aria-label="Source faces">
+                {sources.map((face) => {
+                  const active = face.id === sourceId;
+                  return (
+                    <div key={face.id} role="listitem" className={`ph-face-chip${active ? " is-active" : ""}`}>
+                      <button type="button" className="ph-face-select" aria-pressed={active} onClick={() => selectSource(face.id)}>
+                        <img src={face.thumb} alt="" loading="lazy" />
+                        <span className="ph-media-name">{face.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ph-media-remove"
+                        aria-label={`Remove face ${face.name}`}
+                        onClick={() => setRemoveSourceConfirm(face)}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="ph-muted ph-small-note">Add a photo of a face or pick a saved face set.</p>
+            )}
+          </section>
+
+          {/* Who Gets Swapped */}
+          {options && (
+            <section className="ph-card">
+              <header className="ph-card-head">
+                <h2><span aria-hidden>👥</span> Who gets swapped</h2>
+                {target && (
+                  <button
+                    type="button"
+                    className="ph-mini-btn"
+                    disabled={findingFaces}
+                    onClick={() => void findFaces()}
+                  >
+                    <span aria-hidden>{findingFaces ? "⏳" : "🔎"}</span> {findingFaces ? "Finding…" : "Find faces"}
+                  </button>
+                )}
+              </header>
+              <Segmented
+                label="Who gets swapped"
+                value={options.mode}
+                options={MODES}
+                onChange={(mode) => setOption("mode", mode)}
+              />
+              {options.mode === "selected" && (
+                <div className="ph-assign-area">
+                  {people.length === 0 ? (
+                    <p className="ph-muted ph-small-note">
+                      Tap “Find faces” above to pick each person in this frame.
+                    </p>
+                  ) : (
+                    <div className="ph-people-list">
+                      {people.map((person, index) => {
+                        const chosen = assignments[person.id] ?? null;
+                        return (
+                          <div key={person.id} className="ph-person-row">
+                            <img src={person.thumb} alt={`Person ${index + 1}`} className="ph-person-thumb" />
+                            <div className="ph-person-info">
+                              <strong>Person {index + 1}</strong>
+                              <div className="ph-person-choices">
+                                <button
+                                  type="button"
+                                  className={`ph-chip ph-chip-sm${chosen === null ? " is-active" : ""}`}
+                                  aria-pressed={chosen === null}
+                                  onClick={() => assign(person.id, null)}
+                                >
+                                  Keep
+                                </button>
+                                {sources.map((face) => (
+                                  <button
+                                    key={face.id}
+                                    type="button"
+                                    className={`ph-chip ph-chip-sm${chosen === face.id ? " is-active" : ""}`}
+                                    aria-pressed={chosen === face.id}
+                                    onClick={() => assign(person.id, face.id)}
+                                  >
+                                    <img src={face.thumb} alt="" className="ph-chip-face" />
+                                    <span>{face.name}</span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Main Settings */}
+          {options && catalogue && (
+            <section className="ph-card ph-settings-card">
+              <header className="ph-card-head">
+                <h2><span aria-hidden>🎛️</span> Look & quality</h2>
+                <button type="button" className="ph-mini-btn" onClick={() => setMoreOpen(true)}>
+                  <span aria-hidden>⋯</span> More
+                </button>
+              </header>
+
+              {/* Presets + quick looks */}
+              <div className="ph-strip ph-preset-strip" aria-label="Presets">
+                {QUICK_LOOKS.map((look) => (
+                  <button
+                    key={look.id}
+                    type="button"
+                    className={`ph-chip${look.matches(options) ? " is-active" : ""}`}
+                    onClick={() => setOptions(look.patch)}
+                  >
+                    <span aria-hidden>{look.emoji}</span> {look.label}
+                  </button>
+                ))}
+                {presets.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className="ph-chip"
+                    onClick={() => {
+                      setOptions(preset.options);
+                      toast(`Preset: ${preset.name}`, "info");
+                    }}
+                  >
+                    <span aria-hidden>{preset.emoji || "✨"}</span> {preset.name}
+                  </button>
+                ))}
+              </div>
+
+              <div className="ph-control-group">
+                <label className="ph-sublabel" htmlFor="ph-enhancer">Enhancer</label>
+                <div className="ph-select-wrap">
+                  <select
+                    id="ph-enhancer"
+                    className="ph-select"
+                    value={options.enhancer}
+                    onChange={(e) => setOption("enhancer", e.target.value as SwapOptions["enhancer"])}
+                  >
+                    {enhancers.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.emoji} {m.name}{m.installed ? "" : ` (downloads ${m.download_mb} MB)`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {options.enhancer !== "none" && (
+                <Slider
+                  label="Enhancement strength"
+                  emoji="🎚️"
+                  value={options.enhancer_blend}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  format={pct}
+                  onChange={(v) => setOption("enhancer_blend", v)}
+                />
+              )}
+
+              <div className="ph-control-group">
+                <span className="ph-sublabel">Detail size</span>
+                <Segmented
+                  label="Detail size"
+                  value={options.resolution}
+                  options={RESOLUTIONS.map((r) => ({ value: r.value, label: `${r.label} · ${r.word}` }))}
+                  onChange={(v) => setOption("resolution", v)}
+                />
+              </div>
+
+              <Slider
+                label="Likeness strength"
+                emoji="🎯"
+                value={options.swap_steps}
+                min={1}
+                max={5}
+                step={1}
+                format={(v) => `${v} of 5`}
+                onChange={(v) => setOption("swap_steps", v)}
+              />
+
+              <Slider
+                label="Match the light"
+                emoji="🌗"
+                value={options.match_light}
+                min={0}
+                max={1}
+                step={0.01}
+                format={pct}
+                onChange={(v) => setOption("match_light", v)}
+              />
+
+              <Toggle
+                label="Steady video"
+                emoji="🎥"
+                checked={options.steady_video}
+                onChange={(v) => setOption("steady_video", v)}
+              />
+
+              <Button look="soft" emoji="⚙️" className="ph-wide-btn" onClick={() => setMoreOpen(true)}>
+                More settings
+              </Button>
+            </section>
+          )}
+        </div>
+      </div>
+
+      {/* Action Bar */}
+      <div className="ph-swap-cta">
+        <p className={`ph-cta-hint${canSwap ? " is-ready" : ""}`} role="status">
+          <span aria-hidden>{canSwap ? "✨" : "💡"}</span> {hintText}
+        </p>
+        <div className="ph-cta-row">
+          {target?.kind === "video" && (
+            <Button
+              look="soft"
+              emoji="⚡"
+              className="ph-cta-draft"
+              disabled={!canSwap}
+              onClick={() => void onStart(true)}
+            >
+              Quick draft
+            </Button>
+          )}
+          <Button
+            look="solid"
+            emoji="🚀"
+            className="ph-cta-swap"
+            disabled={!canSwap}
+            onClick={() => void onStart(false)}
+          >
+            {starting ? "Starting…" : running ? "Queue swap" : "Swap"}
+          </Button>
+        </div>
+      </div>
+
+      {/* Face sets picker sheet */}
+      <FacesetSheet
+        open={facesetOpen}
+        onClose={() => setFacesetOpen(false)}
+        onPick={async (id) => {
+          await useStore.getState().useFaceset(id);
+          setFacesetOpen(false);
+        }}
+      />
+
+      {/* More settings sheet */}
+      {options && catalogue && (
+        <MoreSettingsSheet
+          open={moreOpen}
+          options={options}
+          catalogue={catalogue}
+          onClose={() => setMoreOpen(false)}
+          onReset={() => { resetOptions(); toast("Settings reset to defaults", "info"); }}
+        />
+      )}
+
+      <ConfirmSheet
+        open={Boolean(removeTargetConfirm)}
+        title="Remove this file?"
+        body={removeTargetConfirm ? `Remove “${removeTargetConfirm.name}” from your current list?` : ""}
+        confirmLabel="Remove"
+        confirmEmoji="🗑️"
+        danger
+        onConfirm={() => { if (removeTargetConfirm) void removeTarget(removeTargetConfirm.id); }}
+        onClose={() => setRemoveTargetConfirm(null)}
+      />
+
+      <ConfirmSheet
+        open={Boolean(removeSourceConfirm)}
+        title="Remove this face?"
+        body={removeSourceConfirm ? `Remove “${removeSourceConfirm.name}” from your source faces?` : ""}
+        confirmLabel="Remove"
+        confirmEmoji="🗑️"
+        danger
+        onConfirm={() => { if (removeSourceConfirm) void removeSource(removeSourceConfirm.id); }}
+        onClose={() => setRemoveSourceConfirm(null)}
+      />
+    </div>
+  );
+}
+
+function FacesetSheet({ open, onClose, onPick }: {
+  open: boolean;
+  onClose: () => void;
+  onPick: (id: string) => Promise<void>;
+}) {
+  const facesets = useStore((s) => s.facesets);
+  const loadFacesets = useStore((s) => s.loadFacesets);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open && facesets === null) void loadFacesets();
+  }, [open, facesets, loadFacesets]);
+
+  return (
+    <Sheet open={open} onClose={onClose} title="Face sets" emoji="🗂️">
+      {facesets === null ? (
+        <p className="ph-muted ph-center-pad">Loading face sets…</p>
+      ) : facesets.length === 0 ? (
+        <div className="ph-empty-inline">
+          <span aria-hidden>🗂️</span>
+          <p>No saved face sets yet. Create them on your computer to reuse faces anytime.</p>
+        </div>
+      ) : (
+        <div className="ph-faceset-grid">
+          {facesets.map((set: Faceset) => (
+            <button
+              key={set.id}
+              type="button"
+              className="ph-faceset-card"
+              disabled={busyId !== null}
+              onClick={async () => {
+                setBusyId(set.id);
+                try {
+                  await onPick(set.id);
+                } finally {
+                  setBusyId(null);
+                }
+              }}
+            >
+              {set.pictures[0] ? (
+                <img src={set.pictures[0].url} alt="" loading="lazy" />
+              ) : (
+                <span className="ph-faceset-blank" aria-hidden>🙂</span>
+              )}
+              <strong>{set.name}</strong>
+              <small>{set.pictures.length} {set.pictures.length === 1 ? "photo" : "photos"}</small>
+            </button>
+          ))}
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
+  open: boolean;
+  options: SwapOptions;
+  catalogue: Catalogue;
+  onClose: () => void;
+  onReset: () => void;
+}) {
+  const setOption = useStore((s) => s.setOption);
+  const swappers = useMemo(() => modelCards("swappers", catalogue.swappers), [catalogue]);
+  const masks = useMemo(() => modelCards("masks", catalogue.masks), [catalogue]);
+  const codecs = catalogue.codecs[options.video_format] ?? [];
+
+  return (
+    <Sheet open={open} onClose={onClose} title="More settings" emoji="⚙️">
+      <div className="ph-more-stack">
+        <div className="ph-control-group">
+          <label className="ph-sublabel" htmlFor="ph-swapper">Face swapper</label>
+          <select
+            id="ph-swapper"
+            className="ph-select"
+            value={options.swapper}
+            onChange={(e) => setOption("swapper", e.target.value as SwapOptions["swapper"])}
+          >
+            {swappers.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.emoji} {m.name}{m.installed ? "" : ` (downloads ${m.download_mb} MB)`}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <Slider
+          label="Face certainty"
+          emoji="🔍"
+          value={options.detection_threshold}
+          min={0.3}
+          max={0.8}
+          step={0.05}
+          format={pct}
+          onChange={(v) => setOption("detection_threshold", v)}
+        />
+
+        <Slider
+          label="Recognise chosen person"
+          emoji="🎯"
+          value={options.max_face_distance}
+          min={0.01}
+          max={1}
+          step={0.01}
+          format={(v) => v.toFixed(2)}
+          onChange={(v) => setOption("max_face_distance", v)}
+        />
+
+        <div className="ph-toggle-stack">
+          <Toggle label="Look for sideways faces" emoji="🔄" checked={options.auto_rotate} onChange={(v) => setOption("auto_rotate", v)} />
+          <Toggle label="Match the head angle" emoji="🧊" checked={options.match_pose} onChange={(v) => setOption("match_pose", v)} />
+          <Toggle label="Best pose from face set" emoji="🎞️" checked={options.source_bank} onChange={(v) => setOption("source_bank", v)} />
+        </div>
+
+        <div className="ph-control-group">
+          <label className="ph-sublabel" htmlFor="ph-noface">When no face is found</label>
+          <select
+            id="ph-noface"
+            className="ph-select"
+            value={options.no_face}
+            onChange={(e) => setOption("no_face", e.target.value as SwapOptions["no_face"])}
+          >
+            {NO_FACE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+        </div>
+
+        <hr className="ph-divider" />
+
+        <div className="ph-control-group">
+          <label className="ph-sublabel" htmlFor="ph-mask">Mask</label>
+          <select
+            id="ph-mask"
+            className="ph-select"
+            value={options.mask}
+            onChange={(e) => setOption("mask", e.target.value as SwapOptions["mask"])}
+          >
+            {masks.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.emoji} {m.name}{m.installed ? "" : ` (downloads ${m.download_mb} MB)`}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {options.mask === "clip" && (
+          <div className="ph-field">
+            <label htmlFor="ph-mask-text">What to keep untouched</label>
+            <input
+              id="ph-mask-text"
+              type="text"
+              className="ph-input"
+              value={options.mask_text}
+              maxLength={300}
+              placeholder="glasses, hands, hair"
+              onChange={(e) => setOption("mask_text", e.target.value)}
+            />
+          </div>
+        )}
+
+        <Toggle label="Restore original mouth" emoji="👄" checked={options.restore_mouth} onChange={(v) => setOption("restore_mouth", v)} />
+
+        <div className="ph-control-group">
+          <label className="ph-sublabel" htmlFor="ph-expression">Expression</label>
+          <select
+            id="ph-expression"
+            className="ph-select"
+            value={options.expression}
+            onChange={(e) => setOption("expression", e.target.value as SwapOptions["expression"])}
+          >
+            {EXPRESSIONS.map((exp) => <option key={exp} value={exp}>{exp === "none" ? "Keep original" : exp}</option>)}
+          </select>
+        </div>
+
+        {options.expression !== "none" && (
+          <Slider
+            label="Expression strength"
+            emoji="😊"
+            value={options.expression_strength}
+            min={0}
+            max={1}
+            step={0.05}
+            format={pct}
+            onChange={(v) => setOption("expression_strength", v)}
+          />
+        )}
+
+        <hr className="ph-divider" />
+
+        <div className="ph-control-group">
+          <span className="ph-sublabel">Photo format</span>
+          <Segmented
+            label="Photo format"
+            value={options.image_format}
+            options={[
+              { value: "png", label: "PNG" },
+              { value: "jpg", label: "JPG" },
+              { value: "webp", label: "WebP" },
+            ]}
+            onChange={(v) => setOption("image_format", v)}
+          />
+        </div>
+
+        <div className="ph-control-group">
+          <span className="ph-sublabel">Video format</span>
+          <Segmented
+            label="Video format"
+            value={options.video_format}
+            options={[
+              { value: "mp4", label: "MP4" },
+              { value: "mkv", label: "MKV" },
+              { value: "webm", label: "WebM" },
+            ]}
+            onChange={(v) => setOption("video_format", v)}
+          />
+        </div>
+
+        {codecs.length > 0 && (
+          <div className="ph-control-group">
+            <label className="ph-sublabel" htmlFor="ph-codec">Video encoder</label>
+            <select
+              id="ph-codec"
+              className="ph-select"
+              value={options.video_codec}
+              onChange={(e) => setOption("video_codec", e.target.value as SwapOptions["video_codec"])}
+            >
+              {codecs.map((c) => <option key={c} value={c}>{CODEC_NAMES[c]}</option>)}
+            </select>
+          </div>
+        )}
+
+        <Slider
+          label="Video quality"
+          emoji="🎞️"
+          value={51 - options.video_quality}
+          min={0}
+          max={51}
+          step={1}
+          format={(v) => `${v} / 51`}
+          onChange={(v) => setOption("video_quality", 51 - v)}
+        />
+
+        <Toggle label="Keep the sound" emoji="🔊" checked={options.keep_audio} onChange={(v) => setOption("keep_audio", v)} />
+
+        <Button look="ghost" emoji="↩️" className="ph-wide-btn" onClick={onReset}>
+          Reset all settings
+        </Button>
+      </div>
+    </Sheet>
+  );
+}

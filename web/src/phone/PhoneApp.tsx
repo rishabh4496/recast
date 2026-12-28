@@ -1,3 +1,264 @@
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { api, ApiError } from "../api/client";
+import type { Me } from "../api/types";
+import { useStore } from "../store";
+import { Button } from "../ui/ui";
+import { bridge, reportWorking } from "./bridge";
+import { FilesTab } from "./FilesTab";
+import { PairScreen, takePairHash, type PairSeed } from "./PairScreen";
+import "./phone.css";
+import { QueueTab } from "./QueueTab";
+import { ResultsTab } from "./ResultsTab";
+import { SettingsTab } from "./SettingsTab";
+import { SwapTab } from "./SwapTab";
+
+type TabId = "swap" | "files" | "queue" | "results" | "settings";
+
+const TABS: { id: TabId; emoji: string; label: string }[] = [
+  { id: "swap", emoji: "🎬", label: "Swap" },
+  { id: "files", emoji: "📁", label: "Files" },
+  { id: "queue", emoji: "🧺", label: "Queue" },
+  { id: "results", emoji: "✨", label: "Results" },
+  { id: "settings", emoji: "⚙️", label: "Settings" },
+];
+
+type AuthState =
+  | { kind: "checking" }
+  | { kind: "offline"; computer?: string }
+  | { kind: "pair"; computer?: string }
+  | { kind: "ready"; me: Me };
+
 export function PhoneApp() {
-  return null;
+  const [seed, setSeed] = useState<PairSeed>(() => takePairHash());
+  const [auth, setAuth] = useState<AuthState>({ kind: "checking" });
+  const [tab, setTab] = useState<TabId>(location.hash === "#results" ? "results" : "swap");
+
+  // The app's "swap is done" notification leads to #results, also while the page is open.
+  useEffect(() => {
+    const go = () => { if (location.hash === "#results") setTab("results"); };
+    window.addEventListener("hashchange", go);
+    return () => window.removeEventListener("hashchange", go);
+  }, []);
+
+  const themeId = useStore((s) => s.themeId);
+  const calm = useStore((s) => s.calm);
+  const labels = useStore((s) => s.prefs.labels);
+  const textSize = useStore((s) => s.prefs.textSize);
+  const connected = useStore((s) => s.connected);
+  const workingCount = useStore((s) => s.jobs.filter((j) => j.state === "running" || j.state === "queued").length);
+  const resultsCount = useStore((s) => s.results.length);
+  const toasts = useStore((s) => s.toasts);
+  const dismissToast = useStore((s) => s.dismissToast);
+
+  const everConnected = useRef(false);
+  if (connected) everConnected.current = true;
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const checkMe = useCallback(async () => {
+    try {
+      const me = await api.me();
+      if (me.local || me.device) {
+        setAuth({ kind: "ready", me });
+      } else {
+        setAuth({ kind: "pair", computer: me.computer });
+      }
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        setAuth({ kind: "pair" });
+      } else {
+        setAuth({ kind: "offline" });
+      }
+    }
+  }, []);
+
+  // First check on mount.
+  useEffect(() => {
+    void checkMe();
+  }, [checkMe]);
+
+  // Auto-retry while completely offline on startup.
+  useEffect(() => {
+    if (auth.kind !== "offline") return;
+    const timer = window.setInterval(() => {
+      void checkMe();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [auth.kind, checkMe]);
+
+  // Keep store connected while authenticated.
+  useEffect(() => {
+    if (auth.kind !== "ready") return;
+    return useStore.getState().init();
+  }, [auth.kind]);
+
+  // Any later 401 sends the phone back to the pairing screen without touching client.ts.
+  useEffect(() => {
+    if (auth.kind !== "ready") return;
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await originalFetch(input, init);
+      if (response.status === 401) {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.pathname : input.url;
+        if (url.includes("/api/") && !url.includes("/api/phone/pair") && !url.includes("/api/phone/me")) {
+          setSeed({ code: "", fp: "" });
+          setAuth({ kind: "pair" });
+        }
+      }
+      return response;
+    };
+    return () => {
+      window.fetch = originalFetch;
+    };
+  }, [auth.kind]);
+
+  // The Android app shows the progress while something runs. It asks for the count again when it comes back to the front.
+  const busyCount = useStore((s) => s.jobs.filter((j) => j.state === "running" || (j.state === "queued" && !s.queue.paused)).length);
+  useEffect(() => {
+    if (auth.kind !== "ready") return;
+    const report = () => { if (!document.hidden) reportWorking(busyCount); };
+    reportWorking(busyCount);
+    document.addEventListener("visibilitychange", report);
+    return () => document.removeEventListener("visibilitychange", report);
+  }, [auth.kind, busyCount]);
+
+  // Apply theme, calm mode, labels, and browser theme-color.
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = themeId;
+    root.toggleAttribute("data-calm", calm);
+    root.toggleAttribute("data-labels", labels);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      const bg = getComputedStyle(root).getPropertyValue("--bg");
+      const match = bg.match(/#[0-9a-fA-F]{6}/g);
+      if (match?.length) meta.setAttribute("content", match[match.length - 1]);
+    }
+    bridge()?.theme?.(getComputedStyle(root).colorScheme.includes("dark"));
+  }, [themeId, calm, labels]);
+
+  // Scroll back to top smoothly when switching tabs.
+  const goTab = (next: TabId) => {
+    setTab(next);
+    scrollRef.current?.scrollTo({ top: 0, behavior: calm ? "auto" : "smooth" });
+  };
+
+  // If the user opened /pair#code=… while not paired, show PairScreen immediately once hash is parsed.
+  const showPair = auth.kind === "pair" || (auth.kind === "checking" && Boolean(seed.code));
+
+  return (
+    <div className="ph-root" style={{ "--text": textSize } as CSSProperties}>
+      {showPair ? (
+        <PairScreen
+          seed={seed}
+          computer={auth.kind === "pair" ? auth.computer : undefined}
+          onPaired={() => {
+            setSeed({ code: "", fp: "" });
+            void checkMe();
+          }}
+        />
+      ) : auth.kind === "checking" ? (
+        <main className="ph-splash" role="status" aria-live="polite">
+          <span className="ph-pair-logo" aria-hidden>🎭</span>
+          <h1>Recast</h1>
+          <p>Connecting…</p>
+        </main>
+      ) : auth.kind === "offline" ? (
+        <main className="ph-splash" role="status" aria-live="polite">
+          <span className="ph-pair-logo" aria-hidden>📡</span>
+          <h1>Looking for your computer…</h1>
+          <p>Make sure Recast is running and your phone is on the same Wi-Fi.</p>
+          <Button look="soft" emoji="🔄" onClick={() => void checkMe()}>Try again</Button>
+        </main>
+      ) : (
+        <div className="ph-shell">
+          <header className="ph-topbar">
+            <div className="ph-brand">
+              <span aria-hidden>🎭</span>
+              <strong>Recast</strong>
+            </div>
+            <span className="ph-computer-label">{auth.me.computer}</span>
+          </header>
+
+          {!connected && everConnected.current && (
+            <div className="ph-conn-bar" role="status" aria-live="polite">
+              <span className="ph-dot-pulse" aria-hidden />
+              <span>Looking for your computer…</span>
+            </div>
+          )}
+
+          <main ref={scrollRef} className="ph-scroll">
+            <div className="ph-zoom" key={tab}>
+              {tab === "swap" && (
+                <SwapTab onOpenFiles={() => goTab("files")} onOpenQueue={() => goTab("queue")} />
+              )}
+              {tab === "files" && (
+                <FilesTab onOpenSwap={() => goTab("swap")} />
+              )}
+              {tab === "queue" && (
+                <QueueTab onOpenSwap={() => goTab("swap")} />
+              )}
+              {tab === "results" && (
+                <ResultsTab onOpenSwap={() => goTab("swap")} onOpenQueue={() => goTab("queue")} />
+              )}
+              {tab === "settings" && (
+                <SettingsTab
+                  me={auth.me}
+                  onDisconnected={() => {
+                    setSeed({ code: "", fp: "" });
+                    setAuth({ kind: "pair" });
+                  }}
+                />
+              )}
+            </div>
+          </main>
+
+          <nav className="ph-tabbar" aria-label="Main navigation">
+            {TABS.map((item) => {
+              const active = item.id === tab;
+              const badge = item.id === "queue" && workingCount > 0
+                ? workingCount
+                : item.id === "results" && resultsCount > 0
+                  ? resultsCount
+                  : 0;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`ph-tab${active ? " is-active" : ""}`}
+                  aria-current={active ? "page" : undefined}
+                  aria-label={item.label}
+                  onClick={() => goTab(item.id)}
+                >
+                  <span className="ph-tab-icon" aria-hidden>
+                    {item.emoji}
+                    {badge > 0 && (
+                      <b className={`ph-tab-badge${item.id === "queue" ? " is-hot" : ""}`}>
+                        {badge > 99 ? "99+" : badge}
+                      </b>
+                    )}
+                  </span>
+                  <span className="ph-tab-label">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+      )}
+
+      {/* Toasts */}
+      <div className="ph-toasts" role="status" aria-live="polite">
+        {toasts.map((toast) => (
+          <button
+            key={toast.id}
+            type="button"
+            className={`ph-toast ph-toast-${toast.kind}`}
+            onClick={() => dismissToast(toast.id)}
+          >
+            <span aria-hidden>{{ info: "💡", success: "✨", error: "⚠️" }[toast.kind]}</span>
+            <span>{toast.text}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
 }

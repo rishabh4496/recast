@@ -1,0 +1,257 @@
+import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { resultFrameUrl, resultUrl } from "../api/client";
+import type { Job, Result } from "../api/types";
+import { formatBytes } from "../settings/format";
+import { useStore } from "../store";
+import { Button } from "../ui/ui";
+import { canShareFiles, saveFile, shareFile } from "./bridge";
+import { ConfirmSheet } from "./ConfirmSheet";
+import { timeAgo } from "./format";
+import { useBackClose } from "./history";
+
+export function ResultsTab({ onOpenSwap, onOpenQueue }: {
+  onOpenSwap: () => void;
+  onOpenQueue: () => void;
+}) {
+  const results = useStore((s) => s.results);
+  const jobs = useStore((s) => s.jobs);
+  const swapResult = useStore((s) => s.swapResult);
+  const deleteResult = useStore((s) => s.deleteResult);
+  const fullJob = useStore((s) => s.fullJob);
+  const toast = useStore((s) => s.toast);
+
+  const sorted = useMemo(() => [...results].sort((a, b) => b.created - a.created), [results]);
+  const [openName, setOpenName] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<Result | null>(null);
+  const [swappingFurther, setSwappingFurther] = useState(false);
+
+  const openIndex = openName ? sorted.findIndex((r) => r.name === openName) : -1;
+  const active = openIndex >= 0 ? sorted[openIndex] : null;
+
+  // Map result name -> originating draft job when still known.
+  const draftJobFor = (name: string): Job | null =>
+    jobs.find((job) => job.kind === "draft" && job.results.includes(name)) ?? null;
+
+  useEffect(() => {
+    if (openName && openIndex === -1) setOpenName(null);
+  }, [openName, openIndex]);
+
+  const go = (delta: number) => {
+    if (!sorted.length || openIndex < 0) return;
+    const next = openIndex + delta;
+    if (next >= 0 && next < sorted.length) setOpenName(sorted[next].name);
+  };
+
+  return (
+    <div className="ph-tab-content ph-results">
+      <section className="ph-card ph-results-shell">
+        <header className="ph-card-head">
+          <h2><span aria-hidden>✨</span> Results{sorted.length > 0 ? ` (${sorted.length})` : ""}</h2>
+        </header>
+
+        {sorted.length === 0 ? (
+          <div className="ph-empty-inline">
+            <span className="ph-empty-emoji" aria-hidden>✨</span>
+            <h3>No results yet</h3>
+            <p>Your finished photos and videos will show up here.</p>
+            <Button look="solid" emoji="🎬" onClick={onOpenSwap}>Make your first swap</Button>
+          </div>
+        ) : (
+          <div className="ph-results-grid" role="list" aria-label="Finished swaps">
+            {sorted.map((result) => (
+              <button
+                key={result.name}
+                type="button"
+                role="listitem"
+                className="ph-result-tile"
+                aria-label={`View ${result.name}`}
+                onClick={() => setOpenName(result.name)}
+              >
+                <img src={resultFrameUrl(result.name, 0, 320)} alt="" loading="lazy" />
+                {result.kind === "video" && <span className="ph-badge-corner" aria-hidden>▶</span>}
+                {result.draft && <span className="ph-badge-draft">Draft</span>}
+                <span className="ph-result-caption">{result.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {active && (
+        <ResultViewer
+          result={active}
+          index={openIndex}
+          total={sorted.length}
+          draftJob={draftJobFor(active.name)}
+          swappingFurther={swappingFurther}
+          onClose={() => setOpenName(null)}
+          onPrev={openIndex > 0 ? () => go(-1) : undefined}
+          onNext={openIndex < sorted.length - 1 ? () => go(1) : undefined}
+          onSave={() => {
+            saveFile(resultUrl(active.name, true), active.name);
+            toast("Saving to your phone", "info");
+          }}
+          onShare={async () => {
+            const outcome = await shareFile(resultUrl(active.name), active.name, active.kind);
+            if (outcome === "unavailable") toast("Sharing isn't available here. Try Save instead.", "info");
+          }}
+          onSwapFurther={async () => {
+            setSwappingFurther(true);
+            try {
+              await swapResult(active.name);
+              setOpenName(null);
+              onOpenSwap();
+            } finally {
+              setSwappingFurther(false);
+            }
+          }}
+          onFullQuality={async (jobId) => {
+            const before = useStore.getState().jobs.length;
+            await fullJob(jobId);
+            if (useStore.getState().jobs.length > before) {
+              toast("Queued in full quality", "success");
+              setOpenName(null);
+              onOpenQueue();
+            }
+          }}
+          onDelete={() => setConfirmDelete(active)}
+        />
+      )}
+
+      <ConfirmSheet
+        open={Boolean(confirmDelete)}
+        title="Delete this result?"
+        body={confirmDelete ? `Delete “${confirmDelete.name}” from your computer? This cannot be undone.` : ""}
+        confirmLabel="Delete"
+        confirmEmoji="🗑️"
+        danger
+        onConfirm={() => {
+          if (!confirmDelete) return;
+          const idx = sorted.findIndex((r) => r.name === confirmDelete.name);
+          const next = sorted[idx + 1]?.name ?? sorted[idx - 1]?.name ?? null;
+          void deleteResult(confirmDelete.name);
+          setOpenName(next);
+        }}
+        onClose={() => setConfirmDelete(null)}
+      />
+    </div>
+  );
+}
+
+function ResultViewer({
+  result, index, total, draftJob, swappingFurther,
+  onClose, onPrev, onNext, onSave, onShare, onSwapFurther, onFullQuality, onDelete,
+}: {
+  result: Result;
+  index: number;
+  total: number;
+  draftJob: Job | null;
+  swappingFurther: boolean;
+  onClose: () => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+  onSave: () => void;
+  onShare: () => Promise<void>;
+  onSwapFurther: () => Promise<void>;
+  onFullQuality: (jobId: string) => Promise<void>;
+  onDelete: () => void;
+}) {
+  useBackClose(true, onClose);
+  const swipeStart = useRef<{ x: number; y: number } | null>(null);
+  const shareAvailable = canShareFiles();
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+      else if (event.key === "ArrowLeft" && onPrev) onPrev();
+      else if (event.key === "ArrowRight" && onNext) onNext();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, onPrev, onNext]);
+
+  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest("video, button")) return;
+    swipeStart.current = { x: event.clientX, y: event.clientY };
+  };
+  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    if (!swipeStart.current) return;
+    const dx = event.clientX - swipeStart.current.x;
+    const dy = event.clientY - swipeStart.current.y;
+    swipeStart.current = null;
+    if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      if (dx < 0 && onNext) onNext();
+      else if (dx > 0 && onPrev) onPrev();
+    }
+  };
+
+  return (
+    <div className="ph-viewer-overlay" role="dialog" aria-modal="true" aria-label={result.name}>
+      <header className="ph-viewer-top">
+        <div className="ph-viewer-title">
+          <strong>{result.name}</strong>
+          <small>
+            {index + 1} of {total} · {formatBytes(result.size)} · {timeAgo(result.created)}
+            {result.draft ? " · Draft" : ""}
+          </small>
+        </div>
+        <button type="button" className="ph-close" aria-label="Close viewer" onClick={onClose}>✕</button>
+      </header>
+
+      <div className="ph-viewer-body" onPointerDown={onPointerDown} onPointerUp={onPointerUp}>
+        {onPrev && (
+          <button type="button" className="ph-nav-arrow ph-nav-prev" aria-label="Previous result" onClick={onPrev}>‹</button>
+        )}
+        {result.kind === "video" ? (
+          <video
+            key={result.name}
+            src={resultUrl(result.name)}
+            poster={resultFrameUrl(result.name, 0, 640)}
+            controls
+            playsInline
+            preload="metadata"
+            className="ph-fullscreen-media"
+          />
+        ) : (
+          <img
+            key={result.name}
+            src={resultUrl(result.name)}
+            alt={result.name}
+            className="ph-fullscreen-media"
+          />
+        )}
+        {onNext && (
+          <button type="button" className="ph-nav-arrow ph-nav-next" aria-label="Next result" onClick={onNext}>›</button>
+        )}
+      </div>
+
+      <footer className="ph-viewer-footer">
+        {draftJob && (
+          <Button look="solid" emoji="💎" className="ph-wide-btn" onClick={() => void onFullQuality(draftJob.id)}>
+            Swap in full quality
+          </Button>
+        )}
+        <div className="ph-viewer-bar">
+          <button type="button" className="ph-act-btn" onClick={onSave}>
+            <span aria-hidden>⬇️</span>
+            <span>Save</span>
+          </button>
+          {shareAvailable && (
+            <button type="button" className="ph-act-btn" onClick={() => void onShare()}>
+              <span aria-hidden>📤</span>
+              <span>Share</span>
+            </button>
+          )}
+          <button type="button" className="ph-act-btn" disabled={swappingFurther} onClick={() => void onSwapFurther()}>
+            <span aria-hidden>🔁</span>
+            <span>{swappingFurther ? "Loading…" : "Swap again"}</span>
+          </button>
+          <button type="button" className="ph-act-btn ph-act-danger" onClick={onDelete}>
+            <span aria-hidden>🗑️</span>
+            <span>Delete</span>
+          </button>
+        </div>
+      </footer>
+    </div>
+  );
+}

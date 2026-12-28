@@ -1,0 +1,248 @@
+import { useState, type CSSProperties } from "react";
+import { api } from "../api/client";
+import type { Me } from "../api/types";
+import { formatBytes } from "../settings/format";
+import { useStore } from "../store";
+import { pickTheme } from "../theme/pick";
+import { themes } from "../theme/themes";
+import { Button, Toggle } from "../ui/ui";
+import { reportDisconnected } from "./bridge";
+import { ConfirmSheet } from "./ConfirmSheet";
+import { showView } from "./onPhone";
+
+type Permission = NotificationPermission | "unsupported";
+const readPermission = (): Permission =>
+  typeof Notification !== "undefined" ? Notification.permission : "unsupported";
+
+export function SettingsTab({ me, onDisconnected }: {
+  me: Me;
+  onDisconnected: () => void;
+}) {
+  const themeId = useStore((s) => s.themeId);
+  const calm = useStore((s) => s.calm);
+  const setCalm = useStore((s) => s.setCalm);
+  const prefs = useStore((s) => s.prefs);
+  const setPrefs = useStore((s) => s.setPrefs);
+  const connected = useStore((s) => s.connected);
+  const engine = useStore((s) => s.engine);
+  const gpu = useStore((s) => s.gpu);
+  const toast = useStore((s) => s.toast);
+
+  const [sizeDraft, setSizeDraft] = useState(prefs.textSize);
+  const [permission, setPermission] = useState<Permission>(readPermission);
+  const [unpairOpen, setUnpairOpen] = useState(false);
+  const [unpairing, setUnpairing] = useState(false);
+
+  const applySize = (value: number) => {
+    setSizeDraft(value);
+    if (value !== useStore.getState().prefs.textSize) setPrefs({ textSize: value });
+  };
+
+  const toggleNotify = async (on: boolean) => {
+    if (!on) {
+      setPrefs({ notify: false });
+      return;
+    }
+    if (permission === "unsupported") {
+      toast("This browser cannot show system alerts. In-page messages still work.");
+      return;
+    }
+    if (permission === "denied") {
+      toast("Notifications are blocked in your browser settings.");
+      return;
+    }
+    if (permission === "granted") {
+      setPrefs({ notify: true });
+      return;
+    }
+    try {
+      const answer = await Notification.requestPermission();
+      setPermission(answer);
+      setPrefs({ notify: answer === "granted" });
+      if (answer === "granted") toast("Notifications turned on", "success");
+    } catch {
+      setPermission(readPermission());
+    }
+  };
+
+  const doUnpair = async () => {
+    setUnpairing(true);
+    try {
+      await api.unpair();
+      reportDisconnected();
+      onDisconnected();
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "Could not disconnect", "error");
+    } finally {
+      setUnpairing(false);
+    }
+  };
+
+  return (
+    <div className="ph-tab-content ph-settings">
+      {/* Computer Status */}
+      <section className="ph-card">
+        <header className="ph-card-head">
+          <h2><span aria-hidden>💻</span> Your computer</h2>
+          <span className={`ph-tag${connected ? " ph-tag-ok" : " ph-tag-hot"}`}>
+            {connected ? "Connected" : "Offline"}
+          </span>
+        </header>
+        <dl className="ph-meta-list">
+          <div>
+            <dt>Computer</dt>
+            <dd>{me.computer || "Recast"}</dd>
+          </div>
+          {me.device && (
+            <div>
+              <dt>This phone</dt>
+              <dd>{me.device.name}</dd>
+            </div>
+          )}
+          <div>
+            <dt>Engine</dt>
+            <dd>
+              {engine.state === "ready" ? "Ready" : engine.state === "starting" ? "Starting…" : engine.message || "Error"}
+              {engine.provider ? ` · ${engine.provider}` : ""}
+            </dd>
+          </div>
+          {gpu && (
+            <div>
+              <dt>Graphics card</dt>
+              <dd>{gpu.name} ({formatBytes(gpu.memory_used)} / {formatBytes(gpu.memory_total)})</dd>
+            </div>
+          )}
+        </dl>
+      </section>
+
+      {/* Theme */}
+      <section className="ph-card">
+        <header className="ph-card-head">
+          <h2><span aria-hidden>🎨</span> Theme</h2>
+        </header>
+        <div className="ph-theme-grid" role="radiogroup" aria-label="Theme">
+          {themes.map((theme) => (
+            <button
+              key={theme.id}
+              type="button"
+              role="radio"
+              aria-checked={theme.id === themeId}
+              className="ph-theme-card"
+              data-theme={theme.id}
+              onClick={(event) => pickTheme(theme.id, event.currentTarget)}
+            >
+              <span aria-hidden>{theme.emoji}</span>
+              <strong>{theme.name}</strong>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Reading & Motion */}
+      <section className="ph-card ph-settings-stack">
+        <header className="ph-card-head">
+          <h2><span aria-hidden>✨</span> Look & feel</h2>
+        </header>
+
+        <div className="field">
+          <label htmlFor="ph-text-size"><span aria-hidden>🔠 </span>Text size</label>
+          <output htmlFor="ph-text-size">{Math.round(sizeDraft * 100)}%</output>
+          <input
+            id="ph-text-size"
+            type="range"
+            min={0.85}
+            max={1.3}
+            step={0.05}
+            value={sizeDraft}
+            style={{ "--fill": `${((sizeDraft - 0.85) / (1.3 - 0.85)) * 100}%` } as CSSProperties}
+            onChange={(e) => setSizeDraft(Number(e.target.value))}
+            onPointerUp={() => applySize(sizeDraft)}
+            onPointerCancel={() => applySize(sizeDraft)}
+            onKeyUp={() => applySize(sizeDraft)}
+            onBlur={() => applySize(sizeDraft)}
+          />
+        </div>
+        {sizeDraft !== 1 && (
+          <Button look="ghost" emoji="↩️" onClick={() => applySize(1)}>Back to 100%</Button>
+        )}
+
+        <Toggle
+          label="Calm mode"
+          emoji="🧘"
+          checked={calm}
+          onChange={setCalm}
+        />
+
+        <Toggle
+          label="Show tab labels"
+          emoji="🏷️"
+          checked={prefs.labels}
+          onChange={(labels) => setPrefs({ labels })}
+        />
+      </section>
+
+      {/* Notifications */}
+      <section className="ph-card ph-settings-stack">
+        <header className="ph-card-head">
+          <h2><span aria-hidden>🔔</span> Alerts</h2>
+        </header>
+
+        <Toggle
+          label="Finish chime"
+          emoji="🎵"
+          checked={prefs.chime}
+          onChange={(chime) => setPrefs({ chime })}
+        />
+
+        <Toggle
+          label="Browser notifications"
+          emoji="💬"
+          checked={prefs.notify && permission === "granted"}
+          disabled={permission === "denied" || permission === "unsupported"}
+          onChange={(on) => void toggleNotify(on)}
+        />
+        <p className="ph-muted ph-small-note">
+          {permission === "denied"
+            ? "Notifications are blocked in browser settings. Messages inside Recast still appear."
+            : permission === "unsupported"
+              ? "In-page messages will let you know when swaps finish."
+              : "Get a heads-up when a swap finishes while the tab is in the background."}
+        </p>
+      </section>
+
+      {/* Desktop View & Disconnect */}
+      <section className="ph-card ph-settings-stack">
+        <Button look="soft" emoji="🖥️" className="ph-wide-btn" onClick={() => showView("desktop")}>
+          Show the full desktop page
+        </Button>
+
+        {!me.local ? (
+          <Button
+            look="soft"
+            emoji="🔌"
+            className="ph-wide-btn ph-btn-outline-danger"
+            disabled={unpairing}
+            onClick={() => setUnpairOpen(true)}
+          >
+            {unpairing ? "Disconnecting…" : "Disconnect this phone"}
+          </Button>
+        ) : (
+          <p className="ph-muted ph-small-note">
+            You’re viewing the phone layout directly on this computer.
+          </p>
+        )}
+      </section>
+
+      <ConfirmSheet
+        open={unpairOpen}
+        title="Disconnect this phone?"
+        body="You’ll need a new pairing code from your computer to reconnect."
+        confirmLabel="Disconnect"
+        confirmEmoji="🔌"
+        danger
+        onConfirm={() => void doUnpair()}
+        onClose={() => setUnpairOpen(false)}
+      />
+    </div>
+  );
+}
