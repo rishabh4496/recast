@@ -118,7 +118,7 @@ class Geometry(unittest.TestCase):
 class Measuring(unittest.TestCase):
     """One upright look at a face, with a detector that says what it is told."""
 
-    def look(self, points, mirrored, score=0.9):
+    def look(self, points, mirrored, score=0.9, spread=1):
         def upright(p, flip):
             p = (np.asarray(p, float) - 56) * aa.FACE_SCALE + aa.CROP / 2
             return np.column_stack([aa.CROP - 1 - p[:, 0], p[:, 1]])[[1, 0, 2, 4, 3]] if flip else p
@@ -129,7 +129,8 @@ class Measuring(unittest.TestCase):
             if p is None:
                 return [np.zeros((0, 1))], [np.zeros((0, 4))], [np.zeros((0, 5, 2))]
             p = upright(p, flip)
-            return [np.array([[score]])], [np.concatenate([p.min(0), p.max(0)])[None]], [p[None]]
+            middle, half = (p.min(0) + p.max(0)) / 2, np.ptp(p, 0) / 2 * spread
+            return [np.array([[score]])], [np.concatenate([middle - half, middle + half])[None]], [p[None]]
 
         analyser = SimpleNamespace(models={}, det_model=SimpleNamespace(forward=forward, nms=lambda boxes: [0]))
         frame = np.zeros((aa.CROP, aa.CROP, 3), np.uint8)
@@ -146,6 +147,20 @@ class Measuring(unittest.TestCase):
         self.assertIsNone(self.look(aa.TEMPLATE, aa.TEMPLATE + [25, 0], score=0.45))
         self.assertIsNotNone(self.look(aa.TEMPLATE, aa.TEMPLATE, score=0.45))
         self.assertIsNotNone(self.look(aa.TEMPLATE, None, score=0.9))
+
+    def test_points_in_a_heap_are_no_face(self):
+        self.assertIsNotNone(self.look(aa.TEMPLATE, aa.TEMPLATE, spread=3.5))
+        self.assertIsNone(self.look(aa.TEMPLATE, aa.TEMPLATE, spread=9))
+
+    def test_ghost_inside_a_face_is_dropped(self):
+        """Measured: a tilted hit on a good one, its points close together."""
+        def hit(score, box, points):
+            return SimpleNamespace(det_score=score, bbox=np.array(box, float), kps=np.array(points, float))
+        ghost = hit(0.93, [123, 148, 456, 521], [[319, 315], [234, 321], [269, 299], [318, 269], [232, 276]])
+        real = hit(0.89, [158, 146, 432, 560], [[217, 305], [349, 305], [272, 373], [211, 430], [357, 429]])
+        beside = hit(0.7, [420, 150, 700, 560], [[490, 305], [620, 305], [545, 373], [485, 430], [630, 429]])
+        kept = aa._one_per_head([real, ghost, beside])
+        self.assertEqual([face.det_score for face in kept], [0.89, 0.7])
 
     def test_swap_ends_where_the_face_does(self):
         def side(eyes, nose):   # eyes this far apart, nose this far in front of them

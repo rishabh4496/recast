@@ -84,6 +84,12 @@ def warp_shrinking(image, matrix, size, border=cv2.BORDER_CONSTANT):
 
 
 # ── detector ─────────────────────────────────────────────────────────────────
+# Side of the box against the size of the template fitted to the five points.
+# Faces at any angle measured 1.9 to 4.8. Points in a heap or a line fit badly
+# and give more than 10: a ghost that the detector sees inside a real face.
+LARGEST_BOX = 7
+
+
 def _detect(model, image, threshold):
     """[(score, box, five points)], best first, in pixels of `image` (sides are multiples of 32)."""
     scores, boxes, points = (np.concatenate(part) for part in model.forward(image, threshold))
@@ -129,6 +135,13 @@ def _same_place(a, b):
     return np.hypot(*(a.mean(0) - b.mean(0))) < 0.75 * size
 
 
+def _overlap(a, b):
+    """Shared part of two boxes, 1 when they are the same."""
+    sides = np.clip(np.minimum(a[2:4], b[2:4]) - np.maximum(a[:2], b[:2]), 0, None)
+    shared = sides.prod()
+    return shared / max((a[2:4] - a[:2]).prod() + (b[2:4] - b[:2]).prod() - shared, 1e-6)
+
+
 def _best_per_place(hits):
     kept = []
     for quality, points in sorted(hits, key=lambda hit: -hit[0]):
@@ -156,6 +169,9 @@ def measure(analyser, frame, points, threshold, skip=()):
         points = move(found, back)
         if abs(roll_of(step)) < 8 and 0.85 < scale_of(step) < 1.18:
             break
+    fitted = scale_of(similarity(_CROP_TEMPLATE, found)) * np.ptp(_CROP_TEMPLATE, 0).max()
+    if max(box[2:4] - box[:2]) > LARGEST_BOX * fitted:
+        return None
 
     # Every way of looking has its own small error, so averaging them is
     # steadier than the best one: the detector, the detector on the mirrored
@@ -261,9 +277,16 @@ def find_faces(analyser, frame, threshold, lenient=False, skip=()):
 
 
 def _measured(analyser, frame, hits, threshold, skip):
-    faces = []
-    for points in _best_per_place(hits):
-        face = measure(analyser, frame, points, threshold, skip)
-        if face is not None and not any(_same_place(face.kps, other.kps) for other in faces):
-            faces.append(face)
-    return sorted(faces, key=lambda face: face.bbox[0])
+    faces = [measure(analyser, frame, points, threshold, skip) for points in _best_per_place(hits)]
+    return sorted(_one_per_head([face for face in faces if face is not None]), key=lambda face: face.bbox[0])
+
+
+def _one_per_head(faces):
+    """The first face of those that lie on each other, so the best hit of the scan.
+    Sometimes the detector also sees a tilted face within a real one. Its score
+    in the close-up can be the higher one, which is why that does not count."""
+    kept = []
+    for face in faces:
+        if not any(_same_place(face.kps, other.kps) or _overlap(face.bbox, other.bbox) > 0.6 for other in kept):
+            kept.append(face)
+    return kept
