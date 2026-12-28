@@ -1,82 +1,87 @@
 import os
-import roop.globals
-import cv2
+
 import numpy as np
 import onnx
 import onnxruntime
 
 from roop.fast_models import open_model
-from roop.typing import Face, Frame
-from roop.utilities import resolve_relative_path
+from roop.typing import Face
+from roop.utilities import conditional_download, resolve_relative_path
 
+ASSETS = 'https://github.com/facefusion/facefusion-assets/releases/download/'
+
+# file, download, picture size, (mean, std) of the input picture, of the output picture
+MODELS = {
+    'inswapper': ('inswapper_128.onnx', None, 128, (0.0, 1.0), (0.0, 1.0)),
+    'hyperswap': ('hyperswap_1a_256.onnx', ASSETS + 'models-3.3.0/hyperswap_1a_256.onnx', 256, (0.5, 0.5), (0.5, 0.5)),
+    'alphaface': ('alphaface_256.onnx', ASSETS + 'models-3.9.0/alphaface_256.onnx', 256, (0.0, 1.0), (0.0, 1.0)),
+}
 
 
 class FaceSwapInsightFace():
+    """The models that put the source face onto the target. All take an upright
+    face cut out with the same template and an ArcFace embedding of the source."""
     plugin_options:dict = None
-    model_swap_insightface = None
+    session = None
+    model_output_size = 128
 
     processorname = 'faceswap'
     type = 'swap'
 
 
     def Initialize(self, plugin_options:dict):
-        if self.plugin_options is not None:
-            if self.plugin_options["devicename"] != plugin_options["devicename"]:
-                self.Release()
+        name = plugin_options.get("model", "inswapper")
+        if self.plugin_options is not None and (self.plugin_options["devicename"] != plugin_options["devicename"] or self.name != name):
+            self.Release()
 
         self.plugin_options = plugin_options
-        if self.model_swap_insightface is None:
-            model_path = resolve_relative_path('../models/inswapper_128.onnx')
-            # emap is a small (512x512) weight pulled out of inswapper_128.onnx's
-            # graph. Parsing the full ~550MB protobuf with onnx.load() just for
-            # this array is redundant with the parses onnxruntime/TensorRT already
-            # do to load the same model (and triggers libprotobuf's "dangerously
-            # large protocol message" warning every launch). Cache it once so
-            # later launches skip straight to the .npy file.
-            emap_cache_path = resolve_relative_path('../models/inswapper_128_emap.npy')
-            if os.path.exists(emap_cache_path):
-                self.emap = np.load(emap_cache_path)
-            else:
-                graph = onnx.load(model_path).graph
-                self.emap = onnx.numpy_helper.to_array(graph.initializer[-1])
-                np.save(emap_cache_path, self.emap)
-            self.devicename = self.plugin_options["devicename"].replace('mps', 'cpu')
-            self.input_mean = 0.0
-            self.input_std = 255.0
-            #cuda_options = {"arena_extend_strategy": "kSameAsRequested", 'cudnn_conv_algo_search': 'DEFAULT'}            
+        if self.session is None:
+            file, url, self.model_output_size, self.scale_in, self.scale_out = MODELS[name]
+            if url:
+                conditional_download(resolve_relative_path('../models'), [url])
+            if name == 'inswapper':
+                self.emap = self._inswapper_matrix(resolve_relative_path(f'../models/{file}'))
             sess_options = onnxruntime.SessionOptions()
             sess_options.enable_cpu_mem_arena = False
-            self.model_swap_insightface = open_model('inswapper_128.onnx', sess_options)
+            self.session = open_model(file, sess_options)
+            self.name = name
 
+
+    @staticmethod
+    def _inswapper_matrix(model_path):
+        """A small weight inside inswapper_128.onnx. Parsing the full ~550MB file
+        for it is slow, so it is kept in a file of its own."""
+        cache_path = resolve_relative_path('../models/inswapper_128_emap.npy')
+        if not os.path.exists(cache_path):
+            np.save(cache_path, onnx.numpy_helper.to_array(onnx.load(model_path).graph.initializer[-1]))
+        return np.load(cache_path)
+
+
+    def _latent(self, source_face):
+        if self.name == 'alphaface':  # wants the length of the embedding too
+            return source_face.embedding.reshape((1, -1)).astype(np.float32)
+        latent = source_face.normed_embedding.reshape((1, -1))
+        if self.name == 'inswapper':
+            latent = latent @ self.emap
+            latent /= np.linalg.norm(latent)
+        return latent.astype(np.float32)
 
 
     def Run(self, source_face: Face, target_face: Face, tiles) -> np.ndarray:
-        """Swap several 128 px tiles (N, 3, 128, 128) of one face."""
-        latent = source_face.normed_embedding.reshape((1,-1))
-        latent = np.dot(latent, self.emap)
-        latent /= np.linalg.norm(latent)
-        # Use the standard run() API rather than io_binding.  io_binding with
-        # bind_output() (no device_type) leaves output placement to TensorRT,
-        # which registers a device type that copy_outputs_to_cpu() has no
-        # transfer path for, raising:
-        #   "There's no data transfer registered for copying tensors from
-        #    Device:[DeviceType:0 ...] to Device:[DeviceType:0 ...]"
-        # run() handles all device transfers internally and works correctly
-        # across CPU, CUDA, and TensorRT execution providers.
-        session = self.model_swap_insightface
-        latent = latent.astype(np.float32)
-        # The original model file takes one tile at a time, the fast one any number.
-        if session.get_inputs()[0].shape[0] == 1:
-            return np.concatenate([session.run(None, {"target": tile[None], "source": latent})[0] for tile in tiles])
-        return session.run(None, {"target": tiles, "source": np.repeat(latent, len(tiles), axis=0)})[0]
+        """Swap several tiles (N, 3, size, size), RGB from 0 to 1, of one face."""
+        latent = self._latent(source_face)
+        tiles = (tiles - self.scale_in[0]) / self.scale_in[1]
+        tiles = tiles.astype(np.float32)
+        # Use the standard run() API rather than io_binding: binding the output
+        # leaves its placement to TensorRT, which cannot be copied back.
+        # The original model files take one tile at a time, the fast ones any number.
+        size = {i.name: i.shape for i in self.session.get_inputs()}["target"][0]
+        if len(tiles) > 1 and isinstance(size, int):
+            result = np.concatenate([self.session.run(None, {"target": tile[None], "source": latent})[0] for tile in tiles])
+        else:
+            result = self.session.run(None, {"target": tiles, "source": np.repeat(latent, len(tiles), axis=0)})[0]
+        return result * self.scale_out[1] + self.scale_out[0]
 
 
     def Release(self):
-        del self.model_swap_insightface
-        self.model_swap_insightface = None
-
-
-                
-
-
-
+        self.session = None

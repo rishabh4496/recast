@@ -1,3 +1,4 @@
+import os
 import threading
 from typing import Any
 import insightface
@@ -10,6 +11,7 @@ import numpy as np
 from skimage import transform as trans
 from roop.any_angle import find_faces, measure
 from roop.capturer import get_video_frame
+from roop.fast_models import open_model
 from roop.utilities import LockedSession, resolve_relative_path, conditional_download
 
 FACE_ANALYSER = None
@@ -56,6 +58,11 @@ def get_face_analyser() -> Any:
             )
             for model in FACE_ANALYSER.models.values():
                 model.session = LockedSession(model.session)
+            # Places 68 points much more steadily than the detector does its five,
+            # also on faces seen from the side, above or below.
+            FACE_ANALYSER.landmarker = None
+            if os.path.isfile(resolve_relative_path('../models/hrffa.onnx')):
+                FACE_ANALYSER.landmarker = open_model('hrffa.onnx')
     return FACE_ANALYSER
 
 

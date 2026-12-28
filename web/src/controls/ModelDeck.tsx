@@ -7,7 +7,7 @@ type ModelDeckProps = {
   kind: "enhancers" | "masks" | "swappers";
   models: ModelInfo[];
   value: string;
-  onChange?: (id: string) => void;
+  onChange: (id: string) => void;
   /** "deck" fans the cards in a 3D grid; "rows" stacks full-width cards. */
   layout?: "deck" | "rows";
 };
@@ -18,19 +18,6 @@ export function ModelDeck({ label, kind, models, value, onChange, layout = "deck
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
 
   if (!cards.length) return <p className="ctl-empty">No models were offered by Recast.</p>;
-
-  // The swapper is the only model of its kind, so it is shown as a fixed, chosen card.
-  if (!onChange) {
-    return (
-      <div className={`ctl-deck ctl-deck-${layout}`}>
-        {cards.map((card) => (
-          <div key={card.id} className="ctl-card ctl-card-on ctl-card-fixed">
-            <CardFace card={card} />
-          </div>
-        ))}
-      </div>
-    );
-  }
 
   const selectedIndex = cards.findIndex((card) => card.id === value);
   const pick = (index: number) => {

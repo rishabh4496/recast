@@ -305,8 +305,7 @@
   transform: rotateY(0deg) translateY(-3px) translateZ(10px);
 }
 .ctl-card:active { transform: scale(0.98); }
-.ctl-card[aria-checked="true"],
-.ctl-card-on {
+.ctl-card[aria-checked="true"] {
   border-color: var(--accent);
   background:
     linear-gradient(155deg, color-mix(in srgb, var(--accent) 24%, transparent), transparent 58%),
@@ -316,8 +315,6 @@
     inset 0 0 0 1px var(--accent);
   transform: rotateY(0deg) translateY(-3px) translateZ(20px);
 }
-.ctl-card-fixed { cursor: default; }
-.ctl-card-fixed:hover { background: var(--raise); transform: none; }
 .ctl-card-top {
   display: flex;
   align-items: center;
@@ -368,8 +365,7 @@
 .ctl-deck-rows .ctl-card-top { grid-area: top; }
 .ctl-deck-rows .ctl-card-line { grid-area: line; flex: none; }
 .ctl-deck-rows .ctl-badge { grid-area: badge; max-width: 146px; }
-.ctl-deck-rows .ctl-card[aria-checked="true"],
-.ctl-deck-rows .ctl-card-on { transform: translateY(-2px); }
+.ctl-deck-rows .ctl-card[aria-checked="true"] { transform: translateY(-2px); }
 
 /* ── Select, text input, scale labels ───────────────────────────────── */
 

@@ -217,6 +217,7 @@ def pre_check() -> bool:
     util.conditional_download(download_directory_path, ['https://huggingface.co/countfloyd/deepfake/resolve/main/inswapper_128.onnx'])
     util.conditional_download(download_directory_path, ['https://huggingface.co/countfloyd/deepfake/resolve/main/GPEN-BFR-512.onnx'])
     util.conditional_download(download_directory_path, ['https://huggingface.co/countfloyd/deepfake/resolve/main/xseg.onnx'])
+    util.conditional_download(download_directory_path, ['https://github.com/facefusion/facefusion-assets/releases/download/models-3.9.0/hrffa.onnx'])
 
     print_cuda_info()  # Debug CUDA during pre-check
 
@@ -258,7 +259,7 @@ def start() -> None:
 
 def get_processing_plugins(masking_engine, swap_model='inswapper'):
     """Build the processor dict for ProcessOptions."""
-    processors = {"faceswap": {}}
+    processors = {"faceswap": {"model": swap_model}}
     if masking_engine is not None:
         processors.update({masking_engine: {}})
     

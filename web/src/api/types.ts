@@ -19,7 +19,7 @@ export type SwapOptions = {
   detection_threshold: number; // 0.3 to 0.8
   auto_rotate: boolean;
   no_face: "keep" | "retry_rotated" | "skip" | "skip_if_other_person" | "repeat_last";
-  swapper: "inswapper";
+  swapper: "inswapper" | "hyperswap" | "alphaface";
   enhancer: "none" | "gpen" | "gfpgan" | "codeformer" | "restoreformer" | "dmdnet";
   enhancer_blend: number; // 0 to 1
   resolution: 128 | 256 | 512;

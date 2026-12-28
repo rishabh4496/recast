@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .options import ENHANCERS, MASKS, MODES, NO_FACE, SwapOptions
+from .options import ENHANCERS, MASKS, MODES, NO_FACE, SWAPPERS, SwapOptions
 
 APP_DIR = Path(__file__).resolve().parent.parent / "app"
 sys.path.insert(0, str(APP_DIR))
@@ -199,10 +199,10 @@ class Engine:
         with self._turn():
             self._apply(options, face_sets, target_faces)
             return self.core.live_swap(frame, ProcessOptions(
-                self.core.get_processing_plugins(self._mask(options)), options.max_face_distance,
+                self.core.get_processing_plugins(self._mask(options), SWAPPERS[options.swapper][0]), options.max_face_distance,
                 options.enhancer_blend, MODES[options.mode], 0, options.mask_text, None,
                 options.swap_steps, options.resolution, False, options.restore_mouth,
-                use_3d_recon=options.match_pose, use_source_bank=options.source_bank,
+                use_3d_recon=options.match_pose, use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0],
                 inner_mouth_blend=options.inner_mouth_blend,
                 expression_strength=options.expression_strength, expression_preset=self._expression(options)))
 
@@ -233,7 +233,7 @@ class Engine:
                     [core.ProcessEntry(str(path), start, end, fps) for path, start, end, fps in items],
                     self._mask(options), options.mask_text, True, None, options.restore_mouth,
                     options.swap_steps, progress, 0, use_3d_recon=options.match_pose,
-                    use_source_bank=options.source_bank, inner_mouth_blend=options.inner_mouth_blend,
+                    use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0], inner_mouth_blend=options.inner_mouth_blend,
                     expression_strength=options.expression_strength, expression_preset=self._expression(options))
             except Exception:
                 core.release_resources()  # a failed job may have left the graphics memory full

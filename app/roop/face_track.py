@@ -256,8 +256,9 @@ class Tracker:
         back = np.linalg.inv(np.vstack([matrix, [0, 0, 1]]))[:2]
         face['align'] = matrix
         face['kps'] = self._upright(track, run, index, 'kps', back)
-        if face.get('landmark_2d_106') is not None:
-            face['landmark_2d_106'] = self._upright(track, run, index, 'landmark_2d_106', back)
+        for name in ('landmark_2d_106', 'landmark_68'):
+            if face.get(name) is not None:
+                face[name] = self._upright(track, run, index, name, back)
         return face
 
     @staticmethod

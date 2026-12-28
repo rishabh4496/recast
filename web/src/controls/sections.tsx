@@ -92,7 +92,8 @@ export function FaceSection({ options, catalogue }: SectionProps) {
     <div className="ctl-section">
       <div className="ctl-group">
         <h4 className="ctl-label">Face swapper</h4>
-        <ModelDeck label="Face swapper" kind="swappers" models={catalogue.swappers} value={options.swapper} layout="rows" />
+        <ModelDeck label="Face swapper" kind="swappers" models={catalogue.swappers} value={options.swapper} layout="rows"
+          onChange={(id) => setOption("swapper", id as SwapOptions["swapper"])} />
         <p className="ctl-note"><span aria-hidden>⚠️ </span>Model weights are for non-commercial use.</p>
       </div>
 

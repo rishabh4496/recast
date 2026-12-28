@@ -7,7 +7,7 @@ from roop.ProcessOptions import ProcessOptions
 
 from roop.any_angle import TEMPLATE, move, similarity, warp_shrinking
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
-from roop.face_util import get_all_faces_auto, measure_face, rotate_anticlockwise, rotate_clockwise
+from roop.face_util import get_all_faces_auto, get_face_analyser, measure_face, rotate_anticlockwise, rotate_clockwise
 from roop.utilities import compute_cosine_distance, get_device, str_to_class
 
 from typing import Any, List, Callable
@@ -84,7 +84,6 @@ def _detect_face_in_roi(frame: np.ndarray, last_bbox: np.ndarray):
         scale = 1.0
 
     try:
-        from roop.face_util import get_face_analyser
         faces = get_face_analyser().get(crop)
         if not faces:
             return None
@@ -687,7 +686,10 @@ class ProcessMgr():
         needed = {'recognition'}  # keeps the tracks of different people apart
         if any(getattr(self.options, name, False) for name in ('use_3d_recon', 'use_source_bank', 'use_frontalization')):
             needed.add('landmark_3d_68')
-        return {'recognition', 'landmark_3d_68'} - needed
+        if (self.options.restore_original_mouth or getattr(self.options, 'inner_mouth_blend', 0.0) > 0
+                or getattr(self.options, 'expression_strength', 0.0) > 0 or get_face_analyser().landmarker is None):
+            needed.add('landmark_2d_106')
+        return {'recognition', 'landmark_3d_68', 'landmark_2d_106'} - needed
 
 
     def find_faces(self, frame, skip=()):
@@ -1103,7 +1105,8 @@ class ProcessMgr():
 
         mask_offsets = [0, 0, 0, 0, 20.0, 10.0] if inputface is None else inputface.mask_offsets
         face_lm = target_face.landmark_2d_106 if hasattr(target_face, 'landmark_2d_106') and target_face.landmark_2d_106 is not None else None
-        result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm, _exclude_mask_crop)
+        outline = target_face.get('landmark_68') if isinstance(target_face, dict) else None
+        result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, _exclude_mask_crop)
 
         # ── Inner-mouth (teeth / tongue) blend ───────────────────────────────
         # Blends the original target frame back into the inner-lip opening so
@@ -1240,7 +1243,7 @@ class ProcessMgr():
 
 
     def create_landmark_mask(self, landmarks_2d, frame_shape, blend_amount):
-        """Build a binary mask from the convex hull of the 106-pt face landmarks.
+        """Build a binary mask from the convex hull of the face landmarks.
 
         Expects an upright face. Follows the visible face area regardless of
         yaw/pitch — unlike the ellipse, which can bleed past the face edge on
@@ -1254,8 +1257,8 @@ class ProcessMgr():
         mask = np.zeros(frame_shape[:2], dtype=np.uint8)
         pts = landmarks_2d.astype(np.int32)
 
-        # Eyebrow region is roughly indices 33-52; find the topmost y there.
-        brow_pts = pts[33:53]
+        # Find the topmost y of the eyebrows (68 or 106 landmarks).
+        brow_pts = pts[17:27] if len(pts) == 68 else pts[33:53]
         top_brow_y = int(np.min(brow_pts[:, 1]))
         chin_y    = int(np.max(pts[:, 1]))
         face_h    = max(1, chin_y - top_brow_y)

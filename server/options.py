@@ -25,7 +25,11 @@ MASKS = {
     # CLIP's own 351 MB model is stored in the user's cache folder, not here
     "clip": ("mask_clip2seg", ["CLIP/rd64-uni-refined.pth"], 356),
 }
-SWAPPERS = {"inswapper": ("inswapper", ["inswapper_128.onnx"], 554)}
+SWAPPERS = {
+    "inswapper": ("inswapper", ["inswapper_128.onnx"], 554),
+    "hyperswap": ("hyperswap", ["hyperswap_1a_256.onnx"], 403),
+    "alphaface": ("alphaface", ["alphaface_256.onnx"], 556),
+}
 NO_FACE = ["keep", "retry_rotated", "skip", "skip_if_other_person", "repeat_last"]
 MODES = {"all": "all", "first": "first", "in_order": "all_input", "selected": "selected"}
 CODECS = {
@@ -46,7 +50,7 @@ class SwapOptions(BaseModel):
     no_face: Literal["keep", "retry_rotated", "skip", "skip_if_other_person", "repeat_last"] = "retry_rotated"
 
     # models and quality
-    swapper: Literal["inswapper"] = "inswapper"
+    swapper: Literal["inswapper", "hyperswap", "alphaface"] = "inswapper"
     enhancer: Literal["none", "gpen", "gfpgan", "codeformer", "restoreformer", "dmdnet"] = "gpen"
     enhancer_blend: Unit = 0.8
     resolution: Literal[128, 256, 512] = 256

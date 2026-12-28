@@ -156,6 +156,15 @@ def measure(analyser, frame, points, threshold, skip=()):
         if abs(roll_of(step)) < 8 and 0.85 < scale_of(step) < 1.18:
             break
 
+    outline = _outline(analyser, crop)
+    if outline is not None:
+        better = five_of(outline)
+        # Both models look at the same upright face. If they disagree a lot,
+        # the detector is the one that has just confirmed that there is a face.
+        if np.hypot(*(better - found).T).mean() < 0.15 * 112 * FACE_SCALE:
+            found, points = better, move(better, back)
+        else:
+            outline = None
     face = Face(bbox=box.astype(np.float32), kps=found.astype(np.float32), det_score=score)
     for name, other in analyser.models.items():
         if name != 'detection' and name not in skip:
@@ -163,12 +172,38 @@ def measure(analyser, frame, points, threshold, skip=()):
     corners = move([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]], back)
     face.bbox = np.concatenate([corners.min(0), corners.max(0)]).astype(np.float32)
     face.kps = points.astype(np.float32)
+    if outline is not None:
+        face.landmark_68 = move(outline, back).astype(np.float32)
+        face.pose = np.array([0, yaw_of(outline), 0])
     if face.landmark_2d_106 is not None:
         face.landmark_2d_106 = move(face.landmark_2d_106, back).astype(np.float32)
     if face.landmark_3d_68 is not None:
         solid = face.landmark_3d_68
         face.landmark_3d_68 = np.column_stack([move(solid[:, :2], back), solid[:, 2] * scale_of(back)]).astype(np.float32)
     return face
+
+
+def _outline(analyser, crop):
+    """68 landmarks (iBUG order) in the pixels of the upright cut-out, or None."""
+    model = getattr(analyser, 'landmarker', None)
+    if model is None:
+        return None
+    small = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_AREA)
+    picture = (small[:, :, ::-1].astype(np.float32) / 127.5 - 1).transpose(2, 0, 1)[None]
+    points = model.run(None, {model.get_inputs()[0].name: picture})[0][0].astype(np.float64)
+    return points * CROP - 0.5
+
+
+def five_of(outline):
+    """Eye centres, nose tip and mouth corners out of 68 landmarks."""
+    return np.array([outline[36:42].mean(0), outline[42:48].mean(0), outline[30], outline[48], outline[54]])
+
+
+def yaw_of(outline):
+    """Rough degrees an upright face is turned to the side, + is towards the right of the picture."""
+    left, right = outline[:17, 0].min(), outline[:17, 0].max()
+    nose = (outline[30, 0] - left) / max(right - left, 1e-6)
+    return float(np.degrees(np.arcsin(np.clip(2 * nose - 1, -1, 1))))
 
 
 def find_faces(analyser, frame, threshold, lenient=False, skip=()):
