@@ -1,6 +1,7 @@
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
 import { Component, lazy, Suspense, useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { Batch } from "./batch/Batch";
+import { Countdown } from "./batch/Countdown";
 import { Compare } from "./compare/Compare";
 import { Editor } from "./editor/Editor";
 import { Facesets } from "./facesets/Facesets";
@@ -37,6 +38,7 @@ export function App() {
         )}
       </div>
       <Compare />
+      <Countdown />
       <Toasts />
     </MotionConfig>
   );

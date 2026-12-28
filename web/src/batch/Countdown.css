@@ -1,0 +1,19 @@
+.night-countdown {
+  position: fixed; left: 50%; bottom: 18px; z-index: 80; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 14px; width: min(580px, calc(100vw - 24px)); box-sizing: border-box; padding: 14px 16px;
+  border: 1px solid var(--accent); border-radius: var(--radius); background: var(--panel); color: var(--ink);
+  box-shadow: var(--shadow); backdrop-filter: blur(var(--blur));
+}
+.night-countdown-icon { flex: none; font-size: 30px; line-height: 1; }
+.night-countdown-text { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.night-countdown-text strong { font: 650 17px/1.2 var(--font-display); }
+.night-countdown-text p { margin: 0; color: var(--ink-2); font-size: 13px; line-height: 1.4; }
+.night-countdown-stay {
+  flex: none; min-height: 52px; padding: 0 22px; border: 0; border-radius: var(--radius-s);
+  background: var(--accent); color: var(--accent-ink); font: 700 17px/1 var(--font-body); cursor: pointer;
+}
+.night-countdown-stay:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+@media (max-width: 520px) {
+  .night-countdown { flex-wrap: wrap; bottom: 10px; }
+  .night-countdown-stay { width: 100%; }
+}

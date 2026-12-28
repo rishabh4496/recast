@@ -3,7 +3,7 @@ import type { Job, Night } from "../api/types";
 import { useRunningJob, useStore } from "../store";
 import { Button, Segmented, Toggle } from "../ui/ui";
 import { ConfirmSheet } from "./ConfirmSheet";
-import { clockInputToEpoch, epochToClockInput, formatTimeOfDay, timeLeft } from "./format";
+import { clockInputToEpoch, epochToClockInput, timeLeft } from "./format";
 
 const isResumable = (job: Job) => (job.state === "cancelled" || job.state === "error") && job.can_resume;
 const keptPct = (job: Job) => (job.total > 0 ? Math.min(100, Math.round((job.kept / job.total) * 100)) : 0);
@@ -30,7 +30,6 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
   const fullJob = useStore((s) => s.fullJob);
   const setPaused = useStore((s) => s.setPaused);
   const changeNight = useStore((s) => s.changeNight);
-  const stayAwake = useStore((s) => s.stayAwake);
 
   const [throwAway, setThrowAway] = useState<Job | null>(null);
 
@@ -214,7 +213,7 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
       )}
 
       {/* Overnight Plan */}
-      <NightCard night={night} onChange={changeNight} onStayAwake={stayAwake} />
+      <NightCard night={night} onChange={changeNight} />
 
       {/* Recent Finished / Failed */}
       {recent.length > 0 && (
@@ -285,10 +284,9 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
   );
 }
 
-function NightCard({ night, onChange, onStayAwake }: {
+function NightCard({ night, onChange }: {
   night: Night | null;
   onChange: (patch: Parameters<ReturnType<typeof useStore.getState>["changeNight"]>[0]) => Promise<void>;
-  onStayAwake: () => Promise<void>;
 }) {
   if (!night) return null;
 
@@ -303,17 +301,6 @@ function NightCard({ night, onChange, onStayAwake }: {
       <header className="ph-card-head">
         <h2><span aria-hidden>🌙</span> Overnight plan</h2>
       </header>
-
-      {night.countdown && (
-        <div className="ph-alert ph-alert-hot" role="alert">
-          <div>
-            <strong>
-              {night.countdown.action === "sleep" ? "Computer will sleep" : "Computer will shut down"} at {formatTimeOfDay(night.countdown.at)}
-            </strong>
-          </div>
-          <Button look="solid" emoji="☕" onClick={() => void onStayAwake()}>Stay awake</Button>
-        </div>
-      )}
 
       <div className="ph-control-group">
         <span className="ph-sublabel">When the queue finishes</span>

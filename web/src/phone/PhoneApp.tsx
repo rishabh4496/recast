@@ -3,6 +3,7 @@ import { api, ApiError } from "../api/client";
 import type { Me } from "../api/types";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
+import { Countdown } from "../batch/Countdown";
 import { bridge, reportDisconnected, reportWorking } from "./bridge";
 import { FilesTab } from "./FilesTab";
 import { PairScreen, takePairHash, type PairSeed } from "./PairScreen";
@@ -283,6 +284,7 @@ export function PhoneApp() {
       )}
 
       {/* Toasts */}
+      <Countdown />
       <div className="ph-toasts" role="status" aria-live="polite">
         {toasts.map((toast) => (
           <button

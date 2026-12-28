@@ -41,6 +41,7 @@ class Job:
     finishing: bool = False
     kept: int = 0
     made: list = field(default_factory=list)  # [(result name, target id, start, end)]
+    pausing: bool = False  # stopped to pause the queue: it waits again at the front
 
     @property
     def lasts(self):
@@ -84,6 +85,7 @@ class JobQueue:
         self.jobs = {job.id: job for job in restored}
         self.waiting = []  # in the order they will run
         self.paused = self.closing = False
+        self.on_change = None  # called after every change, from any thread: it must not wait for a lock
         self.lock = threading.Condition()
         self.thread = threading.Thread(target=self._work, name="jobs", daemon=True)
         self.thread.start()
@@ -110,10 +112,24 @@ class JobQueue:
             self._changed()
 
     def pause(self, paused, now=False):
-        """A paused queue finishes the running job, but starts no other one."""
+        """A paused queue finishes the running job, but starts no other one. `now` also stops the
+        running job at once: it waits at the front again and goes on from its last checkpoint."""
+        stopping = False
         with self.lock:
             self.paused = paused
+            running = next((job for job in self.jobs.values() if job.state == "running"), None)
+            if paused and now and running and not (running.cancelled or running.finishing):
+                running.pausing = running.cancelled = stopping = True
+                running.message = "Stopping"
+                self._tell(running)
+            if not paused:
+                for job in self.waiting:
+                    if job.message == "Paused":
+                        job.message = "Waiting"
+                        self._tell(job)
             self._changed()
+        if stopping:
+            self.engine.cancel()
 
     def reorder(self, ids):
         """False when the queue has changed in the meantime."""
@@ -129,6 +145,7 @@ class JobQueue:
             if job.state in FINISHED or job.resuming or job.finishing:
                 return
             job.cancelled = True
+            job.pausing = False     # a stop to pause becomes a plain stop
             running = job.state == "running"
             if running:
                 job.message = "Stopping"
@@ -173,6 +190,8 @@ class JobQueue:
     def _changed(self):
         self.publish({"type": "queue", "queue": self.state()})
         self.lock.notify_all()
+        if self.on_change:
+            self.on_change()
 
     def _next(self):
         with self.lock:
@@ -188,6 +207,8 @@ class JobQueue:
 
     def _tell(self, job):
         self.publish({"type": "job", "job": job.info()})
+        if self.on_change:
+            self.on_change()
 
     def _work(self):
         while (job := self._next()) is not None:
@@ -213,6 +234,9 @@ class JobQueue:
                         job.done = kept
                 elif state == "done":
                     job.kept = job.done = job.total
+            if job.pausing:
+                self._wait_again(job, folder)
+                continue
             if job.lasts and state in {"cancelled", "error"}:
                 mark(folder, "Stopped" if message == "Stopped" else "Interrupted")
             else:
@@ -221,6 +245,20 @@ class JobQueue:
             with self.lock:
                 job.state, job.message, job.finished, job.finishing = state, message, time.time(), False
             self._tell(job)
+
+    def _wait_again(self, job, folder):
+        """Stopped to pause the queue. A video keeps its checkpoint and goes on from it; anything else starts again."""
+        if job.lasts:
+            mark(folder, "Interrupted" if job.shutting_down else "Stopped")
+        else:
+            shutil.rmtree(folder, ignore_errors=True)
+            job.folder, job.done, job.kept = None, 0, 0
+        with self.lock:
+            job.pausing = job.cancelled = job.finishing = False
+            job.state, job.message, job.finished, job.first_frame = "queued", "Paused" if self.paused else "Waiting", 0, 0
+            self.waiting.insert(0, job)
+            self._tell(job)
+            self._changed()
 
     def resume(self, job):
         """Load heavy state outside the queue lock, then publish once."""

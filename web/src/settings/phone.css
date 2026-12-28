@@ -1,0 +1,66 @@
+.phone-section { min-width: 0; }
+.phone-access-card { gap: 8px; }
+.phone-access-card .toggle { min-height: 40px; }
+.phone-access-card > .set-hint { max-width: 76ch; }
+.phone-wifi-hint, .phone-connected-note { align-items: center; flex-wrap: wrap; }
+.phone-wifi-hint .btn, .phone-connected-note .btn { margin-left: auto; }
+
+.phone-pair-card { gap: 12px; }
+.phone-pair-layout { display: grid; grid-template-columns: minmax(220px, 0.9fr) minmax(0, 1.1fr); align-items: start; gap: 18px; }
+.phone-qr-tile {
+  display: grid; place-items: center; width: min(100%, 270px); min-width: 220px; aspect-ratio: 1; justify-self: center;
+  padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-s); background: #fff; color-scheme: light;
+}
+.phone-qr-tile img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.phone-pair-details { display: grid; align-content: start; justify-items: start; gap: 8px; min-width: 0; }
+.phone-pair-code-label { font-size: 12px; color: var(--ink-2); }
+.phone-pair-code { color: var(--ink); font: 750 clamp(28px, 5vw, 42px)/1.1 var(--font-mono); letter-spacing: 0.08em; white-space: nowrap; }
+.phone-countdown { font-size: 13px; font-weight: 650; color: var(--ink); font-variant-numeric: tabular-nums; }
+.phone-address-label { display: grid; gap: 4px; width: 100%; font-size: 12px; color: var(--ink-2); }
+.phone-address-select { min-height: 34px; }
+.phone-address { display: grid; gap: 3px; font-size: 12px; color: var(--ink-2); }
+.phone-address code { color: var(--ink); font: 550 12px/1.45 var(--font-mono); overflow-wrap: anywhere; }
+.phone-steps { display: grid; gap: 5px; padding-left: 20px; font-size: 13px; line-height: 1.45; color: var(--ink-2); }
+.phone-fingerprint { display: grid; gap: 5px; max-width: 100%; padding: 10px 12px; border: 1px dashed var(--line); border-radius: var(--radius-s); background: var(--panel); }
+.phone-fingerprint > span { font-size: 12px; color: var(--ink-2); }
+.phone-fingerprint code { display: flex; flex-wrap: wrap; gap: 5px 12px; font: 600 12px/1.5 var(--font-mono); color: var(--ink); overflow-wrap: anywhere; }
+.phone-pair-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.phone-expired { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.phone-expired p { flex: 1 1 260px; font-size: 13px; line-height: 1.45; color: var(--ink-2); }
+
+.phone-device-list, .phone-folder-list { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+.phone-device, .phone-folder {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; min-width: 0;
+  padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise);
+}
+.phone-device-info { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; min-width: 0; }
+.phone-device-name { max-width: 100%; padding: 2px 0; border: 0; border-bottom: 1px dashed var(--line); background: none; color: var(--ink); font: 650 14px/1.4 var(--font-body); text-align: left; overflow-wrap: anywhere; cursor: text; }
+.phone-device-seen { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); font-size: 12px; }
+.phone-online-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent); }
+.phone-device-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+.phone-device-actions .btn, .phone-folder .btn { min-height: 32px; padding-inline: 10px; }
+.phone-rename-form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: 1 1 330px; min-width: 0; }
+.phone-rename-form .set-input { flex: 1 1 120px; min-width: 0; width: auto; }
+.phone-folder-info { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px; min-width: 0; }
+.phone-folder-info code { min-width: 0; color: var(--ink); font: 550 12px/1.45 var(--font-mono); overflow-wrap: anywhere; }
+.phone-missing { padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--bad); font-size: 11px; font-weight: 650; }
+.phone-folder-controls { display: grid; gap: 8px; }
+.phone-folder-controls > .btn { justify-self: start; }
+.phone-picker-hint { margin-top: -2px; }
+.phone-path-form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.phone-path-form .set-input { flex: 1 1 220px; min-width: 0; width: auto; }
+.phone-folder-ideas { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.phone-folder-ideas > span { margin-right: 2px; color: var(--ink-2); font-size: 12px; }
+.phone-folder-ideas .btn { min-height: 32px; padding-inline: 9px; }
+
+@container page (max-width: 620px) {
+  .phone-pair-layout { grid-template-columns: minmax(0, 1fr); }
+  .phone-pair-details { width: 100%; }
+  .phone-device-info { flex: 1 1 180px; }
+}
+
+@container page (max-width: 380px) {
+  .phone-pair-card { padding: 10px; }
+  .phone-qr-tile { justify-self: start; }
+  .phone-pair-code { font-size: 30px; }
+}

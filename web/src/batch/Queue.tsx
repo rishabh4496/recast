@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import type { Job } from "../api/types";
 import { useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
+import { Overnight } from "./Overnight";
 
 const JOB_DRAG = "application/x-recast-batch-job";
 const isResumable = (job: Job) => (job.state === "cancelled" || job.state === "error") && job.can_resume;
@@ -52,7 +53,15 @@ export function Queue() {
   const eta = running ? running.seconds_left : null;
   const waitingFrames = activeGroup?.jobs.filter((job) => job.state === "queued").reduce((sum, job) => sum + Math.max(0, job.total - job.kept), 0) ?? 0;
   const etaSeconds = eta === null ? null : eta + (running?.fps ? waitingFrames / running.fps : 0);
-  const pause = () => void setPaused(!queue.paused);
+  const pauseAfter = () => void setPaused(true);
+  const pauseNow = () => void setPaused(true, true);
+  const goOn = () => void setPaused(false);
+  const stopping = running?.message === "Stopping";
+  const stopped = queued.some((job) => job.message === "Paused");
+  const pauseNote = stopping ? "Stopping the running clip now. It keeps its finished frames and waits first in line."
+    : stopped ? "The queue is paused. A stopped clip waits first in line and goes on from where it stopped."
+    : running ? "The running clip will finish, then the queue waits. Waiting clips are paused."
+    : "The queue is paused. Waiting clips stay where they are.";
   const clearFinished = () => {
     jobs.filter((job) => job.state === "done").forEach((job) => void forgetJob(job.id));
   };
@@ -65,15 +74,19 @@ export function Queue() {
           <p>{runningCount} running · {waitingCount} waiting · {doneCount} finished</p>
         </div>
         <div className="bat-queue-tools">
-          {(running || waitingCount > 0) && (
-            <Button look="soft" emoji={queue.paused ? "▶️" : "⏸️"} onClick={pause}>
-              {queue.paused ? "Continue queue" : "Pause queue"}
-            </Button>
-          )}
+          {queue.paused ? (
+            <Button look="solid" emoji="▶️" onClick={goOn}>Go on</Button>
+          ) : (running || waitingCount > 0) && (<>
+            <Button look="soft" emoji="⏸️" onClick={pauseAfter} title="The running clip finishes first, then the queue waits.">Pause after this clip</Button>
+            <Button look="ghost" emoji="⏹️" onClick={pauseNow}
+              title="The running clip stops at once. It keeps its finished frames and waits first in line.">Pause now</Button>
+          </>)}
           {doneCount > 0 && <Button look="ghost" emoji="🧹" onClick={clearFinished}>Clear finished</Button>}
         </div>
       </header>
-      {queue.paused && <p className="bat-pause-note" role="status">The running clip will finish. Waiting clips are paused.</p>}
+      {!queue.paused && running && <p className="bat-pause-help">After this clip: the running clip finishes first. Now: it stops at once, keeps its finished frames and goes on later.</p>}
+      {queue.paused && <p className="bat-pause-note" role="status">{pauseNote}</p>}
+      <Overnight />
       {activeGroup && (
         <section className="bat-batch-progress" aria-label="Running batch progress">
           <div className="bat-batch-progress-top">
@@ -133,8 +146,10 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
   const resumable = isResumable(job);
   const percent = keptPercent(job);
   const name = job.items[0]?.name ?? (job.targets.join(", ") || "Clip");
+  const paused = job.state === "queued" && job.message === "Paused";
   const stateLabel = resumable
     ? `Stopped at ${percent}%`
+    : paused ? "Paused"
     : { running: "Running", queued: "Waiting", done: "Finished", error: "Needs retry", cancelled: "Stopped" }[job.state];
   const unit = job.total === 1 ? "frame" : "frames";
   const reason = resumable ? unfinishedReason(job) : job.message;
@@ -177,9 +192,9 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             <p className="bat-job-meta">{Math.round(job.progress * 100)}% · {job.done.toLocaleString()} of {job.total.toLocaleString()} {unit}{job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}</p>
           </>
         ) : job.state === "queued" ? (
-          <p className="bat-job-meta">{job.kept > 0
+          <p className="bat-job-meta">{paused && "Paused · "}{job.kept > 0
             ? `goes on at ${percent}% · ${Math.max(0, job.total - job.kept).toLocaleString()} ${Math.max(0, job.total - job.kept) === 1 ? "frame" : "frames"} left`
-            : `${job.total.toLocaleString()} ${unit} waiting`}</p>
+            : paused ? "starts again from the beginning" : `${job.total.toLocaleString()} ${unit} waiting`}</p>
         ) : resumable ? (
           <>
             <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>

@@ -1180,6 +1180,9 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
 .ph-toast-error { border-color: var(--bad); }
 .ph-toast-success { border-color: var(--ok); }
 
+/* The countdown before the computer sleeps, above the tabs */
+.ph-root .night-countdown { bottom: calc(var(--safe-bottom) + 74px); }
+
 /* Responsive — wider phones, tablets, landscape */
 @media (min-width: 520px) {
   .ph-files-grid,

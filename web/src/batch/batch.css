@@ -125,6 +125,7 @@
 .bat-queue-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
 .bat-queue-tools .btn { min-height: 31px; padding-inline: 8px; font-size: 12px; }
 .bat-pause-note { margin: 0 14px 9px; padding: 8px 10px; border-radius: var(--radius-s); background: var(--hot); color: var(--hot-ink); font-size: 12px; }
+.bat-pause-help { margin: 0 14px 9px; color: var(--ink-2); font-size: 12px; line-height: 1.4; }
 .bat-batch-progress { display: grid; gap: 6px; margin: 0 14px 10px; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); }
 .bat-batch-progress-top { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 3px 10px; font-size: 12px; }
 .bat-batch-progress-top strong { font: 650 13px/1.2 var(--font-display); }
