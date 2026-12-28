@@ -51,19 +51,19 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
               <Button look="soft" className="stage-danger" onClick={() => void remove(result.name)}>Delete for good</Button>
               <Button look="ghost" onClick={() => setAsking(false)}>Keep</Button>
             </>
-          ) : <IconButton emoji="🗑️" label="Delete this swap" onClick={() => setAsking(true)} />}
+          ) : <IconButton emoji="🗑️" text="Delete" label="Delete this swap" onClick={() => setAsking(true)} />}
           <a className="btn btn-solid" href={resultUrl(result.name, true)} download={result.name}><span className="btn-emoji" aria-hidden>⬇️</span><span>Download</span></a>
         </div>
       </div>
       <div className="stage-bottom">
         {result.kind === "video" ? (
           <div className="stage-bar stage-player stage-ui">
-            <IconButton emoji={playing ? "⏸️" : "▶️"} label={playing ? "Pause" : "Play"} onClick={toggle} />
+            <IconButton emoji={playing ? "⏸️" : "▶️"} text={playing ? "Pause" : "Play"} label={playing ? "Pause" : "Play"} onClick={toggle} />
             <input type="range" min={0} max={time.total || 1} step={0.01} value={time.now} aria-label="Position" aria-valuetext={clock(time.now)}
               style={{ "--fill": `${(time.now / (time.total || 1)) * 100}%` } as CSSProperties}
               onChange={(event) => { if (video.current) video.current.currentTime = Number(event.target.value); }} />
             <span className="mono">{clock(time.now)} / {clock(time.total)}</span>
-            <IconButton emoji={muted ? "🔇" : "🔊"} label={muted ? "Sound on" : "Sound off"} onClick={() => setMuted(!muted)} />
+            <IconButton emoji={muted ? "🔇" : "🔊"} text={muted ? "Muted" : "Sound"} label={muted ? "Sound on" : "Sound off"} onClick={() => setMuted(!muted)} />
           </div>
         ) : <span />}
         <ZoomBar viewport={viewport} />

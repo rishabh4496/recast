@@ -1,0 +1,189 @@
+import { useMemo, type DragEvent } from "react";
+import type { Job } from "../api/types";
+import { useStore } from "../store";
+import { Button, Panel } from "../ui/ui";
+
+const JOB_DRAG = "application/x-recast-batch-job";
+
+export function Queue() {
+  const jobs = useStore((s) => s.jobs);
+  const queue = useStore((s) => s.queue);
+  const moveJob = useStore((s) => s.moveJob);
+  const setPaused = useStore((s) => s.setPaused);
+  const forgetJob = useStore((s) => s.forgetJob);
+  const queued = useMemo(() => {
+    const byId = new Map(jobs.filter((job) => job.state === "queued").map((job) => [job.id, job]));
+    const ordered = queue.order.map((id) => byId.get(id)).filter((job): job is Job => Boolean(job));
+    return [...ordered, ...[...byId.values()].filter((job) => !queue.order.includes(job.id)).sort((a, b) => a.created - b.created)];
+  }, [jobs, queue.order]);
+  const waitingPosition = useMemo(() => new Map(queued.map((job, index) => [job.id, index])), [queued]);
+  const grouped = useMemo(() => {
+    const groups = new Map<string, { title: string; jobs: Job[]; created: number }>();
+    for (const job of jobs) {
+      const key = job.batch ? `batch:${job.batch}` : `single:${job.id}`;
+      const current = groups.get(key);
+      if (current) current.jobs.push(job);
+      else groups.set(key, { title: job.batch || "Single clip", jobs: [job], created: job.created });
+    }
+    return [...groups.entries()].sort((a, b) => b[1].created - a[1].created);
+  }, [jobs]);
+  const running = useMemo(() => jobs.find((job) => job.state === "running") ?? null, [jobs]);
+  const activeKey = running ? groupKey(running) : queued[0] ? groupKey(queued[0]) : null;
+  const activeGroup = activeKey ? grouped.find(([key]) => key === activeKey)?.[1] ?? null : null;
+  const doneCount = jobs.filter((job) => job.state === "done").length;
+  const runningCount = jobs.filter((job) => job.state === "running").length;
+  const waitingCount = queued.length;
+  const totalFrames = activeGroup?.jobs.reduce((sum, job) => sum + job.total, 0) ?? 0;
+  const doneFrames = activeGroup?.jobs.reduce((sum, job) => sum + job.total * (job.state === "done" ? 1 : job.state === "running" ? job.progress : 0), 0) ?? 0;
+  const progress = totalFrames ? Math.min(1, doneFrames / totalFrames) : 0;
+  const eta = running ? running.seconds_left : null;
+  const waitingFrames = activeGroup?.jobs.filter((job) => job.state === "queued").reduce((sum, job) => sum + job.total, 0) ?? 0;
+  const etaSeconds = eta === null ? null : eta + (running?.fps ? waitingFrames / running.fps : 0);
+  const pause = () => void setPaused(!queue.paused);
+  const clearFinished = () => {
+    jobs.filter((job) => job.state === "done").forEach((job) => void forgetJob(job.id));
+  };
+
+  return (
+    <Panel className="bat-queue">
+      <header className="bat-section-head bat-queue-head">
+        <div>
+          <h2><span aria-hidden>🛰️</span> Queue</h2>
+          <p>{runningCount} running · {waitingCount} waiting · {doneCount} finished</p>
+        </div>
+        <div className="bat-queue-tools">
+          {(running || waitingCount > 0) && (
+            <Button look="soft" emoji={queue.paused ? "▶️" : "⏸️"} onClick={pause}>
+              {queue.paused ? "Continue queue" : "Pause queue"}
+            </Button>
+          )}
+          {doneCount > 0 && <Button look="ghost" emoji="🧹" onClick={clearFinished}>Clear finished</Button>}
+        </div>
+      </header>
+      {queue.paused && <p className="bat-pause-note" role="status">The running clip will finish. Waiting clips are paused.</p>}
+      {activeGroup && (
+        <section className="bat-batch-progress" aria-label="Running batch progress">
+          <div className="bat-batch-progress-top">
+            <strong>{activeGroup.title}</strong>
+            <span>{Math.round(progress * 100)}% · {timeLeft(etaSeconds, Boolean(waitingFrames))}</span>
+          </div>
+          <div className="bat-progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
+            <span style={{ width: `${progress * 100}%` }} />
+          </div>
+          <p>{Math.round(doneFrames).toLocaleString()} of {totalFrames.toLocaleString()} frames across {activeGroup.jobs.length} {activeGroup.jobs.length === 1 ? "clip" : "clips"}</p>
+        </section>
+      )}
+      {grouped.length ? (
+        <div className="bat-job-groups">
+          {grouped.map(([key, group]) => (
+            <section key={key} className="bat-job-group" aria-label={`${group.title} jobs`}>
+              <div className="bat-job-group-head">
+                <h3>{group.title}</h3>
+                <span>{group.jobs.filter((job) => job.state === "done").length} of {group.jobs.length} finished</span>
+              </div>
+              <ul className="bat-job-list">
+                {[...group.jobs].sort((a, b) => {
+                  if (a.state === "queued" && b.state === "queued") return (waitingPosition.get(a.id) ?? 0) - (waitingPosition.get(b.id) ?? 0);
+                  return group.jobs.indexOf(a) - group.jobs.indexOf(b);
+                }).map((job) => {
+                  const position = queued.findIndex((item) => item.id === job.id);
+                  return <JobRow key={job.id} job={job} position={position} queueLength={queued.length}
+                    onMove={(to) => void moveJob(job.id, to)} />;
+                })}
+              </ul>
+            </section>
+          ))}
+        </div>
+      ) : (
+        <div className="bat-queue-empty">
+          <span aria-hidden>🛟</span>
+          <strong>The queue is clear.</strong>
+          <p>Start a batch and each clip will appear here.</p>
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+function JobRow({ job, position, queueLength, onMove }: { job: Job; position: number; queueLength: number; onMove(to: number): void }) {
+  const cancelJob = useStore((s) => s.cancelJob);
+  const retryJob = useStore((s) => s.retryJob);
+  const forgetJob = useStore((s) => s.forgetJob);
+  const view = useStore((s) => s.view);
+  const setPage = useStore((s) => s.setPage);
+  const name = job.items[0]?.name ?? job.targets.join(", ") ?? "Clip";
+  const stateLabel = { running: "Running", queued: "Waiting", done: "Finished", error: "Needs retry", cancelled: "Stopped" }[job.state];
+  const reorder = (event: DragEvent<HTMLLIElement>) => {
+    if (!event.dataTransfer.types.includes(JOB_DRAG)) return;
+    event.preventDefault();
+    const id = event.dataTransfer.getData(JOB_DRAG);
+    if (!id || id === job.id || position < 0) return;
+    const source = useStore.getState().queue.order.indexOf(id);
+    if (source >= 0) onMove(position);
+  };
+
+  return (
+    <li className="bat-job-row" data-state={job.state} draggable={job.state === "queued"}
+      onDragStart={(event) => {
+        if (job.state !== "queued") return;
+        event.dataTransfer.setData(JOB_DRAG, job.id);
+        event.dataTransfer.effectAllowed = "move";
+      }}
+      onDragOver={(event) => { if (job.state === "queued" && event.dataTransfer.types.includes(JOB_DRAG)) event.preventDefault(); }}
+      onDrop={reorder}>
+      <div className="bat-job-mark" aria-hidden>{job.state === "running" ? "⚡" : job.state === "queued" ? "⏳" : job.state === "done" ? "✨" : "⚠️"}</div>
+      <div className="bat-job-main">
+        <div className="bat-job-title"><strong title={name}>{name}</strong><span>{stateLabel}</span></div>
+        {job.state === "running" ? (
+          <>
+            <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(job.progress * 100)}>
+              <span style={{ width: `${job.progress * 100}%` }} />
+            </div>
+            <p className="bat-job-meta">{Math.round(job.progress * 100)}% · {job.done} of {job.total} frames{job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}</p>
+          </>
+        ) : job.state === "queued" ? (
+          <p className="bat-job-meta">{job.total} {job.total === 1 ? "frame" : "frames"} waiting</p>
+        ) : job.state === "error" ? (
+          <p className="bat-job-meta bat-job-error">{job.message}</p>
+        ) : job.state === "done" ? (
+          <p className="bat-job-meta">Finished in {duration(job.elapsed)}</p>
+        ) : (
+          <p className="bat-job-meta">{job.message}</p>
+        )}
+        <div className="bat-job-actions">
+          {job.state === "queued" && <>
+            <Button look="ghost" disabled={position <= 0} emoji="⬆️" onClick={() => onMove(Math.max(0, position - 1))}>Move up</Button>
+            <Button look="ghost" disabled={position < 0 || position >= queueLength - 1} emoji="⬇️" onClick={() => onMove(position + 1)}>Move down</Button>
+            <Button look="ghost" emoji="⏹️" onClick={() => void cancelJob(job.id)}>Cancel</Button>
+          </>}
+          {job.state === "running" && <Button look="ghost" emoji="⏹️" onClick={() => void cancelJob(job.id)}>Cancel clip</Button>}
+          {(job.state === "error" || job.state === "cancelled") && <>
+            <Button look="soft" emoji="🔁" onClick={() => void retryJob(job.id)}>Retry</Button>
+            <Button look="ghost" emoji="🧹" onClick={() => void forgetJob(job.id)}>Clear</Button>
+          </>}
+          {job.state === "done" && job.results.map((result, index) => (
+            <Button key={result} look="soft" emoji="🎬" onClick={() => { view(result); setPage("studio"); }}>
+              Open result{job.results.length > 1 ? ` ${index + 1}` : ""} in studio
+            </Button>
+          ))}
+        </div>
+      </div>
+    </li>
+  );
+}
+
+function groupKey(job: Job) {
+  return job.batch ? `batch:${job.batch}` : `single:${job.id}`;
+}
+
+function duration(seconds: number) {
+  if (seconds < 60) return `${Math.round(seconds)} sec`;
+  return `${Math.floor(seconds / 60)} min ${Math.round(seconds % 60)} sec`;
+}
+
+function timeLeft(seconds: number | null, hasWaiting: boolean) {
+  if (seconds === null) return hasWaiting ? "Time left is being worked out" : "Waiting to start";
+  if (seconds < 10) return "A few seconds left";
+  if (seconds < 90) return `About ${Math.round(seconds)} sec left`;
+  return `About ${Math.round(seconds / 60)} min left`;
+}

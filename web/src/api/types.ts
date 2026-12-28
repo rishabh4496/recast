@@ -4,7 +4,7 @@ export type Gpu = { name: string; memory_used: number; memory_total: number }; /
 export type Status = { engine: EngineInfo; gpu: Gpu | null };
 
 /** A face to put on somebody. `thumb` is a URL. */
-export type Source = { id: string; name: string; pictures: number; thumb: string };
+export type Source = { id: string; name: string; pictures: number; thumb: string; faceset_id: string | null };
 /** A picture or video to change. `frames` is 1 and `fps` 0 for pictures. */
 export type Target = {
   id: string; name: string; kind: "image" | "video"; width: number; height: number;
@@ -54,13 +54,34 @@ export type JobState = "queued" | "running" | "done" | "cancelled" | "error";
 export type Job = {
   id: string; state: JobState; message: string; done: number; total: number; progress: number; // 0 to 1
   fps: number; elapsed: number; seconds_left: number | null; targets: string[]; results: string[]; created: number;
+  items: { target_id: string; name: string; kind: Target["kind"]; start: number; end: number }[];
+  batch: string | null; // jobs started together share this name
 };
+/** `order` holds the ids of the waiting jobs, next one first. */
+export type Queue = { paused: boolean; order: string[] };
 export type Result = { name: string; size: number; created: number; kind: "image" | "video" };
 
 export type Selection = {
   options: SwapOptions; source_ids: string[]; assignments: { face_id: string; source_id: string }[];
 };
+export type JobRequest = Selection & { targets: { target_id: string; start: number; end: number }[]; batch?: string };
+
+/** Pictures of one person, saved on disk. The first picture is the cover. */
+export type Faceset = { id: string; name: string; created: number; updated: number; pictures: { id: string; url: string }[] };
+export type Preset = { id: string; name: string; emoji: string; options: SwapOptions };
+export type ServerSettings = {
+  threads: number; // 1 to 8
+  keep_models: boolean;
+  output_dir: string; // what was typed; empty for the standard folder
+  output_folder: string; // the folder in use, read only
+};
+type Size = { count: number; bytes: number };
+export type Storage = { results: Size; uploads: Size; facesets: Size; models: Size; free: number };
+export type About = { version: string; python: string; torch: string | null; onnxruntime: string | null; provider: string | null };
+
 export type ServerEvent =
-  | { type: "hello"; engine: EngineInfo; jobs: Job[] }
+  | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue }
+  | { type: "queue"; queue: Queue }
+  | { type: "job_removed"; id: string }
   | { type: "engine"; engine: EngineInfo }
   | { type: "job"; job: Job };

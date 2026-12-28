@@ -3,7 +3,8 @@ import { useStore } from "../store";
 import { getCachedThumb, pruneTargetThumbs, requestThumb } from "./thumbs";
 import { buildFilmstripLayout, clamp, type TimelineView } from "./view";
 
-const THUMB_WIDTH = 160;
+// Only two sizes, so that dragging the timeline taller does not load every size in between.
+const thumbWidth = (film: number) => (film > 80 ? 400 : 160);
 
 export type FilmstripProps = {
   targetId: string;
@@ -49,6 +50,8 @@ function StripTile({ url, failed, width, transform }: TileProps): JSX.Element {
 
 export function Filmstrip({ targetId, aspect, view }: FilmstripProps): JSX.Element {
   const calm = useStore((s) => s.calm);
+  const film = useStore((s) => s.layout.film);
+  const THUMB_WIDTH = thumbWidth(film);
   const [, setVersion] = useState(0);
   const [failedState, setFailedState] = useState<{ targetId: string; frames: Record<number, true> }>({
     targetId,
@@ -60,7 +63,7 @@ export function Filmstrip({ targetId, aspect, view }: FilmstripProps): JSX.Eleme
   const activeSubsRef = useRef(new Map<string, () => void>());
   const mountedRef = useRef(true);
 
-  const desiredTileWidth = clamp(Math.round(54 * clamp(aspect || 16 / 9, 0.75, 2.2)), 68, 136);
+  const desiredTileWidth = clamp(Math.round(film * clamp(aspect || 16 / 9, 0.75, 2.2)), 68, film * 2.4);
   const layout = useMemo(() => buildFilmstripLayout(view, desiredTileWidth), [view, desiredTileWidth]);
   const slotFramesKey = useMemo(() => layout.slots.map((slot) => slot.frame).join(","), [layout.slots]);
 
@@ -71,7 +74,7 @@ export function Filmstrip({ targetId, aspect, view }: FilmstripProps): JSX.Eleme
       for (const part of slotFramesKey.split(",")) keepFrames.add(Number(part));
     }
 
-    const prefix = `${targetId}:`;
+    const prefix = `${targetId}:${THUMB_WIDTH}:`;
     const activeSubs = activeSubsRef.current;
     for (const [subKey, unsub] of [...activeSubs.entries()]) {
       if (!subKey.startsWith(prefix) || !keepFrames.has(Number(subKey.slice(prefix.length)))) {
@@ -122,7 +125,7 @@ export function Filmstrip({ targetId, aspect, view }: FilmstripProps): JSX.Eleme
       });
       activeSubs.set(subKey, unsub);
     }
-  }, [targetId, slotFramesKey]);
+  }, [targetId, slotFramesKey, THUMB_WIDTH]);
 
   useEffect(() => {
     mountedRef.current = true;

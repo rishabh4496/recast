@@ -2,16 +2,16 @@ import { AnimatePresence, motion } from "motion/react";
 import { useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import type { Catalogue, SwapOptions } from "../api/types";
 import { useStore } from "../store";
-import { Panel } from "../ui/ui";
+import { Panel, Segmented } from "../ui/ui";
 import { QUICK_LOOKS } from "./modelInfo";
 import { EnhanceSection, ExpressionSection, FaceSection, MaskSection, OutputSection } from "./sections";
 import "./controls.css";
 
 const TABS = [
-  { id: "face", emoji: "🧠", label: "Face model" },
+  { id: "face", emoji: "🧠", label: "Face" },
   { id: "enhance", emoji: "✨", label: "Enhance" },
   { id: "mask", emoji: "🎭", label: "Mask" },
-  { id: "expression", emoji: "😊", label: "Expression" },
+  { id: "expression", emoji: "😊", label: "Mood" },
   { id: "output", emoji: "📦", label: "Output" },
 ] as const;
 
@@ -30,6 +30,7 @@ function Settings({ options, catalogue }: { options: SwapOptions; catalogue: Cat
   const tabButtons = useRef<(HTMLButtonElement | null)[]>([]);
   const setOptions = useStore((s) => s.setOptions);
   const resetOptions = useStore((s) => s.resetOptions);
+  const presets = useStore((s) => s.presets);
   const index = TABS.findIndex((item) => item.id === tab);
   const quick = QUICK_LOOKS.find((preset) => preset.matches(options));
   const isDefault = useMemo(
@@ -66,6 +67,8 @@ function Settings({ options, catalogue }: { options: SwapOptions; catalogue: Cat
           </button>
         </div>
 
+        <Scope />
+
         <div className="ctl-quick" role="group" aria-label="Quick look">
           <span className="ctl-quick-label" aria-hidden>Quick look</span>
           {QUICK_LOOKS.map((preset) => (
@@ -74,6 +77,13 @@ function Settings({ options, catalogue }: { options: SwapOptions; catalogue: Cat
               <span aria-hidden>{preset.emoji}</span> {preset.label}
             </button>
           ))}
+          {presets.length > 0 && (
+            <select className="ctl-presets" aria-label="Use one of your presets" value=""
+              onChange={(event) => setOptions(presets.find((preset) => preset.id === event.target.value)?.options ?? {})}>
+              <option value="" disabled>📚 My presets</option>
+              {presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.emoji} {preset.name}</option>)}
+            </select>
+          )}
         </div>
 
         <div className="ctl-tabs" role="tablist" aria-label="Settings sections" style={{ "--ctl-tab": index } as CSSProperties}>
@@ -123,6 +133,19 @@ function Settings({ options, catalogue }: { options: SwapOptions; catalogue: Cat
         </AnimatePresence>
       </div>
     </Panel>
+  );
+}
+
+/** Whether these settings are for all clips or only for the one on the stage. */
+function Scope() {
+  const targetId = useStore((s) => s.targetId), several = useStore((s) => s.targets.length > 1);
+  const own = useStore((s) => s.targetId !== null && s.targetId in s.setups), setOwnSetup = useStore((s) => s.setOwnSetup);
+  if (!targetId || (!several && !own)) return null;
+  return (
+    <Segmented label="These settings are for" value={own ? "own" : "shared"} onChange={(value) => setOwnSetup(targetId, value === "own")} options={[
+      { value: "shared", emoji: "🔗", label: "All clips", hint: "Every clip without settings of its own" },
+      { value: "own", emoji: "🎬", label: "Only this clip", hint: "Give the clip on the stage its own settings" },
+    ]} />
   );
 }
 

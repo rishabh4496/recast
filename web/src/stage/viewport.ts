@@ -2,7 +2,7 @@ import { useCallback, useSyncExternalStore } from "react";
 
 type View = { zoom: number; x: number; y: number }; // x, y: pixels from the stage's centre to the picture's centre
 const MAX_ZOOM = 8;
-const MARGIN = { x: 20, y: 66 }; // room for the bars above and below the picture
+const MARGIN = { x: 20, y: 66 }; // room for the bars above and below the picture; they can wrap to two rows
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
 /**
@@ -35,7 +35,9 @@ export class Viewport {
     this.fit(true);
   }
   fit(instant = false) {
-    this.fitZoom = clamp(Math.min((this.box.width - 2 * MARGIN.x) / this.media.width, (this.box.height - 2 * MARGIN.y) / this.media.height), 0.02, 2);
+    const bars = [...(this.root?.querySelectorAll<HTMLElement>(".stage-bar") ?? [])].map((bar) => bar.offsetHeight + 16);
+    const height = this.box.height - 2 * Math.max(MARGIN.y, ...bars);
+    this.fitZoom = clamp(Math.min((this.box.width - 2 * MARGIN.x) / this.media.width, height / this.media.height), 0.02, 2);
     this.go({ zoom: this.fitZoom, x: 0, y: 0 }, instant);
   }
   /** Zoom so that the point under (x, y), measured from the stage's centre, stays where it is. */

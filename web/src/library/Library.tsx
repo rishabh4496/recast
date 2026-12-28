@@ -81,6 +81,7 @@ function Hand({ waiting, onPicked }: { waiting: string | null; onPicked(): void 
   const selectSource = useStore((s) => s.selectSource);
   const assign = useStore((s) => s.assign);
   const toast = useStore((s) => s.toast);
+  const setPage = useStore((s) => s.setPage);
   const [over, setOver] = useState<string | null>(null); // card a dragged card is over
   const addFaces = (files: File[]) => {
     const faces = files.filter(isFaceFile);
@@ -107,6 +108,7 @@ function Hand({ waiting, onPicked }: { waiting: string | null; onPicked(): void 
           <h3 id="lib-faces"><span aria-hidden>🙂</span> Who appears</h3>
           <p className="lib-hint">{numbered ? "Order matters now. Card 1 goes to the first face." : "The lit card is the face in use."}</p>
         </div>
+        <IconButton emoji="🗂️" text="Sets" label="Open your saved face sets" onClick={() => setPage("facesets")} />
         <FileButton label="Add faces" accept="image/*,.fsz" busy={adding} onFiles={addFaces} />
       </div>
       <div className="lib-drop" data-over={drop.over} {...drop.zone}>
@@ -202,9 +204,9 @@ function FaceCard({ source, index, count, selected, numbered, links, showLinks, 
       </button>
       {notes && <span className="lib-card-meta">{notes}</span>}
       <div className="lib-card-tools">
-        <IconButton className="lib-tool" emoji="⬅️" label={`Move ${source.name} earlier`} disabled={index === 0} onClick={() => onMove(index - 1)} />
-        <IconButton className="lib-tool" emoji="➡️" label={`Move ${source.name} later`} disabled={index === count - 1} onClick={() => onMove(index + 1)} />
-        <IconButton className="lib-tool" emoji="🗑️" label={`Remove ${source.name}`} onClick={onRemove} />
+        <IconButton className="lib-tool" emoji="⬅️" text="Back" label={`Move ${source.name} earlier`} disabled={index === 0} onClick={() => onMove(index - 1)} />
+        <IconButton className="lib-tool" emoji="➡️" text="Next" label={`Move ${source.name} later`} disabled={index === count - 1} onClick={() => onMove(index + 1)} />
+        <IconButton className="lib-tool" emoji="🗑️" text="Drop" label={`Remove ${source.name}`} onClick={onRemove} />
       </div>
     </li>
   );
@@ -307,6 +309,7 @@ function FrameNote({ targetId }: { targetId: string }) {
 function Media() {
   const targets = useStore((s) => s.targets);
   const targetId = useStore((s) => s.targetId);
+  const setups = useStore((s) => s.setups);
   const adding = useStore((s) => s.uploading === "targets");
   const addTargets = useStore((s) => s.addTargets);
   const selectTarget = useStore((s) => s.selectTarget);
@@ -337,10 +340,11 @@ function Media() {
                   <img src={frameUrl(target.id, 0, 200)} alt="" />
                   <span className="lib-row-text">
                     <strong title={target.name}>{target.name}</strong>
-                    <small>{target.kind === "video" ? `Video · ${clock(target.duration)}` : "Photo"}</small>
+                    <small>{target.kind === "video" ? `🎞️ Video · ${clock(target.duration)}` : "🖼️ Photo"}</small>
+                    {setups[target.id] && <small className="lib-own">🎛️ Own settings</small>}
                   </span>
                 </button>
-                <IconButton className="lib-tool" emoji="🗑️" label={`Remove ${target.name}`} onClick={() => void removeTarget(target.id)} />
+                <IconButton className="lib-tool" emoji="🗑️" text="Remove" label={`Remove ${target.name}`} onClick={() => void removeTarget(target.id)} />
               </li>
             ))}
           </ul>

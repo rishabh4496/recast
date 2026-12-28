@@ -50,6 +50,7 @@
 
 .ctl-quick {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
 }
@@ -83,6 +84,9 @@
   box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 36%, transparent);
   transform: translateY(-1px);
 }
+
+.ctl-presets { max-width: 100%; height: 30px; padding: 0 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--raise); color: var(--ink); font: 650 12px/1 var(--font-body); cursor: pointer; }
+.ctl-presets option { background: Canvas; color: CanvasText; }
 
 .ctl-tabs {
   position: relative;
@@ -508,7 +512,7 @@
 .ctl-expression { display: grid; gap: 12px; }
 .ctl-expr-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(62px, 1fr));
   gap: 4px;
   perspective: 600px;
 }
@@ -595,24 +599,12 @@
   white-space: nowrap;
 }
 
-/* ── Narrow right panel (220-300px): emoji-only tabs and moods ──────── */
+/* ── The panel can be dragged from 270 to 640px ─────────────────────── */
 
+@container (min-width: 440px) {
+  .ctl-deck-deck { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+}
 @container (max-width: 335px) {
-  .ctl-tab-label,
-  .ctl-expr-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    padding: 0;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
-  }
-  .ctl-tab { min-height: 42px; }
-  .ctl-expr { min-height: 52px; }
-  .ctl-expr-emoji { font-size: 28px; }
   .ctl-deck-rows .ctl-badge { max-width: 128px; }
   .ctl-quick-label { display: none; }
   .ctl-deck-deck { gap: 6px; }

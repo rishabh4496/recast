@@ -453,24 +453,24 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
         <div className="tl-transport" role="group" aria-label="Playback">
           <button type="button" className="tl-btn" title="Jump to start point (Home)" aria-label="Jump to start point"
             onClick={() => jumpTo(trimStart)}>
-            <span aria-hidden>⏮️</span>
+            <span aria-hidden>⏮️</span><small className="word" aria-hidden>Start</small>
           </button>
           <button type="button" className="tl-btn" title="One frame back (←)" aria-label="One frame back"
             onClick={() => jumpTo(useStore.getState().frame - 1)}>
-            <span aria-hidden>⏪</span>
+            <span aria-hidden>⏪</span><small className="word" aria-hidden>Back</small>
           </button>
           <button type="button" className="tl-play" title={playing ? "Pause (Space)" : "Play (Space)"}
             aria-label={playing ? "Pause" : "Play"} aria-pressed={playing}
             onClick={() => setPlaying(!playing)}>
-            <span aria-hidden>{playing ? "⏸️" : "▶️"}</span>
+            <span aria-hidden>{playing ? "⏸️" : "▶️"}</span><small className="word" aria-hidden>{playing ? "Pause" : "Play"}</small>
           </button>
           <button type="button" className="tl-btn" title="One frame forward (→)" aria-label="One frame forward"
             onClick={() => jumpTo(useStore.getState().frame + 1)}>
-            <span aria-hidden>⏩</span>
+            <span aria-hidden>⏩</span><small className="word" aria-hidden>Next</small>
           </button>
           <button type="button" className="tl-btn" title="Jump to end point (End)" aria-label="Jump to end point"
             onClick={() => jumpTo(trimEnd - 1)}>
-            <span aria-hidden>⏭️</span>
+            <span aria-hidden>⏭️</span><small className="word" aria-hidden>End</small>
           </button>
         </div>
 
@@ -720,7 +720,7 @@ function ShortcutsPopover({ open, setOpen }: { open: boolean; setOpen: (open: bo
         title="Keyboard shortcuts"
         onClick={() => setOpen(!open)}
       >
-        <span aria-hidden>⌨️</span>
+        <span aria-hidden>⌨️</span><small className="word" aria-hidden>Keys</small>
       </button>
       {open && (
         <div className="tl-keys-pop" role="region" aria-label="Timeline keyboard shortcuts">

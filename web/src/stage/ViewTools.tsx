@@ -11,10 +11,10 @@ export function ZoomBar({ viewport }: { viewport: Viewport }) {
   const zoom = useView(viewport, percent), value = useView(viewport, level), fit = useView(viewport, isFit);
   return (
     <div className="stage-bar stage-ui" role="group" aria-label="Zoom">
-      <IconButton emoji="➖" label="Zoom out (−)" onClick={() => viewport.zoomBy(1 / 1.4)} />
+      <IconButton emoji="➖" text="Out" label="Zoom out (−)" onClick={() => viewport.zoomBy(1 / 1.4)} />
       <input type="range" min={0} max={1} step={0.001} value={value} aria-label="Zoom" aria-valuetext={`${zoom}%`}
         style={{ "--fill": `${value * 100}%` } as CSSProperties} onChange={(event) => viewport.setLevel(Number(event.target.value))} />
-      <IconButton emoji="➕" label="Zoom in (+)" onClick={() => viewport.zoomBy(1.4)} />
+      <IconButton emoji="➕" text="In" label="Zoom in (+)" onClick={() => viewport.zoomBy(1.4)} />
       <output className="mono">{zoom}%</output>
       <button type="button" className="stage-text" aria-pressed={fit} title="Fit the picture (0 or double click)" onClick={() => viewport.fit()}>Fit</button>
       <button type="button" className="stage-text" aria-pressed={zoom === 100 && !fit} title="Actual size (1)" onClick={() => viewport.zoomTo(1)}>1:1</button>

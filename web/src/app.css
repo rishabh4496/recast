@@ -9,25 +9,47 @@ button { font-family: inherit; }
 [data-calm] *, [data-calm] *::before, [data-calm] *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 
 .scene { position: fixed; inset: 0; z-index: 0; pointer-events: none; }
-.shell {
-  position: relative; z-index: 1; height: 100%; padding: 12px; gap: 12px; perspective: 1500px;
-  display: grid; grid-template: "top top top" auto "left stage right" minmax(0, 1fr) "time time time" auto / 268px minmax(0, 1fr) 344px;
+/* The top bar, the side panels and the pages follow the text size; the stage and the timeline measure in real pixels. */
+.shell { position: relative; z-index: 1; height: 100%; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+.topbar, .zone-left, .zone-right, .page { zoom: var(--text, 1); }
+.topbar { display: flex; align-items: center; gap: 10px; padding: 0 4px; position: relative; z-index: 20; }
+.page { flex: 1; min-height: 0; display: flex; flex-direction: column; container: page / inline-size; perspective: 1500px; }
+.page > .panel { flex: 1; }
+
+.studio {
+  flex: 1; min-height: 0; perspective: 1500px; display: grid;
+  grid-template: "left sl stage sr right" minmax(0, 1fr) "st st st st st" 12px "time time time time time" auto / var(--left) 12px minmax(0, 1fr) 12px var(--right);
 }
-.topbar { grid-area: top; display: flex; align-items: center; gap: 14px; padding: 0 4px; position: relative; z-index: 20; }
 .zone-left { grid-area: left; } .zone-stage { grid-area: stage; position: relative; min-width: 0; min-height: 0; } .zone-right { grid-area: right; } .zone-timeline { grid-area: time; min-width: 0; }
-.zone-left, .zone-right { display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; }
+.zone-left, .zone-right { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .zone-right > :first-child { flex: 1; } .zone-left > :only-child { flex: 1; }
+.jobs-box { flex: none; display: flex; flex-direction: column; min-height: 0; max-height: max(calc(100% - 250px), 106px); } .jobs-box > * { flex: 1; }
+
+.split-left { grid-area: sl; } .split-right { grid-area: sr; } .split-time { grid-area: st; }
+.splitter { position: relative; z-index: 6; flex: none; } .splitter-flat { height: 12px; }
+.splitter-bar { position: absolute; inset: 0; display: grid; place-items: center; touch-action: none; outline: none; }
+.splitter-upright .splitter-bar { cursor: col-resize; } .splitter-flat .splitter-bar { cursor: row-resize; }
+.splitter-bar i { border-radius: 9px; background: var(--ink-3); opacity: 0.45; transition: transform 0.35s var(--spring), background 0.2s, opacity 0.2s; }
+.splitter-upright i { width: 4px; height: 44px; } .splitter-flat i { width: 44px; height: 4px; }
+.splitter-bar:is(:hover, :focus-visible, :active) i { background: var(--accent); opacity: 1; }
+.splitter-upright .splitter-bar:is(:hover, :focus-visible, :active) i { transform: scaleY(2.2); } .splitter-flat .splitter-bar:is(:hover, :focus-visible, :active) i { transform: scaleX(2.2); }
+.splitter-fold { position: absolute; display: grid; place-items: center; padding: 0; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--ink-2); font: 700 14px/1 var(--font-body); cursor: pointer; opacity: 0; transition: opacity 0.2s, background 0.2s; }
+.splitter-upright .splitter-fold { left: -3px; top: calc(50% - 84px); width: 18px; height: 34px; } .splitter-flat .splitter-fold { left: calc(50% + 62px); top: -3px; width: 34px; height: 18px; }
+.splitter:hover .splitter-fold, .splitter-fold:focus-visible, .splitter[data-folded] .splitter-fold { opacity: 1; }
+.splitter-fold:hover { background: var(--accent); color: var(--accent-ink); }
+.splitter-upright[data-folded] .splitter-fold { top: calc(50% - 40px); height: 80px; }
+[data-resizing] * { user-select: none !important; } [data-resizing="x"] * { cursor: col-resize !important; } [data-resizing="y"] * { cursor: row-resize !important; }
 
 /* The side panels are angled like a cockpit, and turn to face you when you use them. */
-@media (min-width: 1101px) and (hover: hover) {
+@media (min-width: 1001px) and (hover: hover) {
   .zone-left, .zone-right { transition: transform 0.7s var(--ease); }
   .zone-left { transform-origin: 0 50%; transform: rotateY(9deg); }
   .zone-right { transform-origin: 100% 50%; transform: rotateY(-8deg); }
   .zone-timeline { transform-origin: 50% 100%; transform: rotateX(8deg); transition: transform 0.7s var(--ease); }
-  :is(.zone-left, .zone-right, .zone-timeline):is(:hover, :focus-within), [data-calm] :is(.zone-left, .zone-right, .zone-timeline) { transform: none; }
+  :is(.zone-left, .zone-right, .zone-timeline):is(:hover, :focus-within), :is([data-calm], [data-resizing]) :is(.zone-left, .zone-right, .zone-timeline) { transform: none; }
 }
 
-.brand { font: 700 21px/1 var(--font-display); letter-spacing: -0.02em; display: flex; align-items: center; gap: 9px; margin-right: auto; }
+.brand { font: 700 21px/1 var(--font-display); letter-spacing: -0.02em; display: flex; align-items: center; gap: 9px; margin-right: 6px; }
 .brand span { font-size: 26px; }
 .engine { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
 .engine i { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); }
@@ -40,34 +62,52 @@ button { font-family: inherit; }
 .gpu meter::-webkit-meter-optimum-value { background: var(--accent); } .gpu meter::-webkit-meter-suboptimum-value { background: var(--bad); }
 .gpu meter::-moz-meter-bar { background: var(--accent); }
 
-.themes { position: relative; }
-.themes-menu { position: absolute; right: 0; top: calc(100% + 10px); width: 470px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 10px; perspective: 700px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); backdrop-filter: blur(28px); }
-.theme-card { display: grid; gap: 2px; justify-items: start; text-align: left; padding: 12px; cursor: pointer; border: 2px solid transparent; border-radius: var(--radius); background: var(--bg); color: var(--ink); animation: deal 0.5s var(--ease) backwards; transition: transform 0.4s var(--spring); }
-.theme-card:nth-child(2) { animation-delay: 40ms; } .theme-card:nth-child(3) { animation-delay: 80ms; } .theme-card:nth-child(4) { animation-delay: 120ms; } .theme-card:nth-child(5) { animation-delay: 160ms; } .theme-card:nth-child(6) { animation-delay: 200ms; }
+.pages { display: flex; gap: 3px; padding: 3px; margin-right: auto; border: 1px solid var(--line); border-radius: calc(var(--radius-s) + 4px); background: var(--panel); }
+.pages button { position: relative; display: flex; align-items: center; gap: 7px; min-height: 34px; padding: 0 13px; border: 0; border-radius: var(--radius-s); background: none; color: var(--ink-2); font: 650 13px/1 var(--font-body); white-space: nowrap; cursor: pointer; transition: background 0.2s, color 0.2s, transform 0.35s var(--spring); }
+.pages button:hover { color: var(--ink); background: var(--raise); } .pages button:active { transform: scale(0.95); }
+.pages button[aria-current] { background: var(--accent); color: var(--accent-ink); }
+.pages button > span:first-child { font-size: 16px; }
+.pages b { min-width: 18px; padding: 3px 5px; border-radius: 9px; background: var(--hot); color: var(--hot-ink); font: 700 12px/1 var(--font-mono); }
+
+.menu { position: relative; }
+.menu-panel { position: absolute; right: 0; top: calc(100% + 10px); width: min(360px, calc(100vw - 24px)); max-height: calc(100vh / var(--text, 1) - 90px); overflow-y: auto; padding: 10px; perspective: 700px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); backdrop-filter: blur(28px); }
+.menu-wide { width: min(640px, calc(100vw - 24px)); }
+.menu-note { color: var(--ink-2); font-size: 12px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.cards-more { display: grid; gap: 8px; padding: 14px 6px 4px; }
+.card { display: grid; gap: 2px; justify-items: start; align-content: start; text-align: left; padding: 12px; cursor: pointer; border: 2px solid transparent; border-radius: var(--radius-s); background: var(--raise); color: var(--ink); animation: deal 0.45s var(--ease) backwards; transition: transform 0.4s var(--spring); }
+.theme-card { border-radius: var(--radius); background: var(--bg); }
+.card:nth-child(4n + 2) { animation-delay: 40ms; } .card:nth-child(4n + 3) { animation-delay: 80ms; } .card:nth-child(4n) { animation-delay: 120ms; }
 @keyframes deal { from { opacity: 0; transform: translateY(-24px) rotateX(-70deg); } }
-.theme-card:hover { transform: translateZ(26px) rotateX(6deg); }
-.theme-card[aria-checked="true"] { border-color: var(--accent); }
-.theme-card strong { font: 650 13px/1.2 var(--font-display); } .theme-card small { font-size: 12px; line-height: 1.3; color: var(--ink-2); }
-.theme-emoji { font-size: 26px; line-height: 1.2; }
+.card:hover { transform: translateZ(26px) rotateX(6deg); }
+.card[aria-checked="true"] { border-color: var(--accent); }
+.card strong { font: 650 13px/1.2 var(--font-display); } .card small { font-size: 12px; line-height: 1.3; color: var(--ink-2); }
+.card-emoji { font-size: 26px; line-height: 1.2; }
 ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
 
 .toasts { position: fixed; z-index: 60; left: 50%; top: 10px; transform: translateX(-50%); display: grid; justify-items: center; gap: 8px; perspective: 600px; }
 .toast { max-width: 520px; padding: 11px 16px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--panel); color: var(--ink); backdrop-filter: blur(24px); box-shadow: var(--shadow); font-size: 14px; font-weight: 600; text-align: left; cursor: pointer; }
 .toast-error { border-color: var(--bad); }
 
-@media (max-width: 1280px) { .shell { grid-template-columns: 220px minmax(0, 1fr) 300px; } }
-@media (max-width: 1100px) {
+/* Smaller windows: the top bar gives up words first, then the panels are stacked. */
+/* data-room: which of these widths the bar still has, counted at the chosen text size */
+.shell:not([data-room~="1500"]) :is(.gpu-name, .gpu meter) { display: none; }
+.shell:not([data-room~="1320"]) :is(.engine-ready span, .menu .menu-label) { display: none; }
+.shell:not([data-room~="1100"]) .gpu { display: none; }
+@media (max-width: 1000px) {
   body { overflow: auto; }
-  .shell { height: auto; min-height: 100%; grid-template: "top top" auto "stage stage" 62vh "time time" auto "left right" auto / 1fr 1fr; perspective: none; }
-  .gpu { display: none; }
+  .shell { height: auto; min-height: 100%; }
+  .studio { grid-template: "stage stage" 60vh "time time" auto "left right" auto / 1fr 1fr; gap: 12px; perspective: none; }
+  .splitter { display: none; } .zone-left, .zone-right { gap: 12px; }
+  .zone-right > .ctl-panel { min-height: 520px; } .jobs-box { max-height: none; }
 }
 @media (max-width: 680px) {
-  .shell { grid-template: "top" auto "stage" 56vh "time" auto "left" auto "right" auto / minmax(0, 1fr); }
-  .topbar { flex-wrap: wrap; } .themes-menu { width: min(92vw, 470px); grid-template-columns: 1fr 1fr; right: -50px; }
+  .studio { grid-template: "stage" 54vh "time" auto "left" auto "right" auto / minmax(0, 1fr); }
+  .topbar { flex-wrap: wrap; gap: 6px; } .brand { margin-right: auto; } .topbar .menu > .btn { padding: 0 11px; }
+  .pages { order: 9; width: 100%; } .pages button { flex: 1; flex-direction: column; justify-content: center; gap: 4px; min-height: 46px; padding: 0 4px; font-size: 12px; }
+  .menu { position: static; } .menu-panel { left: 0; right: 0; width: auto; }
 }
-@media (max-width: 680px) { .topbar { gap: 8px; } .themes > .btn > span:last-child { display: none; } }
 /* Low windows: the settings get the height, and the panel below them keeps the swap button in view and scrolls to the results. */
-@media (min-width: 1101px) and (max-height: 780px) {
+@media (min-width: 1001px) and (max-height: 780px) {
   .job-panel .job-body { max-height: 102px; padding: 12px 16px; }
-  .ctl-panel .panel-head { padding-bottom: 0; }
 }

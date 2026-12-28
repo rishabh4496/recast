@@ -29,13 +29,13 @@ export function Button({ look = "soft", emoji, children, className = "", ...rest
   );
 }
 
-/** A round button with only an emoji; `label` is its tooltip and accessible name. */
-export function IconButton({ emoji, label, pressed, className = "", ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & {
-  emoji: string; label: string; pressed?: boolean;
+/** A small button: an emoji with a word under it. `label` is the full description for tooltip and screen reader. */
+export function IconButton({ emoji, text, label, pressed, className = "", ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & {
+  emoji: string; text: string; label: string; pressed?: boolean;
 }) {
   return (
     <button type="button" className={`icon-btn ${className}`} title={label} aria-label={label} aria-pressed={pressed} {...rest}>
-      <span aria-hidden>{emoji}</span>
+      <span aria-hidden>{emoji}</span><small className="word" aria-hidden>{text}</small>
     </button>
   );
 }
@@ -62,8 +62,8 @@ export function Toggle({ label, emoji, checked, onChange, hint, disabled }: {
 }) {
   return (
     <label className="toggle" title={hint}>
-      <span>{emoji && <span aria-hidden>{emoji} </span>}{label}</span>
-      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
+      <span>{emoji && <span aria-hidden>{emoji} </span>}{label}{hint && <small className="toggle-hint">{hint}</small>}</span>
+      <input type="checkbox" aria-label={label} role="switch" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
     </label>
   );
 }

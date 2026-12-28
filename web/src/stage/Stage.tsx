@@ -116,7 +116,7 @@ function Status() {
       <p role="status" title={text}><span aria-hidden className={preview.loading ? "is-busy" : ""}>{emoji}</span> {text}</p>
       {ready && !playing && !job && (
         <button type="button" className="icon-btn" title="Swap this frame again" aria-label="Swap this frame again" disabled={preview.loading} onClick={() => void refresh()}>
-          <span aria-hidden>🔄</span></button>
+          <span aria-hidden>🔄</span><small className="word" aria-hidden>Again</small></button>
       )}
     </div>
   );

@@ -1,6 +1,6 @@
 /* Jobs panel: launch button, running swap, queue, failure and the results shelf. */
-.job-panel { flex: none; }
-.job-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; overflow-x: hidden; max-height: 300px; overflow-y: auto; padding: 16px; }
+.job-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-content: start; overflow-x: hidden; max-height: 300px; overflow-y: auto; flex: 1; min-height: 0; padding: 16px; }
+.jobs-box[style] .job-body { max-height: none; }
 .job-body h3 { font: 600 13px/1.2 var(--font-display); }
 
 /* Launch */
@@ -33,6 +33,8 @@
 .is-running .job-launch-row { margin-bottom: 0; } .is-running .job-hint { display: none; }
 .job-hint { display: flex; gap: 6px; color: var(--ink-2); font-size: 13px; line-height: 1.4; }
 .job-hint.is-ready { color: var(--ok); }
+
+@media (max-width: 1200px) { .job-launch.btn { padding: 0 10px; font-size: 14px; } }
 
 /* Running */
 .job-running { display: grid; gap: 7px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); }

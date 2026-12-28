@@ -1,4 +1,7 @@
-import type { Catalogue, Job, Result, Selection, ServerEvent, Source, Status, Target, TargetFace } from "./types";
+import type {
+  About, Catalogue, Faceset, Job, JobRequest, Preset, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage,
+  Target, TargetFace,
+} from "./types";
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
@@ -39,6 +42,7 @@ export const api = {
   deleteSource: (id: string) => send<void>("DELETE", `/api/sources/${id}`),
   targets: () => get<Target[]>("/api/targets"),
   addTargets: (files: File[]) => upload<Target[]>("/api/targets", files),
+  copyTarget: (id: string) => send<Target>("POST", `/api/targets/${id}/copy`),
   deleteTarget: (id: string) => send<void>("DELETE", `/api/targets/${id}`),
   findFaces: (id: string, frame: number) => send<TargetFace[]>("POST", `/api/targets/${id}/faces?frame=${frame}`),
   preview: async (selection: Selection, target_id: string, frame: number, signal: AbortSignal) => {
@@ -49,16 +53,49 @@ export const api = {
     return { blob: await response.blob(), seconds: Number(response.headers.get("X-Swap-Seconds")) };
   },
   jobs: () => get<Job[]>("/api/jobs"),
-  startJob: (selection: Selection, targets: { target_id: string; start: number; end: number }[]) =>
-    send<Job>("POST", "/api/jobs", { ...selection, targets }),
+  /** All of the jobs are added, or none. */
+  startJobs: (jobs: JobRequest[]) => send<Job[]>("POST", "/api/jobs/batch", { jobs }),
+  retryJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/retry`),
+  forgetJob: (id: string) => send<void>("DELETE", `/api/jobs/${id}`),
+  orderJobs: (ids: string[]) => send<Queue>("PUT", "/api/jobs/order", { ids }),
+  pauseQueue: (paused: boolean) => send<Queue>("PUT", "/api/queue", { paused }),
   cancelJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/cancel`),
   results: () => get<Result[]>("/api/results"),
   deleteResult: (name: string) => send<void>("DELETE", `/api/results/${encodeURIComponent(name)}`),
+  deleteResults: () => send<void>("DELETE", "/api/results"),
+
+  facesets: () => get<Faceset[]>("/api/facesets"),
+  /** With `source_id` the set starts with the pictures of that face card. */
+  addFaceset: (name: string, source_id?: string) => send<Faceset>("POST", "/api/facesets", { name, source_id }),
+  importFacesets: (files: File[]) => upload<Faceset[]>("/api/facesets/import", files),
+  /** `pictures`: the same ids in another order. */
+  changeFaceset: (id: string, change: { name?: string; pictures?: string[] }) => send<Faceset>("PATCH", `/api/facesets/${id}`, change),
+  deleteFaceset: (id: string) => send<void>("DELETE", `/api/facesets/${id}`),
+  /** Adds the largest face of each picture; `skipped` names the files without a face. */
+  addFacesetPictures: (id: string, files: File[]) =>
+    upload<{ faceset: Faceset; added: number; skipped: string[] }>(`/api/facesets/${id}/pictures`, files),
+  /** Adds a face that `findFaces` has found in a photo or video. */
+  addFacesetFace: (id: string, target_id: string, face_id: string) => send<Faceset>("POST", `/api/facesets/${id}/faces`, { target_id, face_id }),
+  deleteFacesetPicture: (id: string, picture: string) => send<Faceset>("DELETE", `/api/facesets/${id}/pictures/${picture}`),
+  /** Puts the set among the source faces. */
+  useFaceset: (id: string) => send<Source>("POST", `/api/facesets/${id}/use`),
+
+  presets: () => get<Preset[]>("/api/presets"),
+  addPreset: (preset: Omit<Preset, "id">) => send<Preset>("POST", "/api/presets", preset),
+  changePreset: ({ id, ...preset }: Preset) => send<Preset>("PUT", `/api/presets/${id}`, preset),
+  deletePreset: (id: string) => send<void>("DELETE", `/api/presets/${id}`),
+  settings: () => get<ServerSettings>("/api/settings"),
+  changeSettings: (patch: Partial<Omit<ServerSettings, "output_folder">>) => send<ServerSettings>("PATCH", "/api/settings", patch),
+  storage: () => get<Storage>("/api/storage"),
+  about: () => get<About>("/api/about"),
+  openFolder: (what: "results" | "facesets" | "models") => send<void>("POST", `/api/open/${what}`),
 };
 
 /** One frame of a target as a JPEG; pass `width` for thumbnails. */
 export const frameUrl = (targetId: string, frame: number, width?: number) =>
   `/api/targets/${targetId}/frames/${frame}${width ? `?width=${Math.round(width)}` : ""}`;
+/** The set as a .fsz file, to download. */
+export const facesetFileUrl = (id: string) => `/api/facesets/${id}/file`;
 /** The original upload, for <video>. */
 export const fileUrl = (targetId: string) => `/api/targets/${targetId}/file`;
 export const resultUrl = (name: string, download = false) =>

@@ -1,36 +1,49 @@
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
-import { lazy, Suspense, useEffect, useRef } from "react";
-import { Controls } from "./controls/Controls";
-import { Jobs } from "./jobs/Jobs";
-import { Library } from "./library/Library";
-import { Stage } from "./stage/Stage";
+import { Component, lazy, Suspense, useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { Batch } from "./batch/Batch";
+import { Facesets } from "./facesets/Facesets";
+import { Studio } from "./layout/Studio";
+import { useWindowSize } from "./layout/useWindowSize";
+import { Settings } from "./settings/Settings";
 import { useStore } from "./store";
-import { Timeline } from "./timeline/Timeline";
 import { TopBar } from "./TopBar";
 
 const Scene = lazy(() => import("./scene/Scene").then((module) => ({ default: module.Scene }))); // three.js is large
 
 export function App() {
-  const themeId = useStore((s) => s.themeId), calm = useStore((s) => s.calm);
+  const themeId = useStore((s) => s.themeId), calm = useStore((s) => s.calm), page = useStore((s) => s.page);
+  const labels = useStore((s) => s.prefs.labels), textSize = useStore((s) => s.prefs.textSize);
+  const room = useWindowSize().width / textSize;
   const stage = useRef<HTMLElement>(null);
   useEffect(() => useStore.getState().init(), []);
   useEffect(() => {
-    document.documentElement.dataset.theme = themeId;
-    document.documentElement.toggleAttribute("data-calm", calm);
-  }, [themeId, calm]);
+    const root = document.documentElement;
+    root.dataset.theme = themeId;
+    root.toggleAttribute("data-calm", calm);
+    root.toggleAttribute("data-labels", labels);
+  }, [themeId, calm, labels]);
   return (
     <MotionConfig reducedMotion={calm ? "always" : "never"}>
-      <Suspense><Scene stage={stage} /></Suspense>
-      <div className="shell">
+      <Backdrop><Suspense><Scene stage={stage} /></Suspense></Backdrop>
+      <div className="shell" data-room={[1500, 1320, 1100].filter((width) => room > width).join(" ")} style={{ "--text": textSize } as CSSProperties}>
         <TopBar />
-        <aside className="zone-left" aria-label="Faces and media"><Library /></aside>
-        <main className="zone-stage" ref={stage}><Stage /></main>
-        <aside className="zone-right" aria-label="Models and settings"><Controls /><Jobs /></aside>
-        <footer className="zone-timeline"><Timeline /></footer>
+        {page === "studio" ? <Studio stage={stage} /> : (
+          <motion.main key={page} className="page" ref={stage} initial={{ opacity: 0, y: 26, rotateX: -5 }} animate={{ opacity: 1, y: 0, rotateX: 0 }}
+            transition={{ duration: 0.4, ease: [0.2, 0.9, 0.25, 1] }}>
+            {page === "batch" ? <Batch /> : page === "facesets" ? <Facesets /> : <Settings />}
+          </motion.main>
+        )}
       </div>
       <Toasts />
     </MotionConfig>
   );
+}
+
+/** Without WebGL, or when an animation breaks, the app goes on without it. */
+class Backdrop extends Component<{ children: ReactNode }, { broken: boolean }> {
+  state = { broken: false };
+  static getDerivedStateFromError() { return { broken: true }; }
+  render() { return this.state.broken ? null : this.props.children; }
 }
 
 function Toasts() {

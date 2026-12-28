@@ -1,6 +1,10 @@
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
-import type { Catalogue, EngineInfo, Gpu, Job, Result, Selection, Source, SwapOptions, Target, TargetFace } from "./api/types";
+import type {
+  Catalogue, EngineInfo, Faceset, Gpu, Job, JobRequest, Preset, Queue, Result, Selection, ServerSettings, Source, SwapOptions, Target, TargetFace,
+} from "./api/types";
+import { effects, type EffectId } from "./effects/effects";
+import { LAYOUT, type LayoutSizes } from "./layout/sizes";
 import { themes, type ThemeId } from "./theme/themes";
 
 export type Toast = { id: number; kind: "info" | "success" | "error"; text: string };
@@ -10,6 +14,21 @@ export type Preview = {
   loading: boolean; error: string | null; seconds: number | null;
 };
 export type Trim = [start: number, end: number]; // frames from 0, `end` exclusive
+export type Page = "studio" | "batch" | "facesets" | "settings";
+/** Everything about how one clip is swapped, apart from its trim. */
+export type Setup = { options: SwapOptions; sourceId: string | null };
+/** Choices about the app itself, kept in this browser. */
+export type Prefs = {
+  labels: boolean; // words under or next to emojis
+  textSize: number; // 0.85 to 1.3
+  effect: EffectId; effectSpeed: number; effectStrength: number; // 0.25 to 2 each
+  notify: boolean; // tell the desktop when a swap is done
+  chime: boolean; // play a short sound then
+  showResults: boolean; // open a finished swap on the stage
+};
+const PREFS: Prefs = {
+  labels: true, textSize: 1, effect: "mask", effectSpeed: 1, effectStrength: 1, notify: false, chime: true, showResults: true,
+};
 
 type State = {
   connected: boolean; engine: EngineInfo; gpu: Gpu | null; catalogue: Catalogue | null;
@@ -21,7 +40,12 @@ type State = {
   people: Record<string, TargetFace[]>; // faces found per target
   peopleFrame: Record<string, number>; // the frame their boxes belong to
   assignments: Record<string, string>; // target face id -> source id
+  // `options` and `sourceId` are the setup of the clip on the stage. Clips without a setup of their own share one.
   options: SwapOptions | null; // null until the server has sent its defaults
+  shared: Setup | null; setups: Record<string, Setup>; // target id -> its own setup
+  skipped: Record<string, boolean>; // targets left out of a batch
+  presets: Preset[]; facesets: Faceset[] | null; settings: ServerSettings | null;
+  queue: Queue; page: Page; prefs: Prefs; layout: LayoutSizes;
   livePreview: boolean; preview: Preview;
   jobs: Job[]; results: Result[]; viewing: string | null; // result shown on the stage instead of the target
   uploading: "sources" | "targets" | null; findingFaces: boolean;
@@ -35,6 +59,9 @@ type Actions = {
   dismissToast(id: number): void;
   setTheme(id: ThemeId): void;
   setCalm(calm: boolean): void;
+  setPage(page: Page): void;
+  setPrefs(patch: Partial<Prefs>): void;
+  setLayout(patch: Partial<LayoutSizes>): void; // what you want; layout/sizes.ts fits it to the window
   addSources(files: File[]): Promise<void>;
   removeSource(id: string): Promise<void>;
   selectSource(id: string): void;
@@ -52,10 +79,37 @@ type Actions = {
   resetOptions(): void;
   setLivePreview(on: boolean): void;
   refreshPreview(): Promise<void>;
+
+  /** Give a clip its own copy of the shared setup, or (off) go back to the shared one. */
+  setOwnSetup(targetId: string, own: boolean): void;
+  /** Change only these clips: the ones that share get their own setup, unless every clip that shares is in the list. No clips: the shared setup. */
+  editClips(targetIds: string[], patch: { options?: Partial<SwapOptions>; sourceId?: string }): void;
+  /** Give other clips their own copy of this clip's setup. */
+  copySetup(from: string, to: string[]): void;
+  setSkipped(targetId: string, skipped: boolean): void;
+  /** The same file once more, with its own setup. */
+  duplicateTarget(id: string): Promise<void>;
+  savePreset(name: string, emoji: string, options: SwapOptions): Promise<void>;
+  changePreset(preset: Preset): Promise<void>;
+  deletePreset(id: string): Promise<void>;
+
+  /** One job per clip, in list order. Clips that miss something are named in a message, and nothing starts. */
+  startBatch(targetIds: string[], name?: string): Promise<boolean>;
   startJob(scope: "current" | "all"): Promise<void>;
   cancelJob(id: string): Promise<void>;
+  retryJob(id: string): Promise<void>;
+  forgetJob(id: string): Promise<void>;
+  moveJob(id: string, to: number): Promise<void>; // among the waiting jobs
+  setPaused(paused: boolean): Promise<void>;
+
+  loadFacesets(): Promise<void>;
+  /** Run a change to the face sets, then update the list. Returns null after telling the user about an error. */
+  changeFacesets<T>(change: () => Promise<T>): Promise<T | null>;
+  useFaceset(id: string): Promise<void>;
+  changeSettings(patch: Partial<Omit<ServerSettings, "output_folder">>): Promise<void>;
   view(result: string | null): void;
   deleteResult(name: string): Promise<void>;
+  deleteResults(): Promise<void>;
 };
 
 const NO_PREVIEW: Preview = { url: null, key: null, loading: false, error: null, seconds: null };
@@ -73,6 +127,10 @@ const save = (key: string, value: unknown) => {
   } catch { /* private window */ }
 };
 const savedTheme = saved<ThemeId>("theme", themes[0].id);
+const savedPrefs = (() => {
+  const prefs = { ...PREFS, ...saved<Partial<Prefs>>("prefs", {}) };
+  return effects.some((effect) => effect.id === prefs.effect) ? prefs : { ...prefs, effect: PREFS.effect };
+})();
 
 let toastId = 0;
 let previewTimer = 0;
@@ -94,14 +152,52 @@ export const useStore = create<State & Actions>()((set, get) => {
     clearTimeout(previewTimer);
     if (get().livePreview && !get().playing) previewTimer = window.setTimeout(() => void get().refreshPreview(), delay);
   };
+  /** Put the setup of `targetId` on the stage. */
+  const showSetup = (targetId: string | null) => {
+    const setup = (targetId && get().setups[targetId]) || get().shared;
+    if (setup) set({ options: setup.options, sourceId: setup.sourceId });
+  };
+  const change = (targetId: string | null, patch: { options?: Partial<SwapOptions>; sourceId?: string | null }) => {
+    const { shared, setups, catalogue } = get();
+    const old = (targetId && setups[targetId]) || shared;
+    if (!old || !catalogue) return;
+    const options = { ...old.options, ...patch.options }, codecs = catalogue.codecs[options.video_format];
+    if (!codecs.includes(options.video_codec)) options.video_codec = codecs[0];
+    const setup: Setup = { options, sourceId: patch.sourceId === undefined ? old.sourceId : patch.sourceId };
+    if (targetId && setups[targetId]) set({ setups: { ...setups, [targetId]: setup } });
+    else {
+      save("options", setup.options);
+      set({ shared: setup });
+    }
+    showSetup(get().targetId);
+    touch();
+  };
+  /** Setups must not point at faces that are gone. */
+  const checkSources = (sources: Source[]) => {
+    const fix = (setup: Setup): Setup =>
+      sources.some((source) => source.id === setup.sourceId) ? setup : { ...setup, sourceId: sources[0]?.id ?? null };
+    const { shared, setups, assignments } = get();
+    const ids = new Set(sources.map((source) => source.id));
+    set({
+      sources, shared: shared && fix(shared), setups: Object.fromEntries(Object.entries(setups).map(([id, setup]) => [id, fix(setup)])),
+      assignments: Object.fromEntries(Object.entries(assignments).filter(([, source]) => ids.has(source))),
+    });
+    showSetup(get().targetId);
+  };
   const updateJob = (job: Job) => {
     const known = get().jobs.some((other) => other.id === job.id);
     const before = get().jobs.find((other) => other.id === job.id)?.state;
     set({ jobs: known ? get().jobs.map((other) => (other.id === job.id ? job : other)) : [...get().jobs, job] });
     if (before === job.state) return;
     if (job.state === "done") {
-      get().toast(job.message === "Finished" ? "Your swap is ready 🎉" : job.message, "success");
-      api.results().then((results) => set({ results, viewing: job.results[0] ?? null })).catch(fail);
+      const { prefs, page } = get();
+      const more = get().queue.order.length > 0 && !get().queue.paused;
+      const text = job.message === "Finished" ? `${job.targets.length === 1 ? job.targets[0] : "Your swap"} is ready 🎉` : job.message;
+      get().toast(text, "success");
+      if (!more) announce(text, prefs);
+      api.results().then((results) => set({
+        results, ...(prefs.showResults && page === "studio" && !more ? { viewing: job.results[0] ?? null } : {}),
+      })).catch(fail);
     } else if (job.state === "error") get().toast(job.message, "error");
     if (["done", "error", "cancelled"].includes(job.state)) touch();
   };
@@ -109,7 +205,9 @@ export const useStore = create<State & Actions>()((set, get) => {
   return {
     connected: false, engine: { state: "starting", message: "Connecting", provider: null }, gpu: null, catalogue: null,
     sources: [], sourceId: null, targets: [], targetId: null, frame: 0, playing: false, trims: {},
-    people: {}, peopleFrame: {}, assignments: {}, options: null, livePreview: true, preview: NO_PREVIEW,
+    people: {}, peopleFrame: {}, assignments: {}, options: null, shared: null, setups: {}, skipped: {},
+    presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
+    prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, livePreview: true, preview: NO_PREVIEW,
     jobs: [], results: [], viewing: null, uploading: null, findingFaces: false,
     themeId: themes.some((t) => t.id === savedTheme) ? savedTheme : themes[0].id,
     calm: saved("calm", matchMedia("(prefers-reduced-motion: reduce)").matches),
@@ -117,23 +215,26 @@ export const useStore = create<State & Actions>()((set, get) => {
 
     init() {
       const load = async () => {
-        const [catalogue, sources, targets, results] = await Promise.all([api.options(), api.sources(), api.targets(), api.results()]);
-        const { sourceId, targetId } = get();
+        const [catalogue, sources, targets, results, presets, settings] = await Promise.all([
+          api.options(), api.sources(), api.targets(), api.results(), api.presets(), api.settings()]);
+        const { targetId } = get();
         const trims = Object.fromEntries(targets.map((t) => [t.id, get().trims[t.id] ?? ([0, t.frames] as Trim)]));
         set({
-          catalogue, sources, targets, results, trims,
-          options: get().options ?? { ...catalogue.defaults, ...pick(saved("options", {}), catalogue.defaults) },
-          sourceId: sources.some((s) => s.id === sourceId) ? sourceId : (sources[0]?.id ?? null),
+          catalogue, targets, results, trims, presets, settings, facesets: null,
+          shared: get().shared ?? { options: { ...catalogue.defaults, ...pick(saved("options", {}), catalogue.defaults) }, sourceId: null },
           targetId: targets.some((t) => t.id === targetId) ? targetId : (targets[0]?.id ?? null),
         });
+        checkSources(sources);
         touch();
       };
       const stopListening = listen(
         (event) => {
           if (event.type === "job") return updateJob(event.job);
+          if (event.type === "queue") return set({ queue: event.queue });
+          if (event.type === "job_removed") return set({ jobs: get().jobs.filter((job) => job.id !== event.id) });
           set({ engine: event.engine });
           if (event.type === "hello") {
-            set({ jobs: event.jobs });
+            set({ jobs: event.jobs, queue: event.queue });
             load().catch(fail);
           } else touch();
         },
@@ -155,28 +256,39 @@ export const useStore = create<State & Actions>()((set, get) => {
     dismissToast: (id) => set({ toasts: get().toasts.filter((toast) => toast.id !== id) }),
     setTheme(themeId) { save("theme", themeId); set({ themeId }); },
     setCalm(calm) { save("calm", calm); set({ calm }); },
+    setPage(page) {
+      set({ page, playing: false });
+      if (page === "studio") touch(0);
+    },
+    setPrefs(patch) {
+      const prefs = { ...get().prefs, ...patch };
+      save("prefs", prefs);
+      set({ prefs });
+    },
+    setLayout(patch) {
+      const layout = { ...get().layout, ...patch };
+      save("layout", layout);
+      set({ layout });
+    },
 
     async addSources(files) {
       if (!files.length) return;
       set({ uploading: "sources" });
       try {
         const added = await api.addSources(files);
-        set({ sources: [...get().sources, ...added], sourceId: added[0]?.id ?? get().sourceId });
-        touch();
+        set({ sources: [...get().sources, ...added] });
+        if (added[0]) change(get().targetId, { sourceId: added[0].id });
       } catch (error) { fail(error); } finally { set({ uploading: null }); }
     },
     async removeSource(id) {
       try {
         await api.deleteSource(id);
         const sources = get().sources.filter((source) => source.id !== id);
-        set({
-          sources, sourceId: get().sourceId === id ? (sources[0]?.id ?? null) : get().sourceId,
-          assignments: Object.fromEntries(Object.entries(get().assignments).filter(([, source]) => source !== id)),
-        });
+        checkSources(sources);
         if (sources.length) touch(); else dropPreview();
       } catch (error) { fail(error); }
     },
-    selectSource(sourceId) { set({ sourceId }); touch(); },
+    selectSource: (sourceId) => change(get().targetId, { sourceId }),
     async moveSource(id, to) {
       const before = get().sources, sources = before.filter((source) => source.id !== id);
       sources.splice(clamp(to, 0, sources.length), 0, before.find((source) => source.id === id)!);
@@ -209,15 +321,17 @@ export const useStore = create<State & Actions>()((set, get) => {
         await api.deleteTarget(id);
         const targets = get().targets.filter((target) => target.id !== id);
         const gone = new Set((get().people[id] ?? []).map((face) => face.id));
-        set({ targets, assignments: Object.fromEntries(Object.entries(get().assignments).filter(([face]) => !gone.has(face))) });
+        const { [id]: _, ...setups } = get().setups;
+        set({ targets, setups, assignments: Object.fromEntries(Object.entries(get().assignments).filter(([face]) => !gone.has(face))) });
         if (get().targetId !== id) return;
         if (targets[0]) get().selectTarget(targets[0].id);
-        else { dropPreview(); set({ targetId: null, frame: 0, playing: false }); }
+        else { dropPreview(); set({ targetId: null, frame: 0, playing: false }); showSetup(null); }
       } catch (error) { fail(error); }
     },
     selectTarget(targetId) {
       if (targetId !== get().targetId) dropPreview();
       set({ targetId, frame: get().trims[targetId]?.[0] ?? 0, playing: false, viewing: null });
+      showSetup(targetId);
       touch(0);
     },
     setFrame(frame) {
@@ -261,16 +375,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
 
     setOption: (key, value) => get().setOptions({ [key]: value } as Partial<SwapOptions>),
-    setOptions(patch) {
-      const { options, catalogue } = get();
-      if (!options || !catalogue) return;
-      const next = { ...options, ...patch };
-      const codecs = catalogue.codecs[next.video_format];
-      if (!codecs.includes(next.video_codec)) next.video_codec = codecs[0];
-      save("options", next);
-      set({ options: next });
-      touch();
-    },
+    setOptions: (options) => change(get().targetId, { options }),
     resetOptions() {
       const defaults = get().catalogue?.defaults;
       if (defaults) get().setOptions(defaults);
@@ -299,21 +404,134 @@ export const useStore = create<State & Actions>()((set, get) => {
       }
     },
 
-    async startJob(scope) {
-      const { targets, targetId, trims } = get();
-      const selection = currentSelection(get());
-      const chosen = targets.filter((target) => scope === "all" || target.id === targetId);
-      if (!chosen.length) return get().toast("Add a photo or video first 🎬");
-      if (!selection) {
-        return get().toast(get().options?.mode === "selected" ? "Choose who gets which face first 🎯" : "Add a source face first 🙂");
+    setOwnSetup(id, own) {
+      const { shared, setups } = get(), { [id]: old, ...rest } = setups;
+      if (!shared || own === Boolean(old)) return;
+      set({ setups: own ? { ...setups, [id]: shared } : rest });
+      if (id === get().targetId) { showSetup(id); touch(); }
+    },
+    editClips(ids, patch) {
+      const { targets, setups } = get(), own = targets.some((target) => !setups[target.id] && !ids.includes(target.id));
+      if (!ids.length || (!own && ids.some((id) => !setups[id]))) change(null, patch); // all that share, once
+      for (const id of ids) {
+        if (own) get().setOwnSetup(id, true);
+        if (get().setups[id]) change(id, patch);
+      }
+    },
+    copySetup(from, to) {
+      const { shared, setups } = get(), setup = setups[from] ?? shared;
+      if (!setup) return;
+      set({ setups: { ...setups, ...Object.fromEntries(to.filter((id) => id !== from).map((id) => [id, setup])) } });
+      showSetup(get().targetId);
+      touch();
+    },
+    setSkipped: (id, skipped) => set({ skipped: { ...get().skipped, [id]: skipped } }),
+    async duplicateTarget(id) {
+      try {
+        const copy = await api.copyTarget(id);
+        const { targets, trims, setups, shared } = get(), at = targets.findIndex((target) => target.id === id) + 1;
+        set({
+          targets: [...targets.slice(0, at), copy, ...targets.slice(at)], trims: { ...trims, [copy.id]: trims[id] },
+          setups: shared ? { ...setups, [copy.id]: setups[id] ?? shared } : setups,
+        });
+      } catch (error) { fail(error); }
+    },
+    async savePreset(name, emoji, options) {
+      try { set({ presets: [...get().presets, await api.addPreset({ name, emoji, options })] }); } catch (error) { fail(error); }
+    },
+    async changePreset(preset) {
+      try {
+        const saved = await api.changePreset(preset);
+        set({ presets: get().presets.map((other) => (other.id === saved.id ? saved : other)) });
+      } catch (error) { fail(error); }
+    },
+    async deletePreset(id) {
+      try {
+        await api.deletePreset(id);
+        set({ presets: get().presets.filter((preset) => preset.id !== id) });
+      } catch (error) { fail(error); }
+    },
+
+    async startBatch(ids, name) {
+      const chosen = get().targets.filter((target) => ids.includes(target.id));
+      if (!chosen.length) { get().toast("Add a photo or video first 🎬"); return false; }
+      const taken = new Set(get().jobs.map((job) => job.batch));
+      let batch = name;
+      for (let n = 2; batch && taken.has(batch); n++) batch = `${name} ${n}`; // the queue groups by name
+      const jobs: JobRequest[] = [];
+      for (const target of chosen) {
+        const missing = missingFor(get(), target.id);
+        if (missing) { get().toast(chosen.length > 1 ? `${target.name}: ${missing}` : missing); return false; }
+        const [start, end] = get().trims[target.id];
+        jobs.push({ ...selectionFor(get(), target.id)!, targets: [{ target_id: target.id, start, end }], ...(batch ? { batch } : {}) });
       }
       set({ playing: false });
       try {
-        updateJob(await api.startJob(selection, chosen.map((t) => ({ target_id: t.id, start: trims[t.id][0], end: trims[t.id][1] }))));
-      } catch (error) { fail(error); }
+        (await api.startJobs(jobs)).forEach(updateJob);
+        return true;
+      } catch (error) { fail(error); return false; }
+    },
+    async startJob(scope) {
+      const { targets, targetId } = get();
+      if (scope === "all") await get().startBatch(targets.map((target) => target.id), "Swap all");
+      else await get().startBatch(targetId ? [targetId] : []);
     },
     async cancelJob(id) {
       try { updateJob(await api.cancelJob(id)); } catch (error) { fail(error); }
+    },
+    async retryJob(id) {
+      try { updateJob(await api.retryJob(id)); } catch (error) { fail(error); }
+    },
+    async forgetJob(id) {
+      try { await api.forgetJob(id); } catch (error) { fail(error); }
+    },
+    async moveJob(id, to) {
+      const before = get().queue, order = before.order.filter((other) => other !== id);
+      order.splice(clamp(to, 0, order.length), 0, id);
+      set({ queue: { ...before, order } });
+      try { set({ queue: await api.orderJobs(order) }); } catch (error) { set({ queue: before }); fail(error); }
+    },
+    async setPaused(paused) {
+      try { set({ queue: await api.pauseQueue(paused) }); } catch (error) { fail(error); }
+    },
+
+    async loadFacesets() {
+      try { set({ facesets: await api.facesets() }); } catch (error) { fail(error); }
+    },
+    async changeFacesets(change) {
+      try {
+        const answer = await change();
+        set({ facesets: await api.facesets() });
+        return answer;
+      } catch (error) { fail(error); return null; }
+    },
+    async useFaceset(id) {
+      try {
+        const old = get().sources.find((item) => item.faceset_id === id), source = await api.useFaceset(id);
+        if (old) { // a changed set: the fresh copy takes the old one's place everywhere
+          const swap = (value: string) => (value === old.id ? source.id : value);
+          const fix = (setup: Setup): Setup => ({ ...setup, sourceId: setup.sourceId && swap(setup.sourceId) });
+          const { shared, setups, assignments } = get(), sources = get().sources.map((item) => (item.id === old.id ? source : item));
+          set({
+            shared: shared && fix(shared), setups: Object.fromEntries(Object.entries(setups).map(([key, setup]) => [key, fix(setup)])),
+            assignments: Object.fromEntries(Object.entries(assignments).map(([face, value]) => [face, swap(value)])),
+          });
+          checkSources(sources);
+          await api.deleteSource(old.id);
+          await api.orderSources(sources.map((item) => item.id));
+          touch();
+        } else {
+          set({ sources: [...get().sources, source] });
+          change(get().targetId, { sourceId: source.id });
+        }
+        get().toast(`${source.name} is ready to swap 🎭`, "success");
+      } catch (error) { fail(error); }
+    },
+    async changeSettings(patch) {
+      try {
+        set({ settings: await api.changeSettings(patch) });
+        if (patch.output_dir !== undefined) set({ results: await api.results(), viewing: null });
+      } catch (error) { fail(error); }
     },
     view: (viewing) => set({ viewing, playing: false }),
     async deleteResult(name) {
@@ -321,6 +539,9 @@ export const useStore = create<State & Actions>()((set, get) => {
         await api.deleteResult(name);
         set({ results: get().results.filter((r) => r.name !== name), viewing: get().viewing === name ? null : get().viewing });
       } catch (error) { fail(error); }
+    },
+    async deleteResults() {
+      try { await api.deleteResults(); set({ results: [], viewing: null }); } catch (error) { fail(error); }
     },
   };
 });
@@ -331,16 +552,52 @@ function pick(options: Partial<SwapOptions>, defaults: SwapOptions): Partial<Swa
     key in defaults && typeof value === typeof defaults[key as keyof SwapOptions]));
 }
 
-/** What to send to the server, or null while something is still missing. */
-export function currentSelection(state: State): Selection | null {
-  const { options, sources, sourceId, assignments } = state;
-  if (!options) return null;
+/** Tell somebody who is looking elsewhere that the work is done. */
+function announce(text: string, prefs: Prefs) {
+  if (prefs.notify && document.hidden && "Notification" in window && Notification.permission === "granted") new Notification("Recast", { body: text });
+  if (!prefs.chime) return;
+  try {
+    const audio = new AudioContext(), start = audio.currentTime;
+    [660, 880, 1320].forEach((pitch, i) => {
+      const tone = audio.createOscillator(), volume = audio.createGain(), at = start + i * 0.11;
+      tone.frequency.value = pitch;
+      volume.gain.setValueAtTime(0, at);
+      volume.gain.linearRampToValueAtTime(0.09, at + 0.02);
+      volume.gain.exponentialRampToValueAtTime(0.0001, at + 0.5);
+      tone.connect(volume).connect(audio.destination);
+      tone.start(at);
+      tone.stop(at + 0.55);
+      if (i === 2) tone.onended = () => void audio.close();
+    });
+  } catch { /* no sound device */ }
+}
+
+/** The setup a clip uses: its own, or the shared one. */
+export const setupFor = (state: State, targetId: string | null): Setup | null => (targetId && state.setups[targetId]) || state.shared;
+
+/** What to send to the server for a clip, or null while something is still missing. */
+export function selectionFor(state: State, targetId: string | null): Selection | null {
+  const { sources, assignments, people, setups } = state, setup = setupFor(state, targetId);
+  if (!setup) return null;
+  const { options, sourceId } = setup;
   if (options.mode === "selected") {
-    const list = Object.entries(assignments).map(([face_id, source_id]) => ({ face_id, source_id }));
+    let list = Object.entries(assignments).map(([face_id, source_id]) => ({ face_id, source_id }));
+    // People found in one clip are recognised in the others too, unless a clip has choices of its own.
+    const own = new Set(targetId && setups[targetId] ? (people[targetId] ?? []).map((face) => face.id) : []);
+    if (list.some((item) => own.has(item.face_id))) list = list.filter((item) => own.has(item.face_id));
     return list.length ? { options, source_ids: [], assignments: list } : null;
   }
   if (!sourceId) return null;
   return { options, source_ids: options.mode === "in_order" ? sources.map((s) => s.id) : [sourceId], assignments: [] };
+}
+export const currentSelection = (state: State) => selectionFor(state, state.targetId);
+
+/** What a clip still needs before it can be swapped, or null when it is ready. */
+export function missingFor(state: State, targetId: string): string | null {
+  const setup = setupFor(state, targetId);
+  if (!setup) return "Loading the settings";
+  if (selectionFor(state, targetId)) return null;
+  return setup.options.mode === "selected" ? "Choose who gets which face first 🎯" : "Add a source face first 🙂";
 }
 
 export const useTarget = () => useStore((s) => s.targets.find((target) => target.id === s.targetId) ?? null);

@@ -77,5 +77,8 @@
 .stage-drop span { font-size: 64px; line-height: 1; animation: stage-float 0.9s ease-in-out infinite alternate; }
 @keyframes stage-portal { from { opacity: 0; transform: perspective(900px) translateZ(-260px) rotateX(16deg); } } @keyframes stage-float { to { transform: translateY(-14px) rotate(8deg); } }
 
-@container stage (max-width: 830px) { .stage-tool > span:last-child:not(:first-child) { display: none; } .stage-tool { font-size: 15px; } .stage-facts > :not(strong) { display: none; } }
+/* Less room: the word goes under its emoji, then the bars wrap. */
+@container stage (max-width: 880px) { .stage-tool { flex-direction: column; justify-content: center; gap: 4px; height: 44px; padding: 0 9px; } .stage-facts > :not(strong) { display: none; } }
+@container stage (max-width: 560px) { .stage-top .stage-bar { flex-wrap: wrap; justify-content: center; } .stage-gap { display: none; } .stage-tool { height: 40px; padding: 0 7px; } }
 @container stage (max-width: 620px) { .stage-bottom { grid-template-columns: minmax(0, 1fr) auto; } .stage-facts, .stage-bar input[type="range"]:not(.stage-player *) { display: none; } .stage-status { justify-self: start; } .stage-status { order: -1; } .stage-invite { flex-direction: column; align-items: stretch; text-align: center; gap: 12px; } }
+@container stage (min-width: 400px) and (max-width: 480px) { .stage-top .stage-bar { gap: 0; } .stage-top .stage-tool { padding: 0 4px; font-size: 11.5px; } }

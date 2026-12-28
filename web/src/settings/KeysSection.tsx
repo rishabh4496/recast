@@ -1,0 +1,84 @@
+type KeyGroup = { title: string; emoji: string; where: string; keys: { keys: string; what: string }[] };
+
+const GROUPS: KeyGroup[] = [
+  {
+    title: "Timeline", emoji: "🎞️", where: "A video is on the timeline and you are not typing in a box.",
+    keys: [
+      { keys: "Space", what: "Play or pause (not while a button is focused)" },
+      { keys: "← / →", what: "Step one frame" },
+      { keys: "Shift + ← / →", what: "Step one second" },
+      { keys: "[", what: "Set the start of the trim at this frame" },
+      { keys: "]", what: "Set the end of the trim after this frame" },
+      { keys: "Home / End", what: "Jump to the start or end of the trim" },
+      { keys: "Ctrl + scroll", what: "Zoom around the pointer" },
+      { keys: "Scroll", what: "Move sideways along a zoomed timeline" },
+    ],
+  },
+  {
+    title: "Stage", emoji: "🖼️", where: "A photo or video is on the stage.",
+    keys: [
+      { keys: "O (hold)", what: "See the original for a moment" },
+      { keys: "+ / -", what: "Zoom in or out" },
+      { keys: "0", what: "Fit the picture in the stage" },
+      { keys: "1", what: "Show the picture at actual size" },
+      { keys: "Scroll or pinch", what: "Zoom around the pointer" },
+      { keys: "Drag", what: "Move around a zoomed picture" },
+      { keys: "Double-click", what: "Zoom in on that spot, or fit again" },
+    ],
+  },
+  {
+    title: "Panels and handles", emoji: "📐", where: "A bar, trim handle, overview bar or split line has focus.",
+    keys: [
+      { keys: "← / → on a side bar", what: "Resize the panel by 12 pixels (hold Shift for 50)" },
+      { keys: "↑ / ↓ on the timeline bar", what: "Resize the timeline by 12 pixels (hold Shift for 50)" },
+      { keys: "Home / End on a bar", what: "Make it the smallest or largest it can be" },
+      { keys: "Enter on a bar", what: "Back to its normal size" },
+      { keys: "← / → on a trim handle", what: "Move that edge by one frame (hold Shift for one second)" },
+      { keys: "Home / End on a trim handle", what: "Move that edge to the start or end of the clip" },
+      { keys: "← / → on the overview bar", what: "Move the zoomed view along (hold Shift to go farther)" },
+      { keys: "← / → on the split line", what: "Move the split line by 2%" },
+    ],
+  },
+  {
+    title: "Face cards and menus", emoji: "🎭", where: "On the studio page.",
+    keys: [
+      { keys: "Alt + ← / →", what: "Move the focused face card earlier or later in the cast" },
+      { keys: "Escape", what: "Close an open menu or the shortcut list" },
+    ],
+  },
+  {
+    title: "Choices and mask handles", emoji: "🎚️", where: "Lists of choices, and the handles in the mask editor.",
+    keys: [
+      { keys: "← / → or ↑ / ↓", what: "Next choice; on a mask handle, a small step" },
+      { keys: "Home / End", what: "First or last choice; on a mask handle, the ends" },
+      { keys: "Page Up / Page Down", what: "On a mask handle, a big step" },
+    ],
+  },
+];
+
+export function KeysSection() {
+  return (
+    <section className="set-section" aria-labelledby="set-h-keys">
+      <header className="set-section-head">
+        <h2 id="set-h-keys"><span aria-hidden>⌨️</span> Keyboard</h2>
+        <p>Every key Recast listens for. Keys are only ignored while you are typing in a box.</p>
+      </header>
+      {GROUPS.map((group) => (
+        <div key={group.title} className="set-block">
+          <h3 className="set-h3"><span aria-hidden>{group.emoji}</span> {group.title}</h3>
+          <p className="set-hint">{group.where}</p>
+          <div className="set-card">
+            <dl className="set-keys">
+              {group.keys.map((item) => (
+                <div key={item.keys} className="set-key">
+                  <dt><kbd>{item.keys}</kbd></dt>
+                  <dd>{item.what}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        </div>
+      ))}
+    </section>
+  );
+}

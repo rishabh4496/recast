@@ -1,0 +1,198 @@
+import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { api, ApiError, frameUrl } from "../api/client";
+import type { Target, TargetFace } from "../api/types";
+import { useStore } from "../store";
+import { formatTime } from "../timeline/view";
+import { Button, Slider } from "../ui/ui";
+
+const MOVED = "You moved to another frame. Find faces again.";
+const BUSY = "The engine is busy with a swap. Try again when it has finished.";
+
+const count = (pictures: number) => `${pictures} ${pictures === 1 ? "picture" : "pictures"}`;
+
+function frameText(value: number, target: Target) {
+  const place = `${value + 1} of ${target.frames}`;
+  return target.fps > 0 ? `${place} · ${formatTime(value, target.fps)}` : place;
+}
+
+/** Where a face box sits on the picture, in percent. */
+function boxStyle(face: TargetFace, target: Target): CSSProperties {
+  const [x1, y1, x2, y2] = face.box;
+  return {
+    left: `${(x1 / target.width) * 100}%`, top: `${(y1 / target.height) * 100}%`,
+    width: `${((x2 - x1) / target.width) * 100}%`, height: `${((y2 - y1) / target.height) * 100}%`,
+  };
+}
+
+export function FramePicker({ setId, onClose }: { setId: string; onClose(): void }) {
+  const titleId = useId(), selectId = useId(), dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => dialog.current?.showModal(), []);
+  const targets = useStore((s) => s.targets);
+  const faceset = useStore((s) => s.facesets?.find((item) => item.id === setId));
+  const changeFacesets = useStore((s) => s.changeFacesets);
+  // The studio's clip and frame are only the start: changing them here never changes the studio.
+  const [clipId, setClipId] = useState(() => {
+    const state = useStore.getState();
+    return state.targetId ?? state.targets[0]?.id ?? null;
+  });
+  const [frame, setFrame] = useState(() => useStore.getState().frame);
+  const [shown, setShown] = useState({ clipId, frame });
+  const [loaded, setLoaded] = useState("");
+  const [found, setFound] = useState<{ where: string; faces: TargetFace[] } | null>(null);
+  const [finding, setFinding] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null);
+
+  const target = targets.find((item) => item.id === clipId) ?? null;
+  const last = Math.max(0, (target?.frames ?? 1) - 1);
+  const where = `${clipId}:${frame}`;
+  // Faces only count for the frame they were found in.
+  const faces = found?.where === where ? found.faces : null;
+  const picture = shown.clipId ? frameUrl(shown.clipId, shown.frame, 960) : null;
+  const ready = picture !== null && loaded === picture;
+
+  // The picture follows the frame once the slider has been still for a moment.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setShown({ clipId, frame }), 120);
+    return () => window.clearTimeout(timer);
+  }, [clipId, frame]);
+
+  const moveTo = (value: number) => {
+    const next = Math.min(last, Math.max(0, value));
+    if (next === frame) return;
+    setFrame(next);
+    if (faces) {
+      setFound(null);
+      setNote({ text: MOVED });
+    }
+  };
+
+  const pickClip = (id: string) => {
+    setClipId(id);
+    setFrame(0);
+    if (faces) {
+      setFound(null);
+      setNote({ text: "You changed clip. Find faces again." });
+    }
+  };
+
+  const findFaces = async () => {
+    if (!target) return;
+    setFinding(true);
+    setNote(null);
+    try {
+      setFound({ where, faces: await api.findFaces(target.id, frame) });
+    } catch (error) {
+      const busy = error instanceof ApiError && error.status === 409;
+      setNote({ text: busy ? BUSY : error instanceof Error ? error.message : String(error), error: true });
+    } finally {
+      setFinding(false);
+    }
+  };
+
+  const addFace = async (face: TargetFace, number: number) => {
+    if (!target) return;
+    setAdding(true);
+    const changed = await changeFacesets(() => api.addFacesetFace(setId, target.id, face.id));
+    setAdding(false);
+    setNote(changed
+      ? { text: `Added face ${number} to ${changed.name}. The set has ${count(changed.pictures.length)} now.` }
+      : { text: "That face could not be added. Try again.", error: true });
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    // The slider and the clip list handle the arrow keys themselves.
+    const typing = event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement;
+    if (!typing && event.key === "ArrowLeft") moveTo(frame - 1);
+    if (!typing && event.key === "ArrowRight") moveTo(frame + 1);
+  };
+
+  const noteText = note?.text ?? (faces?.length ? "Click a face to add it to the set." : "");
+
+  return (
+    <dialog ref={dialog} className="fs-picker" aria-labelledby={titleId} onClose={onClose} onKeyDown={onKeyDown}
+      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <div className="fs-picker-box">
+        <header className="fs-picker-head">
+          <h2 id={titleId}>Add faces</h2>
+          <Button autoFocus={!target} onClick={onClose}>Close</Button>
+        </header>
+
+        {faceset && (
+          <div className="fs-picker-bar">
+            <div className="fs-picker-bar-fill" style={{ "--fill": `${Math.min(100, (faceset.pictures.length / 20) * 100)}%` } as CSSProperties} />
+            <p className="fs-picker-bar-text">
+              <strong>{faceset.name}</strong> · {count(faceset.pictures.length)} · 5 to 20 clear pictures work best
+            </p>
+          </div>
+        )}
+
+        {target ? (
+          <>
+            <div className="fs-picker-clip">
+              <label htmlFor={selectId}>Photo or video</label>
+              <select id={selectId} value={target.id} autoFocus onChange={(event) => pickClip(event.target.value)}>
+                {targets.map((item) => (
+                  <option key={item.id} value={item.id}>{item.name}{item.kind === "video" ? " (video)" : ""}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="fs-picker-stage" style={{ "--ratio": target.width / target.height } as CSSProperties}>
+              {picture && (
+                <img className="fs-picker-frame" src={picture} alt={`${target.name}, frame ${shown.frame + 1}`}
+                  onLoad={() => setLoaded(picture)}
+                  onError={() => setNote({ text: "This frame could not be shown. Try another frame.", error: true })} />
+              )}
+              {!ready && <div className="fs-picker-loading">Loading the frame…</div>}
+              {faces?.map((face, index) => (
+                <button key={face.id} type="button" className="fs-picker-box-mark" style={boxStyle(face, target)}
+                  aria-label={`Add face ${index + 1}`} disabled={adding} onClick={() => void addFace(face, index + 1)}>
+                  Face {index + 1}
+                </button>
+              ))}
+            </div>
+
+            <div className="fs-picker-controls">
+              {/* A photo has one frame; the slider still needs a range to draw. */}
+              <Slider emoji="🎞️" label="Frame" value={frame} min={0} max={Math.max(1, last)} step={1} disabled={last === 0}
+                format={(value) => frameText(value, target)} onChange={moveTo} />
+              <Button emoji="⬅️" disabled={frame === 0} onClick={() => moveTo(frame - 1)}>Earlier frame</Button>
+              <Button emoji="➡️" disabled={frame === last} onClick={() => moveTo(frame + 1)}>Later frame</Button>
+            </div>
+
+            <div className="fs-picker-find">
+              <Button look="solid" emoji={finding ? "⏳" : "🔍"} disabled={finding} onClick={() => void findFaces()}>
+                {finding ? "Looking…" : "Find faces in this frame"}
+              </Button>
+            </div>
+          </>
+        ) : (
+          <div className="fs-picker-empty">
+            <p>Add a photo or video in the studio first. Its Where panel has the button.</p>
+          </div>
+        )}
+
+        <p className={`fs-picker-note${note?.error ? " fs-picker-note-error" : ""}`} role="status">{noteText}</p>
+
+        {faces?.length === 0 && (
+          <div className="fs-picker-empty">
+            <p>No faces in this frame. Move the frame and find faces again.</p>
+          </div>
+        )}
+        {faces && faces.length > 0 && (
+          <ul className="fs-picker-faces">
+            {faces.map((face, index) => (
+              <li key={face.id}>
+                <button type="button" className="fs-face" disabled={adding} onClick={() => void addFace(face, index + 1)}>
+                  <img className="fs-face-thumb" src={face.thumb} alt="" />
+                  <span className="fs-face-label">Face {index + 1}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </dialog>
+  );
+}

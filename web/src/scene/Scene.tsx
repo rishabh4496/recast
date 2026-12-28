@@ -1,92 +1,215 @@
-// The living 3D mask behind the whole app. It looks at the pointer, keeps turning into other
-// people, and assembles itself while a job runs.
+// The living 3D scene behind the whole app. One Canvas hosts all 16 lazy-loaded effects,
+// cross-fading smoothly without blank frames or context leaks.
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type RefObject } from "react";
 import * as THREE from "three";
+import type { EffectId } from "../effects/effects";
 import { useRunningJob, useStore } from "../store";
 import { themes } from "../theme/themes";
-import { createMask, fragmentShader, KIND, vertexShader } from "./mask";
+import type { EffectProps, SceneEnv } from "./shared";
 
-const MORPH_EVERY = 6.5, MORPH_TIME = 2.6;
+const EFFECTS: Record<EffectId, React.LazyExoticComponent<ComponentType<EffectProps>>> = {
+  mask: lazy(() => import("./effects/mask")),
+  galaxy: lazy(() => import("./effects/galaxy")),
+  helix: lazy(() => import("./effects/helix")),
+  rain: lazy(() => import("./effects/rain")),
+  warp: lazy(() => import("./effects/warp")),
+  waves: lazy(() => import("./effects/waves")),
+  fireflies: lazy(() => import("./effects/fireflies")),
+  tunnel: lazy(() => import("./effects/tunnel")),
+  ribbons: lazy(() => import("./effects/ribbons")),
+  crystals: lazy(() => import("./effects/crystals")),
+  blob: lazy(() => import("./effects/blob")),
+  blackhole: lazy(() => import("./effects/blackhole")),
+  lanterns: lazy(() => import("./effects/lanterns")),
+  swarm: lazy(() => import("./effects/swarm")),
+  cubes: lazy(() => import("./effects/cubes")),
+  fireworks: lazy(() => import("./effects/fireworks")),
+};
+
+const FADE_SECONDS = 0.55;
 const pointer = { x: 0, y: 0 };
 
-function Mask({ stage }: { stage: React.RefObject<HTMLElement | null> }) {
-  const themeId = useStore((s) => s.themeId), calm = useStore((s) => s.calm);
+type Slot = { key: number; id: EffectId; role: "in" | "out" | "loading"; ready: boolean; fade: RefObject<number> };
+
+function makeEnv(look = themes[0].scene): SceneEnv {
+  return {
+    time: 0, step: 0, rawStep: 0,
+    pointer: { x: 0, y: 0 }, smoothPointer: { x: 0, y: 0 },
+    stage: { x: 0, y: 0, width: 20, height: 15, scale: 1, valid: false },
+    viewport: { width: 38.8, height: 21.84 },
+    strength: 1, userStrength: 1, speed: 1, quiet: false, calm: false,
+    running: false, progress: 0, waiting: false,
+    look,
+    accent: new THREE.Color(look.accent),
+    hot: new THREE.Color(look.hot),
+    blending: look.additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    dpr: 1, aspect: 16 / 9,
+  };
+}
+
+function ReadySignal({ slotKey, onReady }: { slotKey: number; onReady: (key: number) => void }) {
+  useLayoutEffect(() => { onReady(slotKey); }, [slotKey, onReady]);
+  return null;
+}
+
+function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
+  const themeId = useStore((s) => s.themeId);
+  const calm = useStore((s) => s.calm);
+  const effectId = useStore((s) => s.prefs.effect);
+  const effectSpeed = useStore((s) => s.prefs.effectSpeed);
+  const effectStrength = useStore((s) => s.prefs.effectStrength);
   const hasMedia = useStore((s) => s.targetId !== null || s.viewing !== null);
   const waiting = useStore((s) => s.preview.loading || s.findingFaces || s.uploading !== null);
   const job = useRunningJob();
-  const { size, viewport, invalidate } = useThree();
-  const look = themes.find((theme) => theme.id === themeId)!.scene;
-  const group = useRef<THREE.Group>(null);
-  const clock = useRef({ time: 0, sinceMorph: 0, form: 0 });
-  const mask = useMemo(createMask, []);
-  useEffect(() => { mask.next(); return () => mask.dispose(); }, [mask]);
+  const { size, viewport, gl, invalidate } = useThree();
 
-  const materials = useMemo(() => [KIND.points, KIND.lines, KIND.shards].map((kind) => new THREE.ShaderMaterial({
-    vertexShader, fragmentShader, transparent: true, depthWrite: false, side: THREE.DoubleSide,
-    uniforms: {
-      uTime: { value: 0 }, uMorph: { value: 0 }, uForm: { value: 0 }, uSize: { value: 1 }, uPixels: { value: 1 },
-      uScatter: { value: 0 }, uAccent: { value: new THREE.Color() }, uHot: { value: new THREE.Color() },
-      uOpacity: { value: 1 }, uKind: { value: kind },
-    },
-  })), []);
-  useEffect(() => () => materials.forEach((material) => material.dispose()), [materials]);
-  useEffect(() => {
-    for (const material of materials) {
-      material.uniforms.uAccent.value.set(look.accent);
-      material.uniforms.uHot.value.set(look.hot);
-      material.uniforms.uScatter.value = look.scatter;
-      material.uniforms.uSize.value = look.pointSize;
-      material.blending = look.additive ? THREE.AdditiveBlending : THREE.NormalBlending;
-      material.needsUpdate = true;
-    }
-    invalidate();
-  }, [look, materials, invalidate, size, hasMedia]);
+  const look = useMemo(() => themes.find((theme) => theme.id === themeId)!.scene, [themeId]);
+  const envRef = useRef<SceneEnv>(makeEnv(look));
+  const nextKey = useRef(1);
+  const [slots, setSlots] = useState<Slot[]>(() => [
+    { key: nextKey.current++, id: effectId, role: "in", ready: false, fade: { current: calm ? 1 : 0 } },
+  ]);
+  const slotsRef = useRef(slots);
+  slotsRef.current = slots;
+  const [version, setVersion] = useState(0);
 
-  useFrame(({ gl }, delta) => {
-    const state = clock.current, step = Math.min(delta, 0.05), node = group.current;
-    if (!node) return;
-    if (!calm) { state.time += step; state.sinceMorph += step; }
-    if (state.sinceMorph > MORPH_EVERY + MORPH_TIME) { mask.next(); state.sinceMorph = 0; }
-    const goal = job ? 0.12 + job.progress * 0.88 : waiting ? 0.55 : 1;
-    state.form = calm ? goal : THREE.MathUtils.damp(state.form, goal, 1.7, step);
-    // sit in the middle of the stage, wherever the panels leave it
+  // Sync discrete state into env synchronously so calm frames render accurately on demand.
+  const syncEnv = useCallback(() => {
+    const env = envRef.current;
+    const running = job !== null;
+    const quiet = hasMedia && !running;
+    env.look = look;
+    env.accent.set(look.accent);
+    env.hot.set(look.hot);
+    env.blending = look.additive ? THREE.AdditiveBlending : THREE.NormalBlending;
+    env.calm = calm;
+    env.running = running;
+    env.progress = job ? job.progress : 0;
+    env.waiting = waiting;
+    env.quiet = quiet;
+    env.speed = effectSpeed;
+    env.userStrength = effectStrength;
+    env.strength = effectStrength * (quiet ? 0.4 : 1);
+    env.viewport.width = viewport.width;
+    env.viewport.height = viewport.height;
+    env.aspect = size.width / Math.max(1, size.height);
+    env.dpr = gl.getPixelRatio();
+
     const box = stage.current?.getBoundingClientRect();
-    if (box) {
+    if (box && box.width > 0 && box.height > 0 && size.width > 0 && size.height > 0) {
       const unit = viewport.width / size.width;
-      const scale = (Math.min(box.height, box.width * 1.15) * unit) / (hasMedia && !job ? 17 : 23);
-      const ease = calm ? 1 : 1 - Math.exp(-step * 3);
-      node.position.x += ((box.left + box.width / 2 - size.width / 2) * unit - node.position.x) * ease;
-      node.position.y += (-(box.top + box.height / 2 - size.height / 2) * unit - node.position.y) * ease;
-      node.scale.setScalar(THREE.MathUtils.lerp(node.scale.x, scale, ease));
+      env.stage.x = (box.left + box.width / 2 - size.width / 2) * unit;
+      env.stage.y = -(box.top + box.height / 2 - size.height / 2) * unit;
+      env.stage.width = box.width * unit;
+      env.stage.height = box.height * unit;
+      env.stage.scale = (Math.min(box.height, box.width * 1.15) * unit) / (quiet ? 17 : 23);
+      env.stage.valid = true;
+    } else {
+      env.stage.valid = false;
+      env.stage.x = 0; env.stage.y = 0;
+      env.stage.width = viewport.width * 0.6;
+      env.stage.height = viewport.height * 0.7;
+      env.stage.scale = Math.min(viewport.height, viewport.width * 1.15) / 23;
     }
-    if (calm) node.rotation.set(0, -0.25, 0);
-    else {
-      node.rotation.y = THREE.MathUtils.damp(node.rotation.y, pointer.x * 0.6 + Math.sin(state.time * 0.4) * 0.22, 2.6, step);
-      node.rotation.x = THREE.MathUtils.damp(node.rotation.x, pointer.y * 0.3 + Math.sin(state.time * 0.3) * 0.05, 2.6, step);
-    }
-    const morph = Math.max(0, (state.sinceMorph - MORPH_EVERY) / MORPH_TIME);
-    const strength = hasMedia && !job ? 0.4 : 1;
-    const opacities = look.additive ? [1, 0.5, 0.5] : [0.95, 0.65, 0.6];
-    materials.forEach((material, i) => {
-      material.uniforms.uTime.value = state.time;
-      material.uniforms.uMorph.value = morph;
-      material.uniforms.uForm.value = state.form;
-      material.uniforms.uPixels.value = gl.getPixelRatio() * node.scale.x * 0.55;
-      material.uniforms.uOpacity.value = THREE.MathUtils.lerp(material.uniforms.uOpacity.value, opacities[i] * strength, calm ? 1 : 0.06);
+  }, [look, calm, hasMedia, waiting, job, effectSpeed, effectStrength, viewport, size, gl, stage]);
+
+  // Switch active effect without dropping the previous one until the new lazy chunk mounts.
+  useEffect(() => {
+    setSlots((prev) => {
+      const current = prev.find((slot) => slot.role === "in" || slot.role === "loading");
+      if (current && current.id === effectId) return prev;
+      const keep = prev.filter((slot) => slot.ready && slot.role !== "out");
+      const fresh: Slot = {
+        key: nextKey.current++, id: effectId, role: "loading", ready: false,
+        fade: { current: calm ? 1 : 0 },
+      };
+      if (keep.length === 0) return [fresh];
+      // Keep the most recent ready slot visible while the new chunk loads.
+      const latest = keep[keep.length - 1];
+      return [...prev.filter((slot) => slot.key === latest.key), fresh];
     });
+  }, [effectId, calm]);
+
+  const handleReady = useCallback((key: number) => {
+    setSlots((prev) => {
+      const target = prev.find((slot) => slot.key === key);
+      if (!target || target.ready) return prev;
+      if (calm) {
+        target.fade.current = 1;
+        return [{ ...target, role: "in", ready: true }];
+      }
+      return prev
+        .filter((slot) => slot.key === key || slot.ready)
+        .map((slot) => slot.key === key ? { ...slot, role: "in", ready: true } : { ...slot, role: "out" });
+    });
+    setVersion((v) => v + 1);
+    invalidate();
+  }, [calm, invalidate]);
+
+  // Re-sync and force a redraw whenever visual inputs change (vital for calm / demand mode).
+  useEffect(() => {
+    syncEnv();
+    setVersion((v) => v + 1);
+    invalidate();
+    const raf = requestAnimationFrame(() => invalidate());
+    return () => cancelAnimationFrame(raf);
+  }, [syncEnv, invalidate, effectId]);
+
+  useFrame((_, delta) => {
+    syncEnv();
+    const env = envRef.current;
+    const rawStep = calm ? 0 : Math.min(delta, 0.05);
+    env.rawStep = rawStep;
+    env.step = rawStep * env.speed;
+    if (!calm) env.time += env.step;
+    env.pointer.x = pointer.x;
+    env.pointer.y = pointer.y;
+    if (calm) {
+      env.smoothPointer.x = 0;
+      env.smoothPointer.y = 0;
+    } else {
+      const ease = 1 - Math.exp(-rawStep * 4.5);
+      env.smoothPointer.x += (pointer.x - env.smoothPointer.x) * ease;
+      env.smoothPointer.y += (pointer.y - env.smoothPointer.y) * ease;
+    }
+
+    const active = slotsRef.current;
+    let shouldPrune = false;
+    for (const slot of active) {
+      if (calm) {
+        if (slot.role === "in") slot.fade.current = 1;
+        else if (slot.role === "out") { slot.fade.current = 0; shouldPrune = true; }
+        continue;
+      }
+      if (slot.role === "in") {
+        slot.fade.current = Math.min(1, slot.fade.current + rawStep / FADE_SECONDS);
+      } else if (slot.role === "out") {
+        slot.fade.current = Math.max(0, slot.fade.current - rawStep / FADE_SECONDS);
+        if (slot.fade.current <= 0.001) shouldPrune = true;
+      }
+    }
+    if (shouldPrune) {
+      setSlots((prev) => prev.filter((slot) => slot.role !== "out" || slot.fade.current > 0.001));
+    }
   });
 
   return (
-    <group ref={group} rotation={[0, -0.25, 0]}>
-      <mesh geometry={mask.shards} material={materials[2]} frustumCulled={false} />
-      <lineSegments geometry={mask.lines} material={materials[1]} frustumCulled={false} />
-      <points geometry={mask.points} material={materials[0]} frustumCulled={false} />
-    </group>
+    <>
+      {slots.map((slot) => {
+        const Component = EFFECTS[slot.id];
+        return (
+          <Suspense key={slot.key} fallback={null}>
+            <Component env={envRef} fade={slot.fade} version={version} />
+            <ReadySignal slotKey={slot.key} onReady={handleReady} />
+          </Suspense>
+        );
+      })}
+    </>
   );
 }
 
-export function Scene({ stage }: { stage: React.RefObject<HTMLElement | null> }) {
+export function Scene({ stage }: { stage: RefObject<HTMLElement | null> }) {
   const calm = useStore((s) => s.calm);
   const busy = useRunningJob() !== null; // leave the graphics card to the engine
   const [hidden, setHidden] = useState(document.hidden);
@@ -98,13 +221,20 @@ export function Scene({ stage }: { stage: React.RefObject<HTMLElement | null> })
     const visibility = () => setHidden(document.hidden);
     addEventListener("pointermove", move, { passive: true });
     document.addEventListener("visibilitychange", visibility);
-    return () => { removeEventListener("pointermove", move); document.removeEventListener("visibilitychange", visibility); };
+    return () => {
+      removeEventListener("pointermove", move);
+      document.removeEventListener("visibilitychange", visibility);
+    };
   }, []);
   return (
     <div className="scene" aria-hidden>
-      <Canvas dpr={busy ? 1 : [1, 1.5]} frameloop={hidden ? "never" : calm ? "demand" : "always"}
-        camera={{ position: [0, 0, 30], fov: 40 }} gl={{ antialias: false, powerPreference: "low-power" }}>
-        <Mask stage={stage} />
+      <Canvas
+        dpr={busy ? 1 : [1, 1.5]}
+        frameloop={hidden ? "never" : calm ? "demand" : "always"}
+        camera={{ position: [0, 0, 30], fov: 40 }}
+        gl={{ antialias: false, powerPreference: "low-power" }}
+      >
+        <SceneHost stage={stage} />
       </Canvas>
     </div>
   );
