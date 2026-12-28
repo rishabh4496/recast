@@ -57,6 +57,10 @@ class Stopped(Exception):
     """The person pressed stop."""
 
 
+class Changed(Exception):
+    """A project was saved or deleted while it was being packed."""
+
+
 class Broken(Exception):
     """One item of the file is damaged. The other items can still be used."""
 
@@ -544,7 +548,8 @@ def write_archive(path: Path, plan: dict, step):
             _write_bytes(archive, "settings.json", plan["settings"], step)
         for key, files in plan["projects"]:
             for rel, source, _ in files:
-                _store(archive, f"projects/{key}/{rel}", source, step)
+                if not _store(archive, f"projects/{key}/{rel}", source, step):
+                    raise Changed()
         manifest = {"format": FORMAT, "version": FORMAT_VERSION, "app": VERSION, "created": time.time(),
                     "parts": {part: {"count": count} for part, count in plan["counts"].items()}}
         _write_bytes(archive, "manifest.json", _dump(manifest), step)
@@ -681,6 +686,9 @@ class Desk:
         except Stopped:
             partial.unlink(missing_ok=True)
             item.state, item.message = "stopped", "Stopped. Nothing was kept."
+        except Changed:
+            partial.unlink(missing_ok=True)
+            item.state, item.message = "failed", "A project was saved or deleted during the backup. Please start it again."
         except OSError as exc:
             partial.unlink(missing_ok=True)
             item.state = "failed"

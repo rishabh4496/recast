@@ -27,6 +27,7 @@ MAX_ARRAY_BYTES = 1024 * 1024 * 1024
 MAX_PIXELS = 100_000_000       # of one picture of a face
 MAX_ARRAY_COUNT = 100_000
 lock = threading.RLock()
+saving = threading.Lock()       # one save at a time, so that the later one wins
 REFERENCES = ("$array", "$bytes", "$picture")   # a value that is kept in the file of arrays
 _DROP = object()
 
@@ -422,6 +423,17 @@ def _save(ctx, temp, project_id, name, state, created):
     return info
 
 
+def _move_away(folder, name):
+    """Windows does not move a folder while somebody reads a file in it, a backup for example."""
+    for wait in (0.1, 0.2, 0.4, 0.8, 1.5, None):
+        try:
+            return os.replace(folder, name)
+        except PermissionError as error:
+            if wait is None:
+                raise HTTPException(409, "This project is being read right now, by a backup for example. Try again in a moment.") from error
+            time.sleep(wait)
+
+
 def _replace_folder(temp, destination, new=False):
     destination.parent.mkdir(parents=True, exist_ok=True)
     old = destination.parent / f".old-{destination.name}-{uuid.uuid4().hex}"
@@ -429,7 +441,9 @@ def _replace_folder(temp, destination, new=False):
         if destination.exists():
             if new:
                 raise HTTPException(409, "A project with this id already exists")
-            os.replace(destination, old)
+            _move_away(destination, old)
+        elif not new:
+            raise HTTPException(404, "This project was deleted meanwhile. Save it as a new one.")
         try:
             os.replace(temp, destination)
         except Exception:
@@ -638,8 +652,9 @@ def add_routes(ctx):
         name = _name(body.name) if body.name is not None else old["name"]
         temp = project_root / f".tmp-{project_id}-{uuid.uuid4().hex}"
         try:
-            info = _save(ctx, temp, project_id, name, body.state, old["created"])
-            _replace_folder(temp, destination)
+            with saving:
+                info = _save(ctx, temp, project_id, name, body.state, old["created"])
+                _replace_folder(temp, destination)
             return {"id": info["id"], "name": info["name"], "created": info["created"], "updated": info["updated"]}
         finally:
             shutil.rmtree(temp, ignore_errors=True)
@@ -664,7 +679,7 @@ def add_routes(ctx):
             if folder.is_symlink() or not folder.is_dir():
                 raise HTTPException(404, "This project does not exist")
             deleted = project_root / f".deleted-{project_id}-{uuid.uuid4().hex}"
-            os.replace(folder, deleted)
+            _move_away(folder, deleted)
         shutil.rmtree(deleted, ignore_errors=True)
 
     @ctx.app.post("/api/projects/{project_id}/open")

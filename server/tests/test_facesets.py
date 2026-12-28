@@ -12,6 +12,7 @@ from unittest import mock
 import cv2
 import numpy as np
 
+from server import engine as engine_module
 from server import facesets as module
 from server.facesets import Facesets, clean_tags
 from server.tests.test_api import PICTURE, ApiCase
@@ -275,6 +276,19 @@ class ImportTest(LibraryCase):
         self.assertEqual(answer["failed"], [{"name": "big.fsz", "why": "This faceset is too large"}])
         answer = self.client.post("/api/facesets/import/many", files=[("files", ("empty.zip", self.zip_of([("x.txt", b"x")])))]).json()
         self.assertEqual(answer["failed"], [{"name": "empty.zip", "why": "No .fsz face set in this zip file"}])
+
+    def test_pictures_that_would_fill_the_memory_are_refused(self):
+        png = lambda side: cv2.imencode(".png", np.zeros((side, side, 3), np.uint8))[1].tobytes()
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as archive:
+            archive.writestr("1.png", png(40))
+            archive.writestr("2.png", b"no picture")
+            archive.writestr("3.png", png(60))
+        reader = engine_module.Engine()
+        reader.main_face = lambda frame: "face"
+        self.assertEqual([frame.shape[0] for _, frame in reader.read_faceset(io.BytesIO(packed.getvalue()))], [40, 60])
+        with mock.patch.object(engine_module, "MAX_FACESET_PIXELS", 5000), self.assertRaises(engine_module.EngineError):
+            reader.read_faceset(io.BytesIO(packed.getvalue()))
 
     def test_import_of_a_bad_zip_is_reported_not_raised(self):
         answer = self.client.post("/api/facesets/import/many", files=[("files", ("broken.zip", b"PK nope"))])

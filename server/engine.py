@@ -3,6 +3,7 @@
 The engine keeps its settings and models in module globals, so everything here
 runs one at a time behind `Engine.lock`.
 """
+import io
 import mimetypes
 import os
 import shutil
@@ -15,6 +16,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from .options import ENHANCERS, MASKS, MODES, NO_FACE, SWAPPERS, SwapOptions
 
@@ -29,6 +31,7 @@ MAX_FACESET_IMAGES = 200
 # What a draft leaves out. It shows whether the right faces are found and swapped, not how fine the result gets.
 DRAFT = {"enhancer": "none", "resolution": 128, "swap_steps": 1, "video_format": "mp4", "video_codec": "h264_nvenc", "video_quality": 28}
 MAX_FACESET_IMAGE_BYTES = 50 * 1024 * 1024
+MAX_FACESET_PIXELS = 1_000_000_000       # all pictures of a face set, 3 GB of memory
 
 
 class EngineError(Exception):
@@ -51,6 +54,22 @@ def encodes_on_gpu(path):
 
 def read_image(data: bytes):
     return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+
+
+def _within_limit(files):
+    """The pictures, as long as they fit in memory. A small file can hold a very large picture."""
+    pixels = 0
+    for data in files:
+        try:
+            with Image.open(io.BytesIO(data)) as picture:
+                pixels += picture.width * picture.height
+        except Image.DecompressionBombError:
+            pixels = MAX_FACESET_PIXELS + 1
+        except (OSError, SyntaxError, ValueError):
+            continue        # not a picture
+        if pixels > MAX_FACESET_PIXELS:
+            raise EngineError("The pictures in this face set are too large")
+        yield read_image(data)
 
 
 def crop_face(frame, face, padding=0.35):
@@ -179,7 +198,7 @@ class Engine:
                 names = [i for i in archive.infolist() if i.filename.lower().endswith(".png")]
                 if len(names) > MAX_FACESET_IMAGES or any(i.file_size > MAX_FACESET_IMAGE_BYTES for i in names):
                     raise EngineError("This faceset is too large")
-                frames = (read_image(archive.read(info)) for info in names)
+                frames = _within_limit(archive.read(info) for info in names)
                 return self._main_faces(frame for frame in frames if frame is not None)
         except zipfile.BadZipFile:
             raise EngineError("This is not a valid faceset file")

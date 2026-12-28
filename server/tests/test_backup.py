@@ -352,6 +352,22 @@ class BackupTest(unittest.TestCase):
             self.assertIn("disk is full", item.message)
             self.assertEqual(list(desk.temp.iterdir()), [], "the partial file is removed")
 
+    def test_a_project_that_changes_meanwhile_fails_the_backup(self):
+        with server(self.folder("a")) as client:
+            client.post("/api/targets", files=[("files", ("clip.png", PICTURE))])
+            client.post("/api/projects", json={"name": "Trip", "state": {}})
+            ctx = client.app.state.context
+            plan = backup._plan(ctx, ("projects",))
+            next(source for rel, source, _ in plan["projects"][0][1] if rel.startswith("files/")).unlink()
+            desk = backup.Desk(ctx)
+            desk.start()
+            item = backup.Backup("make", "x.recast")
+            item.path = desk.temp / f"{item.id}.recast"
+            desk._make(item, plan)
+            self.assertEqual(item.state, "failed")
+            self.assertIn("start it again", item.message)
+            self.assertEqual(list(desk.temp.iterdir()), [])
+
     def test_stop_in_the_middle_keeps_nothing(self):
         a = self.folder("a")
         with server(a) as client:

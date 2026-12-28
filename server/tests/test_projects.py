@@ -1,7 +1,9 @@
 """Projects persist the Studio without pickling face data."""
 import json
 import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -107,6 +109,49 @@ class ProjectsTest(ApiCase):
             with self.assertRaises(OSError):
                 self.client.put(f"/api/projects/{project['id']}", json={"state": {"version": 4}})
         self.assertEqual(projects.check(saved_path)["state"], {"version": 2})
+
+    def test_the_later_of_two_saves_wins(self):
+        project = self.save(state={"version": 1})
+        first_waits, go = threading.Event(), threading.Event()
+        real = projects._save
+
+        def slow(ctx, temp, project_id, name, state, created):
+            if state == {"version": 2}:
+                first_waits.set()
+                go.wait(5)
+            return real(ctx, temp, project_id, name, state, created)
+        put = lambda version: self.client.put(f"/api/projects/{project['id']}", json={"state": {"version": version}})
+        with patch.object(projects, "_save", side_effect=slow), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(put, 2)
+            self.assertTrue(first_waits.wait(5))
+            second = pool.submit(put, 3)
+            time.sleep(0.2)
+            go.set()
+            self.assertEqual([first.result(5).status_code, second.result(5).status_code], [200, 200])
+        self.assertEqual(projects.check(Path(self.dir.name, "projects", project["id"]))["state"], {"version": 3})
+
+    def test_a_project_deleted_during_a_save_does_not_come_back(self):
+        project = self.save()
+        real = projects._save
+
+        def deleted_meanwhile(*args):
+            self.assertEqual(self.client.delete(f"/api/projects/{project['id']}").status_code, 204)
+            return real(*args)
+        with patch.object(projects, "_save", side_effect=deleted_meanwhile):
+            answer = self.client.put(f"/api/projects/{project['id']}", json={"state": {}})
+        self.assertEqual(answer.status_code, 404)
+        self.assertEqual(self.client.get("/api/projects").json(), [])
+
+    def test_saving_while_a_file_of_the_project_is_read(self):
+        project = self.save(state={"version": 1})
+        folder = Path(self.dir.name, "projects", project["id"])
+        put = lambda version: self.client.put(f"/api/projects/{project['id']}", json={"state": {"version": version}})
+        with (folder / "faces.npz").open("rb") as reader:
+            threading.Timer(0.3, reader.close).start()
+            self.assertEqual(put(2).status_code, 200)       # waits a little
+        with patch.object(projects, "_move_away", side_effect=projects.HTTPException(409, "read")):
+            self.assertEqual(put(3).status_code, 409)
+        self.assertEqual(projects.check(folder)["state"], {"version": 2})
 
     def test_big_pictures_of_faces_come_back_exactly_and_stay_small(self):
         picture = np.linspace(0, 255, 1500 * 1200 * 3).astype(np.uint8).reshape(1500, 1200, 3)

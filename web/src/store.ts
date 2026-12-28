@@ -506,7 +506,10 @@ export const useStore = create<State & Actions>()((set, get) => {
       window.removeEventListener("pagehide", pageHide);
     };
   };
-  const persistProject = async (asNew: boolean, name?: string) => {
+  let saving: Promise<void> = Promise.resolve();
+  // One after the other: the last click saves the last state.
+  const persistProject = (asNew: boolean, name?: string) => (saving = saving.then(() => persistNow(asNew, name)));
+  const persistNow = async (asNew: boolean, name?: string) => {
     const current = get(), projectName = name?.trim() || current.projectName;
     if (!projectName.trim()) {
       get().toast("Give the project a name first", "info");
