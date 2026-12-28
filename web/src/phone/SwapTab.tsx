@@ -180,8 +180,13 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
         <div className="ph-upload-bar" role="status" aria-live="polite">
           <div className="ph-upload-top">
             <span>
-              {upload.kind === "target" ? "Uploading media" : "Uploading face"}
-              {upload.count > 1 ? ` (${upload.count})` : ""}… {Math.round(upload.progress * 100)}%
+              {/* everything is sent: now the computer looks at it, which takes a while when it is busy */}
+              {upload.progress >= 1 ? (upload.kind === "target" ? "Your computer is opening it…" : "Your computer is looking for the face…") : (
+                <>
+                  {upload.kind === "target" ? "Uploading media" : "Uploading face"}
+                  {upload.count > 1 ? ` (${upload.count})` : ""}… {Math.round(upload.progress * 100)}%
+                </>
+              )}
             </span>
             <button type="button" className="ph-link-btn" onClick={upload.abort}>Cancel</button>
           </div>

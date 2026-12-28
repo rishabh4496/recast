@@ -103,6 +103,8 @@ private networks. Then click **Connect a phone** and scan the code with the came
 - **Android:** tap **Get the Android app** on the page that opens, install it, and scan the code again from inside the
   app. Android asks whether the browser may install apps, because the app does not come from the Play Store. The app
   tells you when a swap is done and takes photos and videos from the **Share** menu of other apps.
+  The same app is under [Releases](https://github.com/rishabh4496/recast/releases) on GitHub, for phones that are
+  signed in to an account that can see this repository.
 - **Other phones:** connect right there in the browser.
 
 The browser warns about the connection once, because Recast makes its own certificate. The app does not need the
