@@ -67,7 +67,7 @@ which gives a better likeness. **Settings** has themes, animations, the output f
 | GPEN 1024 | Most skin detail, for close-ups |
 | GFPGAN, CodeFormer, RestoreFormer++, DMDNet | Older ones, for badly damaged or blurry faces |
 
-**Steady video** (in the **Enhance** tab, off by default) works with every enhancer and with none. Swaps and enhancers change skin
+**Steady video** (in the **Enhance** tab, on by default) works with every enhancer and with none. Swaps and enhancers change skin
 texture and light a little differently in every frame; this averages the change over time, following the motion of the
 video, and lets go at a blink, an opening mouth or a cut. The face flickers less and loses a little fine detail.
 The still preview cannot show it.
