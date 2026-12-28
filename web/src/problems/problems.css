@@ -1,0 +1,35 @@
+.stage-problems { position: absolute; z-index: 12; top: 62px; right: 10px; bottom: 62px; width: min(370px, 50%); pointer-events: none; }
+.problem-panel { max-height: 100%; overflow: auto; pointer-events: auto; border: 1px solid var(--line); background: var(--panel); backdrop-filter: blur(var(--blur)) saturate(1.2); box-shadow: var(--shadow); }
+.problem-body { display: grid; gap: 10px; padding: 0 14px 14px; }
+.problem-progress, .problem-empty, .problem-summary, .problem-redo { display: grid; gap: 10px; }
+.problem-progress p, .problem-empty p, .problem-summary p { font-weight: 650; }
+.problem-progress-track { height: 7px; overflow: hidden; border-radius: 999px; background: var(--raise-2); }
+.problem-progress-track span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width 0.2s; }
+.problem-empty small, .problem-summary small { color: var(--ink-2); line-height: 1.4; }
+.problem-strip { position: relative; height: 16px; margin: 2px; border-radius: 999px; background: var(--raise-2); }
+.problem-strip::before, .problem-strip::after { position: absolute; top: 50%; width: 3px; height: 3px; border-radius: 50%; background: var(--ink-3); content: ""; transform: translateY(-50%); }
+.problem-strip::before { left: 3px; } .problem-strip::after { right: 3px; }
+.problem-mark { position: absolute; top: 2px; min-width: 5px; height: 12px; padding: 0; border: 0; border-radius: 99px; background: var(--hot); cursor: pointer; }
+.problem-mark.is-unswapped { background: var(--bad); } .problem-mark.is-likeness { background: var(--accent); } .problem-mark.is-flicker { background: var(--ok); }
+.problem-mark:focus-visible, .problem-description:focus-visible, .problem-thumb:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.problem-list { display: grid; gap: 6px; max-height: 300px; overflow: auto; }
+.problem-row { display: grid; grid-template-columns: 28px 74px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); }
+.problem-check { display: grid; place-items: center; }
+.problem-check input { width: 17px; height: 17px; accent-color: var(--accent); }
+.problem-thumb { position: relative; width: 74px; height: 50px; padding: 0; overflow: hidden; border: 0; border-radius: calc(var(--radius-s) - 3px); background: var(--raise-2); cursor: pointer; }
+.problem-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.problem-thumb span { position: absolute; left: 4px; bottom: 3px; padding: 1px 3px; border-radius: 4px; background: var(--panel); font-size: 12px; }
+.problem-description { display: grid; gap: 4px; min-width: 0; padding: 4px; border: 0; background: none; color: var(--ink); text-align: left; cursor: pointer; }
+.problem-description small { color: var(--ink-2); font-size: 11px; line-height: 1.35; }
+.problem-score { min-width: 38px; padding: 4px 6px; border-radius: 999px; background: var(--raise-2); color: var(--ink-2); font: 600 11px var(--font-mono); text-align: center; }
+.problem-redo { padding-top: 10px; border-top: 1px solid var(--line); }
+.problem-redo small { color: var(--ink-2); font-size: 11.5px; line-height: 1.35; }
+.problem-redo > .btn { justify-self: end; }
+@container stage (max-width: 620px) { /* below the picture, not beside it */
+  .stage-problems { top: auto; left: 6px; right: 6px; height: 50%; width: auto; }
+  .problem-body { padding-inline: 10px; }
+  .problem-row { grid-template-columns: 24px 60px minmax(0, 1fr) auto; gap: 5px; }
+  .problem-thumb { width: 60px; height: 42px; }
+  .problem-score { min-width: 32px; padding-inline: 4px; }
+}
+[data-calm] .problem-progress-track span { transition: none; }

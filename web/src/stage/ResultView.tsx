@@ -1,7 +1,8 @@
-import { useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { resultUrl } from "../api/client";
 import type { Result } from "../api/types";
 import { useEditor } from "../editor/store";
+import { ProblemFinder } from "../problems/ProblemFinder";
 import { useStore } from "../store";
 import { Button, IconButton } from "../ui/ui";
 import { MiniMap, ZoomBar } from "./ViewTools";
@@ -19,13 +20,34 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
   const [muted, setMuted] = useState(false);
   const [time, setTime] = useState({ now: 0, total: 0 });
   const [working, setWorking] = useState(false); // a click on Edit or Swap again is still being answered
+  const [problemsOpen, setProblemsOpen] = useState(false);
+  const options = useStore((s) => s.options);
   const video = useRef<HTMLVideoElement>(null);
+  const playUntil = useRef<number | null>(null);
   const src = resultUrl(result.name);
   const loaded = (width: number, height: number) => { viewport.setMedia(width, height); setSize({ width, height }); };
   const toggle = () => {
     if (video.current?.paused) video.current.play().catch(() => {});
     else video.current?.pause();
   };
+  /** Play a stretch with a little before and after it: alone it may be over in a blink. */
+  const jump = (start: number, end: number) => {
+    if (!video.current) return;
+    playUntil.current = Math.min(end + 0.7, video.current.duration - 0.1);
+    video.current.currentTime = Math.max(0, start - 0.7);
+    video.current.play().catch(() => {});
+  };
+  // the picture moves out of the way of the problem finder
+  useEffect(() => {
+    const panel = problemsOpen ? document.querySelector<HTMLElement>(".stage-problems") : null;
+    if (!panel) return;
+    const observer = new ResizeObserver(() => {
+      const beside = panel.offsetWidth < (panel.offsetParent?.clientWidth ?? 0) * 0.7;
+      viewport.setRoom(beside ? 0 : panel.offsetHeight, beside ? panel.offsetWidth : 0);
+    });
+    observer.observe(panel);
+    return () => { observer.disconnect(); viewport.setRoom(0); };
+  }, [problemsOpen, viewport]);
   const again = async (act: () => Promise<void>) => {
     if (working) return;
     setWorking(true);
@@ -43,7 +65,14 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
               <video ref={video} src={src} playsInline autoPlay loop muted={muted} onError={() => setFailed(true)}
                 onLoadedMetadata={(event) => { loaded(event.currentTarget.videoWidth, event.currentTarget.videoHeight); setTime({ now: 0, total: event.currentTarget.duration }); }}
                 onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-                onTimeUpdate={(event) => setTime({ now: event.currentTarget.currentTime, total: event.currentTarget.duration })} />
+                onTimeUpdate={(event) => {
+                  const now = event.currentTarget.currentTime;
+                  setTime({ now, total: event.currentTarget.duration });
+                  if (playUntil.current !== null && now >= playUntil.current) {
+                    playUntil.current = null;
+                    event.currentTarget.pause();
+                  }
+                }} />
             )}
           </div>
         </div>
@@ -57,6 +86,8 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
             onClick={() => void again(() => useEditor.getState().openResult(result.name))} />
           <IconButton emoji="🔁" text="Swap again" label="Swap this file again in the Studio" disabled={working}
             onClick={() => void again(() => useStore.getState().swapResult(result.name))} />
+          {result.kind === "video" && <Button look={problemsOpen ? "soft" : "ghost"} emoji="🔎" aria-pressed={problemsOpen}
+            onClick={() => setProblemsOpen((open) => !open)}>Find problems</Button>}
           {asking ? (
             <>
               <Button look="soft" className="stage-danger" onClick={() => void remove(result.name)}>Delete for good</Button>
@@ -81,6 +112,8 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
         <p className="stage-bar stage-facts mono stage-result-facts">{size && `${size.width}×${size.height} · `}{(result.size / 2 ** 20).toFixed(1)} MB</p>
       </div>
       {size && <MiniMap viewport={viewport} src={result.kind === "image" ? src : null} aspect={size.width / size.height} />}
+      {result.kind === "video" && <ProblemFinder result={result} open={problemsOpen} onClose={() => setProblemsOpen(false)}
+        onJump={jump} duration={time.total} currentOptions={options} />}
     </>
   );
 }

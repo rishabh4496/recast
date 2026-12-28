@@ -16,7 +16,8 @@ export class Viewport {
   calm = false;
   onBrush: (step: 1 | -1) => void = () => {}; // Alt + scroll over the paint
   private room = 0; // height kept free under the picture
-  private rest = 0; // y of the picture when it fits; not 0 if the tools need more room on one side
+  private side = 0; // and to the right of it
+  private rest = { x: 0, y: 0 }; // where the picture is when it fits; not 0 if the tools need more room on one side
   private goal: View = this.view;
   private fitZoom = 1;
   private fitted = true;
@@ -41,15 +42,16 @@ export class Viewport {
     const bars = (place: string) => Math.max(0, ...[...(this.root?.querySelectorAll<HTMLElement>(`${place} .stage-bar`) ?? [])].map((bar) => bar.offsetHeight + 16));
     let above = bars(".stage-top"), below = bars(".stage-bottom");
     if (this.room) below += this.room; else above = below = Math.max(MARGIN.y, above, below);
-    this.rest = (above - below) / 2;
+    this.rest = { x: -this.side / 2, y: (above - below) / 2 };
     const height = Math.max(60, this.box.height - above - below);
-    this.fitZoom = clamp(Math.min((this.box.width - 2 * MARGIN.x) / this.media.width, height / this.media.height), 0.02, 2);
-    this.go({ zoom: this.fitZoom, x: 0, y: this.rest }, instant);
+    this.fitZoom = clamp(Math.min(Math.max(60, this.box.width - this.side - 2 * MARGIN.x) / this.media.width, height / this.media.height), 0.02, 2);
+    this.go({ zoom: this.fitZoom, ...this.rest }, instant);
   }
-  /** Keep a strip under the picture free for tools. */
-  setRoom(height: number) {
-    if (height === this.room) return;
+  /** Keep a strip under the picture, or to the right of it, free for tools. */
+  setRoom(height: number, side = 0) {
+    if (height === this.room && side === this.side) return;
     this.room = height;
+    this.side = side;
     if (this.fitted) this.fit(); // a zoomed picture stays where the user has put it
   }
   /** Zoom so that the point under (x, y), measured from the stage's centre, stays where it is. */
@@ -63,7 +65,7 @@ export class Viewport {
   private go(goal: View, instant = false, glide = 90) {
     this.fitted = Math.abs(goal.zoom / this.fitZoom - 1) < 0.002;
     const limit = this.limit(goal.zoom);
-    this.goal = { zoom: goal.zoom, x: clamp(goal.x, -limit.x, limit.x), y: clamp(goal.y, this.rest - limit.y, this.rest + limit.y) };
+    this.goal = { zoom: goal.zoom, x: clamp(goal.x, this.rest.x - limit.x, this.rest.x + limit.x), y: clamp(goal.y, this.rest.y - limit.y, this.rest.y + limit.y) };
     this.glide = glide;
     if (instant || this.calm) {
       cancelAnimationFrame(this.frame);
@@ -161,7 +163,7 @@ export class Viewport {
       const drag = { x: point.x - before.x, y: point.y - before.y };
       speed = { x: speed.x * 0.6 + (drag.x / elapsed) * 0.4, y: speed.y * 0.6 + (drag.y / elapsed) * 0.4 };
       // past the edge the picture resists, and springs back on release
-      const x = this.view.x + drag.x * (Math.abs(this.view.x) > limit.x ? 0.35 : 1), y = this.view.y + drag.y * (Math.abs(this.view.y - this.rest) > limit.y ? 0.35 : 1);
+      const x = this.view.x + drag.x * (Math.abs(this.view.x - this.rest.x) > limit.x ? 0.35 : 1), y = this.view.y + drag.y * (Math.abs(this.view.y - this.rest.y) > limit.y ? 0.35 : 1);
       this.view = this.goal = { ...this.view, x, y };
       this.apply();
     }, on);
