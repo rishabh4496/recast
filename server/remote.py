@@ -59,7 +59,7 @@ PHONE_PATHS = (
     ("GET", r"/api/phone/me"), ("POST", r"/api/phone/unpair"),
 )
 PAGE_FILES = ("/", "/index.html", "/pair", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png",
-              "/icon-maskable.png")
+              "/icon-maskable.png", "/recast.apk")
 COMPILED_PHONE_PATHS = tuple((method, re.compile(pattern)) for method, pattern in PHONE_PATHS)
 CGNAT = ipaddress.ip_network("100.64.0.0/10")
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in (

@@ -894,5 +894,6 @@ def create_app(engine=None, data_dir=None):
             return FileResponse(dist / "index.html")
 
         from fastapi.staticfiles import StaticFiles
+        mimetypes.add_type("application/vnd.android.package-archive", ".apk")   # else a phone may save it as a zip
         app.mount("/", StaticFiles(directory=dist, html=True))
     return app

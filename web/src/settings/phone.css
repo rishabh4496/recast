@@ -20,6 +20,7 @@
 .phone-address-select { min-height: 34px; }
 .phone-address { display: grid; gap: 3px; font-size: 12px; color: var(--ink-2); }
 .phone-address code { color: var(--ink); font: 550 12px/1.45 var(--font-mono); overflow-wrap: anywhere; }
+.phone-steps a { color: var(--accent); }
 .phone-steps { display: grid; gap: 5px; padding-left: 20px; font-size: 13px; line-height: 1.45; color: var(--ink-2); }
 .phone-fingerprint { display: grid; gap: 5px; max-width: 100%; padding: 10px 12px; border: 1px dashed var(--line); border-radius: var(--radius-s); background: var(--panel); }
 .phone-fingerprint > span { font-size: 12px; color: var(--ink-2); }

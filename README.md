@@ -61,6 +61,46 @@ A video is saved piece by piece while it is swapped. If you stop it, or the comp
 and the finished video looks as if it had never stopped. An unfinished video takes space on the disk until you carry on
 or **Throw away**. **Start over** in Batch swaps it again from the first frame. Photos are swapped again from the start.
 
+### Quick draft
+
+**Quick draft** next to the swap button swaps the video at half the size and without an enhancer, in less than half the
+time. Use it to see who gets which face, then click **Swap in full quality** on the draft.
+
+### Find problems
+
+**Find problems** on a finished video looks through all frames for a face that got lost, the original face still
+showing, a face that looks less like the source, and jumps or flashes. Click one to play it. Tick what bothers you and
+swap only those places again: the result is a new file, and the old one stays. For this the original video must still be
+in Recast.
+
+### Overnight
+
+**Batch → Queue → Overnight** stops the queue at a set time (after the running swap or right away), starts it again
+later, and lets the computer sleep or shut down when everything is done. A message counts down 60 seconds first, with
+**Stay awake** to call it off. This choice is for one night: it is off again after a restart of Recast.
+
+### Your phone
+
+Turn on **Settings → Phone → Use Recast on my phone**. Windows may ask whether Python may use the network: allow it for
+private networks. Then click **Connect a phone** and scan the code with the camera of the phone.
+
+- **Android:** tap **Get the Android app** on the page that opens, install it, and scan the code again from inside the
+  app. Android asks whether the browser may install apps, because the app does not come from the Play Store. The app
+  tells you when a swap is done and takes photos and videos from the **Share** menu of other apps.
+- **Other phones:** connect right there in the browser.
+
+The browser warns about the connection once, because Recast makes its own certificate. The app does not need the
+warning: it remembers the certificate from the code and accepts no other.
+
+On the phone you can swap files of the phone, and files from folders of the computer that you share under **Settings →
+Phone**. A phone can look at these folders and swap from them, but not change them. It works in your own network only,
+a phone gets in only with a code from the computer, and **Remove** locks it out at once. `android/` has the source.
+
+### Face sets with a check
+
+**Face sets → Check** looks at every picture of a set: blurry, dark or small faces, a face turned too far, doubles, and
+pictures that show somebody else.
+
 ### Phone videos
 Phones do not take pictures at an even pace: 30 per second in daylight, 20 in the dark, with small pauses. The result
 shows every frame for as long as the original did, so sound and picture stay together, and it keeps all sound tracks.

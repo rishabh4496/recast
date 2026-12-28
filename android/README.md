@@ -14,7 +14,7 @@ A small companion app for your own phone that connects to Recast on your compute
 
 Requirements: JDK 17 and the Android SDK (platforms 34–36, build-tools 36.0.0).
 
-Run from `F:\Recast\android`:
+Run from the `android` folder:
 
 ```powershell
 # Unit tests

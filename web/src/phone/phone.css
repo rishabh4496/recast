@@ -1111,6 +1111,9 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
 .ph-pair-brand h1 { font: 700 24px/1.1 var(--font-display); }
 .ph-pair-brand p { font-size: 14px; color: var(--ink-2); }
 
+.ph-pair-app { display: grid; gap: 8px; }
+.ph-pair-app a { min-height: 46px; color: var(--ink); text-decoration: none; }
+.ph-pair-app small { color: var(--ink-2); font-size: 12.5px; line-height: 1.4; }
 .ph-pair-form { display: grid; gap: 14px; }
 .ph-code-input {
   font-family: var(--font-mono);

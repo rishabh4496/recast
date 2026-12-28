@@ -1,7 +1,11 @@
 import { useState, type FormEvent } from "react";
 import { api, ApiError } from "../api/client";
 import { Button } from "../ui/ui";
+import { bridge } from "./bridge";
 import { suggestPhoneName } from "./format";
+
+/** An Android phone that shows this page in its browser, not in the app. */
+const onAndroid = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent) && !bridge();
 
 export type PairSeed = { code: string; fp: string };
 
@@ -84,6 +88,14 @@ export function PairScreen({ seed, computer, onPaired }: {
           <h1>Recast</h1>
           <p>{computer ? `Connect to ${computer}` : "Connect this phone to your computer"}</p>
         </div>
+
+        {onAndroid && (
+          <div className="ph-pair-app">
+            <a className="btn btn-soft" href="/recast.apk" download="recast.apk"><span aria-hidden>📲</span> Get the Android app</a>
+            <small>It takes files from other apps and tells you when a swap is done. Install it, then scan the code again
+              from inside the app. Or stay in the browser and connect below.</small>
+          </div>
+        )}
 
         <form className="ph-pair-form" onSubmit={(e) => void submit(e)}>
           <div className="ph-field">

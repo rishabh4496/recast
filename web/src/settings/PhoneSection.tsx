@@ -234,8 +234,9 @@ export function PhoneSection() {
                         </label>
                       ) : access.addresses[0] && <p className="phone-address"><span>Wi-Fi address</span><code>{access.addresses[0]}</code></p>}
                       <ol className="phone-steps">
-                        <li>Open the Recast app and scan this code, or scan it with your phone camera.</li>
-                        <li>On iPhone and other phones, the browser may warn about the certificate once. Compare its fingerprint below.</li>
+                        <li>The first time, scan this code with the phone's camera. The browser warns once, because Recast made its own certificate: tap Advanced, then Proceed.</li>
+                        <li>Tap “Get the Android app” there and install it. You can also <a href="/recast.apk" download="recast.apk">save the app here</a> and send it to your phone.</li>
+                        <li>Open the app and scan the code once more. Without the app, connect in the browser.</li>
                       </ol>
                       <Button look="ghost" onClick={() => setShowFingerprint((shown) => !shown)} aria-expanded={showFingerprint} aria-controls="phone-fingerprint">
                         {showFingerprint ? "Hide the certificate" : "Show the certificate"}
