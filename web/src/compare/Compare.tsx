@@ -21,9 +21,9 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
 const area = (face: TargetFace) => (face.box[2] - face.box[0]) * (face.box[3] - face.box[1]);
 const original: ModelCopy = { emoji: "🙂", name: "Original", line: "The frame as it is now." };
 
-/** The square around a face: the face with a margin of 60% of its size on each side. */
+/** The square around a face, with a margin of a third of its size on each side. */
 function faceCrop(face: TargetFace, size: Target): Crop {
-  const [x1, y1, x2, y2] = face.box, side = Math.min(size.width, size.height, Math.max(x2 - x1, y2 - y1) * 2.2);
+  const [x1, y1, x2, y2] = face.box, side = Math.min(size.width, size.height, Math.max(x2 - x1, y2 - y1) * 1.66);
   return {
     x: clamp((x1 + x2) / 2 - side / 2, 0, size.width - side), y: clamp((y1 + y2) / 2 - side / 2, 0, size.height - side), w: side, h: side,
   };
@@ -225,25 +225,27 @@ function Choices({ ready, close, again }: { ready: Ready; close(): void; again()
 
   return (
     <>
+      {!blocked && (
+        <div className="cmp-tools">
+          <Segmented label="What to show" value={faces && !faces.length ? "whole" : mode} onChange={(next) => { setMode(next); setSpot((s) => ({ ...s, u: 0.5, v: 0.5 })); }}
+            options={[{ value: "face", label: "Face", emoji: "🙂" }, { value: "whole", label: "Whole picture", emoji: "🖼️" }]} />
+          <Slider label="Zoom" emoji="🔍" value={spot.zoom} min={1} max={4} step={0.1} format={(v) => `${v.toFixed(1)}×`}
+            onChange={(zoom) => setSpot((s) => ({ ...s, zoom }))} />
+          {faces && faces.length > 1 && mode === "face" && (
+            <div className="cmp-faces" role="group" aria-label="Which face">
+              {faces.map((item, i) => (
+                <button key={item.id} type="button" className="cmp-face" aria-pressed={i === index} aria-label={`Face ${i + 1}`} title={`Face ${i + 1}`}
+                  onClick={() => choosePerson(i)}>
+                  <img src={item.thumb} alt="" draggable={false} />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       <div className="cmp-body">
         {blocked ? <Note message={blocked} again={again} /> : (
           <>
-            <div className="cmp-tools">
-              <Segmented label="What to show" value={faces && !faces.length ? "whole" : mode} onChange={(next) => { setMode(next); setSpot((s) => ({ ...s, u: 0.5, v: 0.5 })); }}
-                options={[{ value: "face", label: "Face", emoji: "🙂" }, { value: "whole", label: "Whole picture", emoji: "🖼️" }]} />
-              <Slider label="Zoom" emoji="🔍" value={spot.zoom} min={1} max={4} step={0.1} format={(v) => `${v.toFixed(1)}×`}
-                onChange={(zoom) => setSpot((s) => ({ ...s, zoom }))} />
-              {faces && faces.length > 1 && mode === "face" && (
-                <div className="cmp-faces" role="group" aria-label="Which face">
-                  {faces.map((item, i) => (
-                    <button key={item.id} type="button" className="cmp-face" aria-pressed={i === index} aria-label={`Face ${i + 1}`} title={`Face ${i + 1}`}
-                      onClick={() => choosePerson(i)}>
-                      <img src={item.thumb} alt="" draggable={false} />
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
             {faces && !faces.length && <p className="cmp-say">🔍 No face in this frame, so these are whole pictures.</p>}
             <section className="cmp-step" aria-labelledby="cmp-one">
               <h3 id="cmp-one">1. Face swapper</h3>

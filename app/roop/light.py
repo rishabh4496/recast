@@ -42,7 +42,8 @@ def match_light(face, original, matte, amount):
     small, size = (SMALL, SMALL), face.shape[1::-1]
     cover = cv2.resize(matte, small, interpolation=cv2.INTER_AREA)
     inside = cover > 0.5
-    if amount <= 0 or inside.sum() < 50:
+    amount *= min(inside.sum() / 100, 1)    # a few pixels of face say little about the light
+    if amount <= 0:
         return face
     new, old = (cv2.log(cv2.resize(picture, small, interpolation=cv2.INTER_AREA).astype(np.float32) + DARK) for picture in (face, original))
     weight = cover * _skin(new, inside) * _skin(old, inside)
