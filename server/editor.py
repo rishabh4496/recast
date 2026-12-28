@@ -226,6 +226,11 @@ def part_span(part, target, times):
 
 def frame_rate(target):
     """As a fraction, so that 29.97 stays 30000/1001 and nothing drifts over a long video."""
+    times = real_times(target)
+    if times is not None:       # the average would leave out frames wherever a phone was faster
+        pace = 1 / max(float(np.percentile(np.diff(times), 25)), 1 / 120)
+        if pace > target.fps * 1.01:
+            return Fraction(min((24, 25, 30, 48, 50, 60, 90, 120), key=lambda rate: abs(math.log(rate / pace))) if pace > 22 else max(1, round(pace)))
     return min(max(Fraction(target.fps).limit_denominator(1001), Fraction(1)), Fraction(120))
 
 
@@ -257,7 +262,9 @@ def filters(part, target, width, height, fit, rate, count, pad=3):
     # When frames are left out, the ones that are due stay: 0, 4, 8 at four times the speed. A little less than half
     # a frame does that, and leaves room for time stamps that are rounded to milliseconds.
     shift = f"+0.4/({rate})/TB" if target.fps * part.speed > float(rate) * 1.01 else ""
-    return ",".join([f"setpts=(PTS-STARTPTS)/{part.speed}{shift}", f"fps={rate}", *steps, "setsar=1",
+    # Without a successor `fps` would leave out the last frame of an uneven video.
+    hold = ["tpad=stop_mode=clone:stop=3"] if pad > 3 else []
+    return ",".join([*hold, f"setpts=(PTS-STARTPTS)/{part.speed}{shift}", f"fps={rate}", *steps, "setsar=1",
                      # The last frame may be missing by a hair, so there is one to spare.
                      f"tpad=stop_mode=clone:stop={pad},trim=end_frame={count}"])
 
@@ -387,7 +394,7 @@ class Editor:
                 job.progress = 0.97 * (done + min(frame, count)) / total
                 self._tell(job)
             self._video(job, part, target, folder / f"{index}.{ending}",
-                        filters(part, target, width, height, edit.fit, rate, count, 3 if times is None else count),
+                        filters(part, target, width, height, edit.fit, rate, count, 3 if times is None else max(count, 4)),
                         rate, count, progress)
             done += count
         job.message, job.progress = "Finishing", 0.97

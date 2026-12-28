@@ -423,6 +423,10 @@ class EditorTest(ApiCase):
         self.assertIsNotNone(real)
         self.assertEqual(len(real), 40)
 
+        _, data = self.result(self.start_edit([{"target_id": upload["id"], "start": 0, "end": 40}]))
+        numbers = [self.number(frame) for frame in self.video_frames(data, "mp4")[0]]
+        self.assertEqual(sorted(set(numbers)), list(range(40)))     # written fast enough for the fastest stretch
+
         for parts in ([{"target_id": upload["id"], "start": 8, "end": 28}],
                       [{"target_id": upload["id"], "start": 8, "end": 11},
                        {"target_id": upload["id"], "start": 11, "end": 28}]):

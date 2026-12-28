@@ -113,7 +113,7 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
     const video = videos[slot];
     const watch = (_: number, { mediaTime }: { mediaTime: number }) => {
       if (mine !== run) return;
-      const seen = frameAt(target, mediaTime), { end } = state().clips[at];
+      const seen = frameAt(targetMap().get(clip.target_id) ?? target, mediaTime), { end } = state().clips[at];
       if (seen >= end) return next();
       if (seen >= frame) { // not the last frame from before a jump
         write(timeOf(state().clips, at, seen, targetMap()));
