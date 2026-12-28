@@ -25,6 +25,9 @@ export function Jobs() {
 const isResumable = (job: Job) => (job.state === "cancelled" || job.state === "error") && job.can_resume;
 const keptPercent = (job: Job) => (job.total > 0 ? Math.min(100, Math.round((job.kept / job.total) * 100)) : 0);
 const jobNames = (job: Job) => job.targets.join(", ") || job.items.map((item) => item.name).join(", ") || "Clip";
+const jobMark = (job: Job) => job.kind === "draft"
+  ? <span className="job-kind" aria-label="Draft">Draft</span>
+  : job.kind === "redo" ? <span className="job-kind" aria-label="Fix: swaps only the bad places again" title="Swaps only the bad places again">Fix</span> : null;
 
 function arePhotos(job: Job, targets: Target[]) {
   if (job.items.length) return job.items.every((item) => item.kind === "image");
@@ -56,6 +59,7 @@ function Launch() {
   const target = useTarget();
   const running = useRunningJob();
   const startJob = useStore((s) => s.startJob);
+  const startDraft = useStore((s) => s.startDraft);
 
   const canStart = ready && missing === null;
   const facts = useMemo(
@@ -72,6 +76,14 @@ function Launch() {
           onClick={() => void startJob("current")}>
           {running ? "Queue another" : label}
         </Button>
+        {target?.kind === "video" && (
+          <Button className="job-draft" emoji="⚡" disabled={!canStart}
+            title="Half the size, no enhancer, much faster. Good for checking who gets which face."
+            aria-label="Quick draft. Half the size, no enhancer, much faster. Good for checking who gets which face."
+            onClick={() => void startDraft()}>
+            Quick draft
+          </Button>
+        )}
         {targetCount > 1 && (
           <Button emoji="🧺" disabled={!canStart} aria-describedby="job-launch-hint" onClick={() => void startJob("all")}>
             Swap all {targetCount}
@@ -105,7 +117,7 @@ function Running() {
   return (
     <section className="job-running" aria-label="Swap in progress">
       <div className="job-running-top">
-        <h3>Swap in progress <span aria-hidden>🪄</span></h3>
+        <h3>Swap in progress <span aria-hidden>🪄</span> {jobMark(job)}</h3>
         <p className="job-percent">{percent}%</p>
       </div>
       <div className="job-bar" role="progressbar" aria-label="Swap progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
@@ -159,6 +171,7 @@ function Queue() {
               <span aria-hidden>⏳</span>
               <span className="job-row-text">
                 <span className="job-row-name" title={names}>{names}</span>
+                {jobMark(job)}
                 {job.kept > 0 && <span className="job-row-note">goes on at {keptPercent(job)}%</span>}
               </span>
               <Button look="ghost" aria-label={`Cancel ${names}`} onClick={() => void cancelJob(job.id)}>Cancel</Button>
@@ -225,7 +238,10 @@ function UnfinishedRow({ job }: { job: Job }) {
 
   return (
     <li className="job-unfinished">
-      <p className="job-unfinished-name" title={names}>{names}</p>
+      <div className="job-unfinished-title">
+        <p className="job-unfinished-name" title={names}>{names}</p>
+        {jobMark(job)}
+      </div>
       <div className="job-bar job-bar-thin" role="progressbar" aria-label={`${names} progress`}
         aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
         <span className="job-bar-fill job-bar-fill-static" style={{ "--progress": ratio } as CSSProperties} />
@@ -267,8 +283,10 @@ const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [["day", 86400],
 
 function Shelf() {
   const results = useStore((s) => s.results);
+  const jobs = useStore((s) => s.jobs);
   const viewing = useStore((s) => s.viewing);
   const calm = useStore((s) => s.calm);
+  const fullJob = useStore((s) => s.fullJob);
   const newest = useMemo(() => [...results].sort((a, b) => b.created - a.created), [results]);
   const [arrived, setArrived] = useState<string[]>([]);
   const previous = useRef<string[] | null>(null);
@@ -288,6 +306,11 @@ function Shelf() {
   }, [results]);
 
   if (!newest.length) return null; // the launch button already says what to do
+  const draft = newest.find((result) => result.name === viewing && result.draft);
+  const draftJob = draft && jobs.find((job) => job.kind === "draft" && job.state === "done" && job.results.includes(draft.name));
+  const fullItems = jobs.filter((job) => job.kind === "swap" && (job.state === "queued" || job.state === "running")).flatMap((job) => job.items);
+  const fullAlreadyQueued = Boolean(draftJob?.items.some((item) => fullItems.some((full) =>
+    full.target_id === item.target_id && full.start === item.start && full.end === item.end)));
   return (
     <section aria-label={`Your swaps, ${newest.length} finished`}>
       <ul className="job-shelf">
@@ -296,6 +319,11 @@ function Shelf() {
             arrived={!calm && arrived.includes(result.name)} />
         ))}
       </ul>
+      {draft && (draftJob
+        ? fullAlreadyQueued
+          ? <p className="job-draft-full-hint">Full quality is already queued or running.</p>
+          : <Button className="job-draft-full" look="soft" emoji="🚀" onClick={() => void fullJob(draftJob.id)}>Swap in full quality</Button>
+        : <p className="job-draft-full-hint">Start it again from the video.</p>)}
     </section>
   );
 }
@@ -310,11 +338,12 @@ function ResultCard({ result, viewing, arrived }: { result: Result; viewing: boo
   };
   return (
     <li className={arrived ? "job-card is-new" : "job-card"}>
-      <button type="button" aria-label={`Show ${result.name}`} aria-pressed={viewing} title={`${result.name}\n${timeAgo(result.created)}`}
+      <button type="button" aria-label={`${result.draft ? "Draft result. " : ""}Show ${result.name}`} aria-pressed={viewing} title={`${result.name}\n${timeAgo(result.created)}`}
         onClick={() => view(viewing ? null : result.name)}
         onPointerEnter={(event) => play(event.currentTarget.firstElementChild, true)} onPointerLeave={(event) => play(event.currentTarget.firstElementChild, false)}
         onFocus={(event) => play(event.currentTarget.firstElementChild, true)} onBlur={(event) => play(event.currentTarget.firstElementChild, false)}>
         {result.kind === "video" ? <video src={src} muted playsInline preload="metadata" /> : <img src={src} alt="" loading="lazy" />}
+        {result.draft && <span className="job-result-badge" aria-label="Draft">Draft</span>}
       </button>
     </li>
   );
