@@ -9,6 +9,8 @@ export type Source = { id: string; name: string; pictures: number; thumb: string
 export type Target = {
   id: string; name: string; kind: "image" | "video"; width: number; height: number;
   frames: number; fps: number; duration: number;
+  /** Set when the frames are not evenly timed. `times` is then the start of each frame, from the start of the file, once loaded. */
+  timed?: boolean; times?: number[] | null;
 };
 /** A face found in a target. `box` is x1, y1, x2, y2 in target pixels. */
 export type TargetFace = {

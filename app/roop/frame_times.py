@@ -62,6 +62,19 @@ def real_times(path, frames, fps):
     return times
 
 
+def player_times(path, frames, fps):
+    """Like `real_times`, for the clock of a browser: that also needs them if an even video starts late."""
+    times = real_times(path, frames, fps)
+    if times is None and str(path).lower().endswith((".mp4", ".mov", ".mkv", ".webm")):
+        try:
+            start = float(_ffprobe(str(path), "-read_intervals", "%+#1", "-show_entries", "packet=pts_time", "-of", "csv=p=0").split(b",")[0])
+        except ValueError:
+            start = 0
+        if start > 0.005:
+            times = start + np.arange(frames) / fps
+    return None if times is None else np.round(times, 6).tolist()
+
+
 def go_to(capture, number, path, last=None):
     """Jump, so that the next picture `capture` reads is frame `number`, counting from 0.
     `last` is the last frame that will be read from there on, if there are more."""

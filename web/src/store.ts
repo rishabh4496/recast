@@ -739,3 +739,17 @@ export function missingFor(state: State, targetId: string): string | null {
 
 export const useTarget = () => useStore((s) => s.targets.find((target) => target.id === s.targetId) ?? null);
 export const useRunningJob = () => useStore((s) => s.jobs.find((job) => job.state === "running") ?? null);
+
+// A file whose frames are not evenly timed gets their real times once, when it first shows up in the list.
+const asked = new Set<string>();
+useStore.subscribe((state, before) => {
+  if (state.targets === before.targets) return;
+  for (const target of state.targets) {
+    if (!target.timed || target.times !== undefined || asked.has(target.id)) continue;
+    asked.add(target.id);
+    void api.frameTimes(target.id).then(
+      (times) => useStore.setState((s) => ({ targets: s.targets.map((t) => (t.id === target.id ? { ...t, times } : t)) })),
+      () => asked.delete(target.id),
+    );
+  }
+});

@@ -41,6 +41,7 @@ export const api = {
   orderSources: (ids: string[]) => send<Source[]>("PUT", "/api/sources/order", { ids }),
   deleteSource: (id: string) => send<void>("DELETE", `/api/sources/${id}`),
   targets: () => get<Target[]>("/api/targets"),
+  frameTimes: (id: string) => get<number[] | null>(`/api/targets/${id}/times`),
   addTargets: (files: File[]) => upload<Target[]>("/api/targets", files),
   copyTarget: (id: string) => send<Target>("POST", `/api/targets/${id}/copy`),
   deleteTarget: (id: string) => send<void>("DELETE", `/api/targets/${id}`),

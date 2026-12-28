@@ -80,6 +80,10 @@ def main(source_picture, target_picture):
             make_video(target_picture, clip)
             subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-display_rotation", "90", "-i", str(clip),
                             "-c", "copy", str(phone)], check=True)
+            uneven = Path(folder, "uneven.mp4")     # pictures 20 to 39 last twice as long
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(clip), "-vf", "setpts='(N+clip(N-20,0,20))/(25*TB)'",
+                            "-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "copy", str(uneven)], check=True)
+            slow = add("targets", uneven)
             video, rotated = add("targets", clip), add("targets", phone)
 
             for attempt in ("preview, first", "preview, again"):
@@ -112,6 +116,12 @@ def main(source_picture, target_picture):
             assert run("stopped", video, cancel_at=5, expect="cancelled") is None
             assert last["can_resume"] and last["kept"] >= 4, last
             check_video(finish("carried on", post(f"/api/jobs/{last['id']}/resume").json()), 50, "h264")
+            assert run("uneven, stopped", slow, cancel_at=25, expect="cancelled") is None
+            path = finish("uneven, carried on", post(f"/api/jobs/{last['id']}/resume").json())
+            shown = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "frame=pts_time", "-of", "csv=p=0", str(path)],
+                                   capture_output=True, text=True, check=True).stdout.replace(",", " ").split()
+            expected = [(n + min(max(n - 20, 0), 20)) / 25 for n in range(50)]
+            assert len(shown) == 50 and all(abs(float(a) - b) < 0.003 for a, b in zip(shown, expected)), shown
             assert not list(Path(folder, "jobs").iterdir()), "job leftovers"
             run("photo after stopping", photo)
     print("OK")

@@ -1,4 +1,6 @@
 """API behaviour with a stand-in engine, so no models are needed."""
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -259,6 +261,31 @@ class ApiTest(ApiCase):
             self.assertEqual(self.client.post("/api/jobs", json=body).status_code, status)
         body["targets"][0]["paint"] = [paint[0], paint[0]]
         self.assertEqual(self.client.post("/api/jobs", json=body).status_code, 422)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+    def test_uneven_video_gives_its_real_frame_times(self):
+        """A phone's frames are not spaced evenly: /times gives each frame's real time; an evenly timed file gives null."""
+        even = Path(self.dir.name, "even.avi")  # OpenCV writes frames evenly
+        writer = cv2.VideoWriter(str(even), cv2.VideoWriter_fourcc(*"MJPG"), 25, (64, 48))
+        for n in range(30):
+            writer.write(np.full((48, 64, 3), n * 8, np.uint8))
+        writer.release()
+        uneven = Path(self.dir.name, "uneven.mp4")  # frames from 10 on come 8 frame times late
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(even), "-vf", "setpts='if(gte(N,10),N+8,N)/(25*TB)'",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(uneven)], check=True, timeout=120)
+        ids = {}
+        for path in (even, uneven):
+            info = self.upload("targets", path.name, path.read_bytes()).json()[0]
+            ids[path.name] = info["id"]
+        self.assertIsNone(self.client.get(f"/api/targets/{ids['even.avi']}/times").json())
+        times = self.client.get(f"/api/targets/{ids['uneven.mp4']}/times").json()
+        self.assertEqual(len(times), 30)
+        self.assertAlmostEqual(times[0], 0, places=3)
+        self.assertAlmostEqual(times[9], 9 / 25, places=3)
+        self.assertAlmostEqual(times[10], 18 / 25, places=3)
+        for number in (0, 9, 10, 21, 29):       # the still picture is the frame itself, not one nearby
+            picture = self.client.get(f"/api/targets/{ids['uneven.mp4']}/frames/{number}").content
+            self.assertAlmostEqual(cv2.imdecode(np.frombuffer(picture, np.uint8), 1).mean(), number * 8, delta=3)
 
     def test_bad_input_is_refused(self):
         source, target = self.ready()

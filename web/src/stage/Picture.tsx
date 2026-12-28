@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { fileUrl, frameUrl } from "../api/client";
+import { frameAt, timeOf } from "../api/timing";
 import type { Target } from "../api/types";
 import { PaintSurface } from "../paint/PaintSurface";
 import { useStore } from "../store";
@@ -99,7 +100,7 @@ function Player({ target, still }: { target: Target; still: Still | null }) {
     if (!element || !playing) return;
     const { setFrame, setPlaying, toast } = useStore.getState();
     const trim = () => useStore.getState().trims[target.id] ?? [0, target.frames];
-    const seek = (frame: number) => { element.currentTime = (frame + 0.5) / target.fps; };
+    const seek = (frame: number) => { element.currentTime = timeOf(target, frame); };
     let active = true, request = 0, reported = useStore.getState().frame;
     const report = (frame: number) => { reported = frame; setFrame(frame); };
     const restart = () => { seek(trim()[0]); element.play().catch(() => {}); };
@@ -110,7 +111,7 @@ function Player({ target, still }: { target: Target; still: Still | null }) {
     };
     const onFrame = (_: number, { mediaTime }: VideoFrameCallbackMetadata) => {
       if (!active) return;
-      const frame = Math.round(mediaTime * target.fps), [start, end] = trim();
+      const frame = frameAt(target, mediaTime), [start, end] = trim();
       if (frame >= end) restart();
       else if (frame >= start) report(frame);
       setVisible(true);

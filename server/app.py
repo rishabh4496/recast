@@ -398,6 +398,11 @@ def create_app(engine=None, data_dir=None):
         target = find(targets, target_id, "file")
         return FileResponse(target.path, media_type=mimetypes.guess_type(target.path.name)[0])
 
+    @app.get("/api/targets/{target_id}/times")
+    def target_times(target_id: str):
+        """Seconds at which each frame is shown, for a file that is not evenly timed; null for the others."""
+        return find(targets, target_id, "file").times
+
     @app.get("/api/targets/{target_id}/frames/{index}")
     def target_frame(target_id: str, index: int, width: Annotated[int | None, Query(ge=16, le=4096)] = None):
         frame = find(targets, target_id, "file").frame(index)

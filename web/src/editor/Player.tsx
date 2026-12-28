@@ -1,6 +1,7 @@
 // Plays the edit part after part. Two video elements take turns: while one plays, the other waits on the first frame of the next part.
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { fileUrl, soundUrl } from "../api/client";
+import { frameAt, timeOf as frameTime } from "../api/timing";
 import { Layer } from "./Layer";
 import { locate, startOf, timeOf, totalSeconds, type Clip, type Size } from "./model";
 import { targetMap, useEditor, useTargets } from "./store";
@@ -58,11 +59,11 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
 
   /** Put a part into a video element and wait there on `frame`. */
   const cue = (which: Slot, clip: Clip, frame: number) => {
-    const video = videos[which], fps = targetMap().get(clip.target_id)!.fps, time = (frame + 0.5) / fps;
+    const video = videos[which], target = targetMap().get(clip.target_id)!, time = frameTime(target, frame);
     clips[which] = clip;
     if (video.dataset.id !== clip.target_id) { video.src = fileUrl(clip.target_id); video.dataset.id = clip.target_id; }
     video.defaultPlaybackRate = video.playbackRate = clip.speed;
-    if (Math.abs(video.currentTime - time) > 0.4 / fps) video.currentTime = time;
+    if (Math.abs(video.currentTime - time) > 0.4 / target.fps) video.currentTime = time;
   };
   const cueNext = () => {
     const next = state().clips[index + 1];
@@ -86,11 +87,11 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
   };
 
   const start = (at: number, frame: number) => {
-    const mine = ++run, clip = state().clips[at], fps = targetMap().get(clip.target_id)!.fps;
+    const mine = ++run, clip = state().clips[at], target = targetMap().get(clip.target_id)!;
     index = at;
     // The other element may also have played this part before, and stand at the end of it.
     const waiting = other(slot), standby = videos[waiting], ready = clips[waiting]?.key === clip.key && standby.readyState >= 2 && !standby.seeking
-      && Math.abs(standby.currentTime - (frame + 0.5) / fps) < 0.4 / fps;
+      && Math.abs(standby.currentTime - frameTime(target, frame)) < 0.4 / target.fps;
     if (ready) slot = waiting;
     for (const video of videos) if (video !== videos[slot]) video.pause();
     if (unplayable.has(clip.target_id)) {
@@ -112,7 +113,7 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
     const video = videos[slot];
     const watch = (_: number, { mediaTime }: { mediaTime: number }) => {
       if (mine !== run) return;
-      const seen = Math.round(mediaTime * fps), { end } = state().clips[at];
+      const seen = frameAt(target, mediaTime), { end } = state().clips[at];
       if (seen >= end) return next();
       if (seen >= frame) { // not the last frame from before a jump
         write(timeOf(state().clips, at, seen, targetMap()));

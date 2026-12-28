@@ -1,5 +1,6 @@
 // What an edit is made of, and the arithmetic around it. The sizes and frame counts match server/editor.py.
 import type { EditPart, EditRequest, Sound, Target } from "../api/types";
+import { frameAt, frameStart, timeOf as frameTime } from "../api/timing";
 
 /** A part of the edit. `key` tells parts of the same file apart. Frames count from 0, `end` is exclusive. */
 export type Clip = EditPart & { key: string };
@@ -28,7 +29,7 @@ const limit = (value: number, low: number, high: number) => Math.min(high, Math.
 /** Seconds a part takes in the finished video; 0 for a photo. */
 export const seconds = (clip: Clip, targets: Targets) => {
   const target = targets.get(clip.target_id);
-  return target?.fps ? (clip.end - clip.start) / target.fps / clip.speed : 0;
+  return target?.fps ? (frameStart(target, clip.end) - frameStart(target, clip.start)) / clip.speed : 0;
 };
 export const totalSeconds = (clips: Clip[], targets: Targets) => clips.reduce((sum, clip) => sum + seconds(clip, targets), 0);
 /** When a part begins in the finished video. */
@@ -38,17 +39,17 @@ export const startOf = (clips: Clip[], index: number, targets: Targets) => total
 export function locate(clips: Clip[], time: number, targets: Targets): { index: number; clip: Clip; frame: number } | null {
   let rest = Math.max(0, time);
   for (const [index, clip] of clips.entries()) {
-    const long = seconds(clip, targets), fps = targets.get(clip.target_id)?.fps ?? 0;
+    const long = seconds(clip, targets), target = targets.get(clip.target_id);
     if (rest < long || index === clips.length - 1)
-      return { index, clip, frame: limit(clip.start + Math.floor(rest * clip.speed * fps + 1e-6), clip.start, clip.end - 1) };
+      return { index, clip, frame: limit(target ? frameAt(target, frameStart(target, clip.start) + rest * clip.speed) : clip.start, clip.start, clip.end - 1) };
     rest -= long;
   }
   return null;
 }
 /** The moment of the finished video in the middle of this frame of a part; `locate` finds the same frame again. */
 export function timeOf(clips: Clip[], index: number, frame: number, targets: Targets) {
-  const clip = clips[index], fps = targets.get(clip.target_id)?.fps;
-  return startOf(clips, index, targets) + (fps ? (limit(frame, clip.start, clip.end - 1) - clip.start + 0.5) / fps / clip.speed : 0);
+  const clip = clips[index], target = targets.get(clip.target_id);
+  return startOf(clips, index, targets) + (target?.fps ? (frameTime(target, limit(frame, clip.start, clip.end - 1)) - frameStart(target, clip.start)) / clip.speed : 0);
 }
 
 export type Size = { width: number; height: number };

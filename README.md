@@ -61,6 +61,10 @@ A video is saved piece by piece while it is swapped. If you stop it, or the comp
 and the finished video looks as if it had never stopped. An unfinished video takes space on the disk until you carry on
 or **Throw away**. **Start over** in Batch swaps it again from the first frame. Photos are swapped again from the start.
 
+### Phone videos
+Phones do not take pictures at an even pace: 30 per second in daylight, 20 in the dark, with small pauses. The result
+shows every frame for as long as the original did, so sound and picture stay together, and it keeps all sound tracks.
+
 ### Painted masks
 
 **Paint** above the picture (key **B**) lets you decide by hand what gets swapped: **Keep original** for glasses, hair or

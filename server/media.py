@@ -50,11 +50,20 @@ class Target:
     has_audio: bool = False
     faces: dict = field(default_factory=dict)  # face id -> (face, thumbnail, frame)
     people: dict = field(default_factory=dict)  # person id -> embedding, see Engine.people
+    times: list | None = None  # when each frame is shown, None if that is simply frame / fps
 
     def info(self):
         return {"id": self.id, "name": self.name, "kind": self.kind, "width": self.width,
                 "height": self.height, "frames": self.frames, "fps": round(self.fps, 3),
-                "duration": round(self.frames / self.fps, 3) if self.fps else 0}
+                "duration": round(self.length(), 3), "timed": self.times is not None}
+
+    def length(self):
+        """Seconds from the start of the file to the end of its last frame, as the frames are timed."""
+        if not self.fps:
+            return 0
+        if self.times and len(self.times) >= self.frames:
+            return self.times[self.frames - 1] + 1 / self.fps
+        return self.frames / self.fps
 
     def frame(self, index):
         """Frame `index`, counting from 0."""
@@ -66,9 +75,10 @@ class Target:
         elif self.kind == "image":
             frame = cv2.imdecode(np.fromfile(self.path, np.uint8), cv2.IMREAD_COLOR)
         else:
+            from roop.frame_times import go_to
             capture = cv2.VideoCapture(str(self.path))
             try:
-                capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+                go_to(capture, index, str(self.path))
                 frame = capture.read()[1]
             finally:
                 capture.release()
@@ -89,11 +99,14 @@ def open_target(target_id, name, path: Path):
     if ext not in VIDEOS | {".webp"}:
         raise MediaError(f"{name}: this file type is not supported")
     from roop.capturer import get_video_frame_total
+    from roop.frame_times import player_times
     frames = get_video_frame_total(str(path))
     fps = detect_fps(str(path)) or 0
     if frames < 1 or not 0 < fps < 1000:
         raise MediaError(f"{name} is not a readable video")
-    target = Target(target_id, name, path, "video", 0, 0, frames, fps)
+    target = Target(target_id, name, path, "video", 0, 0, frames, fps, times=player_times(path, frames, fps))
+    if target.times:  # OpenCV can count more frames than the file has (WebM estimates them); the timed frames are the real ones
+        target.frames = min(frames, len(target.times))
     target.height, target.width = target.frame(0).shape[:2]
     return target
 
