@@ -25,8 +25,11 @@ export function Queue() {
       if (current) current.jobs.push(job);
       else groups.set(key, { title: job.batch || "Single clip", jobs: [job], created: job.created });
     }
-    return [...groups.entries()].sort((a, b) => b[1].created - a[1].created);
-  }, [jobs]);
+    // what is being swapped first, then what is waiting, then the newest finished ones
+    const turn = (group: { jobs: Job[] }) => Math.min(...group.jobs.map((job) =>
+      job.state === "running" ? -1 : job.state === "queued" ? waitingPosition.get(job.id) ?? 0 : Infinity));
+    return [...groups.entries()].sort(([, a], [, b]) => (turn(a) === turn(b) ? b.created - a.created : turn(a) - turn(b)));
+  }, [jobs, waitingPosition]);
   const running = useMemo(() => jobs.find((job) => job.state === "running") ?? null, [jobs]);
   const activeKey = running ? groupKey(running) : queued[0] ? groupKey(queued[0]) : null;
   const activeGroup = activeKey ? grouped.find(([key]) => key === activeKey)?.[1] ?? null : null;

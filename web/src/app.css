@@ -62,7 +62,10 @@ button { font-family: inherit; }
 .gpu meter::-webkit-meter-optimum-value { background: var(--accent); } .gpu meter::-webkit-meter-suboptimum-value { background: var(--bad); }
 .gpu meter::-moz-meter-bar { background: var(--accent); }
 
-.pages { display: flex; gap: 3px; padding: 3px; margin-right: auto; border: 1px solid var(--line); border-radius: calc(var(--radius-s) + 4px); background: var(--panel); }
+/* the animation runs behind the bar, so its texts need a ground of their own */
+.engine, .gpu { min-height: 34px; padding: 0 12px; border-radius: var(--radius-s); background: var(--panel); backdrop-filter: blur(var(--blur)); }
+
+.pages { backdrop-filter: blur(var(--blur)); display: flex; gap: 3px; padding: 3px; margin-right: auto; border: 1px solid var(--line); border-radius: calc(var(--radius-s) + 4px); background: var(--panel); }
 .pages button { position: relative; display: flex; align-items: center; gap: 7px; min-height: 34px; padding: 0 13px; border: 0; border-radius: var(--radius-s); background: none; color: var(--ink-2); font: 650 13px/1 var(--font-body); white-space: nowrap; cursor: pointer; transition: background 0.2s, color 0.2s, transform 0.35s var(--spring); }
 .pages button:hover { color: var(--ink); background: var(--raise); } .pages button:active { transform: scale(0.95); }
 .pages button[aria-current] { background: var(--accent); color: var(--accent-ink); }
