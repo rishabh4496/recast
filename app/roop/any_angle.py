@@ -31,6 +31,7 @@ SCANNER_SHARE = 0.6        # the large detector may be this unsure: every hit is
 CROP = 384                 # upright cut-out: the face takes about half of it
 FACE_SCALE = 1.75          # size of the 112 px ArcFace template inside the cut-out
 CONFIRM = 0.6              # share of the detection threshold needed in the cut-out
+LEAST = 0.25               # but never less than this, or a blurred light counts as a face
 SIDEWAYS = (45.0, 65.0)    # yaw over which the 68 landmarks lose their say to the detector
 
 TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
@@ -160,12 +161,13 @@ def _best_per_place(hits):
 def measure(analyser, frame, points, threshold, skip=()):
     """The face near `points`, measured upright, or None if there is none."""
     model = analyser.det_model
+    enough = max(threshold * CONFIRM, min(threshold, LEAST))
     for attempt in range(3):
         matrix = similarity(points, _CROP_TEMPLATE)
         if not 1e-3 < scale_of(matrix) < 100:
             return None
         crop = warp_shrinking(frame, matrix, (CROP, CROP))
-        hits = [hit for hit in _detect(model, crop, threshold * CONFIRM)
+        hits = [hit for hit in _detect(model, crop, enough)
                 if _same_place(hit[2], _CROP_TEMPLATE)]
         if not hits:
             return None
@@ -183,7 +185,7 @@ def measure(analyser, frame, points, threshold, skip=()):
     # steadier than the best one: the detector, the detector on the mirrored
     # face, and the 68 landmarks. The last ones are unreliable in profile, and
     # collapse on a deeply bowed head, which shows in their size.
-    mirrored = _with_mirror(model, crop, found, threshold * CONFIRM)
+    mirrored = _with_mirror(model, crop, found, enough)
     if mirrored is None and score < TURNED_MIN_SCORE * threshold / 0.5:
         return None     # an ear or a hand looks like a face from one side only
     found = found if mirrored is None else mirrored
