@@ -54,6 +54,13 @@ sound of a video or puts music under it, and saves a frame as a photo, as a file
 Open it with **Edit** next to a file in Cast, or on a finished swap. **Swap again** on a finished swap puts that file
 back among the files to change. Every edit is a new file in `data/output`; the original files never change.
 
+### Carry on after a stop
+
+A video is saved piece by piece while it is swapped. If you stop it, or the computer restarts, it waits under
+**Unfinished** next to the swap button (and in **Batch**): **Carry on** continues from there with the settings it had,
+and the finished video looks as if it had never stopped. An unfinished video takes space on the disk until you carry on
+or **Throw away**. **Start over** in Batch swaps it again from the first frame. Photos are swapped again from the start.
+
 ### Painted masks
 
 **Paint** above the picture (key **B**) lets you decide by hand what gets swapped: **Keep original** for glasses, hair or
@@ -69,6 +76,12 @@ starts. Reloading or closing the page removes the paint.
 | AlphaFace | Strong likeness at 256 px, slower |
 | InSwapper | Closest likeness to the source face |
 
+### Try all models
+
+**Try all** above the picture swaps the current frame with every face swapper and every enhancer, and shows the pictures
+side by side with the time each one takes. Zoom in, drag to look around, click the best ones and choose **Use these**.
+Models that are not on the computer yet are only downloaded when you ask for them there.
+
 ### Enhancers
 
 | Enhancer | Notes |
@@ -83,6 +96,10 @@ starts. Reloading or closing the page removes the paint.
 texture and light a little differently in every frame; this averages the change over time, following the motion of the
 video, and lets go at a blink, an opening mouth or a cut. The face flickers less and loses a little fine detail.
 The still preview cannot show it.
+
+**Match the light** (in the **Enhance** tab, 70% by default) gives the new face the light and skin tone of the scene: dark
+rooms, coloured lamps, light from one side. In black and white films and old photos the new face loses its colour too.
+It costs next to no time and hardly changes the likeness; 0% turns it off.
 
 Models that are not part of the default settings are downloaded when they are first used.
 
@@ -146,6 +163,20 @@ for (const name of job.results)
   await writeFile(name, Buffer.from(await (await fetch(`${api}/results/${encodeURIComponent(name)}`)).arrayBuffer()));
 ```
 
+### Unfinished jobs
+
+A stopped or failed job with a video has `can_resume` set, and `kept` says how many frames are safe. It stays in
+`data/jobs` and in the list of jobs, also after a restart, until it is finished or deleted.
+
+```bash
+curl -X POST http://127.0.0.1:8600/api/jobs/JOB/cancel    # stop it
+curl -X POST http://127.0.0.1:8600/api/jobs/JOB/resume    # carry on where it was
+curl -X DELETE http://127.0.0.1:8600/api/jobs/JOB         # throw it away
+```
+
+`POST /api/preview` swaps one frame: the same `source_ids` and `options` as a job, with one `target_id` and a `frame`.
+It answers with a JPEG. With `"measure": true` the header `X-Swap-Seconds` leaves out the time to load the models.
+
 ### Editor
 
 Edits run in the background, one after another. Each finished edit is a new result, and the files it is made from never
@@ -198,11 +229,11 @@ While an edit runs, the event socket at `/api/events` tells its state and how fa
 | `app/roop` | The swap engine |
 | `server` | The web server and its API |
 | `web` | The page, made with React |
-| `data` | Your results, face sets, settings and presets (not in git) |
+| `data` | Your results, unfinished videos, face sets, settings and presets (not in git) |
 | `app/models` | Downloaded models (not in git) |
 | `pinokio.js`, `install.js`, `start.js`, `update.js`, `reset.js` | The Pinokio launcher |
 
-**Tests:** `python -m unittest discover -s tests` in `app`, and `python -m unittest server.tests.test_api` here.
+**Tests:** `python -m unittest discover -s tests` in `app`, and `python -m unittest discover -s server/tests -t .` here.
 
 ## Licence
 

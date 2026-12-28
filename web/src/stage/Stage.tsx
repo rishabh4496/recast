@@ -72,6 +72,7 @@ function Editor({ target, viewport, stage }: { target: Target; viewport: Viewpor
   const still = useStill(target);
   const livePreview = useStore((s) => s.livePreview), setLivePreview = useStore((s) => s.setLivePreview);
   const paintMode = useStore((s) => s.paintMode), setPaintMode = useStore((s) => s.setPaintMode);
+  const setComparing = useStore((s) => s.setComparing);
   const width = planeWidth(target, mode);
   useEffect(() => viewport.setMedia(width, target.height), [viewport, width, target]);
   useEffect(() => { if (paintMode) setMode((old) => (old === "original" ? old : "swapped")); }, [paintMode]);
@@ -105,6 +106,8 @@ function Editor({ target, viewport, stage }: { target: Target; viewport: Viewpor
             <span aria-hidden>🖌️</span><span>Paint</span></button>
           <button type="button" className="stage-tool" aria-pressed={loupe} title="Magnifier: original and swapped" onClick={() => setLoupe(!loupe)}>
             <span aria-hidden>🔍</span><span>Magnify</span></button>
+          <button type="button" className="stage-tool" title="Swap this frame with every model and pick the best" onClick={() => setComparing(true)}>
+            <span aria-hidden>🧪</span><span>Try all</span></button>
           <button type="button" className="stage-tool" aria-pressed={livePreview} title="Swap the current frame automatically" onClick={() => setLivePreview(!livePreview)}>
             <span aria-hidden>{livePreview ? "🟢" : "⚪"}</span><span>Live</span></button>
           <button type="button" className="stage-tool" title="Full screen" onClick={fullscreen}><span aria-hidden>🖥️</span><span>Full screen</span></button>
