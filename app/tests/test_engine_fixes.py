@@ -224,7 +224,7 @@ class VideoJobs(unittest.TestCase):
     def test_audio_the_container_cannot_hold_is_converted(self):
         silent, final = (str(Path(self.dir.name, n)) for n in ("silent.webm", "final.webm"))
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", self.clip, "-an", "-c:v", "libvpx-vp9", silent], check=True)
-        self.assertTrue(ffmpeg.restore_audio(silent, self.clip, 0, 20, final))
+        self.assertTrue(ffmpeg.restore_audio(silent, self.clip, [(0, 20 / 25)], final))
         probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", final],
                                capture_output=True, text=True).stdout.split()
         self.assertEqual(sorted(probe), ["audio", "video"])

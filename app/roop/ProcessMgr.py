@@ -9,6 +9,7 @@ from roop.any_angle import TEMPLATE, move, scale_of, similarity, warp_shrinking
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.paint import match as match_paint
 from roop.parts import WARM_UP, Parts, fingerprint
+from roop.frame_times import go_to
 from roop.light import match_light
 from roop.steady import Link, steady
 from roop.face_util import get_all_faces_auto, get_face_analyser, measure_face, rotate_anticlockwise, rotate_clockwise
@@ -355,10 +356,11 @@ class ProcessMgr():
                 update()
 
 
-    def _read_frames(self, source_video, frame_start, frame_end, out, counted_from=None):
-        """Decode into the queue `out`, ending with None."""
+    def _read_frames(self, source_video, frame_start, frame_end, out, times, counted_from=None):
+        """Decode into the queue `out`, ending with None, and note in `times` when each frame is shown."""
         try:
-            for frame in self._frames(source_video, frame_start, frame_end, counted_from):
+            for frame, time in self._frames(source_video, frame_start, frame_end, counted_from):
+                times.append(time)
                 while roop.globals.processing:
                     try:
                         out.put(frame, timeout=0.2)
@@ -374,26 +376,37 @@ class ProcessMgr():
 
     @staticmethod
     def _frames(source_video, frame_start, frame_end, counted_from=None):
-        """`counted_from`: get to `frame_start` by reading every frame since this one, not by a jump."""
+        """Each frame with its time in seconds. `counted_from`: get to `frame_start` by reading every frame since this one, not by a jump."""
         if source_video.lower().endswith('.webp'):  # animated, OpenCV cannot decode it
             import roop.capturer as capturer
             with capturer._capture_lock:    # a preview may load another file
                 capturer._load_animated_webp(source_video)
                 frames = capturer._awebp_frames or []
-            yield from frames[frame_start:frame_end if frame_end > frame_start else None]
+            for frame in frames[frame_start:frame_end if frame_end > frame_start else None]:
+                yield frame, None
             return
         cap = cv2.VideoCapture(source_video)
         try:
+            length = 1 / (cap.get(cv2.CAP_PROP_FPS) or 25)
+            time, timed = None, not source_video.lower().endswith('.gif')    # a new GIF gets an even pace
             number = frame_start if counted_from is None else counted_from
             if number > 0:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, number)
+                go_to(cap, number, source_video, frame_end - 1)
             while number < frame_start and roop.globals.processing and cap.grab():
                 number += 1
             while frame_end <= frame_start or number < frame_end:
                 ret, frame = cap.read()
                 if not ret:
                     return
-                yield frame
+                if timed:       # phones and screen recorders do not take pictures at an even pace
+                    shown = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+                    if time is None:
+                        time = shown if shown > 0 else number * length
+                    elif shown > time:
+                        time = shown
+                    else:       # two frames at once, or a file without times
+                        time += 0.001 if time - shown < 0.005 else length
+                yield frame, time
                 number += 1
         finally:
             cap.release()
@@ -426,13 +439,15 @@ class ProcessMgr():
             return frame
 
 
-    def _write_frames(self, results, parts, warm_up, progress):
-        """Write finished frames in order. `results` holds (future, who was followed), then None.
+    def _write_frames(self, results, times, parts, warm_up, progress):
+        """Write finished frames in order. `results` holds (future, who was followed), then None,
+        and `times` when they are shown.
         The first `warm_up` frames have been written before the video was stopped."""
         last, reused = None, 0
         failed = self.num_failed_frames - parts.failed()
         while (result := results.get()) is not None:
             source, frame = result[0].result()
+            time = times.popleft()
             if frame is REUSE_LAST:
                 reused += 1
                 frame = last if last is not None and reused <= self.options.max_num_reuse_frame else source
@@ -443,7 +458,7 @@ class ProcessMgr():
                 continue
             if self.worker_error is None and roop.globals.processing:
                 try:
-                    parts.add(source, frame, result[1], self.num_failed_frames - failed)
+                    parts.add(source, frame, result[1], self.num_failed_frames - failed, time)
                 except Exception as exc:
                     self._fail(exc)
             progress()
@@ -521,8 +536,9 @@ class ProcessMgr():
 
     def run_batch_inmem(self, source_video, target_video, frame_start, frame_end, fps, threads:int = 1, skip_audio=False, paints=()):
         self.skipped_frame_indices = []     # those of the video before would cut the sound of this one
+        self.sound_spans = []       # the seconds of the input that the result shows
         if source_video.lower().endswith('.webp'):
-            frames = list(self._frames(source_video, frame_start, frame_end))
+            frames = [frame for frame, _ in self._frames(source_video, frame_start, frame_end)]
             height, width = frames[0].shape[:2] if frames else (0, 0)
             frame_count = len(frames)
             del frames
@@ -550,7 +566,7 @@ class ProcessMgr():
             self._swap_rest(parts, source_video, frame_start, frame_end, threads, paints)
         self.skipped_frame_indices = parts.dropped()
         if roop.globals.processing:
-            parts.join(run_ffmpeg, target_video, fps)
+            self.sound_spans = parts.join(run_ffmpeg, target_video, fps, frame_start)
 
 
     def _swap_rest(self, parts, source_video, frame_start, frame_end, threads, paints):
@@ -564,17 +580,17 @@ class ProcessMgr():
             self.met_before = [{**one, "identity": np.float32(one["identity"])} for one in before["people"]]
             # In some files a jump does not land on the right frame.
             seen = None
-            for seen in self._frames(source_video, begin, begin + warm_up):
+            for seen, _ in self._frames(source_video, begin, begin + warm_up):
                 pass
             if seen is None or fingerprint(seen) != before["check"]:
                 counted_from = frame_start
 
         # Both queues are short: they bound how many pictures are in memory.
-        frames, results = Queue(4), Queue(threads + 2)
+        frames, results, times = Queue(4), Queue(threads + 2), deque()
         progress_bar_format = '{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]'
         with tqdm(total=self.total_frames, initial=parts.frames, desc='Processing', unit='frames', dynamic_ncols=True, bar_format=progress_bar_format) as progress:
-            reader = Thread(target=self._read_frames, args=(source_video, begin, frame_end, frames, counted_from))
-            writer = Thread(target=self._write_frames, args=(results, parts, warm_up, lambda: self.update_progress(progress)))
+            reader = Thread(target=self._read_frames, args=(source_video, begin, frame_end, frames, times, counted_from))
+            writer = Thread(target=self._write_frames, args=(results, times, parts, warm_up, lambda: self.update_progress(progress)))
             reader.start()
             writer.start()
             self._swap_frames(frames, results, threads, paints, begin, begin + warm_up)

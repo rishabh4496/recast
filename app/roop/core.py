@@ -362,16 +362,7 @@ def batch_process(files:list[ProcessEntry]) -> None:
                     pathlib.Path(os.path.dirname(destination)).mkdir(parents=True, exist_ok=True)
 
                     if not skip_audio:
-                        skipped = getattr(process_mgr, 'skipped_frame_indices', [])
-                        if skipped:
-                            ok = ffmpeg.restore_audio_dropping_frames(
-                                video_file_name, v.filename, skipped, fps,
-                                v.startframe, v.endframe, destination)
-                            if not ok:
-                                # Fall back to plain restore (better than silence)
-                                ok = ffmpeg.restore_audio(video_file_name, v.filename, v.startframe, v.endframe, destination)
-                        else:
-                            ok = ffmpeg.restore_audio(video_file_name, v.filename, v.startframe, v.endframe, destination)
+                        ok = ffmpeg.restore_audio(video_file_name, v.filename, process_mgr.sound_spans, destination)
                         if ok and os.path.isfile(destination):
                             os.remove(video_file_name)
                         else:

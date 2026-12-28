@@ -95,6 +95,7 @@ class ContainersTest(unittest.TestCase):
         with mock.patch("builtins.print"):
             manager.run_batch_inmem(str(source or self.source), str(output), start,
                                     start + frame_count if end is None else end, fps, 2)
+        self.spans = manager.sound_spans
         return manager
 
     def assert_beeps(self, path, expected_frames, fps):
@@ -189,7 +190,7 @@ class ContainersTest(unittest.TestCase):
         self.assertEqual(read_numbers(output), list(range(FRAME_COUNT)))
         self.assert_timing(output, FRAME_COUNT, FPS)
         final = self.root / "beeps-final.mp4"
-        self.assertTrue(ffmpeg.restore_audio(str(output), str(source), 0, FRAME_COUNT, str(final)))
+        self.assertTrue(ffmpeg.restore_audio(str(output), str(source), self.spans, str(final)))
         self.assert_beeps(final, pulse_frames, FPS)
 
         skipped = (3, 23, 45)
@@ -201,8 +202,7 @@ class ContainersTest(unittest.TestCase):
         kept_markers = tuple(frame - sum(number < frame for number in skipped) for frame in pulse_frames)
         self.assertEqual(read_numbers(skip_video), [number for number in range(FRAME_COUNT) if number not in skipped])
         skip_final = self.root / "beeps-skipped-final.mp4"
-        self.assertTrue(ffmpeg.restore_audio_dropping_frames(
-            str(skip_video), str(source), list(skipped), FPS, 0, FRAME_COUNT, str(skip_final)))
+        self.assertTrue(ffmpeg.restore_audio(str(skip_video), str(source), self.spans, str(skip_final)))
         self.assert_beeps(skip_final, kept_markers, FPS)
 
         trim_dir = self.root / "trimmed"
@@ -212,7 +212,7 @@ class ContainersTest(unittest.TestCase):
         self.assertEqual(read_numbers(trimmed), list(range(7, 43)))
         self.assert_timing(trimmed, 36, FPS)
         trim_final = self.root / "beeps-trimmed-final.mp4"
-        self.assertTrue(ffmpeg.restore_audio(str(trimmed), str(source), 7, 43, str(trim_final)))
+        self.assertTrue(ffmpeg.restore_audio(str(trimmed), str(source), self.spans, str(trim_final)))
         self.assert_beeps(trim_final, (15,), FPS)
 
 

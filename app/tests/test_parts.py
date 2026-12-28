@@ -45,9 +45,14 @@ class PartsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.source = tempfile.TemporaryDirectory()
-        cls.clip = str(Path(cls.source.name, "clip.mp4"))
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-s", f"{SIZE}x{SIZE}", "-pix_fmt", "bgr24", "-r", "30000/1001",
-                        "-i", "-", "-pix_fmt", "yuv420p", cls.clip], input=b"".join(numbered(i).tobytes() for i in range(FRAMES)), check=True)
+        cls.clip = cls.make_clip("30000/1001")
+
+    @classmethod
+    def make_clip(cls, fps):
+        folder = Path(tempfile.mkdtemp(dir=cls.source.name))
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-s", f"{SIZE}x{SIZE}", "-pix_fmt", "bgr24", "-r", str(fps),
+                        "-i", "-", "-pix_fmt", "yuv420p", folder / "clip.mp4"], input=b"".join(numbered(i).tobytes() for i in range(FRAMES)), check=True)
+        return str(folder / "clip.mp4")
 
     @classmethod
     def tearDownClass(cls):
@@ -103,6 +108,7 @@ class PartsTest(unittest.TestCase):
                 self.setUp()
                 g.video_encoder = "libvpx-vp9" if kind == "webm" else "libx264"
                 self.out = self.out.with_suffix(f".{kind}")
+                self.clip = self.make_clip(fps)
                 self.run_job(33, fps=fps)
                 self.run_job(fps=fps)
                 self.assertEqual(self.result(), list(range(FRAMES)))
@@ -193,7 +199,7 @@ class PartsTest(unittest.TestCase):
                 source, result = str(Path(self.dir.name, "sound.mp4")), str(Path(self.dir.name, "result.mp4"))
                 subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", self.clip, "-f", "lavfi", "-i", f"sine=440:d={seconds}",
                                 "-c:v", "copy", "-c:a", "aac", source], check=True)
-                self.assertTrue(ffmpeg.restore_audio_dropping_frames(str(self.out), source, dropped, 30000 / 1001, 0, FRAMES, result))
+                self.assertTrue(ffmpeg.restore_audio(str(self.out), source, [(0, 2 / 30), (3 / 30, 3.003)] if dropped else [(0, 3.003)], result))
                 self.assertEqual(len(read(result)), FRAMES)
                 length = float(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=duration",
                                                "-of", "csv=p=0", result], capture_output=True, text=True).stdout)
@@ -208,8 +214,12 @@ class PartsTest(unittest.TestCase):
             file.setparams((1, 2, rate, 0, "NONE", ""))
             file.writeframes(samples.tobytes())
         skipped = list(range(1, 700, 3))
+        spans, first = [], 0
+        for number in [*skipped, frames]:
+            spans.append((first / fps, number / fps))
+            first = number + 1
         with cut.open("wb") as file:
-            self.assertIn("48000", ffmpeg._cut_sound(source, 0, frames, skipped, fps, file))
+            self.assertIn("48000", ffmpeg._cut_sound(source, 0, spans, file))
         edges = [round(number / fps * rate) for number in range(frames + 1)]
         expected = np.concatenate([samples[edges[n]:edges[n + 1]] for n in range(frames) if n not in set(skipped)])
         np.testing.assert_array_equal(np.frombuffer(cut.read_bytes(), np.int16), expected)

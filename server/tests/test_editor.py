@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from server.editor import Part, Stopped, change_picture, part_size, whole
+from server.editor import Part, Stopped, change_picture, part_size, real_times, whole
 from server.media import open_target
 from server.tests.test_api import ApiCase
 
@@ -384,6 +384,67 @@ class EditorTest(ApiCase):
                                                                        "frame": 0}).status_code, 404)
         no_sound = self.client.post("/api/editor/sounds", files=[("files", ("silent.mp4", self.clips["tall.mp4"]))])
         self.assertEqual(no_sound.status_code, 400)
+
+    def test_uneven_frame_timing_cuts_join_and_sound(self):
+        root = Path(self.fixture_dir.name)
+        cfr_path = root / "a.mp4"
+        cfr_target = open_target("cfr", "a.mp4", cfr_path)
+        self.assertIsNone(real_times(cfr_target))
+
+        times, t = [], 0.0
+        for index in range(40):
+            times.append(t)
+            t += (1 / 30 if index < 20 else 1 / 15) + (0.4 if index == 10 else 0.0)
+        vfr_dir = root / "vfr"
+        vfr_dir.mkdir(exist_ok=True)
+        for index in range(40):
+            cv2.imwrite(str(vfr_dir / f"f{index}.png"), number_frame(index, 96, 64))
+        listing = vfr_dir / "list.txt"
+        stops = [*times, t]
+        listing.write_text("".join(f"file 'f{i}.png'\noption framerate 1000\nduration {stops[i + 1] - stops[i]:.6f}\n"
+                                   for i in range(40)), "utf-8")
+        samples = np.zeros(int((t + 0.1) * 48000), np.int16)
+        for index in (5, 10, 25):
+            start = int(times[index] * 48000)
+            samples[start:start + 1200] = (np.sin(np.arange(1200) * 0.2) * 22000).astype(np.int16)
+        wav = vfr_dir / "sound.wav"
+        import wave
+        with wave.open(str(wav), "wb") as handle:
+            handle.setparams((1, 2, 48000, 0, "NONE", ""))
+            handle.writeframes(samples.tobytes())
+        vfr = vfr_dir / "vfr.mp4"
+        run("ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(listing), "-i", str(wav),
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-pix_fmt", "yuv420p", "-fps_mode", "vfr",
+            "-c:a", "aac", "-b:a", "128k", str(vfr))
+
+        upload = self.upload("targets", "vfr.mp4", vfr.read_bytes()).json()[0]
+        target = open_target(upload["id"], "vfr.mp4", Path(self.dir.name, "uploads", upload["id"], f"{upload['id']}.mp4"))
+        real = real_times(target)
+        self.assertIsNotNone(real)
+        self.assertEqual(len(real), 40)
+
+        for parts in ([{"target_id": upload["id"], "start": 8, "end": 28}],
+                      [{"target_id": upload["id"], "start": 8, "end": 11},
+                       {"target_id": upload["id"], "start": 11, "end": 28}]):
+            with self.subTest(parts=parts):
+                _, data = self.result(self.start_edit(parts))
+                frames, count, info = self.video_frames(data, "mp4")
+                numbers = [self.number(frame) for frame in frames]
+                self.assertEqual(numbers[0], 8)
+                self.assertEqual(numbers[-1], 27)
+                expected_duration = real[28] - real[8]
+                video = next(stream for stream in info["streams"] if stream["codec_type"] == "video")
+                self.assertAlmostEqual(float(video["duration"]), expected_duration, delta=0.06)
+                audio = self.audio(data, "mp4")
+                beeps, last = [], -100000
+                for index in np.flatnonzero(np.abs(audio) > 0.14):
+                    if index - last > 4800:
+                        beeps.append(index / 48000)
+                    last = index
+                self.assertEqual(len(beeps), 2)
+                for beep, frame_index in zip(beeps, (10, 25)):
+                    shown = numbers.index(frame_index) * float(video["duration"]) / count
+                    self.assertLess(abs(beep - shown), 1 / target.fps + 0.005)
 
 
 if __name__ == "__main__":

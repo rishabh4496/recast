@@ -181,8 +181,47 @@ def probe(path):
     streams, file = info.get("streams", []), info.get("format", {})
     video = next((s for s in streams if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")), {})
     return {"audio": any(s.get("codec_type") == "audio" for s in streams), "matrix": video.get("color_space"),
+            "start": number(file.get("start_time")),
             "delay": max(0.0, number(video.get("start_time")) - number(file.get("start_time"))),
             "duration": number(file.get("duration"))}
+
+
+def real_times(target):
+    """When each frame is shown, if that is not simply frame / fps, otherwise None."""
+    from roop.frame_times import real_times
+    return real_times(target.path, target.frames, target.fps)
+
+
+def part_span(part, target, times):
+    """Real timing of `part` as (duration, video_seek, video_t, audio_seek).
+
+    Seeks are relative to `format.start_time`; None means start at the beginning without `-ss`.
+    `video_t` None means read to the end of the file.
+    """
+    n = len(times)
+    s = min(part.start, n - 1)
+    e = min(max(part.end, 1), n)
+    if e <= s:
+        s = e - 1
+    file_start = probe(str(target.path))["start"]
+    frame_step = 1 / float(Fraction(target.fps).limit_denominator(1001))
+    t_start = times[s]
+    if e < n:
+        t_end = times[e]
+        video_end = (times[e - 1] + times[e]) / 2
+    else:
+        step = times[-1] - times[-2]
+        t_end = times[-1] + (step if 0 < step < 1 else frame_step)
+        video_end = None
+    duration = max(t_end - t_start, frame_step)
+    if s == 0:
+        video_seek = None
+    else:
+        mid = (times[s - 1] + times[s]) / 2 if times[s - 1] < times[s] else times[s] - 0.0005
+        video_seek = max(0.0, mid - file_start)
+    video_t = None if video_end is None else max(0.001, video_end - file_start - (video_seek or 0.0))
+    audio_seek = t_start - file_start
+    return duration, video_seek, video_t, audio_seek if audio_seek > 0 else None
 
 
 def frame_rate(target):
@@ -190,7 +229,7 @@ def frame_rate(target):
     return min(max(Fraction(target.fps).limit_denominator(1001), Fraction(1)), Fraction(120))
 
 
-def filters(part, target, width, height, fit, rate, count):
+def filters(part, target, width, height, fit, rate, count, pad=3):
     """The ffmpeg filters that turn a stretch of the file into `count` frames of the result."""
     turned = target.width, target.height
     steps = []
@@ -220,7 +259,7 @@ def filters(part, target, width, height, fit, rate, count):
     shift = f"+0.4/({rate})/TB" if target.fps * part.speed > float(rate) * 1.01 else ""
     return ",".join([f"setpts=(PTS-STARTPTS)/{part.speed}{shift}", f"fps={rate}", *steps, "setsar=1",
                      # The last frame may be missing by a hair, so there is one to spare.
-                     f"tpad=stop_mode=clone:stop=3,trim=end_frame={count}"])
+                     f"tpad=stop_mode=clone:stop={pad},trim=end_frame={count}"])
 
 
 class Stopped(Exception):
@@ -331,21 +370,25 @@ class Editor:
         width, height = (edit.width, edit.height) if edit.width else part_size(edit.parts[0], targets[0])
         width, height = [max(2, 2 * whole(side / 2)) for side in (width, height)]
 
-        counts = [max(1, round(Fraction(part.end - part.start) / Fraction(target.fps).limit_denominator(1001)
-                               / Fraction(part.speed).limit_denominator(1000) * rate))
-                  for part, target in zip(edit.parts, targets)]
+        all_times = [real_times(target) for target in targets]
+        counts = [max(1, round((Fraction(part.end - part.start) / Fraction(target.fps).limit_denominator(1001)
+                                / Fraction(part.speed).limit_denominator(1000) * rate)
+                               if times is None else
+                               (part_span(part, target, times)[0] / float(part.speed) * float(rate))))
+                  for part, target, times in zip(edit.parts, targets, all_times)]
         total, done = sum(counts), 0
         sound = edit.format != "gif" and (edit.music is not None or (
             edit.keep_sound and any(part.volume and probe(str(t.path))["audio"] for part, t in zip(edit.parts, targets))))
         ending = "webm" if edit.format == "webm" else "mp4"
-        for index, (part, target, count) in enumerate(zip(edit.parts, targets, counts)):
+        for index, (part, target, count, times) in enumerate(zip(edit.parts, targets, counts, all_times)):
             job.message = "Making the video" if len(counts) == 1 else f"Making part {index + 1} of {len(counts)}"
 
             def progress(frame):
                 job.progress = 0.97 * (done + min(frame, count)) / total
                 self._tell(job)
             self._video(job, part, target, folder / f"{index}.{ending}",
-                        filters(part, target, width, height, edit.fit, rate, count), rate, count, progress)
+                        filters(part, target, width, height, edit.fit, rate, count, 3 if times is None else count),
+                        rate, count, progress)
             done += count
         job.message, job.progress = "Finishing", 0.97
         self._tell(job)
@@ -380,9 +423,16 @@ class Editor:
         elif target.path.suffix == ".gif":  # its frames can last differently long, but count as equally long everywhere in Recast
             source = ["-i", str(target.path)]
             chain = f"trim=start_frame={part.start}:end_frame={part.end},settb=1/90000,setpts=N/({fps})/TB,{chain}"
-        else:  # half a frame early, so that rounded time stamps cannot drop the first one
-            seek = ["-ss", f"{delay + (part.start - 0.5) / float(fps):.6f}"] if part.start else []
-            source = [*seek, "-t", f"{(part.end - part.start) / float(fps) + (0 if part.start else delay):.6f}", "-i", str(target.path)]
+        else:
+            times = real_times(target)
+            if times is None:  # half a frame early, so that rounded time stamps cannot drop the first one
+                seek = ["-ss", f"{delay + (part.start - 0.5) / float(fps):.6f}"] if part.start else []
+                source = [*seek, "-t", f"{(part.end - part.start) / float(fps) + (0 if part.start else delay):.6f}", "-i", str(target.path)]
+            else:
+                _, video_seek, video_t, _ = part_span(part, target, times)
+                seek = ["-ss", f"{video_seek:.6f}"] if video_seek is not None else []
+                limit = ["-t", f"{video_t:.6f}"] if video_t is not None else []
+                source = [*seek, *limit, "-i", str(target.path)]
         if edit.format == "webm":
             codec = ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", VIDEO_QUALITY["webm"][edit.quality], "-deadline", "good", "-cpu-used", "4", "-row-mt", "1"]
         elif edit.format == "gif":
@@ -403,12 +453,19 @@ class Editor:
                 written += wanted
                 info, left = probe(str(target.path)), wanted * 4  # two channels of two bytes
                 if edit.keep_sound and part.volume and info["audio"]:
-                    fps = Fraction(target.fps).limit_denominator(1001)
+                    times = real_times(target)
+                    if times is None:
+                        fps = Fraction(target.fps).limit_denominator(1001)
+                        seek = ["-ss", f"{info['delay'] + part.start / float(fps):.6f}"]
+                        length = (part.end - part.start) / float(fps)
+                    else:
+                        length, _, _, audio_seek = part_span(part, target, times)
+                        seek = ["-ss", f"{audio_seek:.6f}"] if audio_seek is not None else []
                     tempo = [2.0] * (part.speed > 2) + [0.5] * (part.speed < 0.5)
                     tempo.append(part.speed / (tempo[0] if tempo else 1))
                     chain = [f"aresample={RATE}:async=1:first_pts=0", "aformat=channel_layouts=stereo",
                              *(f"atempo={value}" for value in tempo if value != 1), f"volume={part.volume}"]
-                    args = ["-ss", f"{info['delay'] + part.start / float(fps):.6f}", "-t", f"{(part.end - part.start) / float(fps):.6f}",
+                    args = [*seek, "-t", f"{length:.6f}",
                             "-i", str(target.path), "-map", "0:a:0", "-vn", "-af", ",".join(chain), "-f", "s16le", "-ar", RATE, "-ac", "2", "-"]
                     with tempfile.TemporaryFile() as log, self._started(job, args, stdout=subprocess.PIPE, stderr=log) as process:
                         while left and (data := process.stdout.read(min(left, 1 << 20))):
