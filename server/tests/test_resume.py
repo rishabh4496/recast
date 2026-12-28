@@ -9,11 +9,13 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import cv2
 import numpy as np
 from fastapi.testclient import TestClient
 
+from server import jobs
 from server.app import create_app
 from server.engine import EngineError
 from server.tests.test_api import FakeEngine, LOCAL, PICTURE
@@ -289,6 +291,33 @@ class ResumeTest(unittest.TestCase):
         job, _ = self.add_video()
         info = self.wait_job(self.client, job["id"])
         self.assertEqual((info["state"], info["can_resume"]), ("error", False))
+
+    def test_power_cut_while_the_results_are_handed_out(self):
+        self.engine.release.clear()
+        job, target = self.add_video()
+        self.stop_running(job)
+        state = next((self.data / "jobs" / job["id"] / "parts").iterdir()) / "state.json"
+        state.write_text(json.dumps({"frames": 9, "parts": [], "done": True}), "utf-8")
+        self.engine.release.set()
+        self.engine.run = lambda *_: 0      # everything is done and the file has gone out already
+        self.client.post(f"/api/jobs/{job['id']}/resume")
+        self.assertEqual(self.wait_job(self.client, job["id"])["state"], "done")
+
+    def test_too_late_to_stop(self):
+        saving, go_on = threading.Event(), threading.Event()
+        save = jobs.save_result
+
+        def slowly(*args):
+            saving.set()
+            go_on.wait(3)
+            return save(*args)
+        with mock.patch.object(jobs, "save_result", slowly):
+            job, _ = self.add_video()
+            self.assertTrue(saving.wait(3))
+            self.client.post(f"/api/jobs/{job['id']}/cancel")
+            go_on.set()
+            info = self.wait_job(self.client, job["id"])
+        self.assertEqual((info["state"], len(info["results"])), ("done", 1))
 
     def test_broken_job_json_is_wiped(self):
         self.close_server(self.client)

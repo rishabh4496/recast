@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .media import clean_name, save_result
 from .options import SwapOptions
-from .unfinished import kept_frames, load, mark, prepare
+from .unfinished import is_done, kept_frames, load, mark, prepare, result_of
 
 FINISHED = {"done", "cancelled", "error"}
 
@@ -260,17 +260,21 @@ class JobQueue:
                     job.kept = kept_frames(job, folder)
                 self._tell(job)
 
+        # A video that is done but has no file was handed out just before the computer went off.
+        handed_out = {target.id for target, *_ in job.items if is_done(target, folder) and not result_of(target, folder)}
         failed = self.engine.run([(t.path, start, end, t.fps, paints) for t, start, end, paints in job.items], folder,
                                  job.options, job.face_sets, job.target_faces, progress)
-        if job.cancelled:
-            return "cancelled", "Stopped"
+        with self.lock:
+            if job.cancelled:
+                return "cancelled", "Stopped"
+            job.finishing = True    # too late to stop: the results are handed out
         stamp = time.strftime("%Y%m%d-%H%M%S")
         missing = []
         for target, *_ in job.items:
-            # exactly one file per input; "__temp" files are leftovers of a failed step
-            made = next((f for f in folder.glob(f"{target.path.stem}.*") if f.stat().st_size), None)
+            made = result_of(target, folder)
             if made is None:
-                missing.append(target.name)
+                if target.id not in handed_out:
+                    missing.append(target.name)
                 continue
             result = save_result(made, self.store.output, f"{clean_name(target.name)[0]} recast {stamp}{made.suffix}")
             job.results.append(result.name)

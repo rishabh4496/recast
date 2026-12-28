@@ -78,18 +78,27 @@ def load(job):
     job.items = [(target, start, end, paint) for (target, start, end, _), paint in zip(job.items, paints)]
 
 
+def result_of(target, folder):
+    """The finished file, or None. "__temp" files are leftovers of a failed step."""
+    return next((path for path in folder.glob(f"{target.path.stem}.*") if path.stat().st_size), None)
+
+
+def _parts(target, folder):
+    try:
+        state = json.loads((folder / "parts" / target.path.stem / "state.json").read_text("utf-8"))
+        return state if isinstance(state["frames"], int) else {"frames": 0}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"frames": 0}
+
+
+def is_done(target, folder):
+    return _parts(target, folder).get("done", False)
+
+
 def kept_frames(job, folder):
     """How many frames of the job are safely on disk."""
-    kept = 0
-    for target, start, end, _ in job.items:
-        if target.kind == "image":
-            kept += any(path.stat().st_size for path in folder.glob(f"{target.path.stem}.*"))
-            continue
-        try:
-            kept += min(json.loads((folder / "parts" / target.path.stem / "state.json").read_text("utf-8"))["frames"], end - start)
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-    return kept
+    return sum(bool(result_of(target, folder)) if target.kind == "image" else min(_parts(target, folder)["frames"], end - start)
+               for target, start, end, _ in job.items)
 
 
 def _restore(folder):
