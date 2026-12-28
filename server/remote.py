@@ -342,7 +342,7 @@ class PhoneAccess:
         self.error = None
         self.gate = Gate(ctx.app, self)
         self.server, self.server_task, self.sock = None, None, None
-        self._attempts, self._global_attempts = {}, []
+        self._misses = {}       # address -> when it sent a wrong code
         self._online = {}
         self._available = None
         self._lock = asyncio.Lock()
@@ -532,21 +532,15 @@ class PhoneAccess:
         else:
             self._online[device_id] = count - 1
 
-    def failed(self, scope):
-        """Counts a wrong code. Answers how many seconds this address has to wait, None if it need not."""
-        address = scope.get("client", ("unknown",))[0]
+    def _too_many(self, address):
+        """Seconds until this address may try another code, None if it may now. A code has 8 of 31 characters and
+        lives for 5 minutes, so that these limits leave nobody a chance to guess it. Wrong codes do not end
+        the right one: else a stranger in the network could keep the user from pairing."""
         now = time.monotonic()
-        events = [stamp for stamp in self._attempts.get(address, []) if now - stamp < 60]
-        events.append(now)
-        self._attempts[address] = events
-        return max(1, int(60 - (now - events[0]))) if len(events) > 10 else None
-
-    def _global_limited(self):
-        now = time.monotonic()
-        self._global_attempts = [stamp for stamp in self._global_attempts if now - stamp < 60]
-        if len(self._global_attempts) >= 30:
-            return max(1, int(60 - (now - self._global_attempts[0])))
-        self._global_attempts.append(now)
+        self._misses = {one: recent for one, stamps in self._misses.items() if (recent := [stamp for stamp in stamps if now - stamp < 60])}
+        mine, everyone = self._misses.get(address, []), [stamp for stamps in self._misses.values() for stamp in stamps]
+        if len(mine) >= 10 or len(everyone) >= 300:
+            return max(1, int(60 - (now - min(mine or everyone))))
         return None
 
     @staticmethod
@@ -690,12 +684,14 @@ class PhoneAccess:
             qr = self._qr(url)
         except Exception:
             raise HTTPException(503, "Phone access could not make a pairing QR code") from None
-        self.pairing = {"code": code, "url": url, "qr": qr, "expires": time.time() + 300, "tries": 0}
+        self.pairing = {"code": code, "url": url, "qr": qr, "expires": time.time() + 300}
         self._event()
         return {key: self.pairing[key] for key in ("code", "url", "qr", "expires")}
 
     def pair(self, code, name, scope):
-        limited = self._global_limited()
+        # this runs on the event loop and does not wait for anything, so that no code works twice
+        address = (scope.get("client") or ("unknown",))[0]
+        limited = self._too_many(address)
         if limited:
             raise HTTPException(429, "Too many pairing attempts. Try again shortly.", headers={"Retry-After": str(limited)})
         pairing = self.pairing
@@ -706,14 +702,7 @@ class PhoneAccess:
         actual = pairing["code"] if is_live else "????????"
         matches = hmac.compare_digest(entered.encode("ascii", "replace"), actual.encode("ascii"))
         if not is_live or not matches:
-            if pairing:
-                pairing["tries"] = pairing.get("tries", 0) + 1
-                if pairing["tries"] >= 5:
-                    self.pairing = None
-                    self._event()
-            retry = self.failed(scope)
-            if retry:
-                raise HTTPException(429, "Too many pairing attempts. Try again shortly.", headers={"Retry-After": str(retry)})
+            self._misses.setdefault(address, []).append(time.monotonic())
             raise HTTPException(401, "That pairing code is not valid")
         if not self.on or len(self.devices) >= 20:
             self.pairing = None

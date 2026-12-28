@@ -150,15 +150,17 @@ class PhoneCase(ApiCase):
     def test_failed_codes_are_limited_and_code_is_one_use(self):
         client = self.enable()
         pairing = self.client.post("/api/phone/pairing", json={}).json()
-        for _ in range(5):
-            wrong = client.post(self.base + "/api/phone/pair", json={"code": "????????", "name": "Phone"})
-            self.assertEqual(wrong.status_code, 401)
-        self.assertIsNone(self.phone.pairing)
-        self.assertEqual(client.post(self.base + "/api/phone/pair", json={"code": pairing["code"], "name": "Phone"}).status_code, 401)
-        for attempt in range(6):
-            wrong = client.post(self.base + "/api/phone/pair", json={"code": "????????", "name": "Phone"})
-        self.assertEqual(wrong.status_code, 429)
-        self.assertIn("retry-after", wrong.headers)
+        def attempt(code):
+            return client.post(self.base + "/api/phone/pair", json={"code": code, "name": "Phone"})
+        for _ in range(10):
+            self.assertEqual(attempt("????????").status_code, 401)
+        blocked = attempt(pairing["code"])
+        self.assertEqual(blocked.status_code, 429, "nobody may go on guessing, not even with the right code")
+        self.assertIn("retry-after", blocked.headers)
+        self.phone._misses = {"192.168.1.66": self.phone._misses.popitem()[1]}      # it was somebody else
+        self.assertEqual(attempt(pairing["code"]).status_code, 200, "a stranger must not end the pairing")
+        client.cookies.clear()
+        self.assertEqual(attempt(pairing["code"]).status_code, 401)
 
     def test_removed_phone_is_told_so_and_can_pair_again(self):
         token, device = self.pair()
@@ -199,11 +201,10 @@ class PhoneCase(ApiCase):
         self.assertTrue(_private_client({"client": ("100.100.1.2", 1)}))
         self.assertFalse(_private_client({"client": ("203.0.113.7", 1)}))
         client = self.enable()
-        for attempt in range(31):
-            self.phone._attempts.clear()
-            response = client.post(self.base + "/api/phone/pair", json={"code": "????????", "name": "Phone"})
-            self.assertEqual(response.status_code, 429 if attempt == 30 else 401)
-        self.phone._global_attempts.clear()
+        self.phone._misses = {f"192.168.1.{index}": [time.monotonic()] * 9 for index in range(34)}
+        self.assertEqual(client.post(self.base + "/api/phone/pair", json={"code": "????????", "name": "Phone"}).status_code, 429)
+        self.phone._misses = {f"192.168.1.{index}": [time.monotonic() - 61] * 9 for index in range(34)}
+        self.assertEqual(client.post(self.base + "/api/phone/pair", json={"code": "????????", "name": "Phone"}).status_code, 401)
         self.phone.devices = [{"id": f"{index:032x}", "name": "Phone", "created": time.time(),
                                "last_seen": time.time(), "token_hash": f"{index:064x}"}
                               for index in range(20)]

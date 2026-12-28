@@ -12,9 +12,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.Executors
 
 class ShareReceiverActivity : AppCompatActivity() {
+    private companion object {      // for files that wait in the app until it is connected
+        const val MAX_SAVED = 50
+        const val KEEP_FREE = 1L shl 30
+    }
+
     private lateinit var store: SecureStore
     private lateinit var statusText: TextView
     private val io = Executors.newSingleThreadExecutor()
@@ -98,24 +104,29 @@ class ShareReceiverActivity : AppCompatActivity() {
         io.execute {
             val dir = store.pendingShareDir()
             var copiedCount = 0
-            for (uri in uris) {
+            for (uri in uris.take(MAX_SAVED - (dir.list()?.size ?: 0).coerceAtMost(MAX_SAVED))) {
+                var unfinished: File? = null
                 try {
                     val originalName = queryDisplayName(uri) ?: "shared_${System.currentTimeMillis()}"
                     val safeName = Pinning.sanitizeFileName(originalName, "shared_${System.currentTimeMillis()}")
                     val dest = uniqueFile(dir, safeName)
+                    unfinished = dest
                     contentResolver.openInputStream(uri)?.use { input ->
                         FileOutputStream(dest).use { output ->
                             val buf = ByteArray(RecastHttpClient.BUFFER_SIZE)
                             while (true) {
                                 val read = input.read(buf)
                                 if (read <= 0) break
+                                if (dir.usableSpace < KEEP_FREE) throw IOException("The phone is almost full")
                                 output.write(buf, 0, read)
                             }
                             output.flush()
                         }
                     } ?: continue
+                    unfinished = null
                     copiedCount++
                 } catch (_: Exception) {
+                    unfinished?.delete()
                 }
             }
             runOnUiThread {
