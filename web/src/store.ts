@@ -127,6 +127,15 @@ const save = (key: string, value: unknown) => {
   } catch { /* private window */ }
 };
 const savedTheme = saved<ThemeId>("theme", themes[0].id);
+/** The saved options. GPEN 512 was the default before GPEN Zero, so a saved one moves over, once. */
+const savedOptions = () => {
+  const options = saved<Partial<SwapOptions>>("options", {});
+  if (saved("optionsVersion", 1) < 2) {
+    if (options.enhancer === "gpen") save("options", { ...options, enhancer: "gpen_zero" });
+    save("optionsVersion", 2);
+  }
+  return saved<Partial<SwapOptions>>("options", {});
+};
 const savedPrefs = (() => {
   const prefs = { ...PREFS, ...saved<Partial<Prefs>>("prefs", {}) };
   return effects.some((effect) => effect.id === prefs.effect) ? prefs : { ...prefs, effect: PREFS.effect };
@@ -221,7 +230,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         const trims = Object.fromEntries(targets.map((t) => [t.id, get().trims[t.id] ?? ([0, t.frames] as Trim)]));
         set({
           catalogue, targets, results, trims, presets, settings, facesets: null,
-          shared: get().shared ?? { options: { ...catalogue.defaults, ...pick(saved("options", {}), catalogue.defaults) }, sourceId: null },
+          shared: get().shared ?? { options: { ...catalogue.defaults, ...pick(savedOptions(), catalogue.defaults) }, sourceId: null },
           targetId: targets.some((t) => t.id === targetId) ? targetId : (targets[0]?.id ?? null),
         });
         checkSources(sources);

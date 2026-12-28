@@ -7,7 +7,7 @@ const ENHANCERS: Record<string, ModelCopy> = {
   none: { emoji: "🪞", name: "None", line: "The raw swap, fastest." },
   gpen_zero: { emoji: "💎", name: "GPEN Zero", line: "GPEN 256 and 1024 in one: quick on small faces, finest on close-ups, and true to the swap." },
   gpen_256: { emoji: "⚡", name: "GPEN 256", line: "The fastest. Fine for small faces, soft in close-ups." },
-  gpen: { emoji: "🌿", name: "GPEN 512", line: "Crisp and natural, a good default." },
+  gpen: { emoji: "🌿", name: "GPEN 512", line: "Crisp, with stronger contrast than GPEN Zero." },
   gpen_1024: { emoji: "🔬", name: "GPEN 1024", line: "The most skin detail, for close-ups." },
   gfpgan: { emoji: "🧼", name: "GFPGAN", line: "Smooth and clean." },
   codeformer: { emoji: "🛠️", name: "CodeFormer", line: "Rebuilds badly damaged or blurry faces." },
@@ -65,15 +65,15 @@ export const QUICK_LOOKS: {
     id: "balanced",
     emoji: "⚖️",
     label: "Balanced",
-    patch: { resolution: 256, enhancer: "gpen", enhancer_blend: 0.8, swap_steps: 1 },
-    matches: (o) => o.resolution === 256 && o.enhancer === "gpen" && o.enhancer_blend === 0.8 && o.swap_steps === 1,
+    patch: { resolution: 256, enhancer: "gpen_zero", enhancer_blend: 0.8, swap_steps: 1 },
+    matches: (o) => o.resolution === 256 && o.enhancer === "gpen_zero" && o.enhancer_blend === 0.8 && o.swap_steps === 1,
   },
   {
     id: "best",
     emoji: "💎",
     label: "Best",
-    patch: { resolution: 512, enhancer: "gpen", enhancer_blend: 1, swap_steps: 2 },
-    matches: (o) => o.resolution === 512 && o.enhancer === "gpen" && o.enhancer_blend === 1 && o.swap_steps === 2,
+    patch: { resolution: 512, enhancer: "gpen_zero", enhancer_blend: 1, swap_steps: 2 },
+    matches: (o) => o.resolution === 512 && o.enhancer === "gpen_zero" && o.enhancer_blend === 1 && o.swap_steps === 2,
   },
 ];
 
