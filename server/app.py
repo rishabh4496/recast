@@ -277,6 +277,8 @@ def create_app(engine=None, data_dir=None):
         path = uploads / file_id / f"{file_id}{source.suffix.lower()}"
         path.parent.mkdir()
         try:
+            if not os.access(source, os.W_OK):
+                raise OSError   # a second name for a write-protected file could not be deleted
             os.link(source, path)  # takes no extra space
         except OSError:
             shutil.copyfile(source, path)

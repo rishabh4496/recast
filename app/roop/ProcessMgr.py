@@ -1057,7 +1057,7 @@ class ProcessMgr():
         `paint` is what the user painted, see roop/paint.py.
         `strength` below 1 lets the original show through a face that turns away,
         `link` holds the face steady over the frames of a video."""
-        size = 512
+        size = 256 if roop.globals.draft else 512
         if enhanced is not None and enhanced.shape[0] > size and fake_face.shape[0] / scale_of(M) > size:
             size = enhanced.shape[0]        # large enough in the picture to show the extra detail
         factor = size / fake_face.shape[0]
