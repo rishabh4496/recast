@@ -35,7 +35,7 @@ export type SwapOptions = {
   steady_video: boolean;
   resolution: 128 | 256 | 512;
   swap_steps: number; // 1 to 5
-  mask: "none" | "xseg" | "clip";
+  mask: "none" | "xseg_zero" | "xseg" | "clip";
   mask_text: string;
   mask_top: number; mask_bottom: number; mask_left: number; mask_right: number; // 0 to 2
   face_edge_blend: number; // 0 to 200

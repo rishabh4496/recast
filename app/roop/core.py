@@ -189,9 +189,10 @@ def pre_check() -> bool:
     # when it is used for the first time, see roop/processors/.
     from roop.processors.Enhance_GPEN import FILES
     from roop.processors.FaceSwapInsightFace import fetch
+    from roop.processors.Mask_XSegZero import fetch as fetch_masks
     fetch('hyperswap_zero')
+    fetch_masks()
     for file, url in [FILES[256], FILES[1024],
-                      ('xseg.onnx', 'https://huggingface.co/countfloyd/deepfake/resolve/main/xseg.onnx'),
                       ('hrffa.onnx', 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.9.0/hrffa.onnx')]:
         util.conditional_download(util.resolve_relative_path('../models'), [url], [file])
 

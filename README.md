@@ -121,6 +121,16 @@ starts. Reloading or closing the page removes the paint.
 | AlphaFace | Strong likeness at 256 px, slower |
 | InSwapper | Closest likeness to the source face |
 
+### Masks
+
+A mask keeps what is in front of the face: hands, hair, glasses, a cup.
+
+| Mask | Notes |
+|---|---|
+| XSeg Zero (default) | Two published XSeg models that check each other, with a cleaner edge. Paints less over hands, hair and glasses than XSeg, and leaves less of the original face |
+| XSeg | One of the two models inside XSeg Zero, a little quicker |
+| CLIP | You describe in words what to keep |
+
 ### Try all models
 
 **Try all** above the picture swaps the current frame with every face swapper and every enhancer, and shows the pictures

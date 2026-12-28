@@ -24,6 +24,7 @@ ENHANCERS = {
 }
 MASKS = {
     "none": (None, [], 0),
+    "xseg_zero": ("mask_xseg_zero", ["xseg.onnx", "xseg_2.onnx"], 141),
     "xseg": ("mask_xseg", ["xseg.onnx"], 70),
     # CLIP's own 351 MB model is stored in the user's cache folder, not here
     "clip": ("mask_clip2seg", ["CLIP/rd64-uni-refined.pth"], 356),
@@ -64,7 +65,7 @@ class SwapOptions(BaseModel):
     swap_steps: Annotated[int, Field(ge=1, le=5)] = 1
 
     # masking
-    mask: Literal["none", "xseg", "clip"] = "xseg"
+    mask: Literal["none", "xseg_zero", "xseg", "clip"] = "xseg_zero"
     mask_text: Annotated[str, Field(max_length=300)] = "cup,hands,hair,banana"
     mask_top: Scale = 0
     mask_bottom: Scale = 0

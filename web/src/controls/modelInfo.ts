@@ -17,7 +17,8 @@ const ENHANCERS: Record<string, ModelCopy> = {
 
 const MASKS: Record<string, ModelCopy> = {
   none: { emoji: "😶", name: "None", line: "Whole face." },
-  xseg: { emoji: "🕵️", name: "XSeg", line: "Finds what covers the face (hands, hair, glasses) automatically." },
+  xseg_zero: { emoji: "💎", name: "XSeg Zero", line: "Finds what covers the face (hands, hair, glasses). Two XSeg models that check each other, with a cleaner edge." },
+  xseg: { emoji: "🕵️", name: "XSeg", line: "One of the two models inside XSeg Zero, a little quicker." },
   clip: { emoji: "💬", name: "CLIP", line: "You describe in words what to keep, separated by commas." },
 };
 

@@ -178,7 +178,11 @@ const savedOptions = () => {
   if (saved("optionsVersion", 1) < 3) {
     const now = saved<Partial<SwapOptions>>("options", {});
     if (now.swapper === "hyperswap") save("options", { ...now, swapper: "hyperswap_zero" });
-    save("optionsVersion", 3);
+  }
+  if (saved("optionsVersion", 1) < 4) {
+    const now = saved<Partial<SwapOptions>>("options", {});
+    if (now.mask === "xseg") save("options", { ...now, mask: "xseg_zero" });
+    save("optionsVersion", 4);
   }
   return saved<Partial<SwapOptions>>("options", {});
 };

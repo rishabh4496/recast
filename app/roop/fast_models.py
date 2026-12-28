@@ -9,7 +9,7 @@ equivalent graph is written to models/fast/ and reused from then on:
   and several tiles can be swapped in one run.
 * GPEN: written anew with the same result, see gpen_graph.py. Its input `face`
   and output `result` are 8-bit BGR pictures.
-* xseg: the CUDA provider has no transposed convolution with uneven padding and
+* xseg and xseg_2: the CUDA provider has no transposed convolution with uneven padding and
   silently ran six of them on the CPU. Even padding plus a crop gives the same
   result and stays on the GPU.
 
@@ -89,7 +89,7 @@ def _xseg(model):
     return model  # masks change visibly in 16 bits, and it is quick enough in 32
 
 
-_REWRITES = {'inswapper_128.onnx': _inswapper, 'xseg.onnx': _xseg,
+_REWRITES = {'inswapper_128.onnx': _inswapper, 'xseg.onnx': _xseg, 'xseg_2.onnx': _xseg,
              **{f'GPEN-BFR-{size}.onnx': lean_gpen for size in (256, 512, 1024)}}
 
 
