@@ -510,8 +510,8 @@ def create_app(engine=None, data_dir=None):
     def resume_job(job_id: str):
         engine.require_ready()
         job = find(app.state.jobs.jobs, job_id, "job")
-        if not app.state.jobs.resume(job):
-            raise HTTPException(409, "This job cannot be resumed. Stop or finish it first, or its saved folder is missing.")
+        if not app.state.jobs.resume(job) and not (job.resuming or job.state in ("queued", "running")):  # a second click is fine
+            raise HTTPException(409, "This job cannot go on, because its saved files are missing")
         return job.info()
 
     @app.delete("/api/jobs/{job_id}", status_code=204)

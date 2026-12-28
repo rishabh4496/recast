@@ -239,7 +239,7 @@ class ResumeTest(unittest.TestCase):
             self.client.post(f"/api/jobs/{job['id']}/cancel")
         self.assertEqual(self.client.post(f"/api/jobs/{first['id']}/resume").status_code, 202)
         self.assertEqual(self.client.post(f"/api/jobs/{second['id']}/resume").status_code, 202)
-        self.assertEqual(self.client.post(f"/api/jobs/{second['id']}/resume").status_code, 409)
+        self.assertEqual(self.client.post(f"/api/jobs/{second['id']}/resume").status_code, 202)
         self.assertEqual(self.client.get("/api/queue").json()["order"], [first["id"], second["id"]])
         self.assertEqual(self.client.put("/api/jobs/order", json={"ids": [second["id"], first["id"]]}).status_code, 200)
         self.assertEqual(self.client.get("/api/queue").json()["order"], [second["id"], first["id"]])
