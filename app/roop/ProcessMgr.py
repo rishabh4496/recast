@@ -518,11 +518,13 @@ class ProcessMgr():
         if self.options.steady_video and _gpu_turn() is _gpu_lock:
             threads = 1     # a frame waits for the one before, which could not get its turn
         with ThreadPoolExecutor(threads, thread_name_prefix='swap') as swappers, \
-             ThreadPoolExecutor(2, thread_name_prefix='find') as finders:
+             ThreadPoolExecutor(2, thread_name_prefix='find') as finders, \
+             ThreadPoolExecutor(4, thread_name_prefix='follow') as followers:
             try:
                 skip = self._unused_models()
                 tracker = Tracker((lambda picture, points: measure_face(picture, points, RESEARCH, skip)) if turned else None,
-                                  getattr(roop.globals, 'det_score_threshold', 0.5))
+                                  getattr(roop.globals, 'det_score_threshold', 0.5),
+                                  side_by_side=map if _gpu_turn() is _gpu_lock else followers.map)
                 while True:
                     frame = frames.get()
                     if frame is not None and roop.globals.processing:

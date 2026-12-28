@@ -155,8 +155,9 @@ def smooth(times, poses, at):
 class Tracker:
     """Feed frames in order with `add`, take finished ones from `ready`."""
 
-    def __init__(self, research=None, threshold=0.5, lag=LAG):
+    def __init__(self, research=None, threshold=0.5, lag=LAG, side_by_side=map):
         self.research = research    # (frame, five points) -> face or None
+        self.side_by_side = side_by_side    # like map, may look for several faces at once
         self.threshold = threshold  # detector score of an ordinary hit
         self.lag = lag
         self.buffer = deque()       # (frame number, picture)
@@ -171,8 +172,7 @@ class Tracker:
         self.buffer.append((index, picture))
         alive = [t for t in self.tracks if index - t.last <= self.lag and t.unsure < MAX_UNSURE]
         found = [(face, True) for face in faces or []]
-        for track in alive:
-            face = self._look(track, index, picture)
+        for face in self.side_by_side(lambda track: self._look(track, index, picture), alive):
             if face is not None and not any(_overlap(face, other) for other, _ in found):
                 found.append((face, False))
 
