@@ -48,7 +48,7 @@
 .cmp-tag { left: 8px; bottom: 8px; }
 .cmp-tick { right: 8px; top: 8px; background: var(--accent); color: var(--accent-ink); }
 .cmp-name { display: flex; align-items: center; gap: 6px; min-width: 0; font: 650 14px/1.2 var(--font-display); }
-.cmp-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-name strong { min-width: 0; overflow-wrap: anywhere; }
 .cmp-line { display: block; color: var(--ink-2); font-size: 12px; line-height: 1.35; }
 
 .cmp-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-height: 30px; color: var(--ink-2); font-size: 12px; }

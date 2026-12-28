@@ -46,17 +46,24 @@ def main(source_picture, target_picture):
                 assert response.is_success, (url, response.status_code, response.text)
                 return response
 
+            last = None     # the latest job
+
             def add(kind, path):
                 return post(f"/api/{kind}", files=[("files", (Path(path).name, Path(path).read_bytes()))]).json()[0]
 
             def run(name, target, cancel_at=None, expect="done", **request):
                 job = post("/api/jobs", json={"source_ids": [source["id"]], "targets": [{"target_id": target["id"], **request.pop("trim", {})}],
                                               "options": request}).json()
+                return finish(name, job, cancel_at, expect)
+
+            def finish(name, job, cancel_at=None, expect="done"):
+                nonlocal last
                 while job["state"] in ("queued", "running"):
                     time.sleep(0.05)
                     job = api.get(f"/api/jobs/{job['id']}").json()
                     if cancel_at and job["done"] >= cancel_at:
                         api.post(f"/api/jobs/{job['id']}/cancel")
+                last = job
                 print(f"{name:<22}{job['state']}, {job['done']}/{job['total']} frames in {job['elapsed']}s, {job['message']}")
                 assert job["state"] == expect, job
                 return Path(folder, "output", job["results"][0]) if job["results"] else None
@@ -103,6 +110,8 @@ def main(source_picture, target_picture):
             assert int(streams["video"]["nb_read_frames"]) == 40, streams
             check_video(run("phone video (rotated)", rotated, trim={"start": 0, "end": 12}), 12, "h264")
             assert run("stopped", video, cancel_at=5, expect="cancelled") is None
+            assert last["can_resume"] and last["kept"] >= 4, last
+            check_video(finish("carried on", post(f"/api/jobs/{last['id']}/resume").json()), 50, "h264")
             assert not list(Path(folder, "jobs").iterdir()), "job leftovers"
             run("photo after stopping", photo)
     print("OK")
