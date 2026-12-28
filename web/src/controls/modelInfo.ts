@@ -22,8 +22,9 @@ const MASKS: Record<string, ModelCopy> = {
 };
 
 const SWAPPERS: Record<string, ModelCopy> = {
+  hyperswap_zero: { emoji: "💎", name: "HyperSwap Zero", line: "Recast's own blend of three HyperSwap models: a closer likeness and a cleaner picture, just as fast." },
   inswapper: { emoji: "🪪", name: "InSwapper", line: "Closest likeness to the source face." },
-  hyperswap: { emoji: "✨", name: "HyperSwap", line: "Sharper skin and keeps the light of the scene." },
+  hyperswap: { emoji: "✨", name: "HyperSwap", line: "One of the three models inside HyperSwap Zero." },
   alphaface: { emoji: "🅰️", name: "AlphaFace", line: "Strong likeness at 256 px, slower." },
 };
 

@@ -29,8 +29,10 @@ MASKS = {
     "clip": ("mask_clip2seg", ["CLIP/rd64-uni-refined.pth"], 356),
 }
 SWAPPERS = {
-    "inswapper": ("inswapper", ["inswapper_128.onnx"], 554),
+    # blended on this computer out of three downloads of 403 MB, see app/roop/blend.py
+    "hyperswap_zero": ("hyperswap_zero", ["hyperswap_zero_256.onnx"], 1208),
     "hyperswap": ("hyperswap", ["hyperswap_1a_256.onnx"], 403),
+    "inswapper": ("inswapper", ["inswapper_128.onnx"], 554),
     "alphaface": ("alphaface", ["alphaface_256.onnx"], 556),
 }
 NO_FACE = ["keep", "retry_rotated", "skip", "skip_if_other_person", "repeat_last"]
@@ -53,7 +55,7 @@ class SwapOptions(BaseModel):
     no_face: Literal["keep", "retry_rotated", "skip", "skip_if_other_person", "repeat_last"] = "retry_rotated"
 
     # models and quality
-    swapper: Literal["inswapper", "hyperswap", "alphaface"] = "hyperswap"
+    swapper: Literal["hyperswap_zero", "hyperswap", "inswapper", "alphaface"] = "hyperswap_zero"
     enhancer: Literal["none", "gpen_zero", "gpen_256", "gpen", "gpen_1024", "gfpgan", "codeformer", "restoreformer", "dmdnet"] = "gpen_zero"
     enhancer_blend: Unit = 0.8
     match_light: Unit = 0.7         # brings the light and skin tone of the scene onto the new face

@@ -169,12 +169,16 @@ const save = (key: string, value: unknown) => {
   } catch { /* private window */ }
 };
 const savedTheme = saved<ThemeId>("theme", themes[0].id);
-/** The saved options. GPEN 512 was the default before GPEN Zero, so a saved one moves over, once. */
+/** The saved options. A saved model that was the default moves over to the one that replaced it, once. */
 const savedOptions = () => {
   const options = saved<Partial<SwapOptions>>("options", {});
   if (saved("optionsVersion", 1) < 2) {
     if (options.enhancer === "gpen") save("options", { ...options, enhancer: "gpen_zero" });
-    save("optionsVersion", 2);
+  }
+  if (saved("optionsVersion", 1) < 3) {
+    const now = saved<Partial<SwapOptions>>("options", {});
+    if (now.swapper === "hyperswap") save("options", { ...now, swapper: "hyperswap_zero" });
+    save("optionsVersion", 3);
   }
   return saved<Partial<SwapOptions>>("options", {});
 };

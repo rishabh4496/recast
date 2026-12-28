@@ -13,7 +13,7 @@ For personal use. Only swap faces of people who agree to it.
 
 1. In Pinokio, choose **Download from URL** and paste `https://github.com/rishabh4496/recast`.
    The repository is private, so Pinokio must be signed in to a GitHub account that can see it.
-2. Click **Install**. It sets up Python, builds the web page and downloads the models (about 1.2 GB).
+2. Click **Install**. It sets up Python, builds the web page and downloads the models (about 2 GB).
 3. Click **Start**, then **Open Recast** if it does not open by itself.
 
 | Button | What it does |
@@ -116,7 +116,8 @@ starts. Reloading or closing the page removes the paint.
 
 | Model | Notes |
 |---|---|
-| HyperSwap (default) | Sharper skin, keeps the light of the scene |
+| HyperSwap Zero (default) | Recast's own blend of the three published HyperSwap models, made on your computer. Closer likeness and a cleaner picture than HyperSwap at the same speed, keeps the light of the scene |
+| HyperSwap | HyperSwap 1a as published |
 | AlphaFace | Strong likeness at 256 px, slower |
 | InSwapper | Closest likeness to the source face |
 

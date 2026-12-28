@@ -188,8 +188,9 @@ def pre_check() -> bool:
     # Only what the default settings need. Every other model is downloaded
     # when it is used for the first time, see roop/processors/.
     from roop.processors.Enhance_GPEN import FILES
-    from roop.processors.FaceSwapInsightFace import MODELS
-    for file, url in [MODELS['hyperswap'][:2], FILES[256], FILES[1024],
+    from roop.processors.FaceSwapInsightFace import fetch
+    fetch('hyperswap_zero')
+    for file, url in [FILES[256], FILES[1024],
                       ('xseg.onnx', 'https://huggingface.co/countfloyd/deepfake/resolve/main/xseg.onnx'),
                       ('hrffa.onnx', 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.9.0/hrffa.onnx')]:
         util.conditional_download(util.resolve_relative_path('../models'), [url], [file])
