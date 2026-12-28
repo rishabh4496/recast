@@ -2,6 +2,9 @@ import { useState, type DragEvent } from "react";
 
 export const isPicture = (file: File) => file.type.startsWith("image/");
 export const isFaceset = (file: File) => file.name.toLowerCase().endsWith(".fsz");
+export const isZip = (file: File) => file.name.toLowerCase().endsWith(".zip");
+/** A .fsz face set, or a .zip with some of them. */
+export const isImport = (file: File) => isFaceset(file) || isZip(file);
 const isFileDrag = (event: DragEvent) => event.dataTransfer.types.includes("Files");
 
 /** A drop zone for files. `over` is true while files hover it. */

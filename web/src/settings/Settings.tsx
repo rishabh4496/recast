@@ -1,6 +1,7 @@
 import { useRef, useState, type KeyboardEvent } from "react";
 import { Panel } from "../ui/ui";
 import { AboutSection } from "./AboutSection";
+import { BackupSection } from "./BackupSection";
 import { EngineSection } from "./EngineSection";
 import { FilesSection } from "./FilesSection";
 import { KeysSection } from "./KeysSection";
@@ -18,6 +19,7 @@ const SECTIONS = [
   { id: "notify", emoji: "🔔", label: "When a swap is done", Section: NotifySection },
   { id: "engine", emoji: "⚡", label: "Engine", Section: EngineSection },
   { id: "files", emoji: "📁", label: "Files", Section: FilesSection },
+  { id: "backup", emoji: "💾", label: "Backup", Section: BackupSection },
   { id: "phone", emoji: "📱", label: "Phone", Section: PhoneSection },
   { id: "presets", emoji: "🎛️", label: "Presets", Section: PresetsSection },
   { id: "models", emoji: "🧠", label: "Models", Section: ModelsSection },

@@ -157,7 +157,9 @@ class Engine:
         for face, image in pairs:
             face_set.faces.append(face)
             face_set.ref_images.append(image)
-        face_set.AverageEmbeddings()
+        if len(pairs) > 1:
+            from .quality import clearness
+            face_set.AverageEmbeddings([clearness(image, face) for face, image in pairs])
         return face_set
 
     def sources_from_image(self, frame):

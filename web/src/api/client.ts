@@ -1,7 +1,8 @@
 import type {
-  FacesetCheck, Me, Night, Pairing, PhoneAccess, ProblemScan, SharedFolder, SharedList,
+  FacesetCheck, FacesetImport, Me, Night, Pairing, PhoneAccess, ProblemScan, SharedFolder, SharedList,
   About, Catalogue, EditJob, EditPart, EditRequest, Faceset, Job, JobRequest, Preset, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage, SwapOptions,
-  Paint, Sound, Target, TargetFace,
+  Paint, ProjectRecord, ProjectSummary, OpenedProject, Sound, Target, TargetFace,
+  BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary,
 } from "./types";
 
 export class ApiError extends Error {
@@ -35,6 +36,20 @@ const upload = <T>(url: string, files: File[]) => {
 };
 
 export const api = {
+  projects: () => get<ProjectSummary[]>("/api/projects"),
+  createProject: (name: string, state: Record<string, unknown>) => send<ProjectRecord>("POST", "/api/projects", { name, state }),
+  saveProject: (id: string, state: Record<string, unknown>, name?: string) =>
+    send<ProjectRecord>("PUT", `/api/projects/${id}`, { state, ...(name ? { name } : {}) }),
+  renameProject: (id: string, name: string) => send<ProjectRecord>("PATCH", `/api/projects/${id}`, { name }),
+  deleteProject: (id: string) => send<void>("DELETE", `/api/projects/${id}`),
+  openProject: (id: string) => send<OpenedProject>("POST", `/api/projects/${id}/open`),
+  newProject: () => send<{ sources: Source[]; targets: Target[] }>("POST", "/api/projects/new"),
+  session: () => get<{ state: Record<string, unknown> | null }>("/api/session"),
+  saveSession: (state: Record<string, unknown>, flush = false) => {
+    const body = JSON.stringify({ state });
+    return request("/api/session", { method: "PUT", headers: { "Content-Type": "application/json" }, body, keepalive: flush && body.length < 48 * 1024 })
+      .then((response) => response.json() as Promise<{ ok: boolean }>);
+  },
   status: () => get<Status>("/api/status"),
   options: () => get<Catalogue>("/api/options"),
   sources: () => get<Source[]>("/api/sources"),
@@ -86,8 +101,22 @@ export const api = {
   addFaceset: (name: string, source_id?: string) => send<Faceset>("POST", "/api/facesets", { name, source_id }),
   importFacesets: (files: File[]) => upload<Faceset[]>("/api/facesets/import", files),
   /** `pictures`: the same ids in another order. */
-  changeFaceset: (id: string, change: { name?: string; pictures?: string[] }) => send<Faceset>("PATCH", `/api/facesets/${id}`, change),
+  /** `pictures`: the same ids in another order. `tags` replace the old ones. */
+  changeFaceset: (id: string, change: { name?: string; pictures?: string[]; favourite?: boolean; tags?: string[]; note?: string }) =>
+    send<Faceset>("PATCH", `/api/facesets/${id}`, change),
   deleteFaceset: (id: string) => send<void>("DELETE", `/api/facesets/${id}`),
+  /** Several .fsz files, or .zip files of them. A file that cannot be read is named in `failed`; the rest are made. */
+  importFacesetFiles: (files: File[]) => upload<FacesetImport>("/api/facesets/import/many", files),
+  /** One change to several sets. Answers with the whole list. */
+  manyFacesets: (ids: string[], change: "delete" | "tag" | "untag" | "favourite" | "unfavourite", tag?: string) =>
+    send<Faceset[]>("POST", "/api/facesets/many", { ids, do: change, tag }),
+  /** A zip with one .fsz per set, to save. */
+  exportFacesets: (ids: string[]) =>
+    request("/api/facesets/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids }) })
+      .then((r) => r.blob()),
+  copyFaceset: (id: string) => send<Faceset>("POST", `/api/facesets/${id}/copy`),
+  /** Adds the pictures of the set `from`; that set stays. */
+  mergeFaceset: (id: string, from: string) => send<Faceset>("POST", `/api/facesets/${id}/merge`, { from }),
   /** Adds the largest face of each picture; `skipped` names the files without a face. */
   addFacesetPictures: (id: string, files: File[]) =>
     upload<{ faceset: Faceset; added: number; skipped: string[] }>(`/api/facesets/${id}/pictures`, files),
@@ -146,6 +175,18 @@ export const api = {
   storage: () => get<Storage>("/api/storage"),
   about: () => get<About>("/api/about"),
   openFolder: (what: "results" | "facesets" | "models") => send<void>("POST", `/api/open/${what}`),
+  /** Backup and restore. What a backup would hold, then making one; the progress comes as events. */
+  backupSummary: () => get<BackupSummary>("/api/backup"),
+  makeBackup: (parts: BackupPart[]) => send<BackupJob>("POST", "/api/backup", { parts }),
+  currentBackup: () => get<BackupJob | null>("/api/backup/current"),
+  /** Stops a backup being made, or forgets a made backup or a checked file. */
+  dropBackup: (id: string) => send<void>("DELETE", `/api/backup/${id}`),
+  /** The file goes as the body, not as a form, so that a big one is not held in memory. */
+  checkBackup: (file: File) =>
+    request(`/api/backup/check?${new URLSearchParams({ name: file.name })}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file })
+      .then((r) => r.json() as Promise<BackupCheck>),
+  restoreBackup: (id: string, body: { parts: BackupPart[]; existing: "keep" | "replace" | "both"; only?: string[] }) =>
+    send<BackupResult>("POST", `/api/backup/${id}/restore`, body),
 };
 
 /** One frame of a target as a JPEG; pass `width` for thumbnails. */
@@ -153,6 +194,8 @@ export const frameUrl = (targetId: string, frame: number, width?: number) =>
   `/api/targets/${targetId}/frames/${frame}${width ? `?width=${Math.round(width)}` : ""}`;
 /** The set as a .fsz file, to download. */
 export const facesetFileUrl = (id: string) => `/api/facesets/${id}/file`;
+/** A backup that is ready, to download. */
+export const backupFileUrl = (id: string) => `/api/backup/${id}/file`;
 /** The original upload, for <video>. */
 export const fileUrl = (targetId: string) => `/api/targets/${targetId}/file`;
 export const soundUrl = (id: string) => `/api/editor/sounds/${id}/file`;

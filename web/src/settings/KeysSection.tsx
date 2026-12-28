@@ -66,6 +66,7 @@ const GROUPS: KeyGroup[] = [
     keys: [
       { keys: "Alt + ← / →", what: "Move the focused face card earlier or later in the cast" },
       { keys: "Escape", what: "Close an open menu or the shortcut list" },
+      { keys: "Ctrl + S", what: "Save the current project" },
     ],
   },
   {

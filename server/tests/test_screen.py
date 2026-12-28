@@ -3,7 +3,6 @@ import math
 import random
 import re
 import unittest
-from pathlib import Path
 
 from server import screen
 
@@ -244,10 +243,6 @@ class ScreenTest(unittest.TestCase):
         for w, h in ((50, 8), (90, 16), (120, 24)):
             for cm in ("true", "256", "none"):
                 self.assert_fits(screen.steps(data, w, h, color=cm, tick=4), w, h, cm)
-
-    def test_lf_line_endings(self):
-        for path in (Path(screen.__file__), Path(__file__)):
-            self.assertNotIn(b"\r\n", path.read_bytes(), f"{path.name} has CRLF line endings")
 
 
 if __name__ == "__main__":

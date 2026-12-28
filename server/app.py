@@ -17,15 +17,16 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from starlette.background import BackgroundTask
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
-from . import ROOT, VERSION, data_folder, files, media, models, night, problems, quality, remote
+from . import ROOT, VERSION, backup, data_folder, files, hdr, media, models, night, problems, projects, quality, remote
 from .context import Context
 from .editor import MADE, Edit, Editor, FrameRequest, change_picture, probe, write_picture
 from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
-from .facesets import Facesets
+from .facesets import MAX_FSZ_BYTES, Facesets, clean_tags, read_about
 from .jobs import Job, JobQueue
 from .media import MediaError
 from .options import MODELS_DIR, SwapOptions, catalogue
@@ -175,6 +176,38 @@ class NewFaceset(BaseModel):
 class FacesetChange(BaseModel):
     name: Annotated[str, Field(min_length=1, max_length=60)] | None = None
     pictures: list[str] | None = None  # the same pictures in another order; the first one is the cover
+    favourite: bool | None = None
+    tags: list[str] | None = None  # up to 12 short tags, trimmed, no doubles
+    note: Annotated[str, Field(max_length=500)] | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def check_tags(cls, value):
+        return None if value is None else clean_tags(value)
+
+
+class FacesetIds(BaseModel):
+    ids: Annotated[list[str], Field(min_length=1, max_length=500)]
+
+
+class FacesetMany(FacesetIds):
+    do: Literal["delete", "tag", "untag", "favourite", "unfavourite"]
+    tag: str | None = None
+
+    @field_validator("tag")
+    @classmethod
+    def check_tag(cls, value):
+        return None if value is None else clean_tags([value])[0]
+
+    @model_validator(mode="after")
+    def tag_needed(self):
+        if self.do in ("tag", "untag") and not self.tag:
+            raise ValueError("Give the tag to add or remove")
+        return self
+
+
+class FacesetMerge(BaseModel):
+    source: str = Field(alias="from")  # the set whose pictures are added
 
 
 class FoundFace(BaseModel):
@@ -210,6 +243,7 @@ def create_app(engine=None, data_dir=None):
 
     @asynccontextmanager
     async def lifespan(app):
+        hdr.start()
         shutil.rmtree(uploads, ignore_errors=True)
         for folder in (uploads, work, data / "output"):
             folder.mkdir(parents=True, exist_ok=True)
@@ -227,6 +261,7 @@ def create_app(engine=None, data_dir=None):
             hub.publish({"type": "engine", "engine": engine_info()})
         threading.Thread(target=start, name="engine-start", daemon=True).start()
         yield
+        hdr.stop_all()
         await call(ctx.on_stop)
         await asyncio.to_thread(app.state.editor.close)
         await asyncio.to_thread(app.state.jobs.close)
@@ -381,16 +416,31 @@ def create_app(engine=None, data_dir=None):
         return [target.info() for target in targets.values()]
 
     @app.post("/api/targets", status_code=201)
-    def add_targets(files: list[UploadFile]):
+    async def add_targets(files: list[UploadFile], request: Request):
         engine.require_ready()
         added = []
         for upload in files:
-            file_id, name, path = store(upload)
+            file_id, name, path = await asyncio.to_thread(store, upload)
+            hdr.begin(path)
+            opening = asyncio.create_task(asyncio.to_thread(media.open_target, file_id, name, path, hub.publish))
             try:
-                target = media.open_target(file_id, name, path)
+                while not opening.done():
+                    await asyncio.sleep(0.1)
+                    if await request.is_disconnected():
+                        hdr.cancel(path)
+                        await asyncio.gather(opening, return_exceptions=True)
+                        raise MediaError(f"Adding {name} was stopped")
+                target = await opening
+            except asyncio.CancelledError:
+                hdr.cancel(path)
+                await asyncio.gather(opening, return_exceptions=True)
+                shutil.rmtree(path.parent, ignore_errors=True)
+                raise
             except Exception:
                 shutil.rmtree(path.parent, ignore_errors=True)
                 raise
+            finally:
+                hdr.finish(path)
             targets[target.id] = target
             added.append(target.info())
         return added
@@ -611,9 +661,15 @@ def create_app(engine=None, data_dir=None):
         path = result_path(name)
         written = path.stat().st_mtime_ns
         if name not in opened or opened[name][0] != written:
-            opened[name] = written, media.open_target(name, name, path)
+            if name in opened:
+                previous = opened[name][1]
+                if previous.path != path:
+                    shutil.rmtree(previous.path.parent, ignore_errors=True)
+            opened[name] = written, media.open_target(name, name, path, hub.publish, uploads)
             while len(opened) > 20:
-                opened.pop(next(iter(opened)), None)
+                _, (_, previous) = opened.pop(next(iter(opened)))
+                if previous.path.parent == uploads / previous.path.parent.name:
+                    shutil.rmtree(previous.path.parent, ignore_errors=True)
         return opened[name][1]
 
     @app.get("/api/results/{name}/frames/{index}")
@@ -633,7 +689,7 @@ def create_app(engine=None, data_dir=None):
     def open_copy(source: Path, name):
         file_id, path = take(source)
         try:
-            targets[file_id] = media.open_target(file_id, name, path)
+            targets[file_id] = media.open_target(file_id, name, path, hub.publish)
         except Exception:
             shutil.rmtree(path.parent, ignore_errors=True)
             raise
@@ -734,15 +790,19 @@ def create_app(engine=None, data_dir=None):
             stem, ext = media.clean_name(upload.filename)
             if ext != ".fsz":
                 raise MediaError(f"{stem}{ext} is not a .fsz file")
-            crops = facesets.main_faces(stem + ext, upload.file.read())
+            content = upload.file.read(MAX_FSZ_BYTES + 1)   # bounded: this route is open to the phone too
+            if len(content) > MAX_FSZ_BYTES:
+                raise MediaError(f"{stem}{ext} is too large")
+            crops = facesets.main_faces(stem + ext, content)
             if not crops:
                 raise HTTPException(422, f"No face found in {stem}{ext}")
-            found.append((stem, crops))
-        return [facesets.info(facesets.create(stem[:60], crops)) for stem, crops in found]
+            name, tags = read_about(content, stem)
+            found.append((name, crops, tags))
+        return [facesets.info(facesets.create(*one)) for one in found]
 
     @app.patch("/api/facesets/{key}")
     def change_faceset(key: str, change: FacesetChange):
-        facesets.change(faceset(key), change.name, change.pictures)
+        facesets.change(faceset(key), change.name, change.pictures, change.favourite, change.tags, change.note)
         return facesets.info(key)
 
     @app.delete("/api/facesets/{key}", status_code=204)
@@ -799,7 +859,39 @@ def create_app(engine=None, data_dir=None):
         engine.require_ready()
         source = Source(facesets.sets[faceset(key)]["name"], *facesets.source(key), key)
         sources[source.id] = source
+        facesets.mark_used(key)
         return source.info()
+
+    @app.post("/api/facesets/many")
+    def change_many_facesets(change: FacesetMany):
+        """One change to several sets: delete, tag, untag, favourite or unfavourite. Answers with the new list."""
+        keys = [faceset(key) for key in dict.fromkeys(change.ids)]
+        facesets.many(keys, change.do, change.tag)
+        return facesets.list()
+
+    @app.post("/api/facesets/export")
+    def export_facesets(chosen: FacesetIds):
+        """One .zip with a .fsz file per set, written to a temp file and streamed."""
+        path, name = facesets.export_many([faceset(key) for key in dict.fromkeys(chosen.ids)])
+        return FileResponse(path, media_type="application/zip", filename=name,
+                            background=BackgroundTask(Path(path).unlink, missing_ok=True))
+
+    @app.post("/api/facesets/import/many", status_code=201)
+    def import_many_facesets(files: list[UploadFile]):
+        """.fsz files and .zip files of .fsz files. A file that cannot be read is named in `failed`; the rest still count."""
+        engine.require_ready()
+        made, failed = facesets.import_many(files)
+        return {"facesets": made, "failed": failed}
+
+    @app.post("/api/facesets/{key}/copy", status_code=201)
+    def copy_faceset(key: str):
+        return facesets.info(facesets.copy(faceset(key)))
+
+    @app.post("/api/facesets/{key}/merge")
+    def merge_faceset(key: str, merge: FacesetMerge):
+        """Adds the pictures of another set; that set stays."""
+        facesets.merge(faceset(key), faceset(merge.source))
+        return facesets.info(key)
 
     # ── presets, settings and housekeeping ───────────────────────────────────
     @app.get("/api/presets")
@@ -885,8 +977,9 @@ def create_app(engine=None, data_dir=None):
 
     ctx = Context(app, engine, data, saved, facesets, sources, targets, hub.publish, find, lambda path, name: open_copy(path, name),
                   sources_from_file, result_path, open_result)
+    ctx.keep = keep
     app.state.context = ctx     # for terminal.py
-    for module in (quality, problems, night, files, remote, models):
+    for module in (quality, problems, night, files, remote, models, projects, backup):
         module.add_routes(ctx)
 
     dist = ROOT / "web" / "dist"

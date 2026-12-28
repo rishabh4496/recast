@@ -9,9 +9,15 @@ export type Source = { id: string; name: string; pictures: number; thumb: string
 export type Target = {
   id: string; name: string; kind: "image" | "video"; width: number; height: number;
   frames: number; fps: number; duration: number;
+  hdr?: boolean;
   /** Set when the frames are not evenly timed. `times` is then the start of each frame, from the start of the file, once loaded. */
   timed?: boolean; times?: number[] | null;
 };
+export type ProjectSummary = {
+  id: string; name: string; created: number; updated: number; bytes: number; files: string[]; faces: number; thumb: string;
+};
+export type ProjectRecord = Pick<ProjectSummary, "id" | "name" | "created" | "updated">;
+export type OpenedProject = { id: string; name: string; sources: Source[]; targets: Target[]; state: Record<string, unknown> };
 /** A face found in a target. `box` is x1, y1, x2, y2 in target pixels. */
 export type TargetFace = {
   id: string; person: string; box: [number, number, number, number]; score: number; thumb: string;
@@ -106,7 +112,14 @@ export type Selection = {
 export type JobRequest = Selection & { targets: { target_id: string; start: number; end: number; paint?: Paint[] }[]; batch?: string; draft?: boolean };
 
 /** Pictures of one person, saved on disk. The first picture is the cover. */
-export type Faceset = { id: string; name: string; created: number; updated: number; pictures: { id: string; url: string }[] };
+export type Faceset = {
+  id: string; name: string; created: number; updated: number; pictures: { id: string; url: string }[];
+  favourite: boolean; tags: string[]; note: string;
+  used: number; // Unix time of the last "use in the studio", 0 for never
+  quality: { score: number; grade: "good" | "ok" | "poor"; checked: number } | null; // the last picture check, while the pictures are the same
+};
+/** Answer of an import of many files: the sets made, and the files that could not be read. */
+export type FacesetImport = { facesets: Faceset[]; failed: { name: string; why: string }[] };
 export type Preset = { id: string; name: string; emoji: string; options: SwapOptions };
 export type ServerSettings = {
   threads: number; // 1 to 8
@@ -116,6 +129,27 @@ export type ServerSettings = {
 };
 type Size = { count: number; bytes: number };
 export type Storage = { results: Size; uploads: Size; facesets: Size; models: Size; free: number };
+
+/** Backup and restore. What a backup holds, a backup being made, and what a checked file holds. */
+export type BackupPart = "facesets" | "presets" | "settings" | "projects";
+export type BackupSummary = { parts: Record<BackupPart, { count: number; bytes: number }>; free: number };
+export type BackupJob = {
+  id: string; kind: "make" | "check"; state: "making" | "ready" | "stopped" | "failed" | "checked";
+  name: string; message: string; progress: number; bytes: number; created: number;
+};
+export type BackupState = "new" | "same" | "newer" | "older" | "different";
+export type BackupDamage = { name: string; why: string };
+export type BackupCheck = {
+  id: string; file: string; app: string; created: number | null;
+  parts: {
+    facesets: { items: { id: string; name: string; pictures: number; bytes: number; state: BackupState }[]; damaged: BackupDamage[] };
+    presets: { items: { id: string; name: string; emoji: string; state: BackupState }[]; damaged: BackupDamage[] };
+    settings: { found: boolean; state: "same" | "different" | null; output_dir: string; output_here: boolean; damaged: BackupDamage[] };
+    projects: { items: { id: string; name: string; bytes: number; state: BackupState }[]; damaged: BackupDamage[] };
+  };
+};
+export type BackupOutcome = { added: string[]; replaced: string[]; skipped: string[]; damaged: BackupDamage[] };
+export type BackupResult = { parts: Partial<Record<BackupPart, BackupOutcome>>; notes: string[] };
 export type About = { version: string; python: string; torch: string | null; onnxruntime: string | null; provider: string | null };
 
 /** A stretch of a file in an edit. Order: turn (clockwise), mirror and flip, crop (shares of the turned picture), speed. */
@@ -140,6 +174,7 @@ export type PictureCheck = {
   view: "front" | "left" | "right" | "up" | "down" | "unknown";
   likeness: number; // to the rest of the set; low means that it may be somebody else
   duplicate_of: string | null; // id of a nearly identical, better picture
+  share: number; // 0 to 1: how much this picture counts for the new face; all pictures together make 1
   notes: string[]; // short, for people: "Blurry", "Too dark"
 };
 export type FacesetCheck = {
@@ -202,4 +237,6 @@ export type ServerEvent =
   | { type: "job_removed"; id: string }
   | { type: "engine"; engine: EngineInfo }
   | { type: "models"; models: ModelsState }
-  | { type: "job"; job: Job };
+  | { type: "job"; job: Job }
+  | { type: "backup"; backup: BackupJob }
+  | { type: "converting"; id: string; name: string; progress: number; status: "running" | "done" | "unavailable"; message?: string };

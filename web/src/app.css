@@ -94,9 +94,10 @@ button { font-family: inherit; }
 
 /* Smaller windows: the top bar gives up words first, then the panels are stacked. */
 /* data-room: which of these widths the bar still has, counted at the chosen text size */
-.shell:not([data-room~="1500"]) :is(.gpu-name, .gpu meter) { display: none; }
-.shell:not([data-room~="1320"]) :is(.engine-ready span, .menu .menu-label) { display: none; }
-.shell:not([data-room~="1100"]) .gpu { display: none; }
+.shell:not([data-room~="1600"]) :is(.gpu-name, .gpu meter) { display: none; }
+.shell:not([data-room~="1500"]) .engine-ready span, .shell:not([data-room~="1400"]) .menu .menu-label { display: none; }
+.shell:not([data-room~="1180"]) .gpu { display: none; }
+.shell[data-room~="980"]:not([data-room~="1180"]) { .topbar { gap: 6px; } .pages button { padding: 0 10px; } }
 @media (max-width: 1000px) {
   body { overflow: auto; }
   .shell { height: auto; min-height: 100%; }

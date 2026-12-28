@@ -5,6 +5,7 @@ import { themes } from "./theme/themes";
 import { EffectCards, ThemeCards } from "./ui/Cards";
 import { Menu } from "./ui/Menu";
 import { Toggle } from "./ui/ui";
+import { ProjectMenu } from "./projects/ProjectMenu";
 
 const PAGES: { id: Page; emoji: string; label: string }[] = [
   { id: "studio", emoji: "🎬", label: "Studio" },
@@ -21,6 +22,7 @@ export function TopBar() {
     <header className="topbar">
       <h1 className="brand"><span aria-hidden>🎭</span> <span className="brand-name">Recast</span></h1>
       <Pages />
+      <ProjectMenu />
       <EngineStatus />
       <GpuMeter />
       <LayoutMenu />

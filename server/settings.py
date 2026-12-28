@@ -84,6 +84,14 @@ class Store:
         write_json(self.folder / "presets.json", [preset.model_dump() for preset in presets])
         self.presets = presets
 
+    def update_presets(self, update):
+        """Changes the preset list in one step, under the lock. `update(current)` gets a copy of the list and returns the new
+        list, or None to keep it as it is. Nothing else can change the list between the read and the write."""
+        with self.lock:
+            new = update(list(self.presets))
+            if new is not None:
+                self._save_presets(list(new))
+
     def put_preset(self, data: PresetData, key=None):
         """Add a preset, or replace the one with id `key`."""
         with self.lock:

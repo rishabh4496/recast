@@ -48,6 +48,7 @@ class Target:
     frames: int
     fps: float
     has_audio: bool = False
+    hdr: bool = False
     faces: dict = field(default_factory=dict)  # face id -> (face, thumbnail, frame)
     people: dict = field(default_factory=dict)  # person id -> embedding, see Engine.people
     times: list | None = None  # when each frame is shown, None if that is simply frame / fps
@@ -55,7 +56,7 @@ class Target:
     def info(self):
         return {"id": self.id, "name": self.name, "kind": self.kind, "width": self.width,
                 "height": self.height, "frames": self.frames, "fps": round(self.fps, 3),
-                "duration": round(self.length(), 3), "timed": self.times is not None}
+                "duration": round(self.length(), 3), "timed": self.times is not None, "hdr": self.hdr}
 
     def length(self):
         """Seconds from the start of the file to the end of its last frame, as the frames are timed."""
@@ -87,7 +88,7 @@ class Target:
         return frame
 
 
-def open_target(target_id, name, path: Path):
+def open_target(target_id, name, path: Path, publish=None, workspace=None):
     """Check that an uploaded file really is a picture or video we can read."""
     from roop.utilities import detect_fps, is_animated_webp
     ext = path.suffix
@@ -98,6 +99,8 @@ def open_target(target_id, name, path: Path):
         return Target(target_id, name, path, "image", frame.shape[1], frame.shape[0], 1, 0)
     if ext not in VIDEOS | {".webp"}:
         raise MediaError(f"{name}: this file type is not supported")
+    from . import hdr
+    path, was_hdr = hdr.make_sdr_copy(path, target_id, name, publish, workspace)
     from roop.capturer import get_video_frame_total
     from roop.frame_times import player_times
     frames = get_video_frame_total(str(path))
@@ -109,7 +112,7 @@ def open_target(target_id, name, path: Path):
         fps = pace if fps > 1.5 * pace else fps
     if frames < 1 or not 0 < fps < 1000:
         raise MediaError(f"{name} is not a readable video")
-    target = Target(target_id, name, path, "video", 0, 0, frames, fps, times=times)
+    target = Target(target_id, name, path, "video", 0, 0, frames, fps, hdr=was_hdr, times=times)
     target.height, target.width = target.frame(0).shape[:2]
     return target
 

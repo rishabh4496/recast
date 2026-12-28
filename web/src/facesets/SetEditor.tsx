@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent } from "react";
 import { api, facesetFileUrl } from "../api/client";
 import type { Faceset, FacesetCheck, PictureCheck } from "../api/types";
 import { useStore } from "../store";
@@ -6,14 +6,16 @@ import { Button } from "../ui/ui";
 import { CheckSummary, GradeBadge, PictureDetails } from "./Check";
 import { FramePicker } from "./FramePicker";
 import { addedNote, isPicture, markUsed, pictureCount, usedPictures, useFileDrop } from "./helpers";
+import { allTags } from "./library";
 
 const MOVE = "application/x-recast-face-picture"; // a picture dragged inside the set
 const FIRST_GOAL = 5; // clear pictures that make a good likeness
 const FULL = 20; // the bar's full length
 
 /** The set that is open: its name, its pictures and what to do with it. */
-export function SetEditor({ set, notice, onNotice, onDeleted }: {
+export function SetEditor({ set, notice, onNotice, onDeleted, onOpen }: {
   set: Faceset | null; notice: string | null; onNotice(text: string | null): void; onDeleted(): void;
+  onOpen(id: string, notice?: string): void;
 }) {
   if (!set) {
     return (
@@ -22,11 +24,12 @@ export function SetEditor({ set, notice, onNotice, onDeleted }: {
       </section>
     );
   }
-  return <Editor set={set} notice={notice} onNotice={onNotice} onDeleted={onDeleted} />;
+  return <Editor set={set} notice={notice} onNotice={onNotice} onDeleted={onDeleted} onOpen={onOpen} />;
 }
 
-function Editor({ set, notice, onNotice, onDeleted }: {
+function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
   set: Faceset; notice: string | null; onNotice(text: string | null): void; onDeleted(): void;
+  onOpen(id: string, notice?: string): void;
 }) {
   const changeFacesets = useStore((s) => s.changeFacesets);
   const loadFacesets = useStore((s) => s.loadFacesets);
@@ -34,6 +37,11 @@ function Editor({ set, notice, onNotice, onDeleted }: {
   const setPage = useStore((s) => s.setPage);
   const toast = useStore((s) => s.toast);
   const sources = useStore((s) => s.sources);
+  const facesets = useStore((s) => s.facesets);
+  const others = useMemo(() => (facesets ?? []).filter((item) => item.id !== set.id)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })), [facesets, set.id]);
+  const everyTag = useMemo(() => allTags(facesets ?? []), [facesets]);
+  const [from, setFrom] = useState(""); // the set whose pictures are merged in
   const [asking, setAsking] = useState<string | null>(null); // "set", or the id of a picture, waiting for a second click
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -63,7 +71,10 @@ function Editor({ set, notice, onNotice, onDeleted }: {
     setCheckError(null);
     api.checkFaceset(set.id, controller.signal)
       .then((answer) => {
-        if (!controller.signal.aborted) setCheck(answer);
+        if (!controller.signal.aborted) {
+          setCheck(answer);
+          void loadFacesets(); // the shelf shows the score of the check
+        }
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) setCheckError(error instanceof Error ? error.message : String(error));
@@ -120,7 +131,23 @@ function Editor({ set, notice, onNotice, onDeleted }: {
     setBusy(true);
     await useFaceset(set.id);
     if (useStore.getState().sources.some((item) => item.faceset_id === set.id)) markUsed(set.id, ids);
+    void loadFacesets();
     setBusy(false);
+  };
+
+  const copySet = async () => {
+    const made = await run(() => api.copyFaceset(set.id));
+    if (made) onOpen(made.id, `Made a copy of ${set.name}. It has the same pictures, tags and note.`);
+  };
+  const mergeIn = async () => {
+    const other = others.find((item) => item.id === from);
+    if (!other) return;
+    const done = await run(() => api.mergeFaceset(set.id, other.id));
+    if (done) {
+      setFrom("");
+      const added = done.pictures.length - count;
+      onNotice(added === 0 ? `${other.name} has no pictures to add. It is kept.` : `Added ${added} ${added === 1 ? "picture" : "pictures"} from ${other.name}. ${other.name} is kept.`);
+    }
   };
 
   // Removing the weak pictures: first the list is shown and every picture can be left out, then one more click.
@@ -188,6 +215,10 @@ function Editor({ set, notice, onNotice, onDeleted }: {
             {count === 0 && <p className="fs-hint">Add a few pictures first.</p>}
           </>
         )}
+        <Button look="soft" emoji={set.favourite ? "⭐" : "☆"} aria-pressed={set.favourite} disabled={busy}
+          onClick={() => void run(() => api.changeFaceset(set.id, { favourite: !set.favourite }))}>
+          {set.favourite ? "Favourite" : "Make favourite"}
+        </Button>
       </div>
 
       <div className="fs-coach">
@@ -209,6 +240,7 @@ function Editor({ set, notice, onNotice, onDeleted }: {
           }} />
         <Button look="soft" emoji="🎬" disabled={busy} onClick={() => setPicking(true)}>Add a face from the studio</Button>
         <Button look="soft" emoji="🩺" disabled={checking || count === 0} onClick={askCheck}>Check pictures</Button>
+        <Button look="soft" emoji="📑" disabled={busy || count === 0} onClick={() => void copySet()}>Copy this set</Button>
         <a className="btn btn-soft" href={facesetFileUrl(set.id)} download>
           <span className="btn-emoji" aria-hidden>📦</span><span>Export .fsz</span>
         </a>
@@ -285,6 +317,24 @@ function Editor({ set, notice, onNotice, onDeleted }: {
         <p className="fs-empty">No pictures yet. Drop photos of one person here, or use the buttons above.</p>
       )}
 
+      <div className="fs-extra">
+        <TagsEditor tags={set.tags} all={everyTag} disabled={busy} onSave={(tags) => void run(() => api.changeFaceset(set.id, { tags }))} />
+        <NoteEditor note={set.note} disabled={busy} onSave={(note) => void run(() => api.changeFaceset(set.id, { note }))} />
+        {others.length > 0 && (
+          <form className="fs-merge" onSubmit={(event) => { event.preventDefault(); void mergeIn(); }}>
+            <label>
+              <span>Add the pictures of</span>
+              <select value={from} disabled={busy} onChange={(event) => setFrom(event.target.value)}>
+                <option value="">Choose a face set</option>
+                {others.map((item) => <option key={item.id} value={item.id}>{item.name} · {pictureCount(item.pictures.length)}</option>)}
+              </select>
+            </label>
+            <Button type="submit" look="soft" emoji="🔗" disabled={busy || !from}>Merge in</Button>
+            <p className="fs-hint">The other set stays as it is.</p>
+          </form>
+        )}
+      </div>
+
       {picking && <FramePicker setId={set.id} onClose={() => setPicking(false)} />}
     </section>
   );
@@ -349,5 +399,67 @@ function Tile({ id, url, index, count, busy, asking, info, planned, planning, pi
         <Button look="ghost" className="fs-tile-btn" emoji="🗑️" disabled={busy} onClick={onAsk}>Remove</Button>
       )}
     </li>
+  );
+}
+
+const TAG_LIMIT = 12;
+
+/** The tags of a set: removed with a cross, added in a box that suggests the tags of other sets. */
+function TagsEditor({ tags, all, disabled, onSave }: { tags: string[]; all: string[]; disabled: boolean; onSave(tags: string[]): void }) {
+  const listId = useId();
+  const [text, setText] = useState("");
+  const [problem, setProblem] = useState<string | null>(null);
+  const add = () => {
+    const value = text.trim().replace(/\s+/g, " ");
+    if (!value) return;
+    if (tags.some((tag) => tag.toLowerCase() === value.toLowerCase())) return setProblem("This set has that tag already.");
+    if (tags.length >= TAG_LIMIT) return setProblem(`A set can have up to ${TAG_LIMIT} tags.`);
+    setProblem(null);
+    setText("");
+    onSave([...tags, value]);
+  };
+  return (
+    <section className="fs-meta-block" aria-label="Tags">
+      <h3 className="fs-meta-title">Tags <span className="fs-hint">{tags.length} of {TAG_LIMIT}</span></h3>
+      {tags.length > 0 && (
+        <ul className="fs-tag-list">
+          {tags.map((tag) => (
+            <li key={tag} className="fs-tag">
+              <span>{tag}</span>
+              <button type="button" className="fs-tag-x" disabled={disabled} aria-label={`Remove the tag ${tag}`}
+                onClick={() => onSave(tags.filter((item) => item !== tag))}>×</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form className="fs-tag-add" onSubmit={(event) => { event.preventDefault(); add(); }}>
+        <input className="fs-input" list={listId} value={text} maxLength={24} aria-label="Add a tag" placeholder="Add a tag, for example Family"
+          onChange={(event) => setText(event.target.value)} />
+        <datalist id={listId}>
+          {all.filter((tag) => !tags.some((item) => item.toLowerCase() === tag.toLowerCase())).map((tag) => <option key={tag} value={tag} />)}
+        </datalist>
+        <Button type="submit" look="soft" emoji="🏷️" disabled={disabled || !text.trim()}>Add tag</Button>
+      </form>
+      {problem && <p className="fs-picker-note-error" role="alert">{problem}</p>}
+    </section>
+  );
+}
+
+/** A note for the set. Saved when the box is left, up to 500 characters. */
+function NoteEditor({ note, disabled, onSave }: { note: string; disabled: boolean; onSave(note: string): void }) {
+  const id = useId();
+  const [text, setText] = useState(note);
+  return (
+    <section className="fs-meta-block" aria-label="Note">
+      <label htmlFor={id} className="fs-meta-title">Note</label>
+      <textarea id={id} className="fs-input fs-note-box" rows={2} maxLength={500} value={text} disabled={disabled}
+        placeholder="Anything to remember about this set" onChange={(event) => setText(event.target.value)}
+        onBlur={() => {
+          const next = text.trim();
+          setText(next);
+          if (next !== note) onSave(next);
+        }} />
+      <span className="fs-hint">{text.length} of 500 characters</span>
+    </section>
   );
 }

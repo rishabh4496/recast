@@ -1,30 +1,48 @@
-import { useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent, type PointerEvent } from "react";
+import { useDeferredValue, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent } from "react";
 import { api } from "../api/client";
 import type { Faceset, Source } from "../api/types";
 import { useStore } from "../store";
-import { Button } from "../ui/ui";
-import { addedNote, ago, isFaceset, isPicture, pictureCount, useFileDrop } from "./helpers";
+import { Button, Segmented } from "../ui/ui";
+import { Bulk } from "./Bulk";
+import { SetCard } from "./SetCard";
+import { addedNote, isImport, isPicture, markUsed, useFileDrop } from "./helpers";
+import { allTags, NO_FILTERS, readChoice, saveChoice, shownSets, SORTS, type Filters, type SortKey } from "./library";
 
-const SEARCH_FROM = 8; // with more sets than this, a search box shows
+type Size = "small" | "large";
+const SIZE_KEY = "recast.facesetCards", SORT_KEY = "recast.facesetSort";
+const SIZES: Size[] = ["small", "large"];
+const SORT_KEYS = SORTS.map((sort) => sort.value);
 
-/** The shelf: every face set as a photo pile, with ways to make, import and find them. */
+/** The shelf: make, import and find the sets, then pick several to change them at once. */
 export function Shelf({ sets, openId, onOpen }: {
   sets: Faceset[]; openId: string | null; onOpen(id: string, notice?: string): void;
 }) {
   const changeFacesets = useStore((s) => s.changeFacesets);
+  const loadFacesets = useStore((s) => s.loadFacesets);
+  const useFaceset = useStore((s) => s.useFaceset);
   const toast = useStore((s) => s.toast);
   const sources = useStore((s) => s.sources);
   const [name, setName] = useState("");
   const [query, setQuery] = useState("");
+  const search = useDeferredValue(query); // the list is only redrawn when typing pauses
+  const [sort, setSort] = useState<SortKey>(() => readChoice(SORT_KEY, SORT_KEYS, "changed"));
+  const [size, setSize] = useState<Size>(() => readChoice(SIZE_KEY, SIZES, "small"));
+  const [filters, setFilters] = useState<Filters>(NO_FILTERS);
+  const importPick = useRef<HTMLInputElement>(null);
+  const [picked, setPicked] = useState<Set<string>>(() => new Set());
+  const [anchor, setAnchor] = useState<string | null>(null);
   const [fromStudio, setFromStudio] = useState(false);
   const [busy, setBusy] = useState(false);
-  const importInput = useRef<HTMLInputElement>(null);
-  const inStudio = useMemo(() => new Set(sources.map((source) => source.faceset_id)), [sources]);
+  const [summary, setSummary] = useState<{ made: number; failed: { name: string; why: string }[] } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const inStudio = useMemo(() => new Set(sources.flatMap((source) => (source.faceset_id ? [source.faceset_id] : []))), [sources]);
   const choices = useMemo(() => sources.filter((source) => !source.faceset_id), [sources]);
-  const shown = useMemo(() => {
-    const words = query.trim().toLowerCase();
-    return words ? sets.filter((set) => set.name.toLowerCase().includes(words)) : sets;
-  }, [sets, query]);
+  const tags = useMemo(() => allTags(sets), [sets]);
+  const shown = useMemo(() => shownSets(sets, inStudio, search, filters, sort), [sets, inStudio, search, filters, sort]);
+  const known = useMemo(() => new Set(sets.map((set) => set.id)), [sets]);
+  const chosen = useMemo(() => [...picked].filter((id) => known.has(id)), [picked, known]);
+  const filtered = search.trim() !== "" || filters.favourites || filters.studio || filters.needsWork || filters.tags.length > 0;
 
   const run = async <T,>(change: () => Promise<T>) => {
     setBusy(true);
@@ -47,34 +65,95 @@ export function Shelf({ sets, openId, onOpen }: {
     if (made) onOpen(made.id, `Made from ${source.name}. Add pictures from other angles to improve it.`);
   };
   const importFiles = async (files: File[]) => {
-    const made = await run(() => api.importFacesets(files));
-    if (made?.length) onOpen(made[0].id, `Imported ${made.length === 1 ? made[0].name : `${made.length} face sets`}.`);
+    const answer = await run(() => api.importFacesetFiles(files));
+    if (!answer) return;
+    setSummary({ made: answer.facesets.length, failed: answer.failed });
+    if (answer.facesets.length === 1) onOpen(answer.facesets[0].id);
   };
   /** Dropped pictures make a new set at once, named after the first file. */
   const fromPictures = async (files: File[]) => {
     const answer = await run(async () => {
       const made = await api.addFaceset(files[0].name.replace(/\.[^.]+$/, "").slice(0, 60) || "New face set");
-      return { made, result: await api.addFacesetPictures(made.id, files) };
+      // An error, or no face in any picture, must not leave an empty set behind.
+      const result = await api.addFacesetPictures(made.id, files).catch(async (error: unknown) => {
+        await api.deleteFaceset(made.id).catch(() => undefined);
+        throw error;
+      });
+      if (result.added === 0) await api.deleteFaceset(made.id).catch(() => undefined);
+      return { made, result };
     });
-    if (answer) onOpen(answer.made.id, addedNote(answer.result));
+    if (!answer) return;
+    if (answer.result.added === 0) {
+      toast(addedNote(answer.result));
+      return;
+    }
+    onOpen(answer.made.id, addedNote(answer.result));
   };
   const drop = useFileDrop((files) => {
-    const faces = files.filter(isFaceset), pictures = files.filter(isPicture);
-    if (faces.length + pictures.length < files.length) toast("Only pictures and .fsz face sets can be added 🖼️");
-    if (faces.length) void importFiles(faces);
+    const imports = files.filter(isImport), pictures = files.filter(isPicture);
+    if (imports.length + pictures.length < files.length) toast("Only pictures, .fsz face sets and .zip files of them can be added 🖼️");
+    if (imports.length) void importFiles(imports);
     if (pictures.length) void fromPictures(pictures);
   });
 
+  // The use in the studio from a card: the set is remembered as used, so a later change can say so.
+  const useNow = async (set: Faceset) => {
+    await useFaceset(set.id);
+    if (useStore.getState().sources.some((item) => item.faceset_id === set.id)) markUsed(set.id, set.pictures.map((p) => p.id));
+    void loadFacesets();
+  };
+  const favourite = (set: Faceset) => void run(() => api.changeFaceset(set.id, { favourite: !set.favourite }));
+
+  const toggle = (id: string, shift: boolean) => {
+    const index = shown.findIndex((set) => set.id === id);
+    const from = anchor === null ? -1 : shown.findIndex((set) => set.id === anchor);
+    if (shift && from !== -1 && index !== -1) {
+      const [low, high] = [Math.min(from, index), Math.max(from, index)];
+      setPicked((old) => new Set([...old, ...shown.slice(low, high + 1).map((set) => set.id)]));
+      return;
+    }
+    setPicked((old) => {
+      const next = new Set(old);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    setAnchor(id);
+  };
+  const selectShown = () => setPicked(new Set(shown.map((set) => set.id)));
+  const clearPicked = () => {
+    setPicked(new Set());
+    setAnchor(null);
+  };
+  const gridKeys = (event: KeyboardEvent) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      selectShown();
+    }
+  };
+  const toggleTag = (tag: string) => setFilters((old) => ({
+    ...old, tags: old.tags.includes(tag) ? old.tags.filter((item) => item !== tag) : [...old.tags, tag],
+  }));
+  const chooseSort = (value: SortKey) => {
+    setSort(value);
+    saveChoice(SORT_KEY, value);
+  };
+  const chooseSize = (value: Size) => {
+    setSize(value);
+    saveChoice(SIZE_KEY, value);
+  };
+
   return (
-    <section className="fs-shelf" aria-label="All face sets" data-over={drop.over} {...drop.zone}>
+    <section className="fs-shelf" aria-label="All face sets" data-over={drop.over} {...drop.zone}
+      onKeyDown={(event) => { if (event.key === "Escape" && picked.size > 0) clearPicked(); }}>
       <form className="fs-make" onSubmit={create}>
         <input className="fs-input" value={name} placeholder="For example: Anna" aria-label="Name for a new face set"
           onChange={(event) => setName(event.target.value)} />
         <Button type="submit" look="solid" emoji="➕" disabled={!name.trim() || busy}>Create</Button>
       </form>
       <div className="fs-row">
-        <Button look="soft" emoji="📥" disabled={busy} onClick={() => importInput.current?.click()}>Import .fsz</Button>
-        <input ref={importInput} type="file" accept=".fsz" multiple hidden
+        <Button look="soft" emoji="📥" disabled={busy} onClick={() => importPick.current?.click()}>Import</Button>
+        <input ref={importPick} type="file" accept=".fsz,.zip" multiple hidden
           onChange={(event: ChangeEvent<HTMLInputElement>) => {
             void importFiles(Array.from(event.target.files ?? []));
             event.target.value = "";
@@ -96,19 +175,60 @@ export function Shelf({ sets, openId, onOpen }: {
         </ul>
       ) : <p className="fs-hint">No other faces in the studio. Add one there first.</p>)}
 
-      {sets.length > SEARCH_FROM && (
-        <input type="search" className="fs-input" aria-label="Search face sets" placeholder="Search by name" value={query}
-          onChange={(event) => setQuery(event.target.value)} />
+      {summary && (
+        <section className="fs-summary" aria-label="Import summary">
+          <p role="status">
+            <strong>{summary.made === 0 ? "No face set was added." : `Added ${pictureWord(summary.made)}.`}</strong>
+            {summary.failed.length > 0 && ` ${summary.failed.length} could not be read:`}
+          </p>
+          {summary.failed.length > 0 && (
+            <ul>{summary.failed.map((item, index) => <li key={index}><strong>{item.name}</strong>: {item.why}</li>)}</ul>
+          )}
+          <Button look="ghost" emoji="✖️" onClick={() => setSummary(null)}>Close</Button>
+        </section>
       )}
+      {notice && <p className="fs-note" role="status">{notice}</p>}
+
+      {sets.length > 1 && (
+        <div className="fs-toolbar">
+          <div className="fs-find">
+            <input type="search" className="fs-input" aria-label="Search face sets" placeholder="Search by name, tag or note" value={query}
+              onChange={(event) => setQuery(event.target.value)} />
+            <label className="fs-sort">
+              <span>Sort</span>
+              <select value={sort} onChange={(event) => chooseSort(event.target.value as SortKey)}>
+                {SORTS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+              </select>
+            </label>
+            <Segmented label="Card size" value={size} onChange={chooseSize}
+              options={[{ value: "small", label: "Small", emoji: "▫️" }, { value: "large", label: "Large", emoji: "◻️" }]} />
+          </div>
+          <div className="fs-chips" role="group" aria-label="Filters">
+            <Chip label="Favourites" emoji="⭐" pressed={filters.favourites} onClick={() => setFilters({ ...filters, favourites: !filters.favourites })} />
+            <Chip label="In the studio" emoji="🎭" pressed={filters.studio} onClick={() => setFilters({ ...filters, studio: !filters.studio })} />
+            <Chip label="Needs work" emoji="⚠️" pressed={filters.needsWork} onClick={() => setFilters({ ...filters, needsWork: !filters.needsWork })} />
+            {tags.map((tag) => <Chip key={tag} label={tag} emoji="🏷️" pressed={filters.tags.includes(tag)} onClick={() => toggleTag(tag)} />)}
+            {filtered && <Chip label="Clear filters" emoji="✖️" pressed={false} onClick={() => { setQuery(""); setFilters(NO_FILTERS); }} />}
+          </div>
+          <p className="fs-hint" role="status">Showing {shown.length} of {pictureWord(sets.length)}.</p>
+        </div>
+      )}
+
+      {chosen.length > 0 && (
+        <Bulk ids={chosen} tags={tags} onClear={clearPicked} onAll={selectShown} onNotice={setNotice} />
+      )}
+
       {sets.length === 0 ? (
-        <p className="fs-empty">No face sets yet. Name one above, import a .fsz file, or drop pictures of one person here.</p>
+        <p className="fs-empty">No face sets yet. Name one above, import a .fsz file or a .zip, or drop pictures of one person here.</p>
       ) : shown.length === 0 ? (
-        <p className="fs-empty">No set is called “{query.trim()}”.</p>
+        <p className="fs-empty">No set matches. <Button look="soft" emoji="✖️" onClick={() => { setQuery(""); setFilters(NO_FILTERS); }}>Clear the search and filters</Button></p>
       ) : (
-        <ul className="fs-shelf-grid">
+        <ul className="fs-shelf-grid" data-size={size} data-selecting={chosen.length > 0} aria-label="Face sets" onKeyDown={gridKeys}>
           {shown.map((set) => (
             <li key={set.id}>
-              <SetCard set={set} open={set.id === openId} inStudio={inStudio.has(set.id)} onOpen={() => onOpen(set.id)} />
+              <SetCard set={set} open={set.id === openId} inStudio={inStudio.has(set.id)} selected={picked.has(set.id)}
+                onOpen={() => onOpen(set.id)} onToggle={(shift) => toggle(set.id, shift)}
+                onFavourite={() => favourite(set)} onUse={() => void useNow(set)} />
             </li>
           ))}
         </ul>
@@ -117,36 +237,13 @@ export function Shelf({ sets, openId, onOpen }: {
   );
 }
 
-/** A set as a pile of photos: the cover in front, up to three more fanned out behind it. */
-function SetCard({ set, open, inStudio, onOpen }: { set: Faceset; open: boolean; inStudio: boolean; onOpen(): void }) {
-  const cover = set.pictures[0];
-  // The card turns towards the pointer. Plain style variables, no re-render.
-  const tiltTo = (event: PointerEvent<HTMLButtonElement>) => {
-    if (useStore.getState().calm) return;
-    const box = event.currentTarget.getBoundingClientRect();
-    const x = (event.clientX - box.left) / box.width, y = (event.clientY - box.top) / box.height;
-    event.currentTarget.style.setProperty("--rx", `${(0.5 - y) * 16}deg`);
-    event.currentTarget.style.setProperty("--ry", `${(x - 0.5) * 16}deg`);
-  };
-  const untilt = (event: PointerEvent<HTMLButtonElement>) => {
-    event.currentTarget.style.setProperty("--rx", "0deg");
-    event.currentTarget.style.setProperty("--ry", "0deg");
-  };
+const pictureWord = (count: number) => `${count} face ${count === 1 ? "set" : "sets"}`;
+
+/** A filter chip: a button that stays pressed while the filter is on. */
+function Chip({ label, emoji, pressed, onClick }: { label: string; emoji: string; pressed: boolean; onClick(): void }) {
   return (
-    <button type="button" className="fs-set" aria-current={open ? "true" : undefined} onClick={onOpen}
-      onPointerMove={tiltTo} onPointerLeave={untilt}>
-      <span className="fs-pile" aria-hidden>
-        {set.pictures.slice(1, 4).map((picture, index) => (
-          <img key={picture.id} className="fs-pile-back" src={`${picture.url}?width=160`} alt=""
-            style={{ "--i": index + 1 } as CSSProperties} />
-        ))}
-        {cover ? <img className="fs-pile-cover" src={`${cover.url}?width=240`} alt="" /> : <span className="fs-pile-empty" />}
-      </span>
-      <span className="fs-set-text">
-        <strong>{set.name}</strong>
-        <small>{pictureCount(set.pictures.length)} · Changed {ago(set.updated)}</small>
-      </span>
-      {inStudio && <span className="fs-pill">In the studio</span>}
+    <button type="button" className="fs-chip" aria-pressed={pressed} onClick={onClick}>
+      <span aria-hidden>{emoji}</span> {label}
     </button>
   );
 }

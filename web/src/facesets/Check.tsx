@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import type { FacesetCheck, PictureCheck } from "../api/types";
+import type { Faceset, FacesetCheck, PictureCheck } from "../api/types";
 
 type View = keyof FacesetCheck["views"];
 const VIEWS: View[] = ["front", "left", "right", "up", "down"];
@@ -7,6 +7,7 @@ const VIEW_NAME: Record<View, string> = { front: "Front", left: "Left", right: "
 const VIEW_EMOJI: Record<View, string> = { front: "🙂", left: "⬅️", right: "➡️", up: "⬆️", down: "⬇️" };
 const GRADE_WORD: Record<PictureCheck["grade"], string> = { good: "Good", ok: "OK", poor: "Weak" };
 const GRADE_EMOJI: Record<PictureCheck["grade"], string> = { good: "✨", ok: "👌", poor: "⚠️" };
+const QUALITY_WORD = { good: "Good", ok: "OK", poor: "Poor" } as const;
 
 /** The grade and the notes in words: for the tooltip and the screen reader. */
 export const gradeText = (picture: PictureCheck) =>
@@ -20,6 +21,17 @@ export function GradeBadge({ picture }: { picture: PictureCheck }) {
       <span aria-hidden>{GRADE_EMOJI[picture.grade]}</span>
       <span aria-hidden>{GRADE_WORD[picture.grade]}</span>
       <span className="fs-sr">{text}</span>
+    </span>
+  );
+}
+
+/** The last picture check of a set, in words and a number. Not checked yet says so. */
+export function QualityBadge({ quality }: { quality: Faceset["quality"] }) {
+  if (!quality) return <span className="fs-quality" data-grade="none">Not checked yet</span>;
+  return (
+    <span className="fs-quality" data-grade={quality.grade}>
+      <span aria-hidden>{GRADE_EMOJI[quality.grade]}</span> {QUALITY_WORD[quality.grade]} · {quality.score}
+      <span className="fs-sr"> picture check, {quality.score} out of 100</span>
     </span>
   );
 }
@@ -98,6 +110,7 @@ export function PictureDetails({ picture, number, copyOf }: { picture: PictureCh
           <>
             <dt>Head</dt><dd>{Math.abs(picture.roll) >= 20 ? "Tilted to one side" : "Straight"}</dd>
             <dt>Like the set</dt><dd>{likeWords(picture)}</dd>
+            <dt>Counts for</dt><dd>{picture.share > 0 && picture.share < 0.01 ? "Less than 1%" : `${Math.round(picture.share * 100)}%`} of the new face</dd>
           </>
         )}
         {copyOf !== null && (<><dt>Copy</dt><dd>Same as picture {copyOf}</dd></>)}

@@ -90,4 +90,9 @@
 .lib-row-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 13px/1.25 var(--font-body); }
 .lib-own { font-weight: 650; }
 .lib-painted { font-weight: 650; color: var(--accent); }
+.lib-hdr { justify-self: start; padding: 1px 5px; border-radius: 4px; background: var(--accent); color: var(--accent-ink) !important; font: 700 10px/1.4 var(--font-body); letter-spacing: 0.04em; }
 .lib-row-text small { font-size: 12px; color: var(--ink-2); }
+.lib-row-text .lib-hdr { font-size: 10px; }
+.lib-progress-note { border: 1px solid var(--line); }
+@media (prefers-reduced-motion: reduce) { .lib-progress::after { animation: none; transform: none; background: var(--accent); opacity: 0.45; } }
+[data-calm] .lib-progress::after { animation: none; transform: none; background: var(--accent); opacity: 0.45; }

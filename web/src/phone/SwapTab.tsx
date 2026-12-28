@@ -4,6 +4,7 @@ import { frameStart } from "../api/timing";
 import type { Catalogue, Faceset, Source, SwapOptions, Target } from "../api/types";
 import { CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
 import { missingFor, useRunningJob, useStore, useTarget } from "../store";
+import { useHdrStore } from "../hdr/store";
 import { Button, Segmented, Slider, Toggle } from "../ui/ui";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { formatClock } from "./format";
@@ -23,7 +24,7 @@ const EXPRESSIONS: SwapOptions["expression"][] = [
 
 const pct = (value: number) => `${Math.round(value * 100)}%`;
 
-type UploadState = { kind: "target" | "source"; progress: number; count: number; abort: () => void };
+type UploadState = { kind: "target" | "source"; progress: number; count: number; names: string[]; abort: () => void };
 
 export function SwapTab({ onOpenFiles, onOpenQueue }: {
   onOpenFiles: () => void;
@@ -64,6 +65,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
   const startJob = useStore((s) => s.startJob);
   const startDraft = useStore((s) => s.startDraft);
   const toast = useStore((s) => s.toast);
+  const conversions = useHdrStore((s) => s.conversions);
 
   const missing = useStore((s) => (s.targetId ? missingFor(s, s.targetId) : "Add a photo or video first"));
 
@@ -88,7 +90,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
       setUpload((cur) => (cur ? { ...cur, progress } : null));
     });
     activeUpload.current = task;
-    setUpload({ kind, progress: 0, count: files.length, abort: task.abort });
+    setUpload({ kind, progress: 0, count: files.length, names: files.map((file) => file.name), abort: task.abort });
     try {
       const added = await task.promise;
       if (kind === "target") {
@@ -120,6 +122,9 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
   const hasFreshPreview = Boolean(preview.url && preview.key === previewKey);
   const showingSwapped = Boolean(!showOriginal && hasFreshPreview && preview.url);
   const baseFrameUrl = target ? frameUrl(target.id, frame, 800) : "";
+  const conversion = upload?.kind === "target"
+    ? Object.values(conversions).find((item) => upload.names.includes(item.name))
+    : undefined;
 
   const hintText = useMemo(() => {
     if (!target) return "Add a photo or video to start";
@@ -181,7 +186,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
           <div className="ph-upload-top">
             <span>
               {/* everything is sent: now the computer looks at it, which takes a while when it is busy */}
-              {upload.progress >= 1 ? (upload.kind === "target" ? "Your computer is opening it…" : "Your computer is looking for the face…") : (
+              {conversion ? (conversion.status === "unavailable" ? conversion.message : conversion.status === "done" ? `Normal-colour copy ready for ${conversion.name}.` : `Turning the HDR colours of ${conversion.name} into normal ones… ${pct(conversion.progress)}`) : upload.progress >= 1 ? (upload.kind === "target" ? "Your computer is opening it…" : "Your computer is looking for the face…") : (
                 <>
                   {upload.kind === "target" ? "Uploading media" : "Uploading face"}
                   {upload.count > 1 ? ` (${upload.count})` : ""}… {Math.round(upload.progress * 100)}%
@@ -191,7 +196,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
             <button type="button" className="ph-link-btn" onClick={upload.abort}>Cancel</button>
           </div>
           <div className="ph-progress-track">
-            <span style={{ "--p": upload.progress } as CSSProperties} />
+            <span style={{ "--p": conversion?.status === "running" ? conversion.progress : upload.progress } as CSSProperties} />
           </div>
         </div>
       )}

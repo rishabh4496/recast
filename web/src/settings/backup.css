@@ -1,0 +1,62 @@
+/* Backup and restore section. Theme tokens only, so every theme (light and dark) works. */
+
+.bk-parts {
+  display: grid; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0;
+}
+.bk-parts > legend { padding: 0; margin-bottom: 4px; }
+
+.bk-check {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 4px 10px;
+  min-height: 40px; padding: 6px 12px; border: 1px solid var(--line); border-radius: var(--radius-s);
+  background: var(--raise); color: var(--ink); font: 600 13px/1.3 var(--font-body); cursor: pointer;
+}
+.bk-check:hover { background: var(--raise-2); }
+.bk-check small { font: 550 12px/1.3 var(--font-mono); color: var(--ink-2); text-align: right; overflow-wrap: anywhere; }
+.bk-check input, .bk-row input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+.bk-check:has(input:focus-visible), .bk-row:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.bk-check:has(input:disabled) { opacity: 0.6; cursor: default; }
+
+.bk-progress { display: grid; gap: 8px; }
+.bk-bar { height: 10px; border-radius: 99px; background: var(--raise-2); overflow: hidden; }
+.bk-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width 0.3s var(--ease); }
+
+.bk-link { margin-left: 8px; color: var(--accent); font-weight: 650; text-decoration: underline; }
+
+.bk-drop {
+  display: grid; place-items: center; gap: 4px; min-height: 64px; padding: 14px; text-align: center;
+  border: 1.5px dashed var(--line); border-radius: var(--radius-s); color: var(--ink-2); font: 600 13px/1.4 var(--font-body);
+}
+.bk-drop[data-over="true"] { border-color: var(--accent); background: var(--raise-2); color: var(--ink); }
+
+.bk-check-box, .bk-result {
+  display: grid; gap: 12px; min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--panel);
+}
+.bk-result { border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); }
+
+.bk-part { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.bk-part > legend { padding: 0; margin-bottom: 2px; }
+.bk-part > legend .bk-check { min-height: 34px; }
+
+.bk-row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px;
+  padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); cursor: pointer;
+}
+.bk-row:hover { background: var(--raise-2); }
+.bk-row:has(input:disabled) { opacity: 0.6; cursor: default; }
+.bk-row span { display: grid; gap: 2px; min-width: 0; }
+.bk-row strong { font: 650 13px/1.3 var(--font-body); color: var(--ink); overflow-wrap: anywhere; }
+.bk-row small { font-size: 12px; line-height: 1.35; color: var(--ink-2); overflow-wrap: anywhere; }
+
+.bk-existing { display: grid; gap: 6px; min-width: 0; }
+.bk-existing .set-hint { margin: 0; }
+
+.bk-result-part { display: grid; gap: 4px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--line); }
+.bk-result-part:first-of-type { padding-top: 0; border-top: 0; }
+.bk-names { font-size: 13px; line-height: 1.45; color: var(--ink); overflow-wrap: anywhere; margin: 0; }
+.bk-names b { font-weight: 650; color: var(--ink-2); }
+
+@media (max-width: 520px) {
+  .bk-check { grid-template-columns: auto minmax(0, 1fr); }
+  .bk-check small { grid-column: 2; text-align: left; }
+}

@@ -3,6 +3,7 @@ import { useMemo, useRef, useState, type ChangeEvent, type DragEvent, type Keybo
 import { frameUrl } from "../api/client";
 import type { Source, SwapOptions, TargetFace } from "../api/types";
 import { useEditor } from "../editor/store";
+import { useHdrStore } from "../hdr/store";
 import { isPainted } from "../paint/strokes";
 import { useStore, useTarget } from "../store";
 import { Button, IconButton, Panel } from "../ui/ui";
@@ -318,6 +319,7 @@ function Media() {
   const selectTarget = useStore((s) => s.selectTarget);
   const removeTarget = useStore((s) => s.removeTarget);
   const toast = useStore((s) => s.toast);
+  const conversions = useHdrStore((s) => s.conversions);
   const addMedia = (files: File[]) => {
     const media = files.filter(isMediaFile);
     if (media.length < files.length) toast("Only photos and videos can be added 🎞️");
@@ -344,6 +346,7 @@ function Media() {
                   <span className="lib-row-text">
                     <strong title={target.name}>{target.name}</strong>
                     <small>{target.kind === "video" ? `🎞️ Video · ${clock(target.duration)}` : "🖼️ Photo"}</small>
+                    {target.hdr && <small className="lib-hdr" title="Recorded in HDR. Recast works with a copy in normal colours." aria-label="HDR. Recorded in HDR. Recast works with a copy in normal colours.">HDR</small>}
                     {setups[target.id] && <small className="lib-own">🎛️ Own settings</small>}
                     {isPainted(paint[target.id]) && <small className="lib-painted">🖌️ Painted</small>}
                   </span>
@@ -361,6 +364,11 @@ function Media() {
           !adding && <p className="lib-empty">Nothing to change yet. Add a photo or video, or drop one here.</p>
         )}
         {adding && <Progress label="Adding media…" />}
+        {Object.values(conversions).map((item) => (
+          <p className={`lib-progress${item.status === "unavailable" ? " lib-progress-note" : ""}`} role="status" key={item.id}>
+            {item.status === "unavailable" ? item.message : item.status === "done" ? `Normal-colour copy ready for ${item.name}.` : `Turning the HDR colours of ${item.name} into normal ones… ${Math.round(item.progress * 100)}%`}
+          </p>
+        ))}
       </div>
     </section>
   );

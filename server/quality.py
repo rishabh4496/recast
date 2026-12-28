@@ -9,7 +9,8 @@ import cv2
 import numpy as np
 from fastapi import Request
 
-from .engine import MAX_FACESET_IMAGES, read_image
+from .engine import MAX_FACESET_IMAGES, read_image  # first: it makes roop importable
+from roop.identity import shares
 
 SIDE = 256            # a face is scaled to this many pixels before it is measured; 256 px counts as large
 TURNED, TILTED = 20, 28   # degrees; faces differ by about 20 in how far their nose is from the eyes, which looks like a tilt
@@ -67,7 +68,7 @@ def add_routes(ctx):
             results.append((picture, value))
         with facesets.lock:
             now = set(ctx.find(facesets.sets, key, "face set")["pictures"])  # 404 when the set was deleted meanwhile
-        return judge(key, [(picture, value) for picture, value in results if picture in now])
+        return facesets.remember_quality(key, judge(key, [(picture, value) for picture, value in results if picture in now]))
 
     def look_at(key, picture):
         try:
@@ -100,6 +101,18 @@ def measure(frame, face):
         "size": min(1.0, side / SIDE), "yaw": yaw, "pitch": pitch, "roll": roll,
         "vector": vector / max(float(np.linalg.norm(vector)), 1e-6), "hash": _hash(frame),
     }
+
+
+def clearness(frame, face):
+    """How clear the face in a picture is, 0 to 1: how much the picture may count in a face set, see roop/identity.py."""
+    return _clear(measure(frame, face))
+
+
+def _clear(m):
+    if m is None:
+        return 0.0
+    # Light from one side is fine for this. A weak picture still counts a little: it may be all there is.
+    return (0.3 + 0.7 * m["sharp"]) * (0.5 + 0.5 * min(m["light_parts"]["dark"], m["light_parts"]["burnt"]))
 
 
 def _sharp(gray):
@@ -167,6 +180,10 @@ def judge(key, pictures):
     faced = [(picture, m) for picture, m in pictures if m is not None]
     likeness, duplicate = _alike(faced)
     rows = [_row(picture, m, likeness.get(picture), duplicate.get(picture), len(faced)) for picture, m in pictures]
+    counts = shares([m["vector"] for _, m in faced], [_clear(m) for _, m in faced]) if faced else []
+    share = {picture: round(float(value), 3) for (picture, _), value in zip(faced, counts)}
+    for row in rows:
+        row["share"] = share.get(row["id"], 0.0)
     _keep_one_per_view(rows)
     views = {view: sum(1 for r in rows if r["view"] == view and r["grade"] != "poor") for view in VIEWS}
     return {

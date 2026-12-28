@@ -16,7 +16,7 @@ from .media import Target
 from .options import SwapOptions
 
 JOB_FILE, FACES_FILE = "job.json", "faces.pkl"
-TARGET = ("id", "name", "kind", "width", "height", "frames", "fps", "has_audio")
+TARGET = ("id", "name", "kind", "width", "height", "frames", "fps", "has_audio", "hdr")
 
 
 class _Pickler(pickle.Pickler):
@@ -35,6 +35,10 @@ def _write(path, save, mode="wb"):
         file.flush()
         os.fsync(file.fileno())
     os.replace(new, path)
+
+
+def _target_values(item):
+    return {name: item.get(name, False) if name == "hdr" else item[name] for name in TARGET}
 
 
 def prepare(job, folder):
@@ -108,7 +112,7 @@ def _restore(folder):
         path = folder / "inputs" / item["file"]
         if not path.is_file():
             raise FileNotFoundError(path)
-        items.append((Target(path=path, **{name: item[name] for name in TARGET}), item["start"], item["end"], []))
+        items.append((Target(path=path, **_target_values(item)), item["start"], item["end"], []))
     job = Job(items, SwapOptions.model_validate(info["options"]), [], [], info["batch"], info.get("kind", "swap"), id=info["id"], state="cancelled",
               message=info["message"], created=info["created"], folder=folder)
     job.done = job.kept = kept_frames(job, folder)

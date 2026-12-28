@@ -207,8 +207,13 @@ class CheckTest(unittest.TestCase):
         key, ids = self.make(picture(variant=1), picture(variant=2), picture(variant=3), picture(variant=4, blur=4),
                              picture(variant=5, light=0.3), picture(variant=6, side=200), picture(identity=2, variant=7),
                              picture(variant=8, blur=4, grain=12))
-        notes = {p["id"]: (p["grade"], p["notes"]) for p in self.check(key)["pictures"]}
+        answer = self.check(key)["pictures"]
+        notes = {p["id"]: (p["grade"], p["notes"]) for p in answer}
         self.assertEqual([notes[i][0] for i in ids[:3]], ["good"] * 3)
+        share = [p["share"] for p in answer]     # how much each one counts for the new face
+        self.assertAlmostEqual(sum(share), 1, delta=0.01)
+        self.assertGreater(min(share[:3]), 1.5 * max(share[3], share[4], share[7]))
+        self.assertLess(share[6], 0.01)
         for picture_id, grade, note in ((ids[3], "poor", "Blurry"), (ids[4], "poor", "Too dark"),
                                         (ids[5], "poor", "Face too small"), (ids[6], "poor", "May be another person"),
                                         (ids[7], "poor", "Blurry")):  # grain does not make a blurred face sharp

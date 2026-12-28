@@ -70,6 +70,16 @@ sound of a video or puts music under it, and saves a frame as a photo, as a file
 Open it with **Edit** next to a file in Cast, or on a finished swap. **Swap again** on a finished swap puts that file
 back among the files to change. Every edit is a new file in `data/output`; the original files never change.
 
+### Projects
+
+The project button at the top keeps your work: the faces, the files, who gets which face, the settings, the trims and
+the painted masks. **Save** (Ctrl+S) writes a project under its name, and it opens as you left it, also after a restart
+of the computer. A dot behind the name means there is something new to save. Reloading or closing the page loses
+nothing as long as Recast itself keeps running.
+
+A project has its own copy of the files, so you can delete the originals. On the same disk that copy takes no extra
+space while the file is also open in Recast.
+
 ### Carry on after a stop
 
 A video is saved piece by piece while it is swapped. If you stop it, or the computer restarts, it waits under
@@ -114,21 +124,44 @@ On the phone you can swap files of the phone, and files from folders of the comp
 Phone**. A phone can look at these folders and swap from them, but not change them. It works in your own network only,
 a phone gets in only with a code from the computer, and **Remove** locks it out at once. `android/` has the source.
 
-### Face sets with a check
+### Face sets
 
-**Face sets → Check** looks at every picture of a set: blurry, dark or small faces, a face turned too far, doubles, and
-pictures that show somebody else.
+**Face sets** is a library: search by name, tag or note, sort, mark favourites, and tick several sets to tag, export or
+delete them together. **Copy this set** makes a second one to try things with, and **Merge in** adds the pictures of
+another set.
+
+**Check** looks at every picture of a set: blurry, dark or small faces, a face turned too far, doubles, and pictures
+that show somebody else. It also says how much each picture counts for the new face. A clear picture that agrees with
+the others counts more, a blurry one less, and one of somebody else not at all, so a weak picture no longer spoils a
+good set.
+
+**Import** takes `.fsz` files, also those of roop-unleashed, and `.zip` files full of them. Old files get the better
+method as soon as they are imported: Recast works the face out again from the pictures inside. An exported `.fsz` also
+keeps the name and the tags.
+
+### Backup
+
+**Settings → Backup** puts face sets, presets, settings and projects into one `.recast` file, for safekeeping or for
+another computer. When you bring one back, Recast first shows what is inside and what differs from here. You choose what
+to take, and whether things that are already here stay, get replaced or are kept twice. Connected phones, their keys and
+your results are not in the file.
 
 ### Phone videos
+
 Phones do not take pictures at an even pace: 30 per second in daylight, 20 in the dark, with small pauses. The result
 shows every frame for as long as the original did, so sound and picture stay together, and it keeps all sound tracks.
+
+Many phones film in **HDR** (HLG, HDR10 and most Dolby Vision). Recast works in normal colours, and such a video used to
+come out grey and flat. Now it makes a copy in normal colours while the file is added, and marks the file with **HDR**.
+A minute of 4K at 30 pictures per second takes about a minute. The result is a normal video that looks the same on
+every screen. Your original is not changed.
 
 ### Painted masks
 
 **Paint** above the picture (key **B**) lets you decide by hand what gets swapped: **Keep original** for glasses, hair or
 a hand, **New face** where the automatic mask went too far. The paint sticks to the face and follows it through the
 video. When something changes, go to that frame and click **New mask from here**: each mask holds until the next one
-starts. Reloading or closing the page removes the paint.
+starts. Save a project to keep the paint.
 
 ### Face swappers
 
@@ -309,7 +342,7 @@ While an edit runs, the event socket at `/api/events` tells its state and how fa
 | `app/roop` | The swap engine |
 | `server` | The web server and its API |
 | `web` | The page, made with React |
-| `data` | Your results, unfinished videos, face sets, settings and presets (not in git) |
+| `data` | Your results, unfinished videos, projects, face sets, settings and presets (not in git) |
 | `app/models` | Downloaded models (not in git) |
 | `pinokio.js`, `install.js`, `start.js`, `update.js`, `reset.js` | The Pinokio launcher |
 

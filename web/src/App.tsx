@@ -20,6 +20,17 @@ export function App() {
   const stage = useRef<HTMLElement>(null);
   useEffect(() => useStore.getState().init(), []);
   useEffect(() => {
+    const save = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "s") return;
+      event.preventDefault();
+      const target = event.target as HTMLElement | null;
+      if (target?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName ?? "")) return;
+      void useStore.getState().saveProject();
+    };
+    window.addEventListener("keydown", save);
+    return () => window.removeEventListener("keydown", save);
+  }, []);
+  useEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = themeId;
     root.toggleAttribute("data-calm", calm);
@@ -28,7 +39,7 @@ export function App() {
   return (
     <MotionConfig reducedMotion={calm ? "always" : "never"}>
       <Backdrop><Suspense><Scene stage={stage} /></Suspense></Backdrop>
-      <div className="shell" data-room={[1500, 1320, 1100, 980, 640].filter((width) => room > width).join(" ")} style={{ "--text": textSize } as CSSProperties}>
+      <div className="shell" data-room={[1600, 1500, 1400, 1180, 980, 640].filter((width) => room > width).join(" ")} style={{ "--text": textSize } as CSSProperties}>
         <TopBar />
         {page === "studio" ? <Studio stage={stage} /> : (
           <motion.main key={page} className="page" ref={stage} initial={{ opacity: 0, y: 26, rotateX: -5 }} animate={{ opacity: 1, y: 0, rotateX: 0 }}

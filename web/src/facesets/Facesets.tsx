@@ -37,7 +37,7 @@ export function Facesets() {
     <Panel title="Face sets" emoji="🗂️" className="fs-panel">
       <div className="fs-layout">
         <Shelf sets={facesets} openId={shown?.id ?? null} onOpen={open} />
-        <SetEditor key={shown?.id ?? "none"} set={shown} notice={notice} onNotice={setNotice} onDeleted={() => setOpenId(null)} />
+        <SetEditor key={shown?.id ?? "none"} set={shown} notice={notice} onNotice={setNotice} onDeleted={() => setOpenId(null)} onOpen={open} />
       </div>
     </Panel>
   );

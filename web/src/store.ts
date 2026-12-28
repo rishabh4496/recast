@@ -1,12 +1,14 @@
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
-  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, ProblemScan, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
+  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
 } from "./api/types";
 import { usefulPaint } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
 import { LAYOUT, type LayoutSizes } from "./layout/sizes";
 import { themes, type ThemeId } from "./theme/themes";
+import { onPhone } from "./phone/onPhone";
+import { acceptHdrEvent } from "./hdr/store";
 
 export type Toast = { id: number; kind: "info" | "success" | "error"; text: string };
 export type Preview = {
@@ -38,6 +40,7 @@ export type PaintFaces = { key: string; faces: TargetFace[]; state: "finding" | 
 
 type State = {
   connected: boolean; engine: EngineInfo; gpu: Gpu | null; catalogue: Catalogue | null; modelsState: ModelsState | null;
+  projectId: string | null; projectName: string; projects: ProjectSummary[]; projectDirty: boolean;
   sources: Source[]; sourceId: string | null;
   targets: Target[]; targetId: string | null;
   frame: number; // current frame of the current target, from 0
@@ -73,6 +76,12 @@ type State = {
 
 type Actions = {
   init(): () => void;
+  saveProject(name?: string): Promise<void>;
+  saveProjectAs(name: string): Promise<void>;
+  openProject(id: string): Promise<void>;
+  renameProject(name: string): Promise<void>;
+  deleteProject(id: string): Promise<void>;
+  newProject(): Promise<void>;
   toast(text: string, kind?: Toast["kind"]): void;
   dismissToast(id: number): void;
   setTheme(id: ThemeId): void;
@@ -193,10 +202,137 @@ const savedPrefs = (() => {
   return effects.some((effect) => effect.id === prefs.effect) ? prefs : { ...prefs, effect: PREFS.effect };
 })();
 
+type ProjectPage = {
+  version: 1; shared: Setup | null; setups: Record<string, Setup>; trims: Record<string, Trim>;
+  assignments: Record<string, string>; people: Record<string, TargetFace[]>; peopleFrame: Record<string, number>;
+  paint: Record<string, Paint[]>; paintPeople: Record<string, TargetFace[]>; skipped: Record<string, boolean>;
+  targetId: string | null; frame: number; sourceId: string | null; projectId: string | null; projectName: string;
+  sourceOrder: string[]; targetOrder: string[];
+};
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+const isHexId = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+const projectPage = (state: State): ProjectPage => ({
+  version: 1, shared: state.shared, setups: state.setups, trims: state.trims, assignments: state.assignments,
+  people: state.people, peopleFrame: state.peopleFrame, paint: state.paint, paintPeople: state.paintPeople,
+  skipped: state.skipped, targetId: state.targetId, frame: state.frame, sourceId: state.sourceId,
+  projectId: state.projectId, projectName: state.projectName,
+  sourceOrder: state.sources.map((source) => source.id), targetOrder: state.targets.map((target) => target.id),
+});
+const sessionState = (state: State) => ({ version: 1, project: projectPage(state), dirty: state.projectDirty });
+type ProjectMark = Pick<State, "sources" | "targets" | "shared" | "setups" | "trims" | "assignments" | "paint" | "skipped">;
+type SessionMark = ProjectMark & Pick<State,
+  "people" | "peopleFrame" | "paintPeople" | "targetId" | "frame" | "sourceId" | "projectId" | "projectName" | "projectDirty">;
+const projectMark = (state: State): ProjectMark => ({
+  sources: state.sources, targets: state.targets, shared: state.shared, setups: state.setups, trims: state.trims,
+  assignments: state.assignments, paint: state.paint, skipped: state.skipped,
+});
+const sameOrder = (a: { id: string }[], b: { id: string }[]) =>
+  a === b || (a.length === b.length && a.every((item, index) => item.id === b[index].id));
+const sameProjectMark = (a: ProjectMark, b: ProjectMark) =>
+  sameOrder(a.sources, b.sources) && sameOrder(a.targets, b.targets) && a.shared === b.shared && a.setups === b.setups &&
+  a.trims === b.trims && a.assignments === b.assignments && a.paint === b.paint && a.skipped === b.skipped;
+const sessionMark = (state: State): SessionMark => ({
+  ...projectMark(state), people: state.people, peopleFrame: state.peopleFrame, paintPeople: state.paintPeople,
+  targetId: state.targetId, frame: state.frame, sourceId: state.sourceId, projectId: state.projectId,
+  projectName: state.projectName, projectDirty: state.projectDirty,
+});
+const sameSessionMark = (a: SessionMark, b: SessionMark) =>
+  sameOrder(a.sources, b.sources) && sameOrder(a.targets, b.targets) && a.shared === b.shared && a.setups === b.setups && a.trims === b.trims &&
+  a.assignments === b.assignments && a.paint === b.paint && a.skipped === b.skipped && a.people === b.people &&
+  a.peopleFrame === b.peopleFrame && a.paintPeople === b.paintPeople && a.targetId === b.targetId && a.frame === b.frame &&
+  a.sourceId === b.sourceId && a.projectId === b.projectId && a.projectName === b.projectName && a.projectDirty === b.projectDirty;
+const faceRow = (value: unknown): value is TargetFace => {
+  if (!isRecord(value) || !isHexId(value.id) || !isHexId(value.person) || !Array.isArray(value.box) ||
+      !Array.isArray(value.to_face) || typeof value.thumb !== "string" || typeof value.score !== "number") return false;
+  return value.box.length === 4 && value.to_face.length === 6 &&
+    [...value.box, ...value.to_face, value.score].every((number) => typeof number === "number" && Number.isFinite(number));
+};
+function readProjectPage(raw: unknown, sources: Source[], targets: Target[], defaults: SwapOptions, id?: string | null, name?: string): ProjectPage | null {
+  if (!isRecord(raw) || raw.version !== 1) return null;
+  const sourceIds = new Set(sources.map((source) => source.id)), targetIds = new Set(targets.map((target) => target.id));
+  const readSetup = (value: unknown): Setup | null => {
+    if (!isRecord(value)) return null;
+    const source = typeof value.sourceId === "string" && sourceIds.has(value.sourceId) ? value.sourceId : sources[0]?.id ?? null;
+    const options = isRecord(value.options) ? value.options as Partial<SwapOptions> : {};
+    return { options: { ...defaults, ...pick(options, defaults) }, sourceId: source };
+  };
+  const shared = readSetup(raw.shared) ?? { options: { ...defaults }, sourceId: sources[0]?.id ?? null };
+  const setups = Object.fromEntries(Object.entries(isRecord(raw.setups) ? raw.setups : {})
+    .filter(([key, value]) => targetIds.has(key) && readSetup(value))
+    .map(([key, value]) => [key, readSetup(value)!]));
+  const trims = Object.fromEntries(Object.entries(isRecord(raw.trims) ? raw.trims : {}).flatMap(([key, value]) => {
+    const target = targets.find((item) => item.id === key);
+    if (!target || !Array.isArray(value) || value.length !== 2 || !value.every((n) => typeof n === "number" && Number.isFinite(n))) return [];
+    const start = clamp(Math.round(value[0] as number), 0, Math.max(0, target.frames - 1));
+    const end = clamp(Math.round(value[1] as number), start + 1, target.frames);
+    return [[key, [start, end] as Trim]];
+  }));
+  const readFaces = (value: unknown) => Object.fromEntries(Object.entries(isRecord(value) ? value : {})
+    .filter(([key, list]) => targetIds.has(key) && Array.isArray(list))
+    .map(([key, list]) => [key, (list as unknown[]).filter(faceRow)]));
+  const people = readFaces(raw.people), paintPeople = readFaces(raw.paintPeople);
+  const knownFaces = new Set([...Object.values(people), ...Object.values(paintPeople)].flat().map((face) => face.id));
+  const knownPeople = new Map<string, Set<string>>();
+  for (const target of targets) {
+    knownPeople.set(target.id, new Set([...(people[target.id] ?? []), ...(paintPeople[target.id] ?? [])].map((face) => face.person)));
+  }
+  const assignments = Object.fromEntries(Object.entries(isRecord(raw.assignments) ? raw.assignments : {})
+    .filter(([face, source]) => knownFaces.has(face) && typeof source === "string" && sourceIds.has(source))) as Record<string, string>;
+  const paint = Object.fromEntries(Object.entries(isRecord(raw.paint) ? raw.paint : {}).flatMap(([targetId, items]) => {
+    if (!targetIds.has(targetId) || !Array.isArray(items)) return [];
+    const valid = (items as unknown[]).filter((item): item is Paint => {
+      if (!isRecord(item) || !isHexId(item.person) || !knownPeople.get(targetId)?.has(item.person) || !Array.isArray(item.keys)) return false;
+      return item.keys.every((key) => isRecord(key) && typeof key.frame === "number" && Number.isInteger(key.frame) && key.frame >= 0 &&
+        Array.isArray(key.strokes) && key.strokes.every((stroke) => isRecord(stroke) &&
+          ["original", "swapped", "erase"].includes(String(stroke.kind)) && typeof stroke.size === "number" &&
+          Number.isFinite(stroke.size) && Array.isArray(stroke.points)));
+    });
+    return valid.length ? [[targetId, valid]] : [];
+  }));
+  const peopleFrame = Object.fromEntries(Object.entries(isRecord(raw.peopleFrame) ? raw.peopleFrame : {})
+    .filter(([key, value]) => targetIds.has(key) && typeof value === "number" && Number.isFinite(value))
+    .map(([key, value]) => [key, Math.max(0, Math.round(value as number))]));
+  const skipped = Object.fromEntries(Object.entries(isRecord(raw.skipped) ? raw.skipped : {})
+    .filter(([key, value]) => targetIds.has(key) && typeof value === "boolean")) as Record<string, boolean>;
+  const savedTarget = typeof raw.targetId === "string" && targetIds.has(raw.targetId) ? raw.targetId : targets[0]?.id ?? null;
+  const savedSource = typeof raw.sourceId === "string" && sourceIds.has(raw.sourceId) ? raw.sourceId : sources[0]?.id ?? null;
+  const order = (value: unknown, ids: Set<string>, fallback: string[]) => {
+    if (!Array.isArray(value)) return fallback;
+    const first = value.filter((key): key is string => typeof key === "string" && ids.has(key));
+    return [...new Set([...first, ...fallback])];
+  };
+  return {
+    version: 1, shared, setups, trims, assignments, people, peopleFrame, paint, paintPeople, skipped,
+    targetId: savedTarget, frame: typeof raw.frame === "number" && Number.isFinite(raw.frame) ? Math.max(0, Math.round(raw.frame)) : 0,
+    sourceId: savedSource, projectId: id !== undefined ? id : (isHexId(raw.projectId) ? raw.projectId : null),
+    projectName: name ?? (typeof raw.projectName === "string" && raw.projectName ? raw.projectName : "Untitled project"),
+    sourceOrder: order(raw.sourceOrder, sourceIds, sources.map((source) => source.id)),
+    targetOrder: order(raw.targetOrder, targetIds, targets.map((target) => target.id)),
+  };
+}
+function sessionPage(raw: unknown, sources: Source[], targets: Target[], defaults: SwapOptions, info?: { id: string; name: string }) {
+  if (!isRecord(raw) || raw.version !== 1) return null;
+  const page = readProjectPage(raw.project, sources, targets, defaults, info?.id, info?.name);
+  return page ? { page, dirty: raw.dirty === true } : null;
+}
+
 let toastId = 0;
 let previewTimer = 0;
 let previewRequest: AbortController | null = null;
 let catalogueTicket = 0;
+let projectBaseline: ProjectMark | null = null;
+let projectBaselineSticky = false;
+let sessionTimer = 0;
+let sessionMute = false;
+let sessionPending = false;
+let sessionObserved: SessionMark | null = null;
+let sessionRetryState: ReturnType<typeof sessionState> | null = null;
+let sessionRevision = 0;
+let sessionUnsubscribe: (() => void) | null = null;
+let sessionVisibilityCleanup: (() => void) | null = null;
+let sessionRequest: Promise<{ state: Record<string, unknown> | null }> | null = null;
+let sessionApplied = false;
+let initGeneration = 0;
 
 const installedKey = (data: ModelsState) =>
   data.models.map((model) => `${model.kind}/${model.id}:${model.installed ? 1 : 0}`).sort().join(",");
@@ -282,9 +418,122 @@ export const useStore = create<State & Actions>()((set, get) => {
     } else if (job.state === "error") get().toast(job.message, "error");
     if (["done", "error", "cancelled"].includes(job.state)) touch();
   };
+  const applyProjectPage = (page: ProjectPage, sources: Source[], targets: Target[], dirty = false) => {
+    const ordered = <T extends { id: string }>(items: T[], ids: string[]) => {
+      const byId = new Map(items.map((item) => [item.id, item]));
+      return [...ids.map((id) => byId.get(id)).filter((item): item is T => !!item), ...items.filter((item) => !ids.includes(item.id))];
+    };
+    const orderedSources = ordered(sources, page.sourceOrder), orderedTargets = ordered(targets, page.targetOrder);
+    const trims = Object.fromEntries(orderedTargets.map((target) => [target.id, page.trims[target.id] ?? [0, target.frames] as Trim]));
+    const targetId = page.targetId && orderedTargets.some((target) => target.id === page.targetId) ? page.targetId : orderedTargets[0]?.id ?? null;
+    const target = orderedTargets.find((item) => item.id === targetId);
+    const setup = (targetId && page.setups[targetId]) || page.shared;
+    sessionMute = true;
+    dropPreview();
+    set({
+      sources: orderedSources, targets: orderedTargets, sourceId: page.sourceId, targetId,
+      frame: target ? clamp(page.frame, 0, Math.max(0, target.frames - 1)) : 0, playing: false, trims,
+      shared: page.shared, setups: page.setups, options: setup?.options ?? null,
+      assignments: page.assignments, people: page.people, peopleFrame: page.peopleFrame,
+      paint: page.paint, paintPeople: page.paintPeople, skipped: page.skipped,
+      paintPast: {}, paintFuture: {}, paintMode: false, paintFaces: null, paintPerson: null,
+      projectId: page.projectId, projectName: page.projectName, projectDirty: dirty, viewing: null,
+    });
+    projectBaseline = projectMark(get());
+    projectBaselineSticky = dirty;
+    sessionObserved = sessionMark(get());
+    sessionPending = false;
+    sessionRetryState = null;
+    sessionMute = false;
+  };
+  const sendSession = (urgent = false) => {
+    clearTimeout(sessionTimer);
+    sessionPending = false;
+    try {
+      const state = sessionRetryState ?? sessionState(get()), revision = sessionRevision;
+      sessionRetryState = state;
+      api.saveSession(state, urgent).then(() => {
+        if (sessionRetryState === state) sessionRetryState = null;
+        if (revision === sessionRevision) sessionPending = false;
+      }).catch(() => {
+        if (revision === sessionRevision) sessionPending = true;
+      });
+    } catch { /* an unavailable browser value can wait for the next change */ }
+  };
+  const scheduleSession = () => {
+    if (onPhone() || document.hidden) return;
+    sessionRevision++;
+    sessionRetryState = null;
+    sessionPending = true;
+    clearTimeout(sessionTimer);
+    sessionTimer = window.setTimeout(() => { if (!document.hidden) sendSession(); }, 800);
+  };
+  const watchSession = () => {
+    sessionUnsubscribe?.();
+    sessionVisibilityCleanup?.();
+    sessionObserved = sessionMark(get());
+    sessionPending = false;
+    const changed = () => {
+      if (sessionMute || onPhone()) return;
+      const state = get(), next = sessionMark(state);
+      if (sessionObserved && sameSessionMark(next, sessionObserved)) return;
+      sessionObserved = next;
+      sessionRevision++;
+      sessionRetryState = null;
+      const dirty = projectBaselineSticky || (projectBaseline !== null && !sameProjectMark(projectMark(state), projectBaseline));
+      if (dirty !== state.projectDirty) {
+          sessionMute = true;
+          set({ projectDirty: dirty });
+          sessionMute = false;
+          sessionObserved = sessionMark(get());
+      }
+      if (document.hidden) return;
+      sessionPending = true;
+      clearTimeout(sessionTimer);
+      sessionTimer = window.setTimeout(() => { if (!document.hidden) sendSession(); }, 800);
+    };
+    sessionUnsubscribe = useStore.subscribe(changed);
+    const visibility = () => {
+      if (!sessionPending) return;
+      if (document.hidden) sendSession(true);
+      else sendSession();
+    };
+    const pageHide = () => { if (sessionPending) sendSession(true); };
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("pagehide", pageHide);
+    sessionVisibilityCleanup = () => {
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("pagehide", pageHide);
+    };
+  };
+  const persistProject = async (asNew: boolean, name?: string) => {
+    const current = get(), projectName = name?.trim() || current.projectName;
+    if (!projectName.trim()) {
+      get().toast("Give the project a name first", "info");
+      return;
+    }
+    if (asNew && !name?.trim()) {
+      get().toast("Type a name for the new project", "info");
+      return;
+    }
+    try {
+      const captured = projectMark(current);
+      const state: ProjectPage = { ...projectPage(current), projectId: asNew ? null : current.projectId, projectName };
+      const saved = !asNew && current.projectId
+        ? await api.saveProject(current.projectId, state, projectName)
+        : await api.createProject(projectName, state);
+      projectBaseline = captured;
+      projectBaselineSticky = false;
+      const dirty = !sameProjectMark(projectMark(get()), captured);
+      set({ projectId: saved.id, projectName: saved.name, projectDirty: dirty });
+      set({ projects: await api.projects() });
+      get().toast("Project saved \u{1F4BE}", "success");
+    } catch (error) { fail(error); }
+  };
 
   return {
     connected: false, engine: { state: "starting", message: "Connecting", provider: null }, gpu: null, catalogue: null, modelsState: null,
+    projectId: null, projectName: "Untitled project", projects: [], projectDirty: false,
     sources: [], sourceId: null, targets: [], targetId: null, frame: 0, playing: false, trims: {},
     people: {}, peopleFrame: {}, assignments: {},
     paint: {}, paintPast: {}, paintFuture: {}, paintMode: false, brush: { kind: "original", size: 0.08, visible: true }, paintFaces: null, paintPeople: {}, paintPerson: null,
@@ -297,21 +546,50 @@ export const useStore = create<State & Actions>()((set, get) => {
     toasts: [],
 
     init() {
+      const generation = ++initGeneration, desktop = !onPhone();
       const load = async () => {
-        const [catalogue, sources, targets, results, presets, settings] = await Promise.all([
-          api.options(), api.sources(), api.targets(), api.results(), api.presets(), api.settings()]);
+        const takeSession = desktop && !sessionApplied;
+        const session = takeSession ? (sessionRequest ??= api.session().catch(() => ({ state: null }))) : Promise.resolve({ state: null });
+        const [catalogue, sources, targets, results, presets, settings, projects, savedSession] = await Promise.all([
+          api.options(), api.sources(), api.targets(), api.results(), api.presets(), api.settings(),
+          desktop ? api.projects().catch(() => []) : Promise.resolve([]), session,
+        ]);
+        if (generation !== initGeneration) return;
         const { targetId } = get();
         const trims = Object.fromEntries(targets.map((t) => [t.id, get().trims[t.id] ?? ([0, t.frames] as Trim)]));
         set({
-          catalogue, targets, results, trims, presets, settings, facesets: null,
+          catalogue, targets, results, trims, presets, settings, facesets: null, projects,
           shared: get().shared ?? { options: { ...catalogue.defaults, ...pick(savedOptions(), catalogue.defaults) }, sourceId: null },
           targetId: targets.some((t) => t.id === targetId) ? targetId : (targets[0]?.id ?? null),
         });
         checkSources(sources);
+        if (takeSession) {
+          sessionApplied = true;
+          const restored = sessionPage(savedSession.state, sources, targets, catalogue.defaults);
+          if (restored) {
+            if (restored.page.projectId && !projects.some((item) => item.id === restored.page.projectId)) {
+              restored.page.projectId = null;
+              restored.page.projectName = "Untitled project";
+              restored.dirty = false;
+            }
+            applyProjectPage(restored.page, sources, targets, restored.dirty);
+          } else {
+            projectBaseline = projectMark(get());
+            projectBaselineSticky = false;
+            sessionObserved = sessionMark(get());
+            sessionPending = false;
+            sessionMute = true;
+            set({ projectId: null, projectName: "Untitled project", projectDirty: false });
+            sessionMute = false;
+            sessionObserved = sessionMark(get());
+          }
+        }
+        if (desktop) watchSession();
         touch();
       };
       const stopListening = listen(
         (event) => {
+          if (event.type === "converting") return acceptHdrEvent(event);
           if (event.type === "job") return updateJob(event.job);
           if (event.type === "edit") return get().updateEdit(event.edit);
           if (event.type === "queue") return set({ queue: event.queue });
@@ -321,14 +599,19 @@ export const useStore = create<State & Actions>()((set, get) => {
           if (event.type === "phone") return set({ phonesChanged: get().phonesChanged + 1 });
           if (event.type === "models") return get().setModelsState(event.models);
           if (event.type === "job_removed") return set({ jobs: get().jobs.filter((job) => job.id !== event.id) });
-          set({ engine: event.engine });
-          if (event.type === "hello") {
-            set({
-              jobs: event.jobs, queue: event.queue, edits: event.edits, night: event.night ?? null, phonesChanged: get().phonesChanged + 1,
-              problems: Object.fromEntries((event.problems ?? []).map((scan) => [scan.result, scan])),
-            });
-            load().catch(fail);
-          } else touch();
+          if (event.type === "backup") return;
+          if (event.type === "engine") {
+            set({ engine: event.engine });
+            touch();
+            return;
+          }
+          if (event.type !== "hello") return;
+          set({
+            engine: event.engine, jobs: event.jobs, queue: event.queue, edits: event.edits, night: event.night ?? null,
+            phonesChanged: get().phonesChanged + 1,
+            problems: Object.fromEntries((event.problems ?? []).map((scan) => [scan.result, scan])),
+          });
+          load().catch(fail);
         },
         (connected) => set({ connected }),
       );
@@ -336,7 +619,64 @@ export const useStore = create<State & Actions>()((set, get) => {
         if (!document.hidden && get().connected) api.status().then(({ engine, gpu }) => set({ engine, gpu })).catch(() => {});
       };
       const timer = window.setInterval(poll, 3000);
-      return () => { stopListening(); clearInterval(timer); clearTimeout(previewTimer); };
+      return () => {
+        stopListening();
+        clearInterval(timer);
+        clearTimeout(previewTimer);
+        if (generation === initGeneration) {
+          initGeneration++;
+          sessionUnsubscribe?.();
+          sessionVisibilityCleanup?.();
+          clearTimeout(sessionTimer);
+        }
+      };
+    },
+
+    saveProject: (name) => persistProject(false, name),
+    saveProjectAs: (name) => persistProject(true, name),
+    async openProject(id) {
+      try {
+        const opened = await api.openProject(id), defaults = get().catalogue?.defaults ?? get().shared?.options;
+        if (!defaults) throw new Error("Project settings are still loading");
+        const fallback = readProjectPage({ version: 1 }, opened.sources, opened.targets, defaults, opened.id, opened.name)!;
+        const page = readProjectPage(opened.state, opened.sources, opened.targets, defaults, opened.id, opened.name) ?? fallback;
+        applyProjectPage(page, opened.sources, opened.targets);
+        scheduleSession();
+        set({ projects: await api.projects() });
+        get().toast(`Opened ${opened.name} \u{1F4C2}`, "success");
+      } catch (error) { fail(error); }
+    },
+    async renameProject(name) {
+      const current = get(), next = name.trim();
+      if (!current.projectId || !next) return;
+      try {
+        const saved = await api.renameProject(current.projectId, next);
+        set({ projectName: saved.name, projectDirty: get().projectDirty, projects: await api.projects() });
+      } catch (error) { fail(error); }
+    },
+    async deleteProject(id) {
+      const project = get().projects.find((item) => item.id === id);
+      if (!project) return;
+      try {
+        await api.deleteProject(id);
+        const active = get().projectId === id;
+        if (active) {
+          projectBaselineSticky = true;
+          set({ projectId: null, projectName: "Untitled project", projectDirty: true });
+        }
+        set({ projects: get().projects.filter((item) => item.id !== id) });
+      } catch (error) { fail(error); }
+    },
+    async newProject() {
+      try {
+        const { defaults } = get().catalogue ?? { defaults: get().shared?.options };
+        if (!defaults) throw new Error("Project settings are still loading");
+        await api.newProject();
+        const page = readProjectPage({ version: 1 }, [], [], defaults, null, "Untitled project")!;
+        applyProjectPage(page, [], []);
+        scheduleSession();
+        get().toast("Ready for a new project \u{1F3AC}", "success");
+      } catch (error) { fail(error); }
     },
 
     toast(text, kind = "info") {
