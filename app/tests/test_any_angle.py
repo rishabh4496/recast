@@ -187,6 +187,25 @@ class Measuring(unittest.TestCase):
             self.assertEqual(find(), [large, behind])
             self.assertEqual(looks, [(0, aa.SCAN)])
 
+    def test_the_large_detector_looks_once_and_the_other_one_helps_out(self):
+        small, large, looks = object(), object(), []
+        upright, sideways = SimpleNamespace(bbox=np.array([0, 0, 90, 90.0])), SimpleNamespace(bbox=np.array([9, 0, 99, 90.0]))
+
+        def scan(model, frame, border, threshold, side=aa.SCAN, views=4):
+            looks.append((model is large, border, round(threshold, 3), views))
+            return seen.get((model is large, border), []), [sideways] if model is small else []
+        frame = np.zeros((100, 100, 3), np.uint8)
+        with mock.patch.object(aa, "_scan", scan), mock.patch.object(aa, "_measured", lambda a, f, hits, *rest: list(hits)):
+            find = lambda lenient=False: aa.find_faces(SimpleNamespace(det_model=small, scanner=large), frame, 0.5, lenient)
+            seen = {(True, 0): [upright]}
+            self.assertEqual(find(), [upright])
+            self.assertEqual(looks, [(True, 0, 0.3, 1)])
+            seen, looks[:] = {}, []
+            self.assertEqual(find(), [])
+            self.assertEqual(looks, [(True, 0, 0.3, 1), (True, aa.CLOSE_UP_BORDER, 0.3, 1)])
+            self.assertEqual(find(lenient=True), [sideways])
+            self.assertEqual(looks[-1], (False, 0, 0.5, 4))
+
     def test_swap_ends_where_the_face_does(self):
         def side(eyes, nose):   # eyes this far apart, nose this far in front of them
             return np.array([[56 - eyes / 2, 51.6], [56 + eyes / 2, 51.6], [56 + nose, 71.7], [55, 92.3], [57, 92.3]])

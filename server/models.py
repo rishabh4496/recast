@@ -181,7 +181,7 @@ class Models:
                    for file in files)
 
     def _face_finder_bytes(self, snapshot):
-        total = snapshot["entries"].get("hrffa.onnx", (0, 0))[0]
+        total = sum(snapshot["entries"].get(file, (0, 0))[0] for file in ("hrffa.onnx", "scrfd_34g_gnkps.onnx"))
         total += sum(size for name, (size, _) in snapshot["entries"].items() if name.startswith("buffalo_l/"))
         return total
 

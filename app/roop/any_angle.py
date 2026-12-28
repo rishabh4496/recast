@@ -3,8 +3,10 @@
 The detector and the models behind it only work well on upright faces, so every
 face goes through two steps:
 
-1. Scan: the detector looks at a small copy of the frame turned by 0, 90, 180
-   and 270 degrees. Any face is within 45 degrees of upright in one of them.
+1. Scan: a large detector that knows turned faces looks once at a small copy of
+   the frame and says where a face could be. Without its file the small detector
+   looks at it turned by 0, 90, 180 and 270 degrees: any face is within 45
+   degrees of upright in one of them.
 2. Measure: each hit is cut out turned upright and at one fixed size, straight
    from the full frame, and detected again there. That gives landmarks that do
    not depend on how the head is turned in the picture or how big it is, and
@@ -23,6 +25,8 @@ CLOSE_UP_SIZE = 0.3        # a face with a box this large, relative to the short
 TURNED_MIN_SCORE = 0.6     # the turned views need more confidence
 TURNED_MAX_ROLL = 70.0     # and a face that looks upright in them
 ROLL_PENALTY = 0.3         # quality = score - penalty * |roll| / 90
+
+SCANNER_SHARE = 0.6        # the large detector may be this unsure: every hit is measured anyway
 
 CROP = 384                 # upright cut-out: the face takes about half of it
 FACE_SCALE = 1.75          # size of the 112 px ArcFace template inside the cut-out
@@ -103,8 +107,8 @@ def _detect(model, image, threshold):
     return [(float(scores[i]), boxes[i].astype(np.float64), points[i].astype(np.float64)) for i in order[keep]]
 
 
-def _scan(model, frame, border, threshold, side=SCAN):
-    """Hits of the four turned views in frame coordinates: (strong ones, uncertain ones)."""
+def _scan(model, frame, border, threshold, side=SCAN, views=4):
+    """Hits of the turned views in frame coordinates: (strong ones, uncertain ones)."""
     h, w = frame.shape[:2]
     longest = max(h, w)
     fit = side / (longest * (1 + 2 * border))
@@ -115,7 +119,7 @@ def _scan(model, frame, border, threshold, side=SCAN):
     square[y0:y0 + small_h, x0:x0 + small_w] = small
 
     strong, weak = [], []
-    for turns in range(4):
+    for turns in range(views):
         view = np.ascontiguousarray(np.rot90(square, turns)) if turns else square
         for score, _, points in _detect(model, view, threshold):
             roll = abs(roll_of(similarity(points, TEMPLATE)))
@@ -268,14 +272,21 @@ def yaw_of(outline):
 
 def find_faces(analyser, frame, threshold, lenient=False, skip=()):
     """All faces from left to right. `lenient` also accepts less certain sideways hits."""
-    guesses = []
+    scanner, guesses = getattr(analyser, 'scanner', None), []
     for border in (0, CLOSE_UP_BORDER):
-        strong, weak = _scan(analyser.det_model, frame, border, threshold)
+        if scanner is not None:
+            strong, weak = _scan(scanner, frame, border, threshold * SCANNER_SHARE, views=1)
+        else:
+            strong, weak = _scan(analyser.det_model, frame, border, threshold)
         guesses += weak
         faces = _measured(analyser, frame, strong, threshold, skip)
         if faces:
             return faces if border else _with_close_up(analyser, frame, faces, threshold, skip)
-    return _measured(analyser, frame, guesses, threshold, skip) if lenient else []
+    if not lenient:
+        return []
+    if scanner is not None:     # the turned views of the other detector are one more chance
+        guesses = sum(_scan(analyser.det_model, frame, 0, threshold), [])
+    return _measured(analyser, frame, guesses, threshold, skip)
 
 
 def _with_close_up(analyser, frame, faces, threshold, skip):

@@ -1,4 +1,5 @@
 """An interrupted model download must never look like a finished one."""
+import hashlib
 import http.server
 import os
 import sys
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from roop import downloads, utilities
+from roop import downloads, model_files, utilities
 from roop.utilities import DownloadStopped, conditional_download
 
 BODY = os.urandom(3 * 1024 * 1024)
@@ -22,7 +23,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         type(self).hits += 1
         self.send_response(200)
-        self.send_header("Content-Length", str(len(BODY)))
+        if "unsized" not in self.path:
+            self.send_header("Content-Length", str(len(BODY)))
         self.end_headers()
         self.wfile.write(BODY[: len(BODY) // 2] if "cut" in self.path else BODY)
 
@@ -57,6 +59,25 @@ class DownloadTest(unittest.TestCase):
         with self.assertRaises(OSError):
             conditional_download(self.dir.name, [f"{self.base}/cut.onnx"])
         self.assertEqual(os.listdir(self.dir.name), [])
+
+    def test_download_of_unstated_size(self):
+        conditional_download(self.dir.name, [f"{self.base}/unsized.onnx"])
+        self.assertEqual(Path(self.dir.name, "unsized.onnx").read_bytes(), BODY)
+
+    def test_another_file_than_the_expected_one_is_not_kept(self):
+        file = "scrfd_34g_gnkps.onnx"
+        fetch = lambda: model_files.fetch(file, folder=self.dir.name, urls={file: f"{self.base}/page.html"})
+        with self.assertRaises(OSError):
+            fetch()
+        self.assertEqual(os.listdir(self.dir.name), [])
+        with mock.patch.dict(model_files.SHA256, {file: hashlib.sha256(BODY).hexdigest()}):
+            fetch()
+            self.assertEqual(Handler.hits, 2)
+            fetch()
+            self.assertEqual(Handler.hits, 2)
+            Path(self.dir.name, file).write_bytes(b"broken")     # a damaged one is fetched again
+            fetch()
+        self.assertEqual(Path(self.dir.name, file).read_bytes(), BODY)
 
     def test_two_threads_share_one_download(self):
         errors = []

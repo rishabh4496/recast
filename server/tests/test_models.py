@@ -106,7 +106,7 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_model_download_sizes_are_rounded_mib(self):
-        expected = {"hrffa.onnx": 34, "buffalo_l.zip": 275, "hyperswap_1a_256.onnx": 384,
+        expected = {"hrffa.onnx": 34, "scrfd_34g_gnkps.onnx": 38, "buffalo_l.zip": 275, "hyperswap_1a_256.onnx": 384,
                     "alphaface_256.onnx": 530, "GPEN-BFR-256.onnx": 72, "GPEN-BFR-512.onnx": 271,
                     "GPEN-BFR-1024.onnx": 272, "GFPGANv1.4.onnx": 324,
                     "CodeFormer/CodeFormerv0.1.onnx": 359, "restoreformer_plus_plus.onnx": 281,

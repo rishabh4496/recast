@@ -8,11 +8,13 @@ from roop.typing import Frame, Face
 
 import cv2
 import numpy as np
+from insightface.model_zoo.scrfd import SCRFD
 from skimage import transform as trans
 from roop.any_angle import find_faces, measure
 from roop.fast_models import open_model
 from roop.utilities import LockedSession, resolve_relative_path
 
+SCANNER_FILE = 'scrfd_34g_gnkps.onnx'
 FACE_ANALYSER = None
 THREAD_LOCK_ANALYSER = threading.Lock()
 _current_det_thresh = None
@@ -57,9 +59,17 @@ def get_face_analyser() -> Any:
                 model.session = LockedSession(model.session)
             # Places 68 points much more steadily than the detector does its five,
             # also on faces seen from the side, above or below.
+            providers = ['CPUExecutionProvider'] if roop.globals.CFG.force_cpu else None
             FACE_ANALYSER.landmarker = None
             if os.path.isfile(resolve_relative_path('../models/hrffa.onnx')):
-                FACE_ANALYSER.landmarker = open_model('hrffa.onnx')
+                FACE_ANALYSER.landmarker = open_model('hrffa.onnx', providers=providers)
+            # Finds small and turned faces in one look, see any_angle.py.
+            FACE_ANALYSER.scanner = None
+            if os.path.isfile(resolve_relative_path(f'../models/{SCANNER_FILE}')):
+                try:
+                    FACE_ANALYSER.scanner = SCRFD(session=open_model(SCANNER_FILE, providers=providers))
+                except Exception as exc:    # faces are still found without it, only fewer
+                    print(f'[face_util] {SCANNER_FILE} cannot be used: {exc!r}')
     return FACE_ANALYSER
 
 

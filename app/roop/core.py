@@ -209,6 +209,10 @@ def pre_check() -> bool:
     fetch('hyperswap_zero')
     fetch_masks()
     model_files.fetch(FILES[256][0], FILES[1024][0], 'hrffa.onnx')
+    try:
+        model_files.fetch('scrfd_34g_gnkps.onnx')
+    except Exception as exc:  # no internet right after an update, for example
+        update_status(f'The better face finder could not be downloaded, the present one goes on working: {exc}')
 
     print_cuda_info()  # Debug CUDA during pre-check
 

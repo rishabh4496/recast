@@ -75,13 +75,13 @@ def _download_file(url: str, destination: str) -> None:
                         while chunk := response.read(1024 * 1024):
                             part.write(chunk)
                             received += len(chunk)
-                            if progress:
+                            if progress is not None:
                                 progress.update(len(chunk))
                             elif time.monotonic() - last_notice >= 0.2:
                                 _notify_download(destination, received, total, "running")
                                 last_notice = time.monotonic()
                 finally:
-                    if progress:
+                    if progress is not None:
                         progress.close()
             if total and received != total:
                 raise IOError(f"Incomplete download: received {received} of {total} bytes.")

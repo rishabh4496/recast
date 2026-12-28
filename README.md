@@ -156,6 +156,13 @@ come out grey and flat. Now it makes a copy in normal colours while the file is 
 A minute of 4K at 30 pictures per second takes about a minute. The result is a normal video that looks the same on
 every screen. Your original is not changed.
 
+### Finding faces
+
+A large face finder (SCRFD-34G) looks at the whole picture once, also for small, tilted and upside-down faces. Each find
+is then turned upright, enlarged and checked by a second one, which also places the points for the swap. In our test
+with 849 computer-made faces it found 88% instead of 82%, and of those between 36 and 90 pixels 94% instead of 58%,
+without a single false find in 100 pictures without a face. Faces under 36 pixels are mostly too small for a swap.
+
 ### Painted masks
 
 **Paint** above the picture (key **B**) lets you decide by hand what gets swapped: **Keep original** for glasses, hair or
@@ -352,5 +359,5 @@ While an edit runs, the event socket at `/api/events` tells its state and how fa
 
 The code is under the [AGPL-3.0](app/LICENSE). The engine comes from
 [roop-unleashed-wip](https://github.com/Adutchguy/roop-unleashed-wip), which builds on
-[roop-unleashed](https://github.com/C0untFloyd/roop-unleashed). The swap models and GPEN are for
-non-commercial or research use only.
+[roop-unleashed](https://github.com/C0untFloyd/roop-unleashed). The swap models, the
+face finders and GPEN are for non-commercial or research use only.

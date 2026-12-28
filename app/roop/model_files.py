@@ -1,4 +1,5 @@
 """The download URLs and sizes for files kept under app/models."""
+import hashlib
 import os
 
 from roop.downloads import conditional_download
@@ -9,6 +10,9 @@ MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'mode
 URLS = {
     'buffalo_l.zip': 'https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip',
     'hrffa.onnx': ASSETS + 'models-3.9.0/hrffa.onnx',
+    # The link names one fixed version of the file.
+    'scrfd_34g_gnkps.onnx': 'https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/'
+                            '3d9a1b3bc9f8a50635817929118fb9184f5bc30b/34g_gnkps.onnx',
     'hyperswap_1a_256.onnx': ASSETS + 'models-3.3.0/hyperswap_1a_256.onnx',
     'hyperswap_1b_256.onnx': ASSETS + 'models-3.3.0/hyperswap_1b_256.onnx',
     'hyperswap_1c_256.onnx': ASSETS + 'models-3.3.0/hyperswap_1c_256.onnx',
@@ -30,6 +34,7 @@ URLS = {
 SIZES_MB = {
     'buffalo_l.zip': 275,
     'hrffa.onnx': 34,
+    'scrfd_34g_gnkps.onnx': 38,
     'hyperswap_1a_256.onnx': 384,
     'hyperswap_1b_256.onnx': 384,
     'hyperswap_1c_256.onnx': 384,
@@ -45,6 +50,11 @@ SIZES_MB = {
     'xseg.onnx': 67,
     'xseg_2.onnx': 67,
     'CLIP/rd64-uni-refined.pth': 5,
+}
+
+# Not every page that answers instead of a file says that something is wrong.
+SHA256 = {
+    'scrfd_34g_gnkps.onnx': 'aa19f0e7f4d120d4cf990086639ab74a0136adceaebd232e0dc4745e0cfd4257',
 }
 
 
@@ -65,4 +75,16 @@ def fetch(*files, folder=None, urls=None):
     for file in files:
         destination = path_for(file, folder)
         url = overrides.get(file, URLS[file])
+        if os.path.isfile(destination) and not _is_right(file, destination):
+            os.remove(destination)
         conditional_download(os.path.dirname(destination), [url], [os.path.basename(destination)])
+        if not _is_right(file, destination):
+            os.remove(destination)
+            raise IOError(f'The download of {file} is not the right file.')
+
+
+def _is_right(file, path):
+    if file not in SHA256:
+        return True
+    with open(path, 'rb') as model:
+        return hashlib.sha256(model.read()).hexdigest() == SHA256[file]
