@@ -1,7 +1,85 @@
 module.exports = {
-	version: '5.0',
-	title: 'roop-unleashed-wip',
-	description: 'Uncensored deepfakes for images and videos, no training required. Advanced masking, batch processing, and face enhancement powered by InsightFace and ONNX. Supports NVIDIA (CUDA/TensorRT), AMD (DirectML/ROCm), Apple Silicon, and CPU.',
-	icon: 'icon.png',
-	menu: require(__dirname + '/menu.js')
-};
+  version: "7.0",
+  title: "Recast",
+  description: "Face recognition and face swapping for pictures and videos. Runs on your own NVIDIA graphics card.",
+  icon: "icon.png",
+  menu: async (kernel, info) => {
+    // The web page is built after the Python packages, so a stopped install does not count as installed.
+    let installed = info.exists("app/env") && info.exists("web/dist/index.html")
+    let running = {
+      install: info.running("install.js"),
+      start: info.running("start.js"),
+      update: info.running("update.js"),
+      reset: info.running("reset.js")
+    }
+    // update.js runs install.js as well, so look at it first
+    if (running.update) {
+      return [{
+        default: true,
+        icon: "fa-solid fa-terminal",
+        text: "Updating",
+        href: "update.js",
+      }]
+    } else if (running.install) {
+      return [{
+        default: true,
+        icon: "fa-solid fa-plug",
+        text: "Installing",
+        href: "install.js",
+      }]
+    } else if (running.reset) {
+      return [{
+        default: true,
+        icon: "fa-solid fa-terminal",
+        text: "Resetting",
+        href: "reset.js",
+      }]
+    } else if (!installed) {
+      return [{
+        default: true,
+        icon: "fa-solid fa-plug",
+        text: "Install",
+        href: "install.js",
+      }]
+    } else if (running.start) {
+      let local = info.local("start.js")
+      if (local && local.url) {
+        return [{
+          default: true,
+          icon: "fa-solid fa-rocket",
+          text: "Open Recast",
+          href: local.url,
+        }, {
+          icon: "fa-solid fa-terminal",
+          text: "Terminal",
+          href: "start.js",
+        }]
+      }
+      return [{
+        default: true,
+        icon: "fa-solid fa-terminal",
+        text: "Starting",
+        href: "start.js",
+      }]
+    }
+    return [{
+      default: true,
+      icon: "fa-solid fa-power-off",
+      text: "Start",
+      href: "start.js",
+    }, {
+      icon: "fa-solid fa-rotate",
+      text: "Update",
+      href: "update.js",
+    }, {
+      icon: "fa-solid fa-plug",
+      text: "Install again",
+      href: "install.js",
+    }, {
+      icon: "fa-regular fa-circle-xmark",
+      text: "Reset",
+      href: "reset.js",
+      confirm: "Remove the installed packages? Your results, face sets, settings and downloaded models stay.",
+    }]
+  }
+}

@@ -12,7 +12,7 @@ ASSETS = 'https://github.com/facefusion/facefusion-assets/releases/download/'
 
 # file, download, picture size, (mean, std) of the input picture, of the output picture
 MODELS = {
-    'inswapper': ('inswapper_128.onnx', None, 128, (0.0, 1.0), (0.0, 1.0)),
+    'inswapper': ('inswapper_128.onnx', 'https://huggingface.co/countfloyd/deepfake/resolve/main/inswapper_128.onnx', 128, (0.0, 1.0), (0.0, 1.0)),
     'hyperswap': ('hyperswap_1a_256.onnx', ASSETS + 'models-3.3.0/hyperswap_1a_256.onnx', 256, (0.5, 0.5), (0.5, 0.5)),
     'alphaface': ('alphaface_256.onnx', ASSETS + 'models-3.9.0/alphaface_256.onnx', 256, (0.0, 1.0), (0.0, 1.0)),
 }
@@ -37,8 +37,7 @@ class FaceSwapInsightFace():
         self.plugin_options = plugin_options
         if self.session is None:
             file, url, self.model_output_size, self.scale_in, self.scale_out = MODELS[name]
-            if url:
-                conditional_download(resolve_relative_path('../models'), [url])
+            conditional_download(resolve_relative_path('../models'), [url])
             if name == 'inswapper':
                 self.emap = self._inswapper_matrix(resolve_relative_path(f'../models/{file}'))
             sess_options = onnxruntime.SessionOptions()

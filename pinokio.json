@@ -1,0 +1,7 @@
+{
+  "title": "Recast",
+  "description": "Face recognition and face swapping for pictures and videos. Runs on your own NVIDIA graphics card.",
+  "icon": "icon.png",
+  "platform": ["win32"],
+  "gpu": ["nvidia"]
+}

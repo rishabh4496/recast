@@ -205,19 +205,14 @@ def pre_check() -> bool:
         update_status('Python version is not supported - please upgrade to 3.9 or higher.')
         return False
     
-    # Only the models needed for the app's default settings (swap model,
-    # default enhancer, default mask engine) are downloaded eagerly here.
-    # The other enhancers/mask engines (CodeFormer, GFPGAN, DMDNet,
-    # RestoreFormer++, Clip2Seg) download on first actual use instead — see
-    # each processor's Initialize()/create() in roop/processors/.
-    # Frame_Colorizer, Frame_Masking, and Frame_Upscale (deoldify, isnet,
-    # real_esrgan/lsdir) were removed entirely — they were registered
-    # processors with no UI path that could ever reach them.
-    download_directory_path = util.resolve_relative_path('../models')
-    util.conditional_download(download_directory_path, ['https://huggingface.co/countfloyd/deepfake/resolve/main/inswapper_128.onnx'])
-    util.conditional_download(download_directory_path, ['https://huggingface.co/countfloyd/deepfake/resolve/main/GPEN-BFR-512.onnx'])
-    util.conditional_download(download_directory_path, ['https://huggingface.co/countfloyd/deepfake/resolve/main/xseg.onnx'])
-    util.conditional_download(download_directory_path, ['https://github.com/facefusion/facefusion-assets/releases/download/models-3.9.0/hrffa.onnx'])
+    # Only what the default settings need. Every other model is downloaded
+    # when it is used for the first time, see roop/processors/.
+    from roop.processors.Enhance_GPEN import FILES
+    from roop.processors.FaceSwapInsightFace import MODELS
+    for file, url in [MODELS['hyperswap'][:2], FILES[256], FILES[1024],
+                      ('xseg.onnx', 'https://huggingface.co/countfloyd/deepfake/resolve/main/xseg.onnx'),
+                      ('hrffa.onnx', 'https://github.com/facefusion/facefusion-assets/releases/download/models-3.9.0/hrffa.onnx')]:
+        util.conditional_download(util.resolve_relative_path('../models'), [url], [file])
 
     print_cuda_info()  # Debug CUDA during pre-check
 
