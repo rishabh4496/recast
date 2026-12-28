@@ -1,8 +1,9 @@
-import { useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent } from "react";
 import { api, facesetFileUrl } from "../api/client";
-import type { Faceset } from "../api/types";
+import type { Faceset, FacesetCheck, PictureCheck } from "../api/types";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
+import { CheckSummary, GradeBadge, PictureDetails } from "./Check";
 import { FramePicker } from "./FramePicker";
 import { addedNote, isPicture, markUsed, pictureCount, usedPictures, useFileDrop } from "./helpers";
 
@@ -28,6 +29,7 @@ function Editor({ set, notice, onNotice, onDeleted }: {
   set: Faceset; notice: string | null; onNotice(text: string | null): void; onDeleted(): void;
 }) {
   const changeFacesets = useStore((s) => s.changeFacesets);
+  const loadFacesets = useStore((s) => s.loadFacesets);
   const useFaceset = useStore((s) => s.useFaceset);
   const setPage = useStore((s) => s.setPage);
   const toast = useStore((s) => s.toast);
@@ -37,11 +39,51 @@ function Editor({ set, notice, onNotice, onDeleted }: {
   const [picking, setPicking] = useState(false);
   const addInput = useRef<HTMLInputElement>(null);
 
+  // The picture check: asked for by hand, then it follows the pictures of the set by itself.
+  const [asked, setAsked] = useState(false);
+  const [check, setCheck] = useState<FacesetCheck | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(null); // the picture whose numbers are shown, in words
+  const [plan, setPlan] = useState<string[] | null>(null); // the weak pictures that will be removed, when asked to
+  const running = useRef<AbortController | null>(null);
+
   const ids = set.pictures.map((picture) => picture.id);
   const count = ids.length;
+  const membership = [...ids].sort().join();
   const source = sources.find((item) => item.faceset_id === set.id);
   const used = usedPictures(set.id);
   const changed = source !== undefined && used !== null && used.join() !== [...ids].sort().join();
+
+  const runCheck = () => {
+    running.current?.abort();
+    const controller = new AbortController();
+    running.current = controller;
+    setChecking(true);
+    setCheckError(null);
+    api.checkFaceset(set.id, controller.signal)
+      .then((answer) => {
+        if (!controller.signal.aborted) setCheck(answer);
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setCheckError(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (running.current === controller) {
+          running.current = null;
+          setChecking(false);
+        }
+      });
+  };
+  useEffect(() => {
+    if (asked) runCheck(); // a picture was added or removed
+  }, [membership]);
+  useEffect(() => () => running.current?.abort(), []); // the set was closed: its check is dropped
+
+  const askCheck = () => {
+    setAsked(true);
+    runCheck();
+  };
 
   const run = async <T,>(change: () => Promise<T>) => {
     setBusy(true);
@@ -81,10 +123,34 @@ function Editor({ set, notice, onNotice, onDeleted }: {
     setBusy(false);
   };
 
+  // Removing the weak pictures: first the list is shown and every picture can be left out, then one more click.
+  const infoOf = new Map((check?.pictures ?? []).map((picture) => [picture.id, picture]));
+  const weak = ids.filter((id) => infoOf.get(id)?.grade === "poor");
+  const planned = (plan ?? []).filter((id) => ids.includes(id));
+  const numberOf = (id: string) => ids.indexOf(id) + 1;
+  const removePlanned = async () => {
+    const gone = planned;
+    setPlan(null);
+    setPicked(null);
+    if (!gone.length) return;
+    const done = await run(async () => {
+      try {
+        for (const id of gone) await api.deleteFacesetPicture(set.id, id);
+      } finally {
+        await loadFacesets();
+      }
+      return true;
+    });
+    if (done !== null) onNotice(`Removed ${gone.length} weak ${gone.length === 1 ? "picture" : "pictures"}.`);
+  };
+
   const live = count === 0 ? "Start with 5 clear pictures."
     : count < FIRST_GOAL ? `${FIRST_GOAL - count} more to reach 5 clear pictures.`
       : count < FULL ? "Good start. Different angles and light make it better."
         : "Plenty. Extra pictures add little.";
+
+  const pickedInfo = picked ? infoOf.get(picked) : undefined;
+  const pickedId = picked !== null && ids.includes(picked) ? picked : null;
 
   return (
     <section className="fs-editor" aria-label="Open face set" data-over={drop.over} {...drop.zone}>
@@ -142,6 +208,7 @@ function Editor({ set, notice, onNotice, onDeleted }: {
             event.target.value = "";
           }} />
         <Button look="soft" emoji="🎬" disabled={busy} onClick={() => setPicking(true)}>Add a face from the studio</Button>
+        <Button look="soft" emoji="🩺" disabled={checking || count === 0} onClick={askCheck}>Check pictures</Button>
         <a className="btn btn-soft" href={facesetFileUrl(set.id)} download>
           <span className="btn-emoji" aria-hidden>📦</span><span>Export .fsz</span>
         </a>
@@ -157,10 +224,55 @@ function Editor({ set, notice, onNotice, onDeleted }: {
 
       {notice && <p className="fs-note" role="status">{notice}</p>}
 
+      {asked && (
+        <section className="fs-check" aria-label="Picture check" aria-busy={checking}>
+          <header className="fs-check-head">
+            <h3><span aria-hidden>🩺</span> Picture check</h3>
+            {checking && <span className="fs-hint" role="status">Checking pictures…</span>}
+          </header>
+          {checkError && (
+            <div className="fs-check-error">
+              <p className="fs-picker-note-error" role="alert">{checkError}</p>
+              <Button look="soft" emoji="🔄" disabled={checking} onClick={runCheck}>Try again</Button>
+            </div>
+          )}
+          {check && <CheckSummary check={check} />}
+          {check && plan === null && weak.length > 0 && (
+            <Button look="soft" emoji="🧹" disabled={busy || checking} onClick={() => { setPlan(weak); setPicked(null); }}>
+              Remove the {weak.length} weak {weak.length === 1 ? "picture" : "pictures"}
+            </Button>
+          )}
+          {plan !== null && (
+            <div className="fs-plan" role="group" aria-label="Pictures to remove">
+              <p className="fs-status-text">
+                {planned.length === 0
+                  ? "No pictures will be removed."
+                  : `These ${planned.length === 1 ? "picture" : `${planned.length} pictures`} will be removed. They are marked in the grid. Keep any you like.`}
+              </p>
+              <div className="fs-actions">
+                <Button className="fs-danger" emoji="🗑️" disabled={busy || planned.length === 0} onClick={() => void removePlanned()}>
+                  Delete {planned.length === 1 ? "it" : `${planned.length} pictures`} for good
+                </Button>
+                <Button look="soft" emoji="↩️" onClick={() => setPlan(null)}>Keep them all</Button>
+              </div>
+            </div>
+          )}
+          {pickedId !== null && pickedInfo && (
+            <PictureDetails picture={pickedInfo} number={numberOf(pickedId)}
+              copyOf={pickedInfo.duplicate_of !== null && ids.includes(pickedInfo.duplicate_of) ? numberOf(pickedInfo.duplicate_of) : null} />
+          )}
+        </section>
+      )}
+
       {count > 0 ? (
         <ul className="fs-grid">
           {set.pictures.map((picture, index) => (
             <Tile key={picture.id} id={picture.id} url={picture.url} index={index} count={count} busy={busy} asking={asking === picture.id}
+              info={infoOf.get(picture.id)} planned={planned.includes(picture.id)} planning={plan !== null}
+              picked={picked === picture.id}
+              onPick={() => setPicked(picked === picture.id ? null : picture.id)}
+              onLeaveOut={() => setPlan((list) => (list ?? []).filter((item) => item !== picture.id))}
+              onPutBack={() => setPlan((list) => [...(list ?? []), picture.id])}
               onMove={(to) => reorder(index, to)}
               onCover={() => reorder(index, 0)}
               onAsk={() => setAsking(picture.id)}
@@ -180,15 +292,18 @@ function Editor({ set, notice, onNotice, onDeleted }: {
 
 type TileProps = {
   id: string; url: string; index: number; count: number; busy: boolean; asking: boolean;
+  info: PictureCheck | undefined; planned: boolean; planning: boolean; picked: boolean;
+  onPick(): void; onLeaveOut(): void; onPutBack(): void;
   onMove(to: number): void; onCover(): void; onAsk(): void; onRemove(): void; onKeep(): void; onDropHere(pictureId: string): void;
 };
 
 /** One picture of the set. Drag it onto another to move it, or use the buttons. */
-function Tile({ id, url, index, count, busy, asking, onMove, onCover, onAsk, onRemove, onKeep, onDropHere }: TileProps) {
+function Tile({ id, url, index, count, busy, asking, info, planned, planning, picked, onPick, onLeaveOut, onPutBack,
+  onMove, onCover, onAsk, onRemove, onKeep, onDropHere }: TileProps) {
   const [over, setOver] = useState(false);
   const isMine = (event: DragEvent) => event.dataTransfer.types.includes(MOVE);
   return (
-    <li className="fs-tile" data-cover={index === 0} data-over={over} draggable={!busy}
+    <li className="fs-tile" data-cover={index === 0} data-over={over} data-planned={planned} data-picked={picked} draggable={!busy}
       onDragStart={(event) => {
         event.dataTransfer.setData(MOVE, id);
         event.dataTransfer.effectAllowed = "move";
@@ -209,11 +324,22 @@ function Tile({ id, url, index, count, busy, asking, onMove, onCover, onAsk, onR
       }}>
       <img src={`${url}?width=240`} alt={`Picture ${index + 1}`} draggable={false} />
       {index === 0 && <span className="fs-tile-badge">Cover</span>}
+      {info && <GradeBadge picture={info} />}
+      {planned && <span className="fs-tile-will">🧹 Will be removed</span>}
       <div className="fs-tile-tools">
         <Button look="ghost" className="fs-tile-btn" emoji="⬅️" disabled={busy || index === 0} onClick={() => onMove(index - 1)}>Earlier</Button>
         <Button look="ghost" className="fs-tile-btn" emoji="➡️" disabled={busy || index === count - 1} onClick={() => onMove(index + 1)}>Later</Button>
         <Button look="ghost" className="fs-tile-btn" emoji="🖼️" disabled={busy || index === 0} onClick={onCover}>Make cover</Button>
       </div>
+      {info && (
+        <div className="fs-tile-tools">
+          <Button look="ghost" className="fs-tile-btn" emoji="🔍" aria-pressed={picked} aria-label={`${picked ? "Hide" : "Show"} the numbers of picture ${index + 1}`}
+            onClick={onPick}>{picked ? "Hide" : "Details"}</Button>
+          {planning && info.grade === "poor" && (planned
+            ? <Button look="soft" className="fs-tile-btn" emoji="↩️" onClick={onLeaveOut}>Keep it</Button>
+            : <Button look="soft" className="fs-tile-btn" emoji="🧹" onClick={onPutBack}>Remove it</Button>)}
+        </div>
+      )}
       {asking ? (
         <div className="fs-tile-tools">
           <Button className="fs-danger fs-tile-btn" emoji="🗑️" disabled={busy} onClick={onRemove}>Delete for good</Button>
