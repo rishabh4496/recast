@@ -6,6 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -161,6 +162,30 @@ class Measuring(unittest.TestCase):
         beside = hit(0.7, [420, 150, 700, 560], [[490, 305], [620, 305], [545, 373], [485, 430], [630, 429]])
         kept = aa._one_per_head([real, ghost, beside])
         self.assertEqual([face.det_score for face in kept], [0.89, 0.7])
+
+    def test_a_face_that_fills_the_frame_is_not_lost_to_an_ear(self):
+        def hit(score, box):
+            x0, y0, x1, y1 = box
+            points = (aa.TEMPLATE - 56) / 112 * [x1 - x0, y1 - y0] * 0.6 + [(x0 + x1) / 2, (y0 + y1) / 2]
+            return SimpleNamespace(det_score=score, bbox=np.array(box, float), kps=points)
+        ear, behind, large = hit(0.44, [20, 627, 166, 803]), hit(0.63, [820, 560, 930, 690]), hit(0.8, [140, 60, 760, 900])
+        small_too = hit(0.6, [400, 400, 500, 500])
+        frame, looks = np.zeros((1000, 1000, 3), np.uint8), []
+
+        def scan(model, frame, border, threshold, side=aa.SCAN):
+            looks.append((border, side))
+            return (first if not border else close), []
+        with mock.patch.object(aa, "_scan", scan), mock.patch.object(aa, "_measured", lambda a, f, hits, *rest: list(hits)):
+            find = lambda: aa.find_faces(SimpleNamespace(det_model=None), frame, 0.5)
+            first, close = [ear, behind], [large, small_too]
+            self.assertEqual(find(), [large, behind])       # the ear only touches the large face
+            self.assertEqual(looks, [(0, aa.SCAN), (aa.CLOSE_UP_BORDER, aa.CLOSE_UP_SCAN)])
+            close = [small_too]                             # the second look only counts for large faces
+            self.assertEqual(find(), [ear, behind])
+            looks.clear()
+            first = [large, behind]                         # nothing to look for: no second look
+            self.assertEqual(find(), [large, behind])
+            self.assertEqual(looks, [(0, aa.SCAN)])
 
     def test_swap_ends_where_the_face_does(self):
         def side(eyes, nose):   # eyes this far apart, nose this far in front of them

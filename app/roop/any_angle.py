@@ -18,6 +18,8 @@ from insightface.app.common import Face
 
 SCAN = 640                 # detector input for the whole frame
 CLOSE_UP_BORDER = 0.6      # border, relative to the longer side, for faces that fill the frame
+CLOSE_UP_SCAN = 320        # a face like that needs no more than this
+CLOSE_UP_SIZE = 0.3        # a face with a box this large, relative to the shorter side, leaves no room for one
 TURNED_MIN_SCORE = 0.6     # the turned views need more confidence
 TURNED_MAX_ROLL = 70.0     # and a face that looks upright in them
 ROLL_PENALTY = 0.3         # quality = score - penalty * |roll| / 90
@@ -101,15 +103,15 @@ def _detect(model, image, threshold):
     return [(float(scores[i]), boxes[i].astype(np.float64), points[i].astype(np.float64)) for i in order[keep]]
 
 
-def _scan(model, frame, border, threshold):
+def _scan(model, frame, border, threshold, side=SCAN):
     """Hits of the four turned views in frame coordinates: (strong ones, uncertain ones)."""
     h, w = frame.shape[:2]
     longest = max(h, w)
-    fit = SCAN / (longest * (1 + 2 * border))
+    fit = side / (longest * (1 + 2 * border))
     small_w, small_h = max(1, round(w * fit)), max(1, round(h * fit))
     small = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA if fit < 0.5 else cv2.INTER_LINEAR)
-    x0, y0 = ((SCAN - small_w) // 2, (SCAN - small_h) // 2) if border else (0, 0)
-    square = np.zeros((SCAN, SCAN, 3), np.uint8)
+    x0, y0 = ((side - small_w) // 2, (side - small_h) // 2) if border else (0, 0)
+    square = np.zeros((side, side, 3), np.uint8)
     square[y0:y0 + small_h, x0:x0 + small_w] = small
 
     strong, weak = [], []
@@ -118,7 +120,7 @@ def _scan(model, frame, border, threshold):
         for score, _, points in _detect(model, view, threshold):
             roll = abs(roll_of(similarity(points, TEMPLATE)))
             for _ in range(turns):  # undo one counter-clockwise quarter turn at a time
-                points = np.column_stack([SCAN - 1 - points[:, 1], points[:, 0]])
+                points = np.column_stack([side - 1 - points[:, 1], points[:, 0]])
             points = (points - [x0, y0]) * [w / small_w, h / small_h]
             centre = points.mean(0)
             if border and not (0 <= centre[0] < w and 0 <= centre[1] < h):
@@ -272,8 +274,29 @@ def find_faces(analyser, frame, threshold, lenient=False, skip=()):
         guesses += weak
         faces = _measured(analyser, frame, strong, threshold, skip)
         if faces:
-            return faces
+            return faces if border else _with_close_up(analyser, frame, faces, threshold, skip)
     return _measured(analyser, frame, guesses, threshold, skip) if lenient else []
+
+
+def _with_close_up(analyser, frame, faces, threshold, skip):
+    """The detector can miss a face that fills the frame and see only an ear, or somebody small behind it.
+    When all faces are small, one quick look with a border around the frame tells."""
+    room = CLOSE_UP_SIZE * min(frame.shape[:2])
+    if max(np.ptp(face.bbox.reshape(2, 2), 0).max() for face in faces) >= room:
+        return faces
+    strong, _ = _scan(analyser.det_model, frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN)
+    large = [face for face in _measured(analyser, frame, strong, threshold, skip)
+             if np.ptp(face.bbox.reshape(2, 2), 0).max() >= room]
+    # The large face comes first: what was seen in it, or uncertainly at its edge, like the ear, goes.
+    kept = large + [face for face in faces if not any(
+        _covered(face.bbox, other.bbox) > (0.5 if face.det_score >= TURNED_MIN_SCORE else 0) for other in large)]
+    return sorted(_one_per_head(kept), key=lambda face: face.bbox[0])
+
+
+def _covered(small, large):
+    """The part of one box that lies in the other."""
+    sides = np.clip(np.minimum(small[2:4], large[2:4]) - np.maximum(small[:2], large[:2]), 0, None)
+    return sides.prod() / max((small[2:4] - small[:2]).prod(), 1e-6)
 
 
 def _measured(analyser, frame, hits, threshold, skip):
