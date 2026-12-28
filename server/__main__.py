@@ -1,10 +1,7 @@
 import argparse
 import socket
 import sys
-
-import uvicorn
-
-from .app import create_app
+import traceback
 
 FIRST_PORT = 8600
 
@@ -26,11 +23,36 @@ def listen(port=None):
     sys.exit(f"Error: port {port} is in use" if port else "Error: no free port found")
 
 
-class Server(uvicorn.Server):
-    async def startup(self, sockets=None):
-        await super().startup(sockets)
-        if self.started:  # Pinokio opens this address as soon as it is printed
-            print("Recast is running on http://127.0.0.1:%d" % sockets[0].getsockname()[1], flush=True)
+def serve(sock):
+    from . import VERSION, data_folder
+    from .terminal import Terminal
+    data = data_folder()
+    terminal = Terminal(data, VERSION)
+    terminal.start()    # before the slow part, so that there is something to see from the first moment
+    problem = "Recast could not start"
+    try:
+        import uvicorn
+
+        from .app import create_app
+        app = create_app(data_dir=data)
+        terminal.attach(app.state.context)
+
+        class Server(uvicorn.Server):
+            async def startup(self, sockets=None):
+                await super().startup(sockets)
+                if self.started:
+                    terminal.ready("http://127.0.0.1:%d" % sockets[0].getsockname()[1])
+        Server(uvicorn.Config(app, log_level="warning")).run(sockets=[sock])
+        problem = None
+    except KeyboardInterrupt:   # uvicorn passes it on when everything is closed
+        problem = None
+    except Exception as exc:
+        traceback.print_exc()
+        problem += f": {exc}"
+    finally:
+        terminal.fail(problem) if problem else terminal.close()
+    if problem:
+        sys.exit(1)
 
 
 def prepare():
@@ -52,5 +74,4 @@ sys.stdout.reconfigure(errors="replace")  # a letter the console cannot show mus
 if args.prepare:
     prepare()
 else:
-    sock = listen(args.port)
-    Server(uvicorn.Config(create_app(), log_level="warning")).run(sockets=[sock])
+    serve(listen(args.port))
