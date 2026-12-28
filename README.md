@@ -18,9 +18,24 @@ For personal use. Only swap faces of people who agree to it.
 
 | Button | What it does |
 |---|---|
-| Update | Gets the newest version and installs what changed |
+| Update | Gets the newest version, shows what is new and installs only what changed. When nothing changed, this takes a few seconds |
 | Install again | Repairs the installation |
 | Reset | Removes the installed packages. Results, face sets, settings and models stay |
+
+While Recast runs, Pinokio's terminal shows a live picture: the faces per second, how far the swap is and how long it
+still takes, the jobs that wait, the graphics card, and downloads. Click into the terminal to use its keys:
+
+| Key | What it does |
+|---|---|
+| O | Opens Recast in the browser |
+| P | Pauses the running swap, or lets it go on |
+| S, twice | Stops the running swap |
+| R | Opens the folder with the results |
+| T | Next colour theme. It is remembered |
+| D | Shows more details |
+
+Set `RECAST_TERMINAL=plain` for simple lines instead. Everything that is left out of the picture is in
+`data/logs/details.log`, and what an install or update printed is in `data/logs/setup.log`.
 
 ### By hand
 
@@ -29,11 +44,12 @@ Needs Python 3.10, Node 22 or newer, and ffmpeg.
 ```bash
 python -m venv app/env
 app\env\Scripts\activate
-pip install torch==2.7.0 torchvision==0.22.0 --index-url https://download.pytorch.org/whl/cu128
-pip install app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl -r app/requirements-engine.txt -r server/requirements.txt
-cd web && npm ci && npm run build && cd ..
+python -m server.setup
 python -m server
 ```
+
+`python -m server.setup` installs only what is missing or changed, so run it again after every `git pull`. With `--all` it
+repairs everything.
 
 Recast takes the first free port from 8600 up and prints its address. `--port 9000` picks a port,
 `--prepare` only downloads the models and checks the engine.
@@ -130,6 +146,13 @@ A mask keeps what is in front of the face: hands, hair, glasses, a cup.
 | XSeg Zero (default) | Two published XSeg models that check each other, with a cleaner edge. Paints less over hands, hair and glasses than XSeg, and leaves less of the original face |
 | XSeg | One of the two models inside XSeg Zero, a little quicker |
 | CLIP | You describe in words what to keep |
+
+### Models on this computer
+
+**Settings → Models** lists every model with its size on the disk. Download one before you need it, watch or stop the
+download, or delete a model you do not use. A deleted model is downloaded again when you choose it. The standard
+models stay, because Recast needs them to start. **Clean up** removes files that are of no more use, such as
+unfinished downloads. The models can only be changed on the computer, not from the phone.
 
 ### Try all models
 

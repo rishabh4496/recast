@@ -12,7 +12,7 @@ module.exports = {
       update: info.running("update.js"),
       reset: info.running("reset.js")
     }
-    // update.js runs install.js as well, so look at it first
+    // Update can be running setup, so look at it first.
     if (running.update) {
       return [{
         default: true,

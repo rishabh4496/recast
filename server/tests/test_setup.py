@@ -1,0 +1,327 @@
+"""Tests for the stamp based setup runner."""
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from server import setup
+
+
+class QuietScreen:
+    def begin(self, steps):
+        pass
+
+    def start(self, step):
+        pass
+
+    def running(self, step, line):
+        pass
+
+    def output(self, step, line):
+        pass
+
+    def finish(self, step, state, seconds, note=""):
+        pass
+
+    def end(self, ok, seconds):
+        pass
+
+
+class SetupFixture(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.write("app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl", b"wheel")
+        self.write("app/requirements-engine.txt", "numpy>=1.26,<2.0\ninsightface==0.7.3\n")
+        self.write("server/requirements.txt", "fastapi==1.2.3\n")
+        self.write("app/roop/core.py", "core = 1\n")
+        self.write("app/roop/blend.py", "blend = 1\n")
+        self.write("server/options.py", "options = 1\n")
+        self.write("app/roop/processors/processor.py", "processor = 1\n")
+        self.write("web/package.json", '{"name":"page"}\n')
+        self.write("web/package-lock.json", '{"lockfileVersion":3}\n')
+        self.write("web/index.html", "<html></html>\n")
+        self.write("web/vite.config.ts", "export default {};\n")
+        self.write("web/tsconfig.json", "{}\n")
+        self.write("web/src/main.tsx", "export {};\n")
+        self.write("web/public/icon.svg", "<svg/>\n")
+        for model in setup.STANDARD_MODELS:
+            self.write("app/models/" + model, b"model")
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def write(self, relative, data):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, bytes):
+            path.write_bytes(data)
+        else:
+            path.write_text(data, encoding="utf-8", newline="")
+        return path
+
+    def runner(self, executor=None, screen=None):
+        return setup.Setup(self.root, screen=screen or QuietScreen(), executor=executor, node_ver="v22.1.0")
+
+
+class FingerprintTests(SetupFixture):
+    def test_text_fingerprint_ignores_line_endings(self):
+        path = self.write("sample.py", b"one\r\ntwo\r\n")
+        windows = setup.fingerprint(self.root, ["sample.py"])
+        path.write_bytes(b"one\ntwo\n")
+        self.assertEqual(windows, setup.fingerprint(self.root, ["sample.py"]))
+
+    def test_added_and_removed_files_change_fingerprint(self):
+        path = self.write("web/src/extra.ts", "export const x = 1;\n")
+        before = setup.fingerprint(self.root, setup.build_inputs(self.root))
+        self.write("web/src/added.ts", "export const y = 2;\n")
+        added = setup.fingerprint(self.root, setup.build_inputs(self.root))
+        self.assertNotEqual(before, added)
+        path.unlink()
+        removed = setup.fingerprint(self.root, setup.build_inputs(self.root))
+        self.assertNotEqual(added, removed)
+
+    def test_requirement_change_does_not_change_torch_fingerprint(self):
+        first = self.runner()._steps()
+        self.write("server/requirements.txt", "fastapi==9.8.7\n")
+        second = self.runner()._steps()
+        self.assertEqual(first[0].fingerprint, second[0].fingerprint)
+        self.assertNotEqual(first[1].fingerprint, second[1].fingerprint)
+
+    def test_torch_cuda_local_versions_match_the_pinned_releases(self):
+        versions = {"torch": "2.7.0+cu128", "torchvision": "0.22.0+cu128"}
+        with mock.patch.object(setup, "package_version", side_effect=lambda name: versions.get(name)):
+            self.assertTrue(setup.python_packages_satisfy(self.root, "torch"))
+
+    def test_npm_hidden_lock_proves_installed_package_versions(self):
+        package = {"name": "page", "dependencies": {"react": "^1.0.0"}}
+        root = {"name": "page", "dependencies": {"react": "^1.0.0"}}
+        entry = {"version": "1.2.3", "resolved": "https://registry.example/react.tgz", "integrity": "sha512-a"}
+        self.write("web/package.json", json.dumps(package))
+        self.write("web/package-lock.json", json.dumps({"lockfileVersion": 3, "packages": {"": root, "node_modules/react": entry}}))
+        self.write("web/node_modules/.package-lock.json", json.dumps({"lockfileVersion": 3, "packages": {"node_modules/react": entry}}))
+        self.assertTrue(setup.npm_packages_satisfy(self.root))
+        self.write("web/node_modules/.package-lock.json", json.dumps({"lockfileVersion": 3, "packages": {"node_modules/react": dict(entry, version="9.9.9")}}))
+        self.assertFalse(setup.npm_packages_satisfy(self.root))
+
+
+class StepTests(SetupFixture):
+    def test_each_defined_step_skips_matching_stamp_and_runs_without_one(self):
+        steps = self.runner()._steps()
+        self.assertEqual([step.name for step in steps], [
+            "PyTorch", "Python packages", "Page packages", "Page build", "Models and engine"
+        ])
+        for step in steps:
+            calls = []
+            step.already_right = lambda: False
+            step.verify = lambda: True
+            step.action = lambda: calls.append("run")
+            setup.write_stamp(step.stamp, step.fingerprint)
+            self.assertFalse(self.runner()._apply(step))
+            self.assertEqual(calls, [])
+            step.stamp.unlink()
+            self.assertTrue(self.runner()._apply(step))
+            self.assertEqual(calls, ["run"])
+
+    def test_all_forces_a_step_even_with_matching_stamp(self):
+        step = self.runner()._steps()[0]
+        calls = []
+        step.already_right = lambda: True
+        step.verify = lambda: True
+        step.action = lambda: calls.append("run")
+        setup.write_stamp(step.stamp, step.fingerprint)
+        self.assertTrue(self.runner()._apply(step, force=True))
+        self.assertEqual(calls, ["run"])
+
+    def test_failed_or_interrupted_action_leaves_no_stamp(self):
+        step = self.runner()._steps()[0]
+        step.already_right = lambda: False
+        step.verify = lambda: True
+        step.action = lambda: (_ for _ in ()).throw(KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.runner()._apply(step, force=True)
+        self.assertFalse(step.stamp.exists())
+
+        step.action = lambda: (_ for _ in ()).throw(setup.SetupFailure("failed"))
+        with self.assertRaises(setup.SetupFailure):
+            self.runner()._apply(step, force=True)
+        self.assertFalse(step.stamp.exists())
+
+    def test_stamp_match_is_checked_against_output(self):
+        step = self.runner()._steps()[0]
+        calls = []
+        ready = [False]
+        setup.write_stamp(step.stamp, step.fingerprint)
+        step.already_right = lambda: False
+        step.verify = lambda: ready[0]
+
+        def action():
+            calls.append("run")
+            ready[0] = True
+
+        step.action = action
+        self.assertTrue(self.runner()._apply(step))
+        self.assertTrue(step.stamp.exists())
+        self.assertEqual(calls, ["run"])
+
+
+class CommandTests(SetupFixture):
+    def test_network_failure_is_retried_once(self):
+        responses = [setup.CommandResult(1, ["fetch failed"]), setup.CommandResult(0, ["ok"])]
+        calls = []
+
+        def executor(command, cwd):
+            calls.append(command)
+            return responses.pop(0)
+
+        runner = self.runner(executor)
+        runner.log = io.StringIO()
+        runner._commands("Page packages", [(["npm", "ci"], self.root)])
+        self.assertEqual(len(calls), 2)
+
+    def test_non_network_failure_is_not_retried(self):
+        calls = []
+
+        def executor(command, cwd):
+            calls.append(command)
+            return setup.CommandResult(1, ["invalid package"])
+
+        runner = self.runner(executor)
+        runner.log = io.StringIO()
+        with self.assertRaises(setup.SetupFailure):
+            runner._commands("Page packages", [(["npm", "ci"], self.root)])
+        self.assertEqual(len(calls), 1)
+
+    def test_failure_output_has_one_pinokio_error_line(self):
+        logs = self.root / "data/logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / "setup.log").write_text("previous run\n", encoding="utf-8")
+
+        def executor(command, cwd):
+            if command[1:3] == ["rev-parse", "HEAD"]:
+                return setup.CommandResult(1, ["fatal: no git history"])
+            if "pip" in command:
+                return setup.CommandResult(1, ["Error: download failed", "connection reset"])
+            return setup.CommandResult(1, ["download failed"])
+
+        runner = self.runner(executor, screen=setup.Screen())
+        with mock.patch.object(setup.Setup, "_space", return_value=None):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                result = runner.run(all_steps=True)
+        self.assertEqual(result, 1)
+        error_lines = [line for line in output.getvalue().splitlines() if line.startswith("Error:")]
+        self.assertEqual(len(error_lines), 1)
+        self.assertEqual(output.getvalue().count("Error:"), 1)
+        self.assertFalse((self.root / "app/env/.recast-setup-torch.json").exists())
+        self.assertEqual((logs / "setup.previous.log").read_text(encoding="utf-8"), "previous run\n")
+        self.assertIn("Error: download failed", (logs / "setup.log").read_text(encoding="utf-8"))
+
+
+class RunTests(SetupFixture):
+    def test_all_flag_requests_repair_mode(self):
+        with mock.patch.object(setup, "Setup") as constructor:
+            constructor.return_value.run.return_value = 0
+            self.assertEqual(setup.main(["--all"]), 0)
+        constructor.return_value.run.assert_called_once_with(True)
+
+    def test_first_run_accepts_installed_packages_and_checks_models_once(self):
+        commands = []
+
+        def executor(command, cwd):
+            commands.append(command)
+            if command[1:3] == ["rev-parse", "HEAD"]:
+                return setup.CommandResult(1, [])
+            if Path(command[0]).name.lower().startswith("npm") and command[1] == "ci":
+                (self.root / "web/node_modules").mkdir(parents=True, exist_ok=True)
+            if Path(command[0]).name.lower().startswith("npm") and command[1:3] == ["run", "build"]:
+                self.write("web/dist/index.html", "built")
+            return setup.CommandResult(0, ["ok"])
+
+        runner = self.runner(executor)
+        with mock.patch.object(setup, "python_packages_satisfy", return_value=True), \
+                mock.patch.object(setup, "npm_packages_satisfy", return_value=True), \
+                mock.patch.object(setup.Setup, "_space", return_value=None):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                result = runner.run()
+        self.assertEqual(result, 0)
+        self.assertFalse(any("pip" in command for command in commands))
+        self.assertFalse(any(len(command) > 1 and command[1] == "ci" for command in commands))
+        self.assertTrue(any(command[1:] == ["-m", "server", "--prepare"] for command in commands))
+        self.assertTrue((self.root / "app/env/.recast-setup-state.json").is_file())
+        self.assertTrue((self.root / "app/env/.recast-setup-torch.json").is_file())
+        self.assertTrue((self.root / "app/env/.recast-setup-python.json").is_file())
+
+    def test_all_runs_steps_in_order(self):
+        commands = []
+
+        def executor(command, cwd):
+            commands.append(command)
+            if command[1:3] == ["rev-parse", "HEAD"]:
+                return setup.CommandResult(1, [])
+            if Path(command[0]).name.lower().startswith("npm") and command[1] == "ci":
+                (self.root / "web/node_modules").mkdir(parents=True, exist_ok=True)
+            if Path(command[0]).name.lower().startswith("npm") and command[1:3] == ["run", "build"]:
+                self.write("web/dist/index.html", "built")
+            return setup.CommandResult(0, ["ok"])
+
+        runner = self.runner(executor)
+        with mock.patch.object(setup, "python_packages_satisfy", return_value=True), \
+                mock.patch.object(setup, "npm_packages_satisfy", return_value=True), \
+                mock.patch.object(setup.Setup, "_space", return_value=None):
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = runner.run(all_steps=True)
+        self.assertEqual(result, 0)
+        setup_commands = [command for command in commands if command[0] != "git"]
+        kinds = []
+        for command in setup_commands:
+            if "pip" in command:
+                kinds.append("pip")
+            elif len(command) > 1 and command[1] == "ci":
+                kinds.append("npm")
+            elif len(command) > 2 and command[1:3] == ["run", "build"]:
+                kinds.append("npm")
+            elif command[1:3] == ["-m", "server"]:
+                kinds.append("python")
+        self.assertEqual(kinds, ["pip", "pip", "npm", "npm", "python"])
+        self.assertEqual(setup_commands[-1][1:], ["-m", "server", "--prepare"])
+
+    def test_new_commits_are_limited_to_twelve(self):
+        self.write("app/env/.recast-setup-state.json", json.dumps({"revision": "old"}))
+        commands = []
+        subjects = [f"subject {number}" for number in range(14)]
+
+        def executor(command, cwd):
+            commands.append(command)
+            if command[1:3] == ["rev-parse", "HEAD"]:
+                return setup.CommandResult(0, ["new"])
+            if command[1:3] == ["log", "--format=%s"]:
+                return setup.CommandResult(0, subjects)
+            return setup.CommandResult(0, ["ok"])
+
+        runner = self.runner(executor, screen=setup.Screen())
+        steps = runner._steps()
+        for step in steps:
+            step.target.mkdir(parents=True, exist_ok=True)
+            setup.write_stamp(step.stamp, step.fingerprint)
+        (self.root / "web/dist/index.html").write_text("built", encoding="utf-8")
+        (self.root / "web/node_modules").mkdir(parents=True, exist_ok=True)
+        output = io.StringIO()
+        with mock.patch.object(setup, "python_packages_satisfy", return_value=True), \
+                mock.patch.object(setup, "npm_packages_satisfy", return_value=True), \
+                contextlib.redirect_stdout(output):
+            result = runner.run()
+        self.assertEqual(result, 0)
+        lines = [line for line in output.getvalue().splitlines() if "New commits" in line]
+        self.assertEqual(len(lines), 13)
+        self.assertIn("and 2 more", lines[-1])
+        self.assertNotIn("subject 12", "\n".join(lines))
+
+
+if __name__ == "__main__":
+    unittest.main()

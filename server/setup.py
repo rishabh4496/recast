@@ -1,0 +1,586 @@
+"""Install only the Recast files that changed."""
+
+import argparse
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+TORCH_LINE = "torch==2.7.0 torchvision==0.22.0"
+TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
+INSIGHTFACE_WHEEL = "app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl"
+STANDARD_MODELS = [
+    "hyperswap_zero_256.onnx",
+    "GPEN-BFR-256.onnx",
+    "GPEN-BFR-1024.onnx",
+    "xseg.onnx",
+    "xseg_2.onnx",
+    "hrffa.onnx",
+    "buffalo_l/1k3d68.onnx",
+    "buffalo_l/2d106det.onnx",
+    "buffalo_l/det_10g.onnx",
+    "buffalo_l/genderage.onnx",
+    "buffalo_l/w600k_r50.onnx",
+]
+TEXT_SUFFIXES = {
+    ".css", ".html", ".js", ".json", ".md", ".py", ".svg", ".ts", ".tsx",
+    ".txt", ".webmanifest", ".xml", ".yaml", ".yml",
+}
+NETWORK_FAILURE = re.compile(
+    r"network|fetch failed|econnreset|econnrefused|eai_again|enotfound|"
+    r"etimedout|timed out|socket hang up|connection reset|temporary failure|"
+    r"certificate|tls handshake|unable to connect",
+    re.IGNORECASE,
+)
+
+
+class SetupFailure(Exception):
+    """A setup command or check did not finish successfully."""
+
+    def __init__(self, message, tail=None):
+        super().__init__(message)
+        self.tail = tail or []
+
+
+class Screen:
+    """Keep setup progress output small and easy for Pinokio to read."""
+
+    def _print(self, text):
+        try:
+            print(text, flush=True)
+        except UnicodeEncodeError:
+            encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+            print(text.encode(encoding, errors="replace").decode(encoding), flush=True)
+
+    def begin(self, steps):
+        self._print(f"Setup   {len(steps)} steps")
+
+    def start(self, step):
+        self._print(f"→ {step}")
+
+    def running(self, step, line):
+        """A line from the command that runs now. It is in the log; plain output leaves it out."""
+
+    def output(self, step, line):
+        line = line.replace("Error:", "error:").strip()
+        self._print(f"  {step}   {line}")
+
+    def finish(self, step, state, seconds, note=""):
+        mark = "✔" if state in ("done", "unchanged") else "✖"
+        detail = note or ("nothing changed" if state == "unchanged" else f"{seconds:.1f} s")
+        self._print(f"{mark} {step}   {detail}")
+
+    def end(self, ok, seconds):
+        mark = "✔" if ok else "✖"
+        label = "Setup complete" if ok else "Setup stopped"
+        self._print(f"{mark} {label}   {seconds:.1f} s")
+
+
+@dataclass
+class CommandResult:
+    code: int
+    lines: list
+
+
+@dataclass
+class Step:
+    name: str
+    fingerprint: str
+    stamp: Path
+    target: Path
+    minimum_free: int
+    already_right: object
+    action: object
+    verify: object
+
+
+def python_version():
+    """Return the Python version that affects installed wheels."""
+    return ".".join(str(part) for part in sys.version_info[:3])
+
+
+def pip_install():
+    """Pinokio has uv, which is much faster. Without it pip does the same."""
+    uv = shutil.which("uv")
+    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
+
+
+def _normalise_text(data):
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def fingerprint(root, files, extra=()):
+    """Hash named files and values, ignoring text line-ending changes."""
+    root = Path(root)
+    digest = hashlib.sha256()
+    for value in extra:
+        digest.update(b"value\0")
+        digest.update(str(value).encode("utf-8"))
+        digest.update(b"\0")
+    for relative in sorted(set(str(path).replace("\\", "/") for path in files)):
+        path = root / Path(relative)
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        if not path.is_file():
+            digest.update(b"missing\0")
+            continue
+        data = path.read_bytes()
+        if path.suffix.lower() in TEXT_SUFFIXES:
+            data = _normalise_text(data)
+        digest.update(data)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _walk_files(root, directory):
+    """List files below one explicitly selected source directory."""
+    folder = Path(root) / directory
+    if not folder.is_dir():
+        return []
+    return [path.relative_to(root).as_posix() for path in folder.rglob("*") if path.is_file()]
+
+
+def build_inputs(root):
+    """List the source files Vite and TypeScript read for a page build."""
+    root = Path(root)
+    web = root / "web"
+    files = _walk_files(root, "web/src") + _walk_files(root, "web/public")
+    files.append("web/index.html")
+    for pattern in ("package.json", "package-lock.json", "vite.config.*", "tsconfig*.json"):
+        files.extend(path.relative_to(root).as_posix() for path in web.glob(pattern) if path.is_file())
+    return files
+
+
+def model_inputs(root):
+    """List code that selects and prepares standard models."""
+    files = [
+        "app/roop/core.py",
+        "app/roop/blend.py",
+        "app/roop/model_files.py",
+        "server/options.py",
+    ]
+    files.extend(path for path in _walk_files(root, "app/roop/processors") if Path(path).suffix == ".py")
+    return files
+
+
+def standard_models_exist(root):
+    models = Path(root) / "app/models"
+    return all((models / name).is_file() for name in STANDARD_MODELS)
+
+
+def npm_packages_satisfy(root):
+    """Check npm's installed lock summary without walking node_modules."""
+    web = Path(root) / "web"
+    try:
+        package = json.loads((web / "package.json").read_text(encoding="utf-8"))
+        lock = json.loads((web / "package-lock.json").read_text(encoding="utf-8"))
+        installed = json.loads((web / "node_modules/.package-lock.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    lock_root = lock.get("packages", {}).get("", {})
+    if lock.get("lockfileVersion") != installed.get("lockfileVersion"):
+        return False
+    for name in ("name", "dependencies", "devDependencies"):
+        if package.get(name, {}) != lock_root.get(name, {}):
+            return False
+    expected = lock.get("packages", {})
+    actual = installed.get("packages", {})
+    if not expected or not actual:
+        return False
+    for name, metadata in expected.items():
+        if not name:
+            continue
+        found = actual.get(name)
+        if found is None:
+            if metadata.get("optional"):
+                continue
+            return False
+        for field in ("version", "resolved", "integrity"):
+            if metadata.get(field) != found.get(field):
+                return False
+    return True
+
+
+def _stamp_fingerprint(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8")).get("fingerprint")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def write_stamp(path, fingerprint_value):
+    """Write a complete stamp in one rename, so interruptions leave no false stamp."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps({"fingerprint": fingerprint_value}, separators=(",", ":")),
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.replace(temporary, path)
+
+
+def package_version(name):
+    """Read a package version without importing the package."""
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _version_key(value):
+    parts = re.findall(r"\d+|[A-Za-z]+", str(value).lower())
+    result = [(0, int(part)) if part.isdigit() else (1, part) for part in parts]
+    while result and result[-1] == (0, 0):
+        result.pop()
+    return tuple(result)
+
+
+def _requirement_satisfied(installed, specifiers):
+    for item in specifiers.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        match = re.fullmatch(r"(===|==|!=|~=|>=|<=|>|<)\s*([A-Za-z0-9_.+!-]+)", item)
+        if not match:
+            return False
+        operator, wanted = match.groups()
+        actual_key = _version_key(installed)
+        wanted_key = _version_key(wanted)
+        if operator in ("==", "===") and str(installed).lower() != wanted.lower():
+            return False
+        if operator == "!=" and str(installed).lower() == wanted.lower():
+            return False
+        if operator == ">=" and actual_key < wanted_key:
+            return False
+        if operator == "<=" and actual_key > wanted_key:
+            return False
+        if operator == ">" and actual_key <= wanted_key:
+            return False
+        if operator == "<" and actual_key >= wanted_key:
+            return False
+        if operator == "~=" and actual_key < wanted_key:
+            return False
+    return True
+
+
+def requirement_lines(root):
+    """Read package names and bounds from the two requirements files."""
+    requirements = []
+    for name in ("app/requirements-engine.txt", "server/requirements.txt"):
+        for line in (Path(root) / name).read_text(encoding="utf-8").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            match = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^]]+\])?\s*(.*)$", line)
+            if match:
+                requirements.append((match.group(1), match.group(2).strip()))
+    return requirements
+
+
+def python_packages_satisfy(root, kind):
+    """Check installed distribution metadata for one Python setup step."""
+    if kind == "torch":
+        torch = package_version("torch") or ""
+        torchvision = package_version("torchvision") or ""
+        return torch.split("+", 1)[0] == "2.7.0" and torchvision.split("+", 1)[0] == "0.22.0"
+    if not (Path(root) / INSIGHTFACE_WHEEL).is_file():
+        return False
+    for name, specifiers in requirement_lines(root):
+        installed = package_version(name)
+        if installed is None or not _requirement_satisfied(installed, specifiers):
+            return False
+    return package_version("insightface") == "0.7.3"
+
+
+def _execute(command, cwd, on_line=None):
+    """Run one command without a shell and keep its combined output."""
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
+            bufsize=1,
+        )
+        try:
+            lines = []
+            for output in process.stdout:
+                line = output.rstrip("\r\n")
+                lines.append(line)
+                if on_line:
+                    on_line(line)
+            code = process.wait()
+        except KeyboardInterrupt:
+            process.terminate()
+            process.wait()
+            raise
+        return CommandResult(code, lines)
+    except OSError as exc:
+        lines = [f"Could not start command: {exc}"]
+        if on_line:
+            on_line(lines[0])
+        return CommandResult(127, lines)
+
+
+def _nearest_existing(path):
+    path = Path(path)
+    while not path.exists() and path.parent != path:
+        path = path.parent
+    return path
+
+
+class Setup:
+    """Plan, run, and stamp the package, page, and model setup steps."""
+
+    def __init__(self, root, screen=None, executor=None, node_ver=None):
+        self.root = Path(root)
+        self.screen = screen or Screen()
+        self.executor = executor or _execute
+        self.node_ver = node_ver
+        self.log = None
+        self.last_tail = []
+        self.now = None     # the step that runs
+
+    def _log_command(self, command, cwd):
+        self.log.write("$ " + subprocess.list2cmdline(command) + "\n")
+        self.log.flush()
+        def log_line(line):
+            self.log.write(line + "\n")
+            self.log.flush()
+            if self.now:
+                self.screen.running(self.now, line)
+
+        if self.executor is _execute:
+            result = self.executor(command, cwd, log_line)
+        else:
+            result = self.executor(command, cwd)
+            for line in result.lines:
+                log_line(line)
+        return result
+
+    def _commands(self, name, commands):
+        for command, cwd in commands:
+            result = self._log_command(command, cwd)
+            if result.code and name in ("Python packages", "Page packages") and NETWORK_FAILURE.search("\n".join(result.lines)):
+                result = self._log_command(command, cwd)
+            if result.code:
+                self.last_tail = result.lines[-25:]
+                raise SetupFailure(f"{name} could not be completed.", self.last_tail)
+
+    def _space(self, target, minimum):
+        location = _nearest_existing(target)
+        free = shutil.disk_usage(location).free
+        if free < minimum:
+            gib = minimum / (1024 ** 3)
+            available = free / (1024 ** 3)
+            raise SetupFailure(f"Not enough free disk space for this step ({available:.1f} GiB free; {gib:.1f} GiB needed).")
+
+    def _apply(self, step, force=False):
+        started = time.monotonic()
+        self.now = step.name
+        self.screen.start(step.name)
+        if not force and _stamp_fingerprint(step.stamp) == step.fingerprint and step.verify():
+            self.screen.finish(step.name, "unchanged", time.monotonic() - started)
+            return False
+        if not force and step.already_right():
+            if not step.verify():
+                raise SetupFailure(f"{step.name} did not pass its readiness check.")
+            write_stamp(step.stamp, step.fingerprint)
+            self.screen.finish(step.name, "unchanged", time.monotonic() - started)
+            return False
+        try:
+            step.stamp.unlink(missing_ok=True)
+            self._space(step.target, step.minimum_free)
+            step.action()
+            if not step.verify():
+                raise SetupFailure(f"{step.name} did not pass its readiness check.", self.last_tail)
+            write_stamp(step.stamp, step.fingerprint)
+        except BaseException:
+            step.stamp.unlink(missing_ok=True)
+            raise
+        self.screen.finish(step.name, "done", time.monotonic() - started)
+        return True
+
+    def _node_version(self):
+        if self.node_ver is None:
+            executable = shutil.which("node")
+            if not executable:
+                raise SetupFailure("Node.js was not found on PATH.")
+            result = self._log_command([executable, "--version"], self.root)
+            if result.code or not "\n".join(result.lines).strip():
+                raise SetupFailure("Node.js did not report its version.", result.lines)
+            self.node_ver = "\n".join(result.lines).strip()
+        return self.node_ver
+
+    def _steps(self):
+        version = python_version()
+        web = self.root / "web"
+        env = self.root / "app/env"
+        models = self.root / "app/models"
+        node_ver = self._node_version()
+        page_package_inputs = ["web/package-lock.json", "web/package.json"]
+        build_files = build_inputs(self.root)
+        py_fingerprint = fingerprint(self.root, [INSIGHTFACE_WHEEL, "app/requirements-engine.txt", "server/requirements.txt"], (version,))
+        return [
+            Step(
+                "PyTorch",
+                fingerprint(self.root, [], (TORCH_LINE, TORCH_INDEX, version)),
+                env / ".recast-setup-torch.json",
+                env,
+                4 * 1024 ** 3,
+                lambda: python_packages_satisfy(self.root, "torch"),
+                lambda: self._commands("Python packages", [(pip_install() + ["torch==2.7.0", "torchvision==0.22.0", "--index-url", TORCH_INDEX], self.root)]),
+                lambda: python_packages_satisfy(self.root, "torch"),
+            ),
+            Step(
+                "Python packages",
+                py_fingerprint,
+                env / ".recast-setup-python.json",
+                env,
+                2 * 1024 ** 3,
+                lambda: python_packages_satisfy(self.root, "packages"),
+                lambda: self._commands("Python packages", [(pip_install() + [INSIGHTFACE_WHEEL, "-r", "app/requirements-engine.txt", "-r", "server/requirements.txt"], self.root)]),
+                lambda: python_packages_satisfy(self.root, "packages"),
+            ),
+            Step(
+                "Page packages",
+                fingerprint(self.root, page_package_inputs, (node_ver,)),
+                web / "node_modules/.recast-setup-packages.json",
+                web / "node_modules",
+                1024 ** 3,
+                lambda: npm_packages_satisfy(self.root),
+                lambda: self._commands("Page packages", [([shutil.which("npm") or "npm", "ci", "--no-audit", "--no-fund"], web)]),
+                lambda: npm_packages_satisfy(self.root),
+            ),
+            Step(
+                "Page build",
+                fingerprint(self.root, build_files, (node_ver,)),
+                web / "dist/.recast-setup-build.json",
+                web / "dist",
+                1024 ** 3,
+                lambda: False,
+                lambda: self._commands("Page build", [([shutil.which("npm") or "npm", "run", "build"], web)]),
+                lambda: (web / "dist/index.html").is_file(),
+            ),
+            Step(
+                "Models and engine",
+                fingerprint(self.root, model_inputs(self.root)),
+                models / ".recast-setup-models.json",
+                models,
+                3 * 1024 ** 3,
+                lambda: False,
+                lambda: self._commands("Models and engine", [([sys.executable, "-m", "server", "--prepare"], self.root)]),
+                lambda: standard_models_exist(self.root),
+            ),
+        ]
+
+    def _rotate_log(self):
+        folder = self.root / "data/logs"
+        folder.mkdir(parents=True, exist_ok=True)
+        current = folder / "setup.log"
+        previous = folder / "setup.previous.log"
+        if current.exists():
+            os.replace(current, previous)
+        self.log = current.open("w", encoding="utf-8", newline="\n")
+
+    def _revision(self):
+        result = self._log_command([shutil.which("git") or "git", "rev-parse", "HEAD"], self.root)
+        return result.lines[-1].strip() if result.code == 0 and result.lines else None
+
+    def _show_new_commits(self, prior_revision, revision):
+        if not prior_revision or not revision or prior_revision == revision:
+            return
+        result = self._log_command(
+            [shutil.which("git") or "git", "log", "--format=%s", f"{prior_revision}..{revision}"],
+            self.root,
+        )
+        if result.code:
+            return
+        subjects = result.lines
+        for subject in subjects[:12]:
+            self.screen.output("New commits", subject)
+        if len(subjects) > 12:
+            self.screen.output("New commits", f"and {len(subjects) - 12} more")
+
+    def run(self, all_steps=False):
+        started = time.monotonic()
+        try:
+            self._rotate_log()
+            state_path = self.root / "app/env/.recast-setup-state.json"
+            try:
+                old_state = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                old_state = {}
+            revision = self._revision()
+            steps = self._steps()
+            self.screen.begin([step.name for step in steps])
+            self._show_new_commits(old_state.get("revision"), revision)
+            python_changed = False
+            for index, step in enumerate(steps):
+                force = all_steps or (step.name == "Models and engine" and python_changed)
+                changed = self._apply(step, force)
+                if index < 2 and changed:
+                    python_changed = True
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = state_path.with_name(state_path.name + ".tmp")
+            temporary.write_text(json.dumps({"revision": revision}, separators=(",", ":")), encoding="utf-8", newline="\n")
+            os.replace(temporary, state_path)
+            self.screen.end(True, time.monotonic() - started)
+            return 0
+        except KeyboardInterrupt:
+            self.screen.end(False, time.monotonic() - started)
+            print("Error: Setup was interrupted.", flush=True)
+            return 1
+        except SetupFailure as exc:
+            for line in exc.tail[-25:]:
+                self.screen.output("Command", line)
+            self.screen.end(False, time.monotonic() - started)
+            message = str(exc).replace("Error:", "error:").replace("\n", " ").strip()
+            print(f"Error: {message}", flush=True)
+            return 1
+        except Exception as exc:
+            self.screen.end(False, time.monotonic() - started)
+            message = str(exc).replace("Error:", "error:").replace("\n", " ").strip()
+            print(f"Error: Setup could not finish: {message}", flush=True)
+            return 1
+        finally:
+            if self.log:
+                self.log.close()
+
+
+def choose_screen(root, title):
+    """The moving panel in a real terminal, else plain lines."""
+    try:
+        from .progress import Panel
+        panel = Panel(root, title)
+        return panel if panel.live else Screen()
+    except Exception:   # a nicer picture is never worth a failed setup
+        return Screen()
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description="Set up only the parts of Recast that changed.")
+    parser.add_argument("--all", action="store_true", help="repair every setup step")
+    args = parser.parse_args(argv)
+    root = Path(__file__).resolve().parent.parent
+    fresh = not (root / "web/dist/index.html").is_file()
+    return Setup(root, choose_screen(root, "Installing Recast" if fresh else "Updating Recast")).run(args.all)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

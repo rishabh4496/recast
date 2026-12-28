@@ -2,12 +2,15 @@ module.exports = {
   run: [{
     method: "shell.run",
     params: {
-      message: "git pull"
+      // A line that starts with "Error:" stops the script. The ^ keeps that word out of the command itself, which Pinokio shows too.
+      message: "git pull || echo Error^: the newest version could not be fetched, see the lines above"
     }
   }, {
-    method: "script.start",
+    method: "shell.run",
     params: {
-      uri: "install.js"
+      venv: "app/env",
+      venv_python: "3.10",
+      message: "python -m server.setup"
     }
   }]
 }
