@@ -1,6 +1,7 @@
 
 import os
 import subprocess
+import cv2
 import roop.globals
 import roop.utilities as util
 
@@ -60,6 +61,14 @@ def create_gif_from_video(video_path: str, gif_path: str, target_fps: float = No
     run_ffmpeg(['-i', video_path, '-vf', f'fps={fps},scale={scale}:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse', '-loop', '0', gif_path])
 
 
+def _whole(video: str) -> list:
+    """Options that end the result with the picture, whether the sound is shorter or longer."""
+    cap = cv2.VideoCapture(video)
+    frames, fps = cap.get(cv2.CAP_PROP_FRAME_COUNT), cap.get(cv2.CAP_PROP_FPS)
+    cap.release()
+    return ['-t', f'{frames / fps:.6f}'] if frames > 0 and fps > 0 else ['-shortest']
+
+
 def restore_audio_dropping_frames(
         intermediate_video: str, original_video: str,
         skipped_frame_indices: list, fps: float,
@@ -109,7 +118,7 @@ def restore_audio_dropping_frames(
         '-map', '[aout]',
         '-c:v', 'copy',
         '-c:a', 'aac',
-        '-shortest',
+        *_whole(intermediate_video),
         final_video,
     ]
     return run_ffmpeg(commands)
@@ -135,6 +144,8 @@ def restore_audio(intermediate_video: str, original_video: str, trim_frame_start
     if trim_frame_end is not None:
         audio_seek += ['-to', format(trim_frame_end / fps, ".2f")]
 
+    length = _whole(intermediate_video)
+
     def mux(*codec):
         return run_ffmpeg(
             ['-i', intermediate_video]
@@ -143,7 +154,7 @@ def restore_audio(intermediate_video: str, original_video: str, trim_frame_start
                *codec,
                '-map', '0:v:0',
                '-map', '1:a:0?',
-               '-shortest',
+               *length,
                final_video]
         )
     # Not every container can hold every audio format, so convert it if copying fails.

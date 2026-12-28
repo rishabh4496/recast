@@ -14,11 +14,28 @@ export function Jobs() {
         <Running />
         <Launch />
         <Queue />
+        <Unfinished />
         <Failure />
         <Shelf />
       </div>
     </Panel>
   );
+}
+
+const isResumable = (job: Job) => (job.state === "cancelled" || job.state === "error") && job.can_resume;
+const keptPercent = (job: Job) => (job.total > 0 ? Math.min(100, Math.round((job.kept / job.total) * 100)) : 0);
+const jobNames = (job: Job) => job.targets.join(", ") || job.items.map((item) => item.name).join(", ") || "Clip";
+
+function arePhotos(job: Job, targets: Target[]) {
+  if (job.items.length) return job.items.every((item) => item.kind === "image");
+  return job.targets.length > 0 && job.targets.every((name) => targets.find((target) => target.name === name)?.kind === "image");
+}
+
+function unfinishedReason(job: Job) {
+  if (job.state === "cancelled") {
+    return job.message === "Interrupted" || job.message === "Did not start yet" ? job.message : "Stopped";
+  }
+  return job.message || "Did not finish";
 }
 
 /** Why a swap cannot start yet, or null when it can. */
@@ -80,9 +97,11 @@ function Running() {
   const cancelJob = useStore((s) => s.cancelJob);
   if (!job) return null;
 
-  const percent = Math.round(job.progress * 100);
-  const photos = job.targets.every((name) => targets.find((target) => target.name === name)?.kind === "image");
+  const progress = Math.min(1, Math.max(0, job.progress));
+  const percent = Math.round(progress * 100);
+  const photos = arePhotos(job, targets);
   const stopping = job.message === "Stopping";
+  const status = !job.message || job.message === "Swapping" ? timeLeft(job.seconds_left) : job.message;
   return (
     <section className="job-running" aria-label="Swap in progress">
       <div className="job-running-top">
@@ -90,16 +109,16 @@ function Running() {
         <p className="job-percent">{percent}%</p>
       </div>
       <div className="job-bar" role="progressbar" aria-label="Swap progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
-        <span className="job-bar-fill" style={{ "--progress": job.progress } as CSSProperties} />
+        <span className="job-bar-fill" style={{ "--progress": progress } as CSSProperties} />
       </div>
       <p className="job-stats">
         <span>{describeProgress(job, photos)}</span>
         {job.fps > 0 && <span><span aria-hidden>⚡</span> {job.fps.toFixed(1)} fps</span>}
       </p>
       <div className="job-running-foot">
-        <span className="job-status">{job.message === "Swapping" ? timeLeft(job.seconds_left) : job.message}</span>
+        <span className="job-status">{status}</span>
         <Button look="soft" emoji="⏹️" disabled={stopping} onClick={() => void cancelJob(job.id)}>
-          {stopping ? "Stopping" : "Cancel"}
+          {stopping ? "Stopping" : photos ? "Cancel" : "Stop"}
         </Button>
       </div>
     </section>
@@ -109,11 +128,11 @@ function Running() {
 function describeProgress(job: Job, photos: boolean) {
   if (photos && job.total === 1) return "Your picture is being swapped";
   const unit = photos ? "pictures" : job.total === 1 ? "frame" : "frames";
-  return `${job.done} of ${job.total} ${unit}`;
+  return `${job.done.toLocaleString()} of ${job.total.toLocaleString()} ${unit}`;
 }
 
 function timeLeft(seconds: number | null) {
-  if (seconds === null) return "Working out the time left";
+  if (seconds === null || !Number.isFinite(seconds)) return "Working out the time left";
   if (seconds < 10) return "A few seconds left";
   if (seconds < 90) return `About ${Math.round(seconds)} seconds left`;
   if (seconds < 3600) return `About ${Math.round(seconds / 60)} min left`;
@@ -134,11 +153,14 @@ function Queue() {
       <h3 id="job-queue-title">Up next</h3>
       <ul className="job-list">
         {queued.map((job) => {
-          const names = job.targets.join(", ");
+          const names = jobNames(job);
           return (
             <li key={job.id} className="job-row">
               <span aria-hidden>⏳</span>
-              <span className="job-row-text">{names}</span>
+              <span className="job-row-text">
+                <span className="job-row-name" title={names}>{names}</span>
+                {job.kept > 0 && <span className="job-row-note">goes on at {keptPercent(job)}%</span>}
+              </span>
               <Button look="ghost" aria-label={`Cancel ${names}`} onClick={() => void cancelJob(job.id)}>Cancel</Button>
             </li>
           );
@@ -148,14 +170,89 @@ function Queue() {
   );
 }
 
-/** Shows the newest job only when it failed, so an old failure does not linger. */
+function Unfinished() {
+  const jobs = useStore((s) => s.jobs);
+  const [showAll, setShowAll] = useState(false);
+  const unfinished = useMemo(
+    () => jobs.filter(isResumable).sort((a, b) => b.created - a.created),
+    [jobs],
+  );
+  if (!unfinished.length) return null;
+
+  const visible = showAll ? unfinished : unfinished.slice(0, 3);
+  return (
+    <section className="job-section" aria-labelledby="job-unfinished-title">
+      <h3 id="job-unfinished-title">Unfinished</h3>
+      <ul className="job-list">
+        {visible.map((job) => <UnfinishedRow key={job.id} job={job} />)}
+      </ul>
+      {unfinished.length > 3 && (
+        <Button look="ghost" className="job-unfinished-more" onClick={() => setShowAll((open) => !open)}>
+          {showAll ? "Show fewer" : `Show all ${unfinished.length}`}
+        </Button>
+      )}
+    </section>
+  );
+}
+
+function UnfinishedRow({ job }: { job: Job }) {
+  const resumeJob = useStore((s) => s.resumeJob);
+  const forgetJob = useStore((s) => s.forgetJob);
+  const [armed, setArmed] = useState(false);
+  const timer = useRef<number | null>(null);
+
+  useEffect(() => () => { if (timer.current !== null) clearTimeout(timer.current); }, []);
+
+  const names = jobNames(job);
+  const percent = keptPercent(job);
+  const ratio = job.total > 0 ? Math.min(1, Math.max(0, job.kept / job.total)) : 0;
+  const unit = job.total === 1 ? "frame" : "frames";
+  const progressText = job.kept > 0
+    ? `${percent}% done · ${job.kept.toLocaleString()} of ${job.total.toLocaleString()} ${unit}`
+    : "Nothing finished yet";
+  const reason = unfinishedReason(job);
+
+  const onThrowAway = () => {
+    if (job.kept > 0 && !armed) {
+      setArmed(true);
+      timer.current = window.setTimeout(() => { setArmed(false); timer.current = null; }, 4000);
+      return;
+    }
+    if (timer.current !== null) { clearTimeout(timer.current); timer.current = null; }
+    setArmed(false);
+    void forgetJob(job.id);
+  };
+
+  return (
+    <li className="job-unfinished">
+      <p className="job-unfinished-name" title={names}>{names}</p>
+      <div className="job-bar job-bar-thin" role="progressbar" aria-label={`${names} progress`}
+        aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+        <span className="job-bar-fill job-bar-fill-static" style={{ "--progress": ratio } as CSSProperties} />
+      </div>
+      <p className="job-unfinished-meta">{progressText}</p>
+      <p className={`job-unfinished-reason${job.state === "error" ? " is-error" : ""}`}>{reason}</p>
+      <div className="job-unfinished-actions">
+        <Button look="solid" emoji="▶️" aria-label={`Carry on ${names}`} onClick={() => void resumeJob(job.id)}>Carry on</Button>
+        <Button look="ghost" emoji={armed ? "⚠️" : "🗑️"}
+          className={armed ? "job-confirm-armed" : ""}
+          aria-label={armed ? `Really throw away ${names}?` : `Throw away ${names}`}
+          onClick={onThrowAway}>
+          {armed ? "Really?" : "Throw away"}
+        </Button>
+      </div>
+    </li>
+  );
+}
+
+/** Shows the newest job only when it failed and is not already listed as unfinished. */
 function Failure() {
   const jobs = useStore((s) => s.jobs);
   const latest = useMemo(
     () => jobs.reduce<Job | null>((newest, job) => (!newest || job.created > newest.created ? job : newest), null),
     [jobs],
   );
-  if (latest?.state !== "error") return null;
+  if (latest?.state !== "error" || isResumable(latest)) return null;
 
   return (
     <section className="job-alert">

@@ -3,7 +3,7 @@ class ProcessOptions:
     def __init__(self, processordefines:dict, face_distance,  blend_ratio, swap_mode, selected_index, masking_text, num_steps, subsample_size, restore_original_mouth, use_3d_recon=False,
                  use_source_bank=False, use_frontalization=False, frontalization_threshold=25.0, swap_model='inswapper',
                  inner_mouth_blend=0.0, expression_strength=0.0,
-                 expression_preset=None, steady_video=False):
+                 expression_preset=None, steady_video=False, match_light=0.0):
         self.processors = processordefines
         self.face_distance_threshold = face_distance
         self.blend_ratio = blend_ratio
@@ -27,3 +27,4 @@ class ProcessOptions:
         self.expression_strength = expression_strength  # 0.0 – 1.0
         self.expression_preset   = expression_preset    # str or None
         self.steady_video = steady_video     # see roop/steady.py
+        self.match_light = match_light       # 0.0 – 1.0, see roop/light.py

@@ -1,6 +1,7 @@
 """Engine behaviour that does not need the models: face selection, skipping, and
 video jobs that must fail cleanly instead of hanging."""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -124,6 +125,7 @@ class VideoJobs(unittest.TestCase):
         g.processing, g.video_encoder, g.video_quality = True, "libx264", 20
         m.find_faces = lambda frame, skip=(): list(faces)
         out, error = str(Path(self.dir.name, "out.mp4")), []
+        shutil.rmtree(Path(self.dir.name, "parts"), ignore_errors=True)
 
         def work():
             try:

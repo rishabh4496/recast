@@ -32,6 +32,7 @@ import roop.util_ffmpeg as ffmpeg
 from roop.ProcessEntry import ProcessEntry
 from roop.ProcessMgr import ProcessMgr
 from roop.ProcessOptions import ProcessOptions
+from roop.parts import Parts
 from roop.capturer import get_video_frame_total
 
 
@@ -249,7 +250,7 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
                           use_source_bank=False, use_frontalization=False,
                           frontalization_threshold=25.0, swap_model='inswapper',
                           inner_mouth_blend=0.0, expression_strength=0.0,
-                          expression_preset=None, steady_video=False) -> None:
+                          expression_preset=None, steady_video=False, match_light=0.0) -> None:
     limit_resources()
     _start_manager(progress)
     if len(roop.globals.INPUT_FACESETS) <= selected_index:
@@ -266,7 +267,7 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
                               inner_mouth_blend=inner_mouth_blend,
                               expression_strength=expression_strength,
                               expression_preset=expression_preset,
-                              steady_video=steady_video)
+                              steady_video=steady_video, match_light=match_light)
     process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
 
     batch_process(files)
@@ -315,10 +316,15 @@ def batch_process(files:list[ProcessEntry]) -> None:
         fakeimages.clear()
 
     if(len(videofiles) > 0):
+        process_mgr.frames_before = len(imagefiles)
         for index,v in enumerate(videofiles):
             if not roop.globals.processing:
                 end_processing('Processing stopped!')
                 return
+            parts = Parts(roop.globals.output_path, pathlib.Path(v.filename).stem)
+            if parts.done:      # by an earlier run of this job
+                process_mgr.frames_before += v.endframe - v.startframe
+                continue
             fps = v.fps if v.fps > 0 else util.detect_fps(v.filename)
             if v.endframe == 0:
                 v.endframe = get_video_frame_total(v.filename)
@@ -374,8 +380,11 @@ def batch_process(files:list[ProcessEntry]) -> None:
                     else:
                         shutil.move(video_file_name, destination)
 
+                if os.path.isfile(destination):
+                    Parts(roop.globals.output_path, pathlib.Path(v.filename).stem).finish()
             else:
                 update_status(f'Failed processing {os.path.basename(v.finalname)}!')
+            process_mgr.frames_before += v.endframe - v.startframe
             elapsed_time = max(time() - start_processing, 1e-6)
             average_fps = (v.endframe - v.startframe) / elapsed_time
             update_status(f'\nProcessing {os.path.basename(destination)} took {elapsed_time:.2f} secs, {average_fps:.2f} frames/s')

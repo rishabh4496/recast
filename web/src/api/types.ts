@@ -29,6 +29,7 @@ export type SwapOptions = {
   swapper: "inswapper" | "hyperswap" | "alphaface";
   enhancer: "none" | "gpen_zero" | "gpen_256" | "gpen" | "gpen_1024" | "gfpgan" | "codeformer" | "restoreformer" | "dmdnet";
   enhancer_blend: number; // 0 to 1
+  match_light: number; // 0 to 1
   steady_video: boolean;
   resolution: 128 | 256 | 512;
   swap_steps: number; // 1 to 5
@@ -64,6 +65,7 @@ export type Job = {
   fps: number; elapsed: number; seconds_left: number | null; targets: string[]; results: string[]; created: number;
   items: { target_id: string; name: string; kind: Target["kind"]; start: number; end: number }[];
   batch: string | null; // jobs started together share this name
+  can_resume: boolean; kept: number; // stopped or failed, but can go on after the first `kept` frames
 };
 /** `order` holds the ids of the waiting jobs, next one first. */
 export type Queue = { paused: boolean; order: string[] };

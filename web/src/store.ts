@@ -59,6 +59,7 @@ type State = {
   skipped: Record<string, boolean>; // targets left out of a batch
   presets: Preset[]; facesets: Faceset[] | null; settings: ServerSettings | null;
   queue: Queue; page: Page; prefs: Prefs; layout: LayoutSizes;
+  comparing: boolean;
   livePreview: boolean; preview: Preview;
   edits: EditJob[]; // files made by the editor
   jobs: Job[]; results: Result[]; viewing: string | null; // result shown on the stage instead of the target
@@ -126,6 +127,8 @@ type Actions = {
   startJob(scope: "current" | "all"): Promise<void>;
   cancelJob(id: string): Promise<void>;
   retryJob(id: string): Promise<void>;
+  resumeJob(id: string): Promise<void>; // go on where it stopped
+  setComparing(on: boolean): void; // the window that tries all models on the frame of the stage
   forgetJob(id: string): Promise<void>;
   moveJob(id: string, to: number): Promise<void>; // among the waiting jobs
   setPaused(paused: boolean): Promise<void>;
@@ -187,7 +190,7 @@ export const useStore = create<State & Actions>()((set, get) => {
   /** Ask for a fresh preview once things have been quiet for a moment. */
   const touch = (delay = 280) => {
     clearTimeout(previewTimer);
-    if (get().livePreview && !get().playing) previewTimer = window.setTimeout(() => void get().refreshPreview(), delay);
+    if (get().livePreview && !get().playing && !get().comparing) previewTimer = window.setTimeout(() => void get().refreshPreview(), delay);
   };
   /** Put the setup of `targetId` on the stage. */
   const showSetup = (targetId: string | null) => {
@@ -256,7 +259,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     paint: {}, paintPast: {}, paintFuture: {}, paintMode: false, brush: { kind: "original", size: 0.08, visible: true }, paintFaces: null, paintPeople: {}, paintPerson: null,
     options: null, shared: null, setups: {}, skipped: {},
     presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
-    prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, livePreview: true, preview: NO_PREVIEW,
+    prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, preview: NO_PREVIEW,
     edits: [], jobs: [], results: [], viewing: null, uploading: null, findingFaces: false,
     themeId: themes.some((t) => t.id === savedTheme) ? savedTheme : themes[0].id,
     calm: saved("calm", matchMedia("(prefers-reduced-motion: reduce)").matches),
@@ -608,6 +611,13 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
     async retryJob(id) {
       try { updateJob(await api.retryJob(id)); } catch (error) { fail(error); }
+    },
+    async resumeJob(id) {
+      try { updateJob(await api.resumeJob(id)); } catch (error) { fail(error); }
+    },
+    setComparing(on) {
+      set({ comparing: on });
+      if (on) { previewRequest?.abort(); clearTimeout(previewTimer); set({ preview: { ...get().preview, loading: false } }); } else touch(0);
     },
     async forgetJob(id) {
       try { await api.forgetJob(id); } catch (error) { fail(error); }

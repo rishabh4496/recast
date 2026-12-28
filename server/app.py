@@ -29,6 +29,7 @@ from .jobs import Job, JobQueue
 from .media import MediaError
 from .options import MODELS_DIR, SwapOptions, catalogue
 from .settings import PresetData, Store
+from .unfinished import load, restore_all
 
 VERSION = "0.2.0"
 ROOT = Path(__file__).resolve().parent.parent
@@ -137,6 +138,7 @@ class PreviewRequest(Selection):
     target_id: str
     frame: Annotated[int, Field(ge=0)] = 0
     paint: list[Paint] = Field(default=[], max_length=500)
+    measure: bool = False   # swap twice, so that the time leaves out loading the models
 
 
 class JobTarget(BaseModel):
@@ -197,12 +199,12 @@ def create_app(engine=None, data_dir=None):
 
     @asynccontextmanager
     async def lifespan(app):
-        for folder in (uploads, work):  # left over from the last run, nothing refers to them any more
-            shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(uploads, ignore_errors=True)
         for folder in (uploads, work, data / "output"):
             folder.mkdir(parents=True, exist_ok=True)
+        restored = restore_all(work)
         hub.loop = asyncio.get_running_loop()
-        app.state.jobs = JobQueue(engine, work, saved, hub.publish)
+        app.state.jobs = JobQueue(engine, work, saved, hub.publish, restored)
         app.state.editor = Editor(work, saved, hub.publish)
 
         def start():
@@ -425,9 +427,10 @@ def create_app(engine=None, data_dir=None):
         """The chosen frame with the swap applied, as a JPEG."""
         target = find(targets, request.target_id, "file")
         face_sets, faces = choose(request)
-        started = time.perf_counter()
-        frame = engine.preview(target.frame(request.frame), request.options, face_sets, faces,
-                               paints(target, request.paint), request.frame)
+        for _ in range(1 + request.measure):
+            started = time.perf_counter()
+            frame = engine.preview(target.frame(request.frame), request.options, face_sets, faces,
+                                   paints(target, request.paint), request.frame)
         return Response(media.jpeg(frame, quality=95), media_type="image/jpeg",
                         headers={"X-Swap-Seconds": f"{time.perf_counter() - started:.3f}"})
 
@@ -451,16 +454,18 @@ def create_app(engine=None, data_dir=None):
     @app.post("/api/jobs", status_code=202)
     def add_job(request: JobRequest):
         engine.require_ready()
-        job = make_job(request)
-        app.state.jobs.add(job)
+        with keep:
+            job = make_job(request)
+            app.state.jobs.add(job)
         return job.info()
 
     @app.post("/api/jobs/batch", status_code=202)
     def add_jobs(request: JobBatch):
         """Several jobs, each with its own settings. Either all of them are added or none."""
         engine.require_ready()
-        jobs = [make_job(item) for item in request.jobs]
-        app.state.jobs.add(*jobs)
+        with keep:
+            jobs = [make_job(item) for item in request.jobs]
+            app.state.jobs.add(*jobs)
         return [job.info() for job in jobs]
 
     @app.put("/api/jobs/order")
@@ -483,10 +488,30 @@ def create_app(engine=None, data_dir=None):
         """The same job again, with the settings it had."""
         engine.require_ready()
         old = find(app.state.jobs.jobs, job_id, "job")
-        if any(target.id not in targets for target, *_ in old.items):
-            raise HTTPException(409, "A file of this job has been removed")
-        job = Job(old.items, old.options, old.face_sets, old.target_faces, old.batch)
-        app.state.jobs.add(job)
+        if old.folder and not old.face_sets:
+            try:
+                load(old)
+            except Exception:
+                raise HTTPException(409, "This job's saved data cannot be loaded")
+        with keep:
+            items = []
+            for target, start, end, item_paints in old.items:
+                current = targets.get(target.id)
+                if current is None:
+                    if not target.path.is_file():
+                        raise HTTPException(409, "A file of this job has been removed")
+                    current = target
+                items.append((current, start, end, item_paints))
+            job = Job(items, old.options, old.face_sets, old.target_faces, old.batch)
+            app.state.jobs.add(job)
+        return job.info()
+
+    @app.post("/api/jobs/{job_id}/resume", status_code=202)
+    def resume_job(job_id: str):
+        engine.require_ready()
+        job = find(app.state.jobs.jobs, job_id, "job")
+        if not app.state.jobs.resume(job):
+            raise HTTPException(409, "This job cannot be resumed. Stop or finish it first, or its saved folder is missing.")
         return job.info()
 
     @app.delete("/api/jobs/{job_id}", status_code=204)

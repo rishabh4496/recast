@@ -65,7 +65,7 @@ class Matching(unittest.TestCase):
 class Pasting(unittest.TestCase):
     def paste(self, strokes):
         manager = ProcessMgr(None)
-        manager.options = SimpleNamespace(blend_ratio=1.0)
+        manager.options = SimpleNamespace(match_light=0, blend_ratio=1.0)
         self.picture = np.random.default_rng(1).integers(100, 140, (600, 600, 3), dtype=np.uint8)
         matrix = np.array([[0.5, 0, -22], [0, 0.5, -22]])      # the square from 44 to 556, 512 px wide
         return manager.paste_face(np.full((256, 256, 3), 190, np.uint8), None, matrix, self.picture.copy(),

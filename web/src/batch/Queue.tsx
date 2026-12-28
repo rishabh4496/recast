@@ -1,9 +1,18 @@
-import { useMemo, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import type { Job } from "../api/types";
 import { useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
 
 const JOB_DRAG = "application/x-recast-batch-job";
+const isResumable = (job: Job) => (job.state === "cancelled" || job.state === "error") && job.can_resume;
+const keptPercent = (job: Job) => (job.total > 0 ? Math.min(100, Math.round((job.kept / job.total) * 100)) : 0);
+
+function unfinishedReason(job: Job) {
+  if (job.state === "cancelled") {
+    return job.message === "Interrupted" || job.message === "Did not start yet" ? job.message : "Stopped";
+  }
+  return job.message || "Did not finish";
+}
 
 export function Queue() {
   const jobs = useStore((s) => s.jobs);
@@ -37,10 +46,11 @@ export function Queue() {
   const runningCount = jobs.filter((job) => job.state === "running").length;
   const waitingCount = queued.length;
   const totalFrames = activeGroup?.jobs.reduce((sum, job) => sum + job.total, 0) ?? 0;
-  const doneFrames = activeGroup?.jobs.reduce((sum, job) => sum + job.total * (job.state === "done" ? 1 : job.state === "running" ? job.progress : 0), 0) ?? 0;
+  const doneFrames = activeGroup?.jobs.reduce((sum, job) =>
+    sum + (job.state === "done" ? job.total : job.state === "running" ? job.total * job.progress : (job.state === "queued" || isResumable(job)) ? job.kept : 0), 0) ?? 0;
   const progress = totalFrames ? Math.min(1, doneFrames / totalFrames) : 0;
   const eta = running ? running.seconds_left : null;
-  const waitingFrames = activeGroup?.jobs.filter((job) => job.state === "queued").reduce((sum, job) => sum + job.total, 0) ?? 0;
+  const waitingFrames = activeGroup?.jobs.filter((job) => job.state === "queued").reduce((sum, job) => sum + Math.max(0, job.total - job.kept), 0) ?? 0;
   const etaSeconds = eta === null ? null : eta + (running?.fps ? waitingFrames / running.fps : 0);
   const pause = () => void setPaused(!queue.paused);
   const clearFinished = () => {
@@ -111,11 +121,33 @@ export function Queue() {
 function JobRow({ job, position, queueLength, onMove }: { job: Job; position: number; queueLength: number; onMove(to: number): void }) {
   const cancelJob = useStore((s) => s.cancelJob);
   const retryJob = useStore((s) => s.retryJob);
+  const resumeJob = useStore((s) => s.resumeJob);
   const forgetJob = useStore((s) => s.forgetJob);
   const view = useStore((s) => s.view);
   const setPage = useStore((s) => s.setPage);
-  const name = job.items[0]?.name ?? job.targets.join(", ") ?? "Clip";
-  const stateLabel = { running: "Running", queued: "Waiting", done: "Finished", error: "Needs retry", cancelled: "Stopped" }[job.state];
+  const [armed, setArmed] = useState(false);
+  const confirmTimer = useRef<number | null>(null);
+
+  useEffect(() => () => { if (confirmTimer.current !== null) clearTimeout(confirmTimer.current); }, []);
+
+  const resumable = isResumable(job);
+  const percent = keptPercent(job);
+  const name = job.items[0]?.name ?? (job.targets.join(", ") || "Clip");
+  const stateLabel = resumable
+    ? `Stopped at ${percent}%`
+    : { running: "Running", queued: "Waiting", done: "Finished", error: "Needs retry", cancelled: "Stopped" }[job.state];
+  const unit = job.total === 1 ? "frame" : "frames";
+  const reason = resumable ? unfinishedReason(job) : job.message;
+  const clearClick = () => {
+    if (resumable && job.kept > 0 && !armed) {
+      setArmed(true);
+      confirmTimer.current = window.setTimeout(() => { setArmed(false); confirmTimer.current = null; }, 4000);
+      return;
+    }
+    if (confirmTimer.current !== null) { clearTimeout(confirmTimer.current); confirmTimer.current = null; }
+    setArmed(false);
+    void forgetJob(job.id);
+  };
   const reorder = (event: DragEvent<HTMLLIElement>) => {
     if (!event.dataTransfer.types.includes(JOB_DRAG)) return;
     event.preventDefault();
@@ -134,18 +166,28 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
       }}
       onDragOver={(event) => { if (job.state === "queued" && event.dataTransfer.types.includes(JOB_DRAG)) event.preventDefault(); }}
       onDrop={reorder}>
-      <div className="bat-job-mark" aria-hidden>{job.state === "running" ? "⚡" : job.state === "queued" ? "⏳" : job.state === "done" ? "✨" : "⚠️"}</div>
+      <div className="bat-job-mark" aria-hidden>{job.state === "running" ? "⚡" : job.state === "queued" ? "⏳" : job.state === "done" ? "✨" : resumable ? "⏸️" : "⚠️"}</div>
       <div className="bat-job-main">
         <div className="bat-job-title"><strong title={name}>{name}</strong><span>{stateLabel}</span></div>
         {job.state === "running" ? (
           <>
             <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(job.progress * 100)}>
-              <span style={{ width: `${job.progress * 100}%` }} />
+              <span style={{ width: `${Math.min(100, Math.max(0, job.progress * 100))}%` }} />
             </div>
-            <p className="bat-job-meta">{Math.round(job.progress * 100)}% · {job.done} of {job.total} frames{job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}</p>
+            <p className="bat-job-meta">{Math.round(job.progress * 100)}% · {job.done.toLocaleString()} of {job.total.toLocaleString()} {unit}{job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}</p>
           </>
         ) : job.state === "queued" ? (
-          <p className="bat-job-meta">{job.total} {job.total === 1 ? "frame" : "frames"} waiting</p>
+          <p className="bat-job-meta">{job.kept > 0
+            ? `goes on at ${percent}% · ${Math.max(0, job.total - job.kept).toLocaleString()} ${Math.max(0, job.total - job.kept) === 1 ? "frame" : "frames"} left`
+            : `${job.total.toLocaleString()} ${unit} waiting`}</p>
+        ) : resumable ? (
+          <>
+            <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+              <span style={{ width: `${percent}%` }} />
+            </div>
+            <p className="bat-job-meta">{job.kept > 0 ? `${job.kept.toLocaleString()} of ${job.total.toLocaleString()} ${unit} done` : "Nothing finished yet"}</p>
+            <p className={`bat-job-meta${job.state === "error" ? " bat-job-error" : ""}`}>{reason}</p>
+          </>
         ) : job.state === "error" ? (
           <p className="bat-job-meta bat-job-error">{job.message}</p>
         ) : job.state === "done" ? (
@@ -160,7 +202,15 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             <Button look="ghost" emoji="⏹️" onClick={() => void cancelJob(job.id)}>Cancel</Button>
           </>}
           {job.state === "running" && <Button look="ghost" emoji="⏹️" onClick={() => void cancelJob(job.id)}>Cancel clip</Button>}
-          {(job.state === "error" || job.state === "cancelled") && <>
+          {resumable && <>
+            <Button look="solid" emoji="▶️" onClick={() => void resumeJob(job.id)}>Carry on</Button>
+            <Button look="soft" emoji="🔁" onClick={() => void retryJob(job.id)}>Start over</Button>
+            <Button look="ghost" emoji={armed ? "⚠️" : "🧹"} className={armed ? "bat-job-confirm-armed" : ""}
+              aria-label={armed ? `Really clear ${name}?` : `Clear ${name}`} onClick={clearClick}>
+              {armed ? "Really?" : "Clear"}
+            </Button>
+          </>}
+          {!resumable && (job.state === "error" || job.state === "cancelled") && <>
             <Button look="soft" emoji="🔁" onClick={() => void retryJob(job.id)}>Retry</Button>
             <Button look="ghost" emoji="🧹" onClick={() => void forgetJob(job.id)}>Clear</Button>
           </>}

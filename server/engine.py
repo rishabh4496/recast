@@ -229,26 +229,25 @@ class Engine:
                 options.swap_steps, options.resolution, options.restore_mouth,
                 use_3d_recon=options.match_pose, use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0],
                 inner_mouth_blend=options.inner_mouth_blend,
-                expression_strength=options.expression_strength, expression_preset=self._expression(options)), paints, number)
+                expression_strength=options.expression_strength, expression_preset=self._expression(options),
+                match_light=options.match_light), paints, number)
 
     def run(self, items, output_dir, options: SwapOptions, face_sets, target_faces, on_progress):
         """Swap whole files. `items` is [(path, start, end, fps, paints)] with `end` exclusive.
 
-        Results land in `output_dir` under the name of their input file.
+        Results land in `output_dir` under the name of their input file. A video goes on
+        after the parts that an earlier run left there, see roop/parts.py.
         Returns the number of frames the GPU failed on, which stay unswapped.
         """
         core, g = self.core, self.g
-        done, last, manager = 0, 0, None
+        manager = None
 
         def progress(position, **_):
-            nonlocal done, last, manager
+            nonlocal manager
             manager = core.process_mgr
-            if position[0] < last:  # the next file starts counting from one again
-                done += last
-            last = position[0]
             if self._cancel.is_set():
                 g.processing = False
-            on_progress(done + last)
+            on_progress(position[0])
 
         with self.lock:
             self._apply(options, face_sets, target_faces)
@@ -260,7 +259,7 @@ class Engine:
                     options.swap_steps, progress, 0, use_3d_recon=options.match_pose,
                     use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0], inner_mouth_blend=options.inner_mouth_blend,
                     expression_strength=options.expression_strength, expression_preset=self._expression(options),
-                    steady_video=options.steady_video)
+                    steady_video=options.steady_video, match_light=options.match_light)
             except Exception:
                 core.release_resources()  # a failed job may have left the graphics memory full
                 raise

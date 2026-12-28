@@ -64,6 +64,7 @@ export function SetupEditor({ targetIds }: { targetIds: string[] }) {
   const expressionStrengthValue = common(optionValues.map((options) => options.expression_strength));
   const qualityValue = common(optionValues.map((options) => options.video_quality));
   const keepAudioValue = common(optionValues.map((options) => options.keep_audio));
+  const matchLightValue = common(optionValues.map((options) => options.match_light));
   const steadyVideoValue = common(optionValues.map((options) => options.steady_video));
   const swapStepsValue = common(optionValues.map((options) => options.swap_steps));
   const trimStarts = selectedTargets.map((target) => trims[target.id]?.[0] ?? 0);
@@ -149,6 +150,8 @@ export function SetupEditor({ targetIds }: { targetIds: string[] }) {
           <MixedSlider label="Enhancer strength" emoji="🎚️" value={enhancerStrengthValue} mixed={enhancerStrengthValue === undefined}
             disabled={enhancerValue === "none"} format={(value) => `${Math.round(value * 100)}%`}
             onChange={(enhancer_blend) => updateOptions({ enhancer_blend })} />
+          <MixedSlider label="Match the light" emoji="🌗" value={matchLightValue} mixed={matchLightValue === undefined}
+            format={(value) => `${Math.round(value * 100)}%`} onChange={(match_light) => updateOptions({ match_light })} />
           <Toggle label="Steady video" emoji="🎥" checked={steadyVideoValue ?? false}
             hint="Less flicker in the face in videos. A little slower. Not visible in the still preview."
             onChange={(steady_video) => updateOptions({ steady_video })} />

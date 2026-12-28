@@ -1,0 +1,121 @@
+"""Video jobs on disk, so that they can go on after a stop, a crash or a restart.
+
+A job folder holds everything the job needs: `inputs/` with the files, `job.json`
+with what the list of jobs shows, and `faces.pkl` with the faces and the paint,
+which is opened only when the job goes on. The finished parts of the videos lie
+in `parts/`, see app/roop/parts.py. `job.json` is written last, so a folder
+without a good one is an unfinished copy and gets removed.
+"""
+import json
+import os
+import pickle
+import shutil
+import traceback
+from pathlib import Path
+
+from .media import Target
+from .options import SwapOptions
+
+JOB_FILE, FACES_FILE = "job.json", "faces.pkl"
+TARGET = ("id", "name", "kind", "width", "height", "frames", "fps", "has_audio")
+
+
+class _Pickler(pickle.Pickler):
+    def reducer_override(self, value):
+        # insightface answers None to every unknown name, which confuses pickle.
+        if isinstance(value, dict) and type(value) is not dict:
+            return type(value), (dict(value),)
+        return NotImplemented
+
+
+def _write(path, save, mode="wb"):
+    """A file that is either complete or not there."""
+    new = path.with_suffix(".new")
+    with new.open(mode, encoding=None if "b" in mode else "utf-8") as file:
+        save(file)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(new, path)
+
+
+def prepare(job, folder):
+    """Make the job independent of the uploads and of this run of the server."""
+    inputs = folder / "inputs"
+    inputs.mkdir(parents=True, exist_ok=True)
+    items = []
+    for target, start, end, paints in job.items:
+        path = inputs / target.path.name
+        try:
+            os.link(target.path, path)      # takes no space
+        except OSError:
+            shutil.copyfile(target.path, path)
+        items.append((Target(path=path, **{name: getattr(target, name) for name in TARGET}), start, end, paints))
+    faces = job.face_sets, job.target_faces, [paints for *_, paints in items]
+    _write(folder / FACES_FILE, lambda file: _Pickler(file, pickle.HIGHEST_PROTOCOL).dump(faces))
+    info = {"id": job.id, "created": job.created, "batch": job.batch, "message": "Did not start yet",
+            "options": job.options.model_dump(mode="json"),
+            "items": [{"file": target.path.name, "start": start, "end": end, **{name: getattr(target, name) for name in TARGET}}
+                      for target, start, end, _ in items]}
+    _write(folder / JOB_FILE, lambda file: json.dump(info, file), "w")
+    job.items, job.folder = items, folder
+
+
+def mark(folder, message):
+    """What the job says if the server finds it at its next start."""
+    path = folder / JOB_FILE
+    try:
+        if path.is_file():
+            info = json.loads(path.read_text("utf-8"))
+            _write(path, lambda file: json.dump({**info, "message": message}, file), "w")
+    except (OSError, ValueError):
+        traceback.print_exc()
+
+
+def load(job):
+    """The faces and the paint of a job from an earlier run of the server."""
+    with (job.folder / FACES_FILE).open("rb") as file:
+        job.face_sets, job.target_faces, paints = pickle.load(file)
+    job.items = [(target, start, end, paint) for (target, start, end, _), paint in zip(job.items, paints)]
+
+
+def kept_frames(job, folder):
+    """How many frames of the job are safely on disk."""
+    kept = 0
+    for target, start, end, _ in job.items:
+        if target.kind == "image":
+            kept += any(path.stat().st_size for path in folder.glob(f"{target.path.stem}.*"))
+            continue
+        try:
+            kept += min(json.loads((folder / "parts" / target.path.stem / "state.json").read_text("utf-8"))["frames"], end - start)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return kept
+
+
+def _restore(folder):
+    from .jobs import Job
+    info = json.loads((folder / JOB_FILE).read_text("utf-8"))
+    items = []
+    for item in info["items"]:
+        path = folder / "inputs" / item["file"]
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        items.append((Target(path=path, **{name: item[name] for name in TARGET}), item["start"], item["end"], []))
+    job = Job(items, SwapOptions.model_validate(info["options"]), [], [], info["batch"], id=info["id"], state="cancelled",
+              message=info["message"], created=info["created"], folder=folder)
+    job.done = job.kept = kept_frames(job, folder)
+    return job
+
+
+def restore_all(work_dir):
+    """The unfinished jobs of the last run, oldest first. Everything else in `work_dir` goes."""
+    jobs = []
+    for folder in work_dir.iterdir():
+        try:
+            jobs.append(_restore(folder))
+        except (OSError, ValueError, KeyError, TypeError):
+            if folder.is_dir():
+                shutil.rmtree(folder, ignore_errors=True)
+            else:
+                folder.unlink(missing_ok=True)
+    return sorted(jobs, key=lambda job: job.created)

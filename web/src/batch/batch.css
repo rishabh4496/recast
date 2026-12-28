@@ -140,14 +140,16 @@
 .bat-job-row[draggable="true"] { cursor: grab; }
 .bat-job-mark { display: grid; place-items: start center; padding-top: 3px; font-size: 16px; }
 .bat-job-main { display: grid; gap: 4px; min-width: 0; }
-.bat-job-title { display: flex; align-items: baseline; justify-content: space-between; gap: 7px; }
+.bat-job-title { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 7px; }
 .bat-job-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 12px/1.25 var(--font-body); }
-.bat-job-title span { flex: none; color: var(--ink-2); font-size: 11px; }
+.bat-job-title span { flex: none; color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
 .bat-clip-progress { height: 5px; }
-.bat-job-meta { line-height: 1.35; }
+.bat-job-meta { line-height: 1.35; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .bat-job-error { color: var(--bad); }
-.bat-job-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
-.bat-job-actions .btn { min-height: 28px; padding-inline: 6px; font-size: 11px; }
+.bat-job-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-top: 2px; }
+.bat-job-actions .btn { min-height: 29px; padding-inline: 8px; gap: 5px; font-size: 12px; }
+.bat-job-confirm-armed.btn { color: var(--bad); border-color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+.bat-job-confirm-armed.btn:hover { background: color-mix(in srgb, var(--bad) 18%, transparent); }
 .bat-queue-empty { min-height: 130px; margin: 0 10px 10px; }
 
 @container page (max-width: 900px) {

@@ -8,8 +8,11 @@ from roop.ProcessOptions import ProcessOptions
 from roop.any_angle import TEMPLATE, move, scale_of, similarity, warp_shrinking
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.paint import match as match_paint
+from roop.parts import WARM_UP, Parts, fingerprint
+from roop.light import match_light
 from roop.steady import Link, steady
 from roop.face_util import get_all_faces_auto, get_face_analyser, measure_face, rotate_anticlockwise, rotate_clockwise
+from roop.util_ffmpeg import run_ffmpeg
 from roop.utilities import compute_cosine_distance, get_device, str_to_class
 
 from typing import Any, List, Callable
@@ -18,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from threading import Thread, Lock
 from collections import deque
+from pathlib import Path
 from queue import Full, Queue
 
 # TensorRT is not safe to use from several threads at once: concurrent copies
@@ -36,6 +40,7 @@ from roop.ffmpeg_writer import FFMPEG_VideoWriter
 import roop.globals
 
 EDGE_SHIFT = 35     # most a colour (0-255) may move to meet the picture around the face
+MET_BEFORE = 0.8    # largest ArcFace cosine distance to somebody from before a stop
 
 
 
@@ -166,7 +171,8 @@ class ProcessMgr():
         self.num_threads = 1
         self.current_index = 0
         self.lock = Lock()
-        self.videowriter = None
+        self.frames_before = 0          # frames of the files that came earlier in this batch
+        self.met_before = []            # who was followed when a stopped video ended, see roop/parts.py
         self.progress_gradio = None
         self.total_frames = 0
         self.num_frames_no_face = 0
@@ -349,10 +355,10 @@ class ProcessMgr():
                 update()
 
 
-    def _read_frames(self, source_video, frame_start, frame_end, out):
+    def _read_frames(self, source_video, frame_start, frame_end, out, counted_from=None):
         """Decode into the queue `out`, ending with None."""
         try:
-            for frame in self._frames(source_video, frame_start, frame_end):
+            for frame in self._frames(source_video, frame_start, frame_end, counted_from):
                 while roop.globals.processing:
                     try:
                         out.put(frame, timeout=0.2)
@@ -367,7 +373,8 @@ class ProcessMgr():
 
 
     @staticmethod
-    def _frames(source_video, frame_start, frame_end):
+    def _frames(source_video, frame_start, frame_end, counted_from=None):
+        """`counted_from`: get to `frame_start` by reading every frame since this one, not by a jump."""
         if source_video.lower().endswith('.webp'):  # animated, OpenCV cannot decode it
             import roop.capturer as capturer
             with capturer._capture_lock:    # a preview may load another file
@@ -377,9 +384,11 @@ class ProcessMgr():
             return
         cap = cv2.VideoCapture(source_video)
         try:
-            if frame_start > 0:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_start)
-            number = frame_start
+            number = frame_start if counted_from is None else counted_from
+            if number > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, number)
+            while number < frame_start and roop.globals.processing and cap.grab():
+                number += 1
             while frame_end <= frame_start or number < frame_end:
                 ret, frame = cap.read()
                 if not ret:
@@ -417,31 +426,33 @@ class ProcessMgr():
             return frame
 
 
-    def _write_frames(self, results, progress):
-        """Write finished frames in order. `results` holds futures, then None."""
-        index = 0
+    def _write_frames(self, results, parts, warm_up, progress):
+        """Write finished frames in order. `results` holds (future, who was followed), then None.
+        The first `warm_up` frames have been written before the video was stopped."""
         last, reused = None, 0
-        while (future := results.get()) is not None:
-            source, frame = future.result()
+        failed = self.num_failed_frames - parts.failed()
+        while (result := results.get()) is not None:
+            source, frame = result[0].result()
             if frame is REUSE_LAST:
                 reused += 1
                 frame = last if last is not None and reused <= self.options.max_num_reuse_frame else source
             elif frame is not source:
                 last, reused = frame, 0
-            if frame is None:
-                self.skipped_frame_indices.append(index)
-            elif self.worker_error is None and roop.globals.processing:
+            if warm_up > 0:
+                warm_up -= 1
+                continue
+            if self.worker_error is None and roop.globals.processing:
                 try:
-                    self.videowriter.write_frame(frame)
+                    parts.add(source, frame, result[1], self.num_failed_frames - failed)
                 except Exception as exc:
                     self._fail(exc)
-            index += 1
             progress()
 
 
-    def _swap_frames(self, frames, results, threads, paints=(), first=0):
+    def _swap_frames(self, frames, results, threads, paints=(), first=0, new=0):
         """Find the faces, follow them, and hand each frame to a swap worker.
-        `first` is the number of the first frame in the whole file."""
+        `first` is the number of the first frame in the whole file, and the frames
+        before `new` were swapped earlier, by a job that was stopped."""
         looking = len(self.input_face_datas) > 0
         turned = getattr(roop.globals, 'autorotate_faces', False)
         searches, number = deque(), 0
@@ -456,12 +467,15 @@ class ProcessMgr():
         def hand_over(end=False):
             nonlocal handed
             for picture, tracked in tracker.ready(end):
+                if handed >= new:
+                    self.met_before = []
                 chosen = self._choose_tracked(tracked, tracker)
                 if paints:
                     self._paint_tracked(tracked, paints, handed)
                 handed += 1
                 links = self._link_faces(tracked, chosen) if self.options.steady_video else []
-                results.put(swappers.submit(swap, picture, chosen, links))
+                people = [(track.identity, track.choice, track is self.first_track) for track, _ in tracked]
+                results.put((swappers.submit(swap, picture, chosen, links), people))
 
         def swap(frame, chosen, links):
             try:
@@ -482,7 +496,7 @@ class ProcessMgr():
                     frame = frames.get()
                     if frame is not None and roop.globals.processing:
                         if not looking:
-                            results.put(swappers.submit(lambda f=frame: (f, self._process_video_frame(f, []))))
+                            results.put((swappers.submit(lambda f=frame: (f, self._process_video_frame(f, []))), []))
                             continue
                         # Upright detection cannot follow a face, so it looks every time.
                         due = not turned or number % SEARCH_EVERY == 0
@@ -530,26 +544,48 @@ class ProcessMgr():
 
         self.total_frames = frame_count
         self.num_threads = threads
-        self.videowriter = FFMPEG_VideoWriter(target_video, (width, height), fps, codec=roop.globals.video_encoder, crf=roop.globals.video_quality, audiofile=None)
+        parts = Parts(os.path.dirname(target_video), Path(source_video).stem, lambda path: FFMPEG_VideoWriter(
+            path, (width, height), fps, codec=roop.globals.video_encoder, crf=roop.globals.video_quality, audiofile=None))
+        if parts.frames < frame_count:
+            self._swap_rest(parts, source_video, frame_start, frame_end, threads, paints)
+        self.skipped_frame_indices = parts.dropped()
+        if roop.globals.processing:
+            parts.join(run_ffmpeg, target_video, fps)
+
+
+    def _swap_rest(self, parts, source_video, frame_start, frame_end, threads, paints):
+        """Swap and write everything that is not in `parts` yet."""
+        warm_up = min(WARM_UP, parts.frames)
+        begin, counted_from = frame_start + parts.frames - warm_up, None
+        self.met_before, self.first_track = [], None
+        self.num_failed_frames += parts.failed()
+        if parts.frames:
+            before = parts.last()
+            self.met_before = [{**one, "identity": np.float32(one["identity"])} for one in before["people"]]
+            # In some files a jump does not land on the right frame.
+            seen = None
+            for seen in self._frames(source_video, begin, begin + warm_up):
+                pass
+            if seen is None or fingerprint(seen) != before["check"]:
+                counted_from = frame_start
 
         # Both queues are short: they bound how many pictures are in memory.
         frames, results = Queue(4), Queue(threads + 2)
         progress_bar_format = '{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]'
-        with tqdm(total=self.total_frames, desc='Processing', unit='frames', dynamic_ncols=True, bar_format=progress_bar_format) as progress:
-            reader = Thread(target=self._read_frames, args=(source_video, frame_start, frame_end, frames))
-            writer = Thread(target=self._write_frames, args=(results, lambda: self.update_progress(progress)))
+        with tqdm(total=self.total_frames, initial=parts.frames, desc='Processing', unit='frames', dynamic_ncols=True, bar_format=progress_bar_format) as progress:
+            reader = Thread(target=self._read_frames, args=(source_video, begin, frame_end, frames, counted_from))
+            writer = Thread(target=self._write_frames, args=(results, parts, warm_up, lambda: self.update_progress(progress)))
             reader.start()
             writer.start()
-            self._swap_frames(frames, results, threads, paints, frame_start)
+            self._swap_frames(frames, results, threads, paints, begin, begin + warm_up)
             writer.join()
             reader.join()
-
-        return_code = self.videowriter.close()
-        self.videowriter = None  # FIX: null out so GC can collect
+        try:
+            parts.close()       # what was done before a stop or an error stays
+        except Exception as exc:
+            self._fail(exc)
         if self.worker_error is not None:
             raise RuntimeError(f'Video processing failed: {self.worker_error}') from self.worker_error
-        if return_code:
-            raise RuntimeError(f'ffmpeg could not write {os.path.basename(target_video)} (exit code {return_code})')
 
 
     def update_progress(self, progress: Any = None) -> None:
@@ -561,7 +597,7 @@ class ProcessMgr():
         })
         progress.update(1)
         if self.progress_gradio is not None:
-            self.progress_gradio((progress.n, self.total_frames), desc='Processing', total=self.total_frames, unit='frames')
+            self.progress_gradio((self.frames_before + progress.n, self.total_frames), desc='Processing', total=self.total_frames, unit='frames')
 
 
     def process_frame(self, frame:Frame, chosen=None, paints=(), number=0):
@@ -680,9 +716,13 @@ class ProcessMgr():
         elif mode == "first":
             # Stay with the same person when others walk past on the left.
             if self.first_track not in tracker.tracks:
-                self.first_track = min(tracked, key=lambda pair: pair[1].bbox[0])[0]
+                known = self._met_before(tracked, lambda one: one["first"])
+                self.first_track = next(iter(known), None) or min(tracked, key=lambda pair: pair[1].bbox[0])[0]
             pairs = [(self.options.selected_index, face) for track, face in tracked if track is self.first_track]
         elif mode == "all_input":
+            for track, one in self._met_before(tracked, lambda one: one["choice"] is not None).items():
+                if track.choice is None and one["choice"] not in {t.choice for t in tracker.tracks}:
+                    track.choice = one["choice"]
             for track, _ in sorted(tracked, key=lambda pair: pair[1].bbox[0]):
                 if track.choice is None:
                     taken = {t.choice for t in tracker.tracks}
@@ -700,6 +740,18 @@ class ProcessMgr():
                 track.choice = int(np.argmin([row[person] for row in distances]))
                 pairs.append((index, face))
         return pairs, len(tracked)
+
+
+    def _met_before(self, tracked, wanted):
+        """{track: what is known about this person from before the video was stopped}, the surest first."""
+        known = [one for one in self.met_before if wanted(one)]
+        pairs = sorted((compute_cosine_distance(one["identity"], track.identity), i, j) for i, one in enumerate(known)
+                       for j, (track, _) in enumerate(tracked) if track.identity is not None)
+        found = {}
+        for distance, i, j in pairs:
+            if distance <= MET_BEFORE and tracked[j][0] not in found and not any(known[i] is one for one in found.values()):
+                found[tracked[j][0]] = known[i]
+        return found
 
 
     @staticmethod
@@ -1010,6 +1062,7 @@ class ProcessMgr():
         img_matte *= self._border_fade(size)
 
         original = warp_shrinking(target_img, to_face, (size, size), cv2.BORDER_REPLICATE)
+        fake_face = match_light(fake_face, original, img_matte, self.options.match_light)
         fake_face = self.match_edges(fake_face, original, img_matte)
         if link is not None:
             fake_face = steady(fake_face, original, link)
@@ -1298,10 +1351,6 @@ class ProcessMgr():
         for p in self.processors:
             p.Release()
         self.processors.clear()
-        # FIX: Null out writer references after closing so GC can collect them
-        if self.videowriter is not None:
-            self.videowriter.close()
-            self.videowriter = None
         # FIX: Clear face data and cached frame references so nothing holds VRAM-backed data
         self.input_face_datas = []
         self.target_face_datas = []

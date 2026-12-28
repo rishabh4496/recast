@@ -40,6 +40,9 @@ class Paint:
         self.keys = sorted(keys, key=lambda key: key[0])
         self._drawn, self._lock = {}, Lock()
 
+    def __reduce__(self):       # a lock cannot be saved with an unfinished job
+        return Paint, (self.embedding, self.keys)
+
     def at(self, frame):
         index = sum(first <= frame for first, _ in self.keys) - 1
         if index < 0:

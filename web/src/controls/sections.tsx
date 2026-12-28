@@ -164,6 +164,12 @@ export function EnhanceSection({ options, catalogue }: SectionProps) {
           onChange={(value) => setOption("enhancer_blend", value)} />
         <Caption>{off ? "Pick an enhancer above to set its strength." : "How much of the enhanced face is blended in. Lower keeps more of the raw swap."}</Caption>
       </div>
+      <div className="ctl-group">
+        <Slider label="Match the light" emoji="🌗" value={options.match_light} min={0} max={1} step={0.01}
+          format={percent} hint="Gives the new face the light and skin tone of the scene."
+          onChange={(value) => setOption("match_light", value)} />
+        <Caption>Gives the new face the light and skin tone of the scene, also in black and white films.</Caption>
+      </div>
       <div className="ctl-group ctl-toggles">
         <Toggle label="Steady video" emoji="🎥" checked={options.steady_video}
           hint="Less flicker in the face in videos. A little slower. Not visible in the still preview."

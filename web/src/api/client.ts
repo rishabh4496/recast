@@ -45,10 +45,11 @@ export const api = {
   copyTarget: (id: string) => send<Target>("POST", `/api/targets/${id}/copy`),
   deleteTarget: (id: string) => send<void>("DELETE", `/api/targets/${id}`),
   findFaces: (id: string, frame: number) => send<TargetFace[]>("POST", `/api/targets/${id}/faces?frame=${frame}`),
-  preview: async (selection: Selection, target_id: string, frame: number, signal: AbortSignal, paint?: Paint[]) => {
+  /** `measure` swaps the frame twice, so that `seconds` leaves out the time for loading the models. */
+  preview: async (selection: Selection, target_id: string, frame: number, signal: AbortSignal, paint?: Paint[], measure = false) => {
     const response = await request("/api/preview", {
       method: "POST", headers: { "Content-Type": "application/json" }, signal,
-      body: JSON.stringify({ ...selection, target_id, frame, ...(paint?.length ? { paint } : {}) }),
+      body: JSON.stringify({ ...selection, target_id, frame, ...(paint?.length ? { paint } : {}), ...(measure ? { measure } : {}) }),
     });
     return { blob: await response.blob(), seconds: Number(response.headers.get("X-Swap-Seconds")) };
   },
@@ -56,6 +57,8 @@ export const api = {
   /** All of the jobs are added, or none. */
   startJobs: (jobs: JobRequest[]) => send<Job[]>("POST", "/api/jobs/batch", { jobs }),
   retryJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/retry`),
+  /** Go on with a stopped or failed job after the frames that are done. */
+  resumeJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/resume`),
   forgetJob: (id: string) => send<void>("DELETE", `/api/jobs/${id}`),
   orderJobs: (ids: string[]) => send<Queue>("PUT", "/api/jobs/order", { ids }),
   pauseQueue: (paused: boolean) => send<Queue>("PUT", "/api/queue", { paused }),
