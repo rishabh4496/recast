@@ -100,7 +100,7 @@ class BackupTest(unittest.TestCase):
         """One face set, one preset, settings that differ from the standard ones and one project."""
         self.make_set(client, name)
         client.post("/api/presets", json={"name": "Film", "options": {"enhancer": "none"}})
-        client.patch("/api/settings", json={"threads": 3})
+        client.patch("/api/settings", json={"threads": 4})
         project = data / "projects" / HEX_A
         project.mkdir(parents=True)
         write_json(project / "project.json", {"id": HEX_A, "name": "Trip", "updated": 5})
@@ -167,7 +167,7 @@ class BackupTest(unittest.TestCase):
             self.assertEqual(answer["parts"]["projects"]["added"], ["Trip"])
             self.assertEqual([s["name"] for s in client.get("/api/facesets").json()], ["Anna"])
             self.assertEqual([p["name"] for p in client.get("/api/presets").json()], ["Film"])
-            self.assertEqual(client.get("/api/settings").json()["threads"], 3)
+            self.assertEqual(client.get("/api/settings").json()["threads"], 4)
             self.assertTrue((b / "projects" / HEX_A / "clip.mp4").is_file())
             self.assertEqual(list((b / "backups-temp").iterdir()), [], "the checked folder is removed after the restore")
 

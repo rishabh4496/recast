@@ -14,7 +14,8 @@ from .options import SwapOptions
 class AppSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    threads: Annotated[int, Field(ge=1, le=8)] = 2
+    version: int = 2  # of the defaults that a saved file was made with
+    threads: Annotated[int, Field(ge=1, le=8)] = 3
     keep_models: bool = True  # faster next swap, but the graphics memory stays in use
     output_dir: str = ""  # empty: data/output
     engine: Literal["cuda", "tensorrt"] = "cuda"  # tensorrt: the optional faster engine, once installed; applies after a restart
@@ -58,7 +59,11 @@ class Store:
     def __init__(self, folder: Path):
         self.folder, self.lock = folder, threading.Lock()
         try:
-            self.settings = AppSettings.model_validate(read_json(folder / "settings.json", {}))
+            found = read_json(folder / "settings.json", {})
+            # a file of before: its 2 threads were the default then, and are not now
+            if isinstance(found, dict) and "version" not in found and found.get("threads") == 2:
+                found = {**found, "threads": 3}
+            self.settings = AppSettings.model_validate(found)
         except ValidationError:
             self.settings = AppSettings()
         self.presets = []

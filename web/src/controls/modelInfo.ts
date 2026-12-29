@@ -67,8 +67,8 @@ export const QUICK_LOOKS: {
     id: "balanced",
     emoji: "⚖️",
     label: "Balanced",
-    patch: { resolution: 256, enhancer: "gpen_zero", enhancer_blend: 0.8, swap_steps: 1 },
-    matches: (o) => o.resolution === 256 && o.enhancer === "gpen_zero" && o.enhancer_blend === 0.8 && o.swap_steps === 1,
+    patch: { resolution: 256, enhancer: "gpen_zero", enhancer_blend: 1, swap_steps: 1 },
+    matches: (o) => o.resolution === 256 && o.enhancer === "gpen_zero" && o.enhancer_blend === 1 && o.swap_steps === 1,
   },
   {
     id: "best",

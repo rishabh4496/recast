@@ -5,7 +5,7 @@ import { useStore } from "../store";
 import { Button, Segmented, Toggle } from "../ui/ui";
 import { formatBytes } from "./format";
 
-const NORMAL_THREADS = 2;
+const NORMAL_THREADS = 3;
 
 export function EngineSection() {
   const connected = useStore((s) => s.connected), engine = useStore((s) => s.engine), gpu = useStore((s) => s.gpu);
@@ -75,7 +75,7 @@ export function EngineSection() {
             </p>
             <div>
               <Button look="ghost" emoji="↩️" disabled={draft === NORMAL_THREADS && settings.threads === NORMAL_THREADS}
-                onClick={() => { setDraft(NORMAL_THREADS); void applyThreads(NORMAL_THREADS); }}>Back to 2</Button>
+                onClick={() => { setDraft(NORMAL_THREADS); void applyThreads(NORMAL_THREADS); }}>Back to {NORMAL_THREADS}</Button>
             </div>
             <hr className="set-rule" />
             <Toggle emoji="🧠" label="Keep models ready between swaps" checked={settings.keep_models}

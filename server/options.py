@@ -58,7 +58,7 @@ class SwapOptions(BaseModel):
     # models and quality
     swapper: Literal["hyperswap_zero", "hyperswap", "inswapper", "alphaface"] = "hyperswap_zero"
     enhancer: Literal["none", "gpen_zero", "gpen_256", "gpen", "gpen_1024", "gfpgan", "codeformer", "restoreformer", "dmdnet"] = "gpen_zero"
-    enhancer_blend: Unit = 0.8
+    enhancer_blend: Unit = 1.0
     match_light: Unit = 0.7         # brings the light and skin tone of the scene onto the new face
     steady_video: bool = True       # averages the change to the face over time
     resolution: Literal[128, 256, 512] = 256

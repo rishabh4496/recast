@@ -100,7 +100,7 @@ class Engine:
         self.state = "starting"  # starting, ready or error
         self.message = "Starting"
         self.provider = None
-        self.threads, self.keep_models = 2, True
+        self.threads, self.keep_models = 3, True
         self.engine_choice, self.precision, self.faster = "cuda", "mixed", "off"  # the settings choice; what the faster engine did at start
         self._cancel = threading.Event()
 
