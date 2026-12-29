@@ -96,12 +96,14 @@ button { font-family: inherit; }
 .toast-error { border-color: var(--bad); }
 
 /* Smaller windows: the top bar gives up words first, then the panels are stacked. */
-/* data-room: which of these widths the bar still has, counted at the chosen text size */
-.shell:not([data-room~="1600"]) :is(.gpu-name, .gpu meter) { display: none; }
+/* data-room: which of these widths the bar still has, counted at the chosen text size.
+   The commit label is about 220 px wide with its gap, so the GPU readout and the busy word make way for it sooner,
+   and the bar wraps below 1280 px so narrower desktop windows do not overflow. */
+.shell:not([data-room~="1900"]) :is(.gpu-name, .gpu meter) { display: none; }
 .shell:not([data-room~="1600"]) .build span { display: none; }
-.shell:not([data-room~="1500"]) .engine-ready span, .shell:not([data-room~="1400"]) .menu .menu-label { display: none; }
-.shell:not([data-room~="1180"]) .gpu { display: none; }
-.shell[data-room~="980"]:not([data-room~="1180"]) { .topbar { gap: 6px; } .pages button { padding: 0 10px; } }
+.shell:not([data-room~="1500"]) .engine-ready span, .shell[data-room~="1180"]:not([data-room~="1600"]) :is(.engine-ready, .engine-busy) span,
+.shell:not([data-room~="1400"]) .menu .menu-label { display: none; }
+.shell:not([data-room~="1800"]) .gpu { display: none; }
 @media (max-width: 1000px) {
   body { overflow: auto; }
   .shell { height: auto; min-height: 100%; }
@@ -109,7 +111,7 @@ button { font-family: inherit; }
   .splitter { display: none; } .zone-left, .zone-right { gap: 12px; }
   .zone-right > .ctl-panel { min-height: 520px; } .jobs-box { max-height: none; }
 }
-.shell:not([data-room~="980"]) {
+.shell:not([data-room~="1280"]) {
   .topbar { flex-wrap: wrap; gap: 6px; } .brand { margin-right: auto; } .topbar .menu > .btn { padding: 0 11px; }
   .pages { order: 9; width: 100%; } .pages button { flex: 1; justify-content: center; }
   .menu { position: static; } .menu-panel { left: 0; right: 0; width: auto; }
