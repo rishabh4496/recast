@@ -157,7 +157,8 @@ export type BackupCheck = {
 };
 export type BackupOutcome = { added: string[]; replaced: string[]; skipped: string[]; damaged: BackupDamage[] };
 export type BackupResult = { parts: Partial<Record<BackupPart, BackupOutcome>>; notes: string[] };
-export type About = { version: string; python: string; torch: string | null; onnxruntime: string | null; provider: string | null };
+export type Commit = { hash: string; date: string; title: string };
+export type About = { version: string; commit: Commit | null; python: string; torch: string | null; onnxruntime: string | null; provider: string | null };
 
 /** A stretch of a file in an edit. Order: turn (clockwise), mirror and flip, crop (shares of the turned picture), speed. */
 export type EditPart = {

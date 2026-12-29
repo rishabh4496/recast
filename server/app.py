@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
-from . import ROOT, VERSION, backup, data_folder, files, hdr, media, models, night, problems, projects, quality, remote
+from . import ROOT, VERSION, backup, commit, data_folder, files, hdr, media, models, night, problems, projects, quality, remote
 from .context import Context
 from .editor import MADE, Edit, Editor, FrameRequest, change_picture, probe, write_picture
 from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
@@ -1075,6 +1075,8 @@ def create_app(engine=None, data_dir=None):
             raise HTTPException(501, f"Open this folder yourself: {folder}")
         os.startfile(folder)
 
+    running_commit = commit()   # read at the start: an update changes the folder, not the server that already runs
+
     @app.get("/api/about")
     def about():
         def version(name):
@@ -1082,7 +1084,7 @@ def create_app(engine=None, data_dir=None):
                 return metadata.version(name)
             except metadata.PackageNotFoundError:
                 return None
-        return {"version": VERSION, "python": sys.version.split()[0], "torch": version("torch"),
+        return {"version": VERSION, "commit": running_commit, "python": sys.version.split()[0], "torch": version("torch"),
                 "onnxruntime": version("onnxruntime-gpu") or version("onnxruntime"), "provider": engine.provider}
 
     # ── live events ──────────────────────────────────────────────────────────

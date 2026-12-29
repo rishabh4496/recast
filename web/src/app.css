@@ -51,6 +51,9 @@ button { font-family: inherit; }
 
 .brand { font: 700 21px/1 var(--font-display); letter-spacing: -0.02em; display: flex; align-items: center; gap: 9px; margin-right: 6px; }
 .brand span { font-size: 26px; }
+.build { display: flex; flex-direction: column; justify-content: center; max-width: 210px; font-size: 12px; line-height: 1.3; }
+.build > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.build small { font-size: 11px; opacity: .7; }
 .engine { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
 .engine i { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); }
 .engine-starting i, .engine-busy i { background: var(--hot); animation: beat 1.1s ease-in-out infinite; }
@@ -95,6 +98,7 @@ button { font-family: inherit; }
 /* Smaller windows: the top bar gives up words first, then the panels are stacked. */
 /* data-room: which of these widths the bar still has, counted at the chosen text size */
 .shell:not([data-room~="1600"]) :is(.gpu-name, .gpu meter) { display: none; }
+.shell:not([data-room~="1600"]) .build span { display: none; }
 .shell:not([data-room~="1500"]) .engine-ready span, .shell:not([data-room~="1400"]) .menu .menu-label { display: none; }
 .shell:not([data-room~="1180"]) .gpu { display: none; }
 .shell[data-room~="980"]:not([data-room~="1180"]) { .topbar { gap: 6px; } .pages button { padding: 0 10px; } }

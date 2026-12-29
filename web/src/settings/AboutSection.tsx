@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { About } from "../api/types";
 import { Button } from "../ui/ui";
-import { errorText } from "./format";
+import { commitTime, errorText } from "./format";
 
 function providerWord(provider: string | null): string {
   if (!provider) return "Not reported yet";
@@ -30,6 +30,8 @@ export function AboutSection() {
 
   const versions = about ? [
     { emoji: "🎭", label: "Recast", value: about.version },
+    { emoji: "🔖", label: "Commit", value: about.commit ? `${about.commit.title} (${about.commit.hash})` : "Not known" },
+    { emoji: "🕒", label: "Committed", value: about.commit ? commitTime(about.commit.date) : "Not known" },
     { emoji: "🐍", label: "Python", value: about.python },
     { emoji: "🔥", label: "PyTorch", value: about.torch ?? "Not installed" },
     { emoji: "⚙️", label: "ONNX Runtime", value: about.onnxruntime ?? "Not installed" },

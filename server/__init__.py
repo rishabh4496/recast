@@ -1,9 +1,22 @@
 """Recast's local web server. Run it with `python -m server`."""
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 VERSION = "0.3.0"
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def commit():
+    """The commit this copy is on: short name, title and time. None when git cannot tell."""
+    try:
+        found = subprocess.run([shutil.which("git") or "git", "log", "-1", "--format=%h%n%cI%n%s"], cwd=ROOT,
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=10, check=True)
+        short, date, title = found.stdout.strip().split("\n", 2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return {"hash": short, "date": date, "title": title}
 
 
 def data_folder():

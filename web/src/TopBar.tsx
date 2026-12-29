@@ -1,3 +1,6 @@
+import { useEffect, useState } from "react";
+import { api } from "./api/client";
+import type { Commit } from "./api/types";
 import { effects } from "./effects/effects";
 import { LAYOUT_PRESETS } from "./layout/sizes";
 import { useStore, type Page } from "./store";
@@ -6,6 +9,7 @@ import { EffectCards, ThemeCards } from "./ui/Cards";
 import { Menu } from "./ui/Menu";
 import { Toggle } from "./ui/ui";
 import { ProjectMenu } from "./projects/ProjectMenu";
+import { commitTime } from "./settings/format";
 
 const PAGES: { id: Page; emoji: string; label: string }[] = [
   { id: "studio", emoji: "🎬", label: "Studio" },
@@ -21,6 +25,7 @@ export function TopBar() {
   return (
     <header className="topbar">
       <h1 className="brand"><span aria-hidden>🎭</span> <span className="brand-name">Recast</span></h1>
+      <Build />
       <Pages />
       <ProjectMenu />
       <EngineStatus />
@@ -29,6 +34,23 @@ export function TopBar() {
       <Menu emoji={effect.emoji} label={effect.name} hint="Choose the animation" wide>{() => <EffectCards />}</Menu>
       <Menu emoji={theme.emoji} label={theme.name} hint="Choose the theme" wide>{() => <ThemeCards />}</Menu>
     </header>
+  );
+}
+
+/** Which commit the running server is on, so it is clear whether an update has arrived. */
+function Build() {
+  const connected = useStore((s) => s.connected);
+  const [commit, setCommit] = useState<Commit | null>(null);
+  useEffect(() => {
+    if (!connected) return;   // asked again after a restart, which is when the commit changes
+    api.about().then((about) => setCommit(about.commit), () => setCommit(null));
+  }, [connected]);
+  if (!commit) return null;
+  return (
+    <p className="build" title={`${commit.title}\n${commit.hash} · ${commitTime(commit.date)}`}>
+      <span>{commit.title}</span>
+      <small className="mono">{commit.hash} · {commitTime(commit.date)}</small>
+    </p>
   );
 }
 
