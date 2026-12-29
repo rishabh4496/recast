@@ -1,7 +1,7 @@
 import { motion } from "motion/react";
 import { useMemo, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type PointerEvent } from "react";
-import { frameUrl } from "../api/client";
-import type { Source, SwapOptions, TargetFace } from "../api/types";
+import { api, frameUrl } from "../api/client";
+import type { Faceset, Source, SwapOptions, TargetFace } from "../api/types";
 import { useEditor } from "../editor/store";
 import { useHdrStore } from "../hdr/store";
 import { isPainted } from "../paint/strokes";
@@ -247,14 +247,73 @@ function Modes() {
 
 function People({ waiting, onWait }: { waiting: string | null; onWait(id: string | null): void }) {
   const targetId = useStore((s) => s.targetId);
+  const frame = useStore((s) => s.frame);
   const people = useStore((s) => (s.targetId ? s.people[s.targetId] : undefined) ?? NO_PEOPLE);
   const searched = useStore((s) => s.targetId !== null && s.targetId in s.peopleFrame);
+  const peopleFrame = useStore((s) => (s.targetId ? s.peopleFrame[s.targetId] : undefined));
   const sources = useStore((s) => s.sources);
   const assignments = useStore((s) => s.assignments);
+  const facesets = useStore((s) => s.facesets);
+  const loadFacesets = useStore((s) => s.loadFacesets);
   const finding = useStore((s) => s.findingFaces);
   const findFaces = useStore((s) => s.findFaces);
   const assign = useStore((s) => s.assign);
-  const width = useTarget()?.width ?? 1;
+  const target = useTarget();
+  const width = target?.width ?? 1;
+  const [captureFace, setCaptureFace] = useState<string | null>(null);
+  const [captureName, setCaptureName] = useState("");
+  const [destinationId, setDestinationId] = useState("");
+  const [capturing, setCapturing] = useState(false);
+  const [captureNote, setCaptureNote] = useState<{ text: string; error?: boolean } | null>(null);
+  const currentFrame = targetId !== null && peopleFrame === frame;
+
+  const openCapture = (face: TargetFace, label: string) => {
+    if (captureFace === face.id) {
+      setCaptureFace(null);
+      setCaptureNote(null);
+      return;
+    }
+    setCaptureFace(face.id);
+    setCaptureName(`${target?.name ?? "Video"} · ${label}`.slice(0, 60));
+    setDestinationId("");
+    setCaptureNote(null);
+    if (facesets === null) void loadFacesets();
+  };
+
+  const runCapture = async (face: TargetFace, createNew: boolean) => {
+    if (!targetId || target?.kind !== "video" || capturing || !currentFrame) return;
+    setCapturing(true);
+    setCaptureNote({ text: "Scanning up to 48 spaced frames for this person…" });
+    let createdSetId: string | null = null;
+    try {
+      let setId = destinationId;
+      let setName = facesets?.find((item) => item.id === setId)?.name ?? "";
+      if (createNew) {
+        const name = captureName.trim();
+        if (!name) throw new Error("Enter a name for the new face set.");
+        const created = await api.addFaceset(name);
+        setId = created.id;
+        createdSetId = created.id;
+        setName = created.name;
+      }
+      if (!setId) throw new Error("Choose a face set first.");
+      const answer = await api.captureFacesetAngles(setId, targetId, face.id);
+      await loadFacesets();
+      const views = answer.views.length ? answer.views.join(", ") : "none";
+      const missing = answer.missing.length ? ` Missing: ${answer.missing.join(", ")}.` : " All five view groups were found.";
+      const limit = answer.timed_out ? " Scan stopped at the 50 second limit." : "";
+      setCaptureNote({ text: `Scanned ${answer.scanned} frames and added ${answer.added} views (${views}) to ${setName}.${missing}${limit}` });
+    } catch (error) {
+      if (createdSetId) {
+        try { await api.deleteFaceset(createdSetId); } catch { /* Keep the original capture error visible. */ }
+      }
+      await loadFacesets();
+      setCaptureNote({ text: error instanceof Error ? error.message : String(error), error: true });
+    } finally {
+      setCapturing(false);
+    }
+  };
+
   return (
     <section className="lib-section" aria-labelledby="lib-pick">
       <h3 id="lib-pick"><span aria-hidden>🎯</span> Who gets which face</h3>
@@ -292,6 +351,43 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
                     <option value="">Nobody</option>
                     {sources.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
                   </select>
+                  {target?.kind === "video" && (
+                    <div className="lib-angle-wrap">
+                      <Button look="ghost" emoji="📐" disabled={!currentFrame || capturing}
+                        title={currentFrame ? "Capture clear views of this person across the video" : "Find faces again in the current frame first"}
+                        aria-expanded={captureFace === face.id} onClick={() => openCapture(face, label)}>
+                        {captureFace === face.id ? "Close angle capture" : "Capture face angles"}
+                      </Button>
+                      {captureFace === face.id && (
+                        <div className="lib-angle-panel">
+                          <p>Scan up to 48 spaced frames for the clearest views of this person. It can only save angles that appear in the video; the scan stops after 50 seconds.</p>
+                          <label className="lib-angle-field">New face set name
+                            <input value={captureName} maxLength={60} onChange={(event) => setCaptureName(event.target.value)} />
+                          </label>
+                          <Button look="solid" emoji={capturing ? "⏳" : "✨"} disabled={capturing || !captureName.trim()}
+                            onClick={() => void runCapture(face, true)}>
+                            {capturing ? "Capturing…" : "Create set and capture"}
+                          </Button>
+                          {facesets?.length ? (
+                            <>
+                              <label className="lib-angle-field">Or add to a saved set
+                                <select value={destinationId} onChange={(event) => setDestinationId(event.target.value)}>
+                                  <option value="">Choose a face set</option>
+                                  {facesets.map((item: Faceset) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                                </select>
+                              </label>
+                              <Button disabled={capturing || !destinationId}
+                                onClick={() => void runCapture(face, false)}>
+                                {capturing ? "Capturing…" : "Capture into selected set"}
+                              </Button>
+                            </>
+                          ) : facesets !== null ? <p className="lib-angle-empty">No saved sets yet. Create a new set to capture these angles.</p> :
+                            <p className="lib-angle-empty">Loading saved face sets…</p>}
+                          {captureNote && <p className={`lib-angle-note${captureNote.error ? " is-error" : ""}`} role="status">{captureNote.text}</p>}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </li>
               );
             })}

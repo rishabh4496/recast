@@ -149,6 +149,10 @@
 .bat-job-error { color: var(--bad); }
 .bat-job-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-top: 2px; }
 .bat-job-actions .btn { min-height: 29px; padding-inline: 8px; gap: 5px; font-size: 12px; }
+.bat-job-preview { display: grid; gap: 4px; min-width: 0; }
+.bat-job-preview video { display: block; width: 100%; max-height: 220px; aspect-ratio: 16 / 9; object-fit: contain; border-radius: var(--radius-s); background: #000; }
+.bat-job-preview p, .bat-partial-link { color: var(--ink-2); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }
+.bat-partial-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 .bat-job-confirm-armed.btn { color: var(--bad); border-color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
 .bat-job-confirm-armed.btn:hover { background: color-mix(in srgb, var(--bad) 18%, transparent); }
 .bat-queue-empty { min-height: 130px; margin: 0 10px 10px; }

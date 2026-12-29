@@ -100,6 +100,22 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
       : { text: "That face could not be added. Try again.", error: true });
   };
 
+  const captureAngles = async (face: TargetFace, number: number) => {
+    if (!target || target.kind !== "video" || adding) return;
+    setAdding(true);
+    setNote({ text: `Scanning up to 48 spaced frames for face ${number}…` });
+    const answer = await changeFacesets(() => api.captureFacesetAngles(setId, target.id, face.id));
+    setAdding(false);
+    if (!answer) {
+      setNote({ text: "Angle capture did not finish. Try again when the engine is ready.", error: true });
+      return;
+    }
+    const foundViews = answer.views.length ? answer.views.join(", ") : "none";
+    const missing = answer.missing.length ? ` Missing: ${answer.missing.join(", ")}.` : " All five view groups were found.";
+    const timeNote = answer.timed_out ? " Scan stopped at the 50 second limit." : "";
+    setNote({ text: `Scanned ${answer.scanned} frames and added ${answer.added} clear views (${foundViews}).${missing}${timeNote}` });
+  };
+
   const onKeyDown = (event: KeyboardEvent) => {
     // The slider and the clip list handle the arrow keys themselves.
     const typing = event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement;
@@ -184,14 +200,21 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
           <ul className="fs-picker-faces">
             {faces.map((face, index) => (
               <li key={face.id}>
-                <button type="button" className="fs-face" disabled={adding} onClick={() => void addFace(face, index + 1)}>
+                <div className="fs-face">
                   <img className="fs-face-thumb" src={face.thumb} alt="" />
                   <span className="fs-face-label">Face {index + 1}</span>
-                </button>
+                  <div className="fs-face-actions">
+                    <Button look="soft" disabled={adding} onClick={() => void addFace(face, index + 1)}>Add face</Button>
+                    {target?.kind === "video" && <Button look="solid" disabled={adding} onClick={() => void captureAngles(face, index + 1)}>
+                      {adding ? "Scanning…" : "Capture angles"}
+                    </Button>}
+                  </div>
+                </div>
               </li>
             ))}
           </ul>
         )}
+        {target?.kind === "video" && <p className="fs-picker-note">Capture samples up to 48 spaced frames, with a 50-second scan limit, and saves the clearest frontal, left, right, up, and down views found. It can’t create angles that aren’t present in the video.</p>}
       </div>
     </dialog>
   );

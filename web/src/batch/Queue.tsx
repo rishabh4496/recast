@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job } from "../api/types";
 import { useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
@@ -145,9 +146,11 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
 
   const resumable = isResumable(job);
   const percent = keptPercent(job);
+  const finalizing = job.message === "Putting the partial video together";
   const name = job.items[0]?.name ?? (job.targets.join(", ") || "Clip");
   const paused = job.state === "queued" && job.message === "Paused";
-  const stateLabel = resumable
+  const stateLabel = finalizing ? "Saving partial video"
+    : resumable
     ? `Stopped at ${percent}%`
     : paused ? "Paused"
     : { running: "Running", queued: "Waiting", done: "Finished", error: "Needs retry", cancelled: "Stopped" }[job.state];
@@ -189,7 +192,7 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(job.progress * 100)}>
               <span style={{ width: `${Math.min(100, Math.max(0, job.progress * 100))}%` }} />
             </div>
-            <p className="bat-job-meta">{Math.round(job.progress * 100)}% · {job.done.toLocaleString()} of {job.total.toLocaleString()} {unit}{job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}</p>
+            <p className="bat-job-meta">{finalizing ? job.message : `${Math.round(job.progress * 100)}% · ${job.done.toLocaleString()} of ${job.total.toLocaleString()} ${unit}${job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}`}</p>
           </>
         ) : job.state === "queued" ? (
           <p className="bat-job-meta">{paused && "Paused · "}{job.kept > 0
@@ -216,7 +219,7 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             <Button look="ghost" disabled={position < 0 || position >= queueLength - 1} emoji="⬇️" onClick={() => onMove(position + 1)}>Move down</Button>
             <Button look="ghost" emoji="⏹️" onClick={() => void cancelJob(job.id)}>Cancel</Button>
           </>}
-          {job.state === "running" && <Button look="ghost" emoji="⏹️" onClick={() => void cancelJob(job.id)}>Cancel clip</Button>}
+          {job.state === "running" && <Button look="ghost" emoji="⏹️" disabled={finalizing} onClick={() => void cancelJob(job.id)}>{finalizing ? "Saving partial…" : "Cancel clip"}</Button>}
           {resumable && <>
             <Button look="solid" emoji="▶️" onClick={() => void resumeJob(job.id)}>Carry on</Button>
             <Button look="soft" emoji="🔁" onClick={() => void retryJob(job.id)}>Start over</Button>
@@ -235,6 +238,13 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             </Button>
           ))}
         </div>
+        {job.items.some((item) => item.kind === "video") && job.preview_frames > 0 && (
+          <div className="bat-job-preview">
+            <video key={`${job.id}-${job.preview_frames}`} src={jobPreviewUrl(job.id, job.preview_frames)} controls playsInline preload="metadata" />
+            <p>{job.preview_frames.toLocaleString()} processed frames available in preview</p>
+          </div>
+        )}
+        {job.partial_result && <a className="bat-partial-link" href={resultUrl(job.partial_result)} target="_blank" rel="noreferrer">Open partial result</a>}
       </div>
     </li>
   );

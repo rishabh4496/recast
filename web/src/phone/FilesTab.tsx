@@ -21,8 +21,10 @@ function splitCrumbs(path: string): { label: string; path: string }[] {
   return parts.map((label, index) => ({ label, path: parts.slice(0, index + 1).join("/") }));
 }
 
-export function FilesTab({ onOpenSwap }: { onOpenSwap: () => void }) {
+export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void; onOpenResults: () => void }) {
   const phonesChanged = useStore((s) => s.phonesChanged);
+  const results = useStore((s) => s.results);
+  const outputFolder = useStore((s) => s.settings?.output_folder ?? "");
   const acceptTargets = useStore((s) => s.acceptTargets);
   const acceptSources = useStore((s) => s.acceptSources);
   const selectTarget = useStore((s) => s.selectTarget);
@@ -161,13 +163,24 @@ export function FilesTab({ onOpenSwap }: { onOpenSwap: () => void }) {
   return (
     <div className="ph-tab-content ph-files">
       {!loc ? (
-        <section className="ph-card ph-files-shell">
-          <header className="ph-card-head">
-            <h2><span aria-hidden>📁</span> Computer files</h2>
-            <button type="button" className="ph-mini-btn" onClick={() => void loadFolders()}>
-              <span aria-hidden>🔄</span> Refresh
-            </button>
-          </header>
+        <>
+          <section className="ph-card ph-output-folder-card" aria-label="Recast output folder">
+            <div className="ph-output-folder-icon" aria-hidden>📂</div>
+            <div className="ph-output-folder-copy">
+              <h2>Recast output folder</h2>
+              <p>Saved on the paired computer. Browse the files here, then save or share them to your phone.</p>
+              {outputFolder && <code className="ph-output-folder-path" title={outputFolder}>{outputFolder}</code>}
+              <small className="ph-muted">{results.length} {results.length === 1 ? "file" : "files"} available</small>
+            </div>
+            <Button look="solid" onClick={onOpenResults}>Browse outputs</Button>
+          </section>
+          <section className="ph-card ph-files-shell">
+            <header className="ph-card-head">
+              <h2><span aria-hidden>📁</span> Computer files</h2>
+              <button type="button" className="ph-mini-btn" onClick={() => void loadFolders()}>
+                <span aria-hidden>🔄</span> Refresh
+              </button>
+            </header>
 
           {folders === null ? (
             <p className="ph-muted ph-center-pad">Loading shared folders…</p>
@@ -204,7 +217,8 @@ export function FilesTab({ onOpenSwap }: { onOpenSwap: () => void }) {
               ))}
             </ul>
           )}
-        </section>
+          </section>
+        </>
       ) : (
         <section className="ph-card ph-files-shell">
           <div className="ph-breadcrumb-bar">

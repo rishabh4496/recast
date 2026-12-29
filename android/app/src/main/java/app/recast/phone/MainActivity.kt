@@ -617,7 +617,12 @@ class MainActivity : AppCompatActivity() {
     private fun sendInsets() {
         val density = resources.displayMetrics.density
         val sides = listOf("left" to pageInsets.left, "top" to pageInsets.top, "right" to pageInsets.right, "bottom" to pageInsets.bottom)
-        val calls = sides.joinToString("") { (side, size) -> "s.setProperty('--inset-$side','${(size / density).toInt()}px');" }
+        // Round up: truncation can leave a one-pixel strip under a system bar on densities
+        // that do not map the physical inset to a whole CSS pixel.
+        val calls = sides.joinToString("") { (side, size) ->
+            val cssPixels = kotlin.math.ceil(size / density).toInt()
+            "s.setProperty('--inset-$side','${cssPixels}px');"
+        }
         webView.evaluateJavascript("(()=>{const s=document.documentElement.style;$calls})()", null)
     }
 

@@ -101,6 +101,8 @@ export type Job = {
   batch: string | null; // jobs started together share this name
   kind: "swap" | "draft" | "redo"; // a quick try, or only the bad frames of an earlier result again
   can_resume: boolean; kept: number; // stopped or failed, but can go on after the first `kept` frames
+  preview_frames: number; // checkpointed video frames available in the live preview
+  partial_result: string | null; // full-length video with the processed frames and untouched remainder
 };
 /** `order` holds the ids of the waiting jobs, next one first. */
 export type Queue = { paused: boolean; order: string[] };

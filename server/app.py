@@ -36,7 +36,7 @@ from .unfinished import load, restore_all
 
 MAX_PICTURE = 100 * 1024 * 1024
 # Only files with a name that Recast gave them are results; the output folder may hold other things.
-RESULT_NAME = re.compile(r".+ (recast|draft|edited) \d{8}-\d{6}( \(\d+\))?\.\w+")
+RESULT_NAME = re.compile(r".+ (recast|draft|edited|partial recast) \d{8}-\d{6}( \(\d+\))?\.\w+")
 
 
 def is_local(host):
@@ -214,6 +214,11 @@ class FacesetMerge(BaseModel):
 class FoundFace(BaseModel):
     target_id: str
     face_id: str
+
+
+class CaptureAngles(FoundFace):
+    """Use a selected tracked face as the identity for a quick video scan."""
+    max_frames: Annotated[int, Field(ge=5, le=48)] = 48
 
 
 def folder_size(folder):
@@ -622,6 +627,15 @@ def create_app(engine=None, data_dir=None):
     def get_job(job_id: str):
         return find(app.state.jobs.jobs, job_id, "job").info()
 
+    @app.get("/api/jobs/{job_id}/preview")
+    def job_preview(job_id: str, v: Annotated[int, Query(ge=0)] = 0):
+        job = find(app.state.jobs.jobs, job_id, "job")
+        path = app.state.jobs.preview_path(job, v)
+        if not path or not path.is_file():
+            raise HTTPException(404, "A completed video segment is not available yet")
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "video/mp4", filename=path.name,
+                            content_disposition_type="inline", headers={"Cache-Control": "no-store"})
+
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):
         job = find(app.state.jobs.jobs, job_id, "job")
@@ -835,6 +849,65 @@ def create_app(engine=None, data_dir=None):
         face, _, frame = find(target.faces, found.face_id, "face")
         facesets.add(faceset(key), [crop_face(target.frame(frame), face, 0.5)])
         return facesets.info(key)
+
+    @app.post("/api/facesets/{key}/capture-angles")
+    def capture_faceset_angles(key: str, request: CaptureAngles):
+        """Sample a short, evenly spaced set of frames and keep the clearest face per view."""
+        engine.require_ready()
+        set_key = faceset(key)
+        target = find(targets, request.target_id, "file")
+        if target.kind != "video" or target.frames < 2:
+            raise HTTPException(422, "Choose a video with more than one frame")
+        seed, _, seed_frame = find(target.faces, request.face_id, "face")
+        person = engine.people([seed], target.people)[0]
+
+        # Keep the scan bounded: up to 47 evenly spaced samples plus the chosen frame.
+        # The cap keeps this interactive on a typical desktop GPU and avoids a frame-by-frame full decode.
+        import numpy as np
+        sample_count = min(47, max(1, request.max_frames - 1), target.frames)
+        frames = set(int(value) for value in np.linspace(0, target.frames - 1, sample_count))
+        frames.add(seed_frame)
+        frames = sorted(frames)[:request.max_frames]
+        if seed_frame not in frames:
+            frames[-1] = seed_frame
+            frames.sort()
+
+        from .quality import measure, view_of
+        best = {}
+        scanned = 0
+        deadline = time.monotonic() + 50
+        for number in frames:
+            if scanned and time.monotonic() >= deadline:
+                break
+            picture = target.frame(number)
+            found, _ = engine.find_faces(picture)
+            scanned += 1
+            if not found:
+                continue
+            people = engine.people([face for face, _ in found], target.people)
+            for (face, _), found_person in zip(found, people):
+                if found_person != person:
+                    continue
+                quality = measure(picture, face)
+                if quality is None:
+                    continue
+                view = view_of(quality["yaw"], quality["pitch"])
+                # Prefer clear, well-lit, large samples and retain only the best crop in each view.
+                score = quality["sharp"] * quality["light"] * quality["size"]
+                if view not in best or score > best[view][0]:
+                    best[view] = (score, crop_face(picture, face, 0.5))
+
+        if not best:
+            raise HTTPException(422, "The selected person was not found in the sampled frames")
+        views = ("front", "left", "right", "up", "down")
+        chosen = [best[view][1] for view in views if view in best]
+        try:
+            facesets.add(set_key, chosen)
+        except EngineError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"faceset": facesets.info(set_key), "scanned": scanned, "added": len(chosen),
+                "views": [view for view in views if view in best], "missing": [view for view in views if view not in best],
+                "timed_out": scanned < len(frames)}
 
     @app.get("/api/facesets/{key}/pictures/{picture}")
     def faceset_picture(key: str, picture: str, width: Annotated[int | None, Query(ge=16, le=4096)] = None):

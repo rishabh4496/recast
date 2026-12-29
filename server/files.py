@@ -31,7 +31,7 @@ import sys, tkinter
 from tkinter import filedialog
 root = tkinter.Tk(); root.withdraw(); root.attributes("-topmost", True)
 sys.stdout.reconfigure(encoding="utf-8")
-print(filedialog.askdirectory(parent=root, mustexist=True, title="Choose a folder that your phone may see"), end="")
+print(filedialog.askdirectory(parent=root, mustexist=True, title=sys.argv[1]), end="")
 """
 
 
@@ -90,6 +90,21 @@ def add_routes(ctx):
         if "recast.device" in request.scope:
             raise HTTPException(403, "Only the computer itself can do this")
 
+    def choose_folder(title: str):
+        if not picking.acquire(blocking=False):
+            raise HTTPException(409, "The folder window is open already. Look behind the other windows")
+        try:
+            answer = subprocess.run([sys.executable, "-c", PICK, title], capture_output=True, timeout=600,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            picking.release()
+        if answer.returncode:
+            raise HTTPException(501, "The folder window does not open here. Type the path instead")
+        path = answer.stdout.decode("utf-8", "replace").strip()
+        return str(Path(path)) if path else None
+
     def listing(request: Request):
         here = "recast.device" not in request.scope
         return [{"id": key, "name": Path(path).name or path, "missing": not os.path.isdir(path), **({"path": path} if here else {})}
@@ -124,18 +139,12 @@ def add_routes(ctx):
     @app.post("/api/shared/pick")
     def pick_folder(request: Request):
         only_here(request)
-        if not picking.acquire(blocking=False):
-            raise HTTPException(409, "The folder window is open already. Look behind the other windows")
-        try:
-            answer = subprocess.run([sys.executable, "-c", PICK], capture_output=True, timeout=600,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except subprocess.TimeoutExpired:
-            return {"path": None}
-        finally:
-            picking.release()
-        if answer.returncode:
-            raise HTTPException(501, "The folder window does not open here. Type the path instead")
-        return {"path": str(Path(path)) if (path := answer.stdout.decode("utf-8", "replace").strip()) else None}
+        return {"path": choose_folder("Choose a folder that your phone may see")}
+
+    @app.post("/api/output/pick")
+    def pick_output_folder(request: Request):
+        only_here(request)
+        return {"path": choose_folder("Choose where Recast saves finished swaps")}
 
     @app.post("/api/shared")
     def share_folder(new: NewFolder, request: Request):

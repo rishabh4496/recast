@@ -17,6 +17,7 @@ export function FilesSection() {
   const folderId = useId();
   const [folder, setFolder] = useState(settings?.output_dir ?? "");
   const [saving, setSaving] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const storage = useStorage();
@@ -25,7 +26,7 @@ export function FilesSection() {
 
   const saveFolder = async (event: FormEvent) => {
     event.preventDefault();
-    if (!settings || saving) return;
+    if (!settings || saving || pickerOpen) return;
     const wanted = cleanPath(folder);
     if (wanted === settings.output_dir) {
       if (folder !== settings.output_dir) setFolder(settings.output_dir);
@@ -43,12 +44,28 @@ export function FilesSection() {
   };
 
   const useStandard = async () => {
-    if (!settings || saving) return;
+    if (!settings || saving || pickerOpen) return;
     setSaving(true);
     await changeSettings({ output_dir: "" });
     setSaving(false);
     const saved = useStore.getState().settings;
     if (saved?.output_dir === "") toast("Results will go to the standard folder", "success");
+  };
+
+  const browseFolder = async () => {
+    if (!settings || saving || pickerOpen) return;
+    setPickerOpen(true);
+    try {
+      const answer = await api.pickOutputFolder();
+      if (answer.path) {
+        setFolder(answer.path);
+        toast("Folder selected. Click Save to use it.", "success");
+      }
+    } catch (error) {
+      toast(errorText(error), "error");
+    } finally {
+      setPickerOpen(false);
+    }
   };
 
   const openFolder = async (what: FolderKind) => {
@@ -86,12 +103,17 @@ export function FilesSection() {
             <div className="set-folder-row">
               <input id={folderId} className="set-input" type="text" value={folder} spellCheck={false} autoComplete="off" placeholder="Standard folder"
                 aria-describedby={`${folderId}-hint`} onChange={(event) => setFolder(event.target.value)} />
-              <Button type="submit" look="solid" emoji="💾" disabled={saving}>{saving ? "Saving…" : "Save"}</Button>
-              <Button type="button" emoji="🏠" disabled={saving || settings.output_dir === ""} onClick={() => void useStandard()}>Use the standard folder</Button>
+              <Button type="button" disabled={saving || pickerOpen} onClick={() => void browseFolder()}>
+                {pickerOpen ? "Waiting for folder…" : "Browse"}
+              </Button>
+              <Button type="submit" look="solid" emoji="💾" disabled={saving || pickerOpen}>{saving ? "Saving…" : "Save"}</Button>
+              <Button type="button" emoji="🏠" disabled={saving || pickerOpen || settings.output_dir === ""} onClick={() => void useStandard()}>Use the standard folder</Button>
             </div>
             <p id={`${folderId}-hint`} className="set-hint">
               Give the whole path to a folder, like D:\Videos\Recast. It is made if it does not exist yet. Leave the box empty for the standard folder.
             </p>
+            <p className="set-hint">Use Browse to choose a folder, then click Save to keep it for future sessions.</p>
+            {pickerOpen && <p className="set-hint" role="status">The folder chooser is open on this computer. Close it to continue.</p>}
             <p className="set-current">
               <span className="set-current-label"><span aria-hidden>📌</span> In use now</span>
               <code className="mono">{settings.output_folder}</code>

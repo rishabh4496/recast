@@ -230,7 +230,7 @@ export function PhoneApp() {
                 <SwapTab onOpenFiles={() => goTab("files")} onOpenQueue={() => goTab("queue")} />
               )}
               {tab === "files" && (
-                <FilesTab onOpenSwap={() => goTab("swap")} />
+                <FilesTab onOpenSwap={() => goTab("swap")} onOpenResults={() => goTab("results")} />
               )}
               {tab === "queue" && (
                 <QueueTab onOpenSwap={() => goTab("swap")} />

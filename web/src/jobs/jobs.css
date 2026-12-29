@@ -38,6 +38,8 @@
 
 /* Running */
 .job-running { display: grid; gap: 7px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); }
+.job-finalizing { display: grid; gap: 5px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: var(--radius-s); background: color-mix(in srgb, var(--accent) 9%, var(--raise)); }
+.job-finalizing p { color: var(--ink-2); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 .job-running-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 8px; }
 .job-running-top h3 { white-space: nowrap; }
 .job-percent { font: 600 26px/1 var(--font-display); font-variant-numeric: tabular-nums; }
@@ -56,15 +58,20 @@
 .job-stats { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--ink-2); font-size: 12px; }
 .job-running-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .job-status { color: var(--ink-2); font-size: 12px; }
+.job-running > .btn { justify-self: end; min-height: 30px; padding: 0 10px; font-size: 12px; }
+.job-preview { display: grid; gap: 4px; min-width: 0; }
+.job-preview video { display: block; width: 100%; max-height: 220px; aspect-ratio: 16 / 9; object-fit: contain; border-radius: var(--radius-s); background: #000; }
+.job-preview p { color: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
 
 /* Queue, unfinished, failure and sections */
 .job-section { display: grid; gap: 8px; }
 .job-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.job-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 6px 4px 10px; border-radius: var(--radius-s); background: var(--raise); font-size: 13px; }
+.job-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; padding: 4px 6px 4px 10px; border-radius: var(--radius-s); background: var(--raise); font-size: 13px; }
 .job-row-text { flex: 1; min-width: 0; display: grid; gap: 1px; }
 .job-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-row-note { color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
 .job-row .btn { flex: none; min-height: 30px; padding: 0 8px; font-size: 12px; }
+.job-row .job-preview { flex: 1 0 100%; }
 .job-unfinished { display: grid; gap: 5px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); }
 .job-unfinished-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 13px/1.25 var(--font-body); }
 .job-bar-thin { height: 5px; }
@@ -74,6 +81,7 @@
 .job-unfinished-reason.is-error { color: var(--bad); }
 .job-unfinished-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
 .job-unfinished-actions .btn { min-height: 30px; padding: 0 10px; gap: 5px; font-size: 12px; }
+.job-partial-link { align-self: center; color: var(--accent); font-size: 12px; text-decoration: underline; text-underline-offset: 2px; }
 .job-unfinished-more.btn { justify-self: start; min-height: 30px; padding: 0 8px; font-size: 12px; color: var(--ink-2); }
 .job-confirm-armed.btn { color: var(--bad); border-color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
 .job-confirm-armed.btn:hover { background: color-mix(in srgb, var(--bad) 18%, transparent); }

@@ -122,6 +122,10 @@ export const api = {
     upload<{ faceset: Faceset; added: number; skipped: string[] }>(`/api/facesets/${id}/pictures`, files),
   /** Adds a face that `findFaces` has found in a photo or video. */
   addFacesetFace: (id: string, target_id: string, face_id: string) => send<Faceset>("POST", `/api/facesets/${id}/faces`, { target_id, face_id }),
+  /** Samples up to 48 evenly spaced frames and adds the clearest views of this tracked person. */
+  captureFacesetAngles: (id: string, target_id: string, face_id: string) =>
+    send<{ faceset: Faceset; scanned: number; added: number; views: string[]; missing: string[]; timed_out: boolean }>(
+      "POST", `/api/facesets/${id}/capture-angles`, { target_id, face_id }),
   deleteFacesetPicture: (id: string, picture: string) => send<Faceset>("DELETE", `/api/facesets/${id}/pictures/${picture}`),
   /** Puts the set among the source faces. */
   useFaceset: (id: string) => send<Source>("POST", `/api/facesets/${id}/use`),
@@ -159,6 +163,8 @@ export const api = {
   shareIdeas: () => get<{ name: string; path: string }[]>("/api/shared/ideas"),
   /** Opens the folder window of Windows on the computer. Null when it was closed without a choice. */
   pickFolder: () => send<{ path: string | null }>("POST", "/api/shared/pick"),
+  /** Chooses the results folder on the computer; does not save the setting until the user clicks Save. */
+  pickOutputFolder: () => send<{ path: string | null }>("POST", "/api/output/pick"),
   shareFolder: (path: string) => send<SharedFolder[]>("POST", "/api/shared", { path }),
   unshareFolder: (id: string) => send<SharedFolder[]>("DELETE", `/api/shared/${id}`),
   sharedList: (id: string, path = "", offset = 0) => get<SharedList>(`/api/shared/${id}/list?${new URLSearchParams({ path, offset: String(offset) })}`),
@@ -203,6 +209,9 @@ export const fileUrl = (targetId: string) => `/api/targets/${targetId}/file`;
 export const soundUrl = (id: string) => `/api/editor/sounds/${id}/file`;
 export const resultUrl = (name: string, download = false) =>
   `/api/results/${encodeURIComponent(name)}${download ? "?download=true" : ""}`;
+/** A playable preview of the checkpointed frames of a running or paused video job. */
+export const jobPreviewUrl = (id: string, version: number) =>
+  `/api/jobs/${encodeURIComponent(id)}/preview?v=${Math.max(0, Math.floor(version))}`;
 
 /** One frame of a result as a JPEG. */
 export const resultFrameUrl = (name: string, frame: number, width?: number) =>

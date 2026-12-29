@@ -17,6 +17,13 @@ module.exports = {
       params: {
         url: "{{input.event[1]}}"
       }
+    },
+    {
+      method: "web.open",
+      params: {
+        uri: "{{input.event[1]}}",
+        target: "_top"
+      }
     }
   ]
 }

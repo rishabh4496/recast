@@ -75,9 +75,9 @@ class Writer:
 
 def splice_result(old, replacements, output, codec="", quality=14):
     """Writes `output`: the video `old` with other pictures in some places. `replacements` is
-    [(first frame, end, video with just these frames)]. The whole video is encoded once more, as fine
-    as `quality`, with `codec` if that suits the file. That is safer than to cut between
-    encoded frames, and nothing of it can be seen."""
+    [(first frame, end, video with just these frames)] or, for sparse output,
+    [(first frame, end, video, frame numbers represented by its frames)]. The whole video is
+    encoded once more, as fine as `quality`, with `codec` if that suits the file."""
     old, output = Path(old), Path(output)
     found = _details(old)
     size = found["width"] // 2 * 2, found["height"] // 2 * 2
@@ -93,24 +93,40 @@ def splice_result(old, replacements, output, codec="", quality=14):
                                          ("-color_trc", "color_transfer"), ("-color_primaries", "color_primaries"))
                if (value := found.get(name)) and value not in ("unknown", "reserved", "gbr") for part in (option, value)]
     ranges, before = sorted(replacements, key=lambda one: one[0]), 0
-    for first, end, _ in ranges:
+    normalized = []
+    for replacement in ranges:
+        first, end, video, *sparse = replacement
         if not before <= first < end <= frames:
             raise RuntimeError("The stretches do not fit this video")
         before = end
+        positions = None if not sparse else tuple(sparse[0])
+        if positions is not None and (not positions or positions[0] != first or positions[-1] + 1 != end or
+                                      any(a >= b for a, b in zip(positions, positions[1:]))):
+            raise RuntimeError("The sparse frame numbers do not fit this video")
+        normalized.append((first, end, video, positions))
+    ranges = normalized
 
     with tempfile.TemporaryDirectory(dir=output.parent, ignore_cleanup_errors=True) as folder:
         parts = Parts(folder, "joined", lambda path: Writer(path, size, fps, codec, quality, colours))
-        reader, other, waiting = Reader(old, size), None, list(ranges)
+        reader, other, waiting, active, position = Reader(old, size), None, list(ranges), None, 0
         try:
             for number in range(frames):
                 frame = reader.next()
                 if waiting and number == waiting[0][0]:
-                    other = Reader(waiting[0][2], size)
-                if other:
-                    frame = other.next()
-                    if number + 1 == waiting[0][1]:
+                    active = waiting.pop(0)
+                    other = Reader(active[2], size)
+                    position = 0
+                if other and active:
+                    first, end, _, positions = active
+                    if positions is None or (position < len(positions) and positions[position] == number):
+                        frame = other.next()
+                        if positions is not None:
+                            position += 1
+                    elif positions is not None and position < len(positions) and positions[position] < number:
+                        raise RuntimeError("A sparse replacement frame was skipped")
+                    if number + 1 == end:
                         other.close()
-                        other = waiting.pop(0) and None
+                        other, active = None, None
                 parts.add(NOTHING, frame, [], time=None if times is None else float(times[number]))
         finally:
             for one in (reader, other):

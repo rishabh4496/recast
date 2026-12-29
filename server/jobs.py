@@ -10,7 +10,7 @@ from typing import Callable
 
 from .media import clean_name, save_result
 from .options import SwapOptions
-from .unfinished import is_done, kept_frames, load, mark, prepare, result_of
+from .unfinished import _parts, frame_counts, is_done, load, mark, prepare, result_of
 
 FINISHED = {"done", "cancelled", "error"}
 
@@ -40,6 +40,9 @@ class Job:
     resuming: bool = False
     finishing: bool = False
     kept: int = 0
+    preview_frames: int = 0
+    partial_result: str | None = None
+    preview_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     made: list = field(default_factory=list)  # [(result name, target id, start, end)]
     pausing: bool = False  # stopped to pause the queue: it waits again at the front
     again: Callable | None = field(default=None, repr=False)  # makes this job anew, for one with files of its own
@@ -59,7 +62,7 @@ class Job:
 
     @property
     def can_resume(self):
-        return self.state in {"cancelled", "error"} and self.lasts and self.folder is not None and self.folder.is_dir()
+        return self.state in {"cancelled", "error"} and not self.finishing and self.lasts and self.folder is not None and self.folder.is_dir()
 
     def info(self, can_resume=None):
         elapsed = (self.finished or time.time()) - self.started if self.started else 0
@@ -74,6 +77,7 @@ class Job:
                 "fps": round(fps, 2), "elapsed": round(elapsed, 1),
                 "seconds_left": None if left is None else round(left, 1),
                 "can_resume": can_resume, "kept": self.kept,
+                "preview_frames": self.preview_frames, "partial_result": self.partial_result,
                 "targets": [target.name for target, *_ in self.items],
                 "items": [{"target_id": t.id, "name": t.name, "kind": t.kind, "start": start, "end": end}
                           for t, start, end, _ in self.items],
@@ -142,6 +146,7 @@ class JobQueue:
             return True
 
     def cancel(self, job):
+        finish_queued = False
         with self.lock:
             if job.state in FINISHED or job.resuming or job.finishing:
                 return
@@ -152,20 +157,29 @@ class JobQueue:
                 job.message = "Stopping"
             else:
                 self.waiting.remove(job)
+                folder = job.folder or self.work_dir / job.id
+                job.folder = folder
+                job.kept, job.preview_frames = frame_counts(job, folder)
                 job.state, job.message, job.finished = "cancelled", "Stopped", time.time()
+                if job.lasts and job.kept:
+                    job.finishing = finish_queued = True
+                    job.message = "Putting the partial video together"
                 self._changed()
         if running:
             self.engine.cancel()
-        elif not job.lasts:
+        elif not finish_queued and not job.lasts:
             shutil.rmtree(self.work_dir / job.id, ignore_errors=True)
-        elif job.folder:
+        elif not finish_queued and job.folder:
             mark(job.folder, "Stopped")
         self._tell(job)
+        if finish_queued:
+            threading.Thread(target=self._finish_queued_stop, args=(job, job.folder),
+                             name=f"partial-{job.id[:8]}", daemon=True).start()
 
     def forget(self, job):
         """Drop a finished job from the list; its results stay."""
         with self.lock:
-            if job.state not in FINISHED or job.resuming:
+            if job.state not in FINISHED or job.resuming or job.finishing:
                 return False
             self.jobs.pop(job.id, None)
         if job.folder:
@@ -213,6 +227,117 @@ class JobQueue:
         if self.on_change:
             self.on_change()
 
+    def preview_path(self, job, version):
+        """Build (once per saved-frame version) a playable view of the latest checkpoint."""
+        folder = job.folder
+        if not folder or not folder.is_dir() or not job.has_video:
+            return None
+        with job.preview_lock:
+            # The active target has chunk files. A completed earlier target may be used
+            # while the next target is still before its first checkpoint.
+            active = next(((target, start) for target, start, end, _ in job.items
+                           if target.kind == "video" and _parts(target, folder).get("frames", 0) > 0
+                           and not is_done(target, folder)), None)
+            if active:
+                target, start = active
+                path = folder / f"preview-{version}.mp4"
+                if path.is_file() and path.stat().st_size:
+                    return path
+                from roop.parts import Parts
+                from roop.util_ffmpeg import run_ffmpeg
+                parts = Parts(folder, target.path.stem)
+                try:
+                    parts.join(run_ffmpeg, str(path), target.fps or 25, start)
+                except (OSError, RuntimeError):
+                    # The engine can finish and clean up old chunks while a request
+                    # was joining them. Its completed target file is a valid fallback.
+                    path.unlink(missing_ok=True)
+                    made = result_of(target, folder)
+                    if made:
+                        return made
+                    return None
+                finally:
+                    parts.closer.shutdown(wait=False)
+                if path.is_file() and path.stat().st_size:
+                    return path
+                path.unlink(missing_ok=True)
+            # A prior item may have completed while a later one is loading.
+            for target, *_ in reversed(job.items):
+                if target.kind == "video":
+                    made = result_of(target, folder)
+                    if made:
+                        return made
+        return None
+
+    def _save_partial(self, job, folder):
+        """Put checkpointed frames into a full-length copy while retaining the resume data."""
+        job.message = "Putting the partial video together"
+        self._tell(job)
+        from .splice import splice_result
+        from roop.parts import Parts
+        from roop.util_ffmpeg import run_ffmpeg
+
+        names = []
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for target, start, end, _ in job.items:
+            if target.kind != "video":
+                continue
+            with job.preview_lock:
+                parts = Parts(folder, target.path.stem)
+                frames = min(parts.frames, end - start)
+                if not frames:
+                    parts.closer.shutdown(wait=False)
+                    continue
+                dropped = set(parts.dropped())
+                positions = [start + index for index in range(frames) if index not in dropped]
+                existing = result_of(target, folder) if parts.done and positions else None
+                replacement = existing
+                joined = None
+                if positions and replacement is None:
+                    joined = folder / f"{job.id}-{target.id}-swapped.mp4"
+                    try:
+                        parts.join(run_ffmpeg, str(joined), target.fps or 25, start)
+                    finally:
+                        parts.closer.shutdown(wait=False)
+                    replacement = joined
+                else:
+                    parts.closer.shutdown(wait=False)
+            output = folder / f"{job.id}-{target.id}-partial.{job.options.video_format}"
+            replacements = [(positions[0], positions[-1] + 1, replacement, positions)] if positions else []
+            try:
+                try:
+                    splice_result(target.path, replacements, output,
+                                  codec=job.options.video_codec, quality=job.options.video_quality)
+                except RuntimeError:
+                    if not job.options.video_codec.endswith("_nvenc") or job.options.video_format == "webm":
+                        raise
+                    output.unlink(missing_ok=True)
+                    # A queued stop may overlap another job's encoder session.
+                    splice_result(target.path, replacements, output,
+                                  codec="libx264", quality=job.options.video_quality)
+                saved = save_result(output, self.store.output,
+                                    f"{clean_name(target.name)[0]} partial recast {stamp}.{job.options.video_format}")
+                names.append(saved.name)
+                job.partial_result = saved.name
+                mark(folder, "Stopped", partial_result=job.partial_result)
+            finally:
+                if joined:
+                    joined.unlink(missing_ok=True)
+                output.unlink(missing_ok=True)
+        mark(folder, "Stopped", partial_result=job.partial_result)
+        return "Stopped" if names else "Stopped; no completed video frames were available to save"
+
+    def _finish_queued_stop(self, job, folder):
+        message = "Stopped"
+        try:
+            message = self._save_partial(job, folder)
+        except Exception as exc:
+            traceback.print_exc()
+            message = f"Stopped; partial video could not be assembled: {str(exc) or type(exc).__name__}"
+        with self.lock:
+            job.state, job.message, job.finished, job.finishing = "cancelled", message, time.time(), False
+        self._tell(job)
+
     def _work(self):
         while (job := self._next()) is not None:
             self._tell(job)
@@ -226,13 +351,13 @@ class JobQueue:
             except Exception as exc:
                 traceback.print_exc()
                 message = str(exc) or type(exc).__name__
-            kept = kept_frames(job, folder) if job.has_video else 0
+            kept, preview = frame_counts(job, folder) if job.has_video else (0, 0)
             with self.lock:
                 if job.cancelled:
                     state, message = "cancelled", "Interrupted" if job.shutting_down else "Stopped"
                 job.finishing = True
                 if job.has_video:
-                    job.kept = kept
+                    job.kept, job.preview_frames = kept, preview
                     if state in {"cancelled", "error"}:
                         job.done = kept
                 elif state == "done":
@@ -241,7 +366,14 @@ class JobQueue:
                 self._wait_again(job, folder)
                 continue
             if job.lasts and state in {"cancelled", "error"}:
-                mark(folder, "Stopped" if message == "Stopped" else "Interrupted")
+                if state == "cancelled" and not job.shutting_down and job.kept:
+                    try:
+                        message = self._save_partial(job, folder)
+                    except Exception as exc:
+                        traceback.print_exc()
+                        message = f"Stopped; partial video could not be assembled: {str(exc) or type(exc).__name__}"
+                else:
+                    mark(folder, "Stopped" if message == "Stopped" else "Interrupted")
             else:
                 shutil.rmtree(folder, ignore_errors=True)
                 job.folder = None
@@ -273,7 +405,7 @@ class JobQueue:
     def resume(self, job):
         """Load heavy state outside the queue lock, then publish once."""
         with self.lock:
-            if job.state not in {"cancelled", "error"} or not job.lasts or not job.folder:
+            if job.state not in {"cancelled", "error"} or job.finishing or not job.lasts or not job.folder:
                 return False
             if job.resuming or job in self.waiting:
                 return False
@@ -314,7 +446,7 @@ class JobQueue:
             if time.monotonic() - last_told > 0.1:
                 last_told = time.monotonic()
                 if job.has_video:
-                    job.kept = kept_frames(job, folder)
+                    job.kept, job.preview_frames = frame_counts(job, folder)
                 self._tell(job)
 
         # A video that is done but has no file was handed out just before the computer went off.

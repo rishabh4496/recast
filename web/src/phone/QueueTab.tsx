@@ -1,4 +1,5 @@
 import { useMemo, useState, type CSSProperties } from "react";
+import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Night } from "../api/types";
 import { useRunningJob, useStore } from "../store";
 import { Button, Segmented, Toggle } from "../ui/ui";
@@ -80,18 +81,19 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
           <div className="ph-running-stats">
             <span className="mono">{running.done.toLocaleString()} / {running.total.toLocaleString()}</span>
             {running.fps > 0 && <span className="mono">{running.fps.toFixed(1)} fps</span>}
-            <span>{timeLeft(running.seconds_left)}</span>
+            <span>{running.message === "Swapping" || !running.message ? timeLeft(running.seconds_left) : running.message}</span>
           </div>
           <div className="ph-row-actions">
             <Button
               look="soft"
               emoji="⏹️"
-              disabled={running.message === "Stopping"}
+              disabled={running.message === "Stopping" || running.message === "Putting the partial video together"}
               onClick={() => void cancelJob(running.id)}
             >
-              {running.message === "Stopping" ? "Stopping…" : "Stop"}
+              {running.message === "Putting the partial video together" ? "Saving partial…" : running.message === "Stopping" ? "Stopping…" : "Stop"}
             </Button>
           </div>
+          <JobPreview job={running} />
         </section>
       )}
 
@@ -144,10 +146,11 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
                 <div className="ph-job-info">
                   <strong className="ph-ellipsis">{jobTitle(job)}</strong>
                   <small className="ph-muted">
-                    #{index + 1} · {job.kept > 0 ? `continues from ${keptPct(job)}%` : `${job.total.toLocaleString()} ${job.total === 1 ? "frame" : "frames"}`}
+                    #{index + 1} · {job.message === "Paused" ? `Paused at ${keptPct(job)}%` : job.kept > 0 ? `continues from ${keptPct(job)}%` : `${job.total.toLocaleString()} ${job.total === 1 ? "frame" : "frames"}`}
                     {job.kind === "draft" ? " · Draft" : ""}
                   </small>
                 </div>
+                {job.message === "Paused" && <JobPreview job={job} />}
                 <div className="ph-job-btns">
                   <button
                     type="button"
@@ -202,8 +205,10 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
                   {job.kept > 0 ? `${job.kept.toLocaleString()} of ${job.total.toLocaleString()} done · ` : ""}
                   {reasonText(job)}
                 </p>
+                <JobPreview job={job} />
                 <div className="ph-row-actions">
                   <Button look="solid" emoji="▶️" onClick={() => void resumeJob(job.id)}>Carry on</Button>
+                  {job.partial_result && <a className="ph-partial-link" href={resultUrl(job.partial_result)} target="_blank" rel="noreferrer">Open partial output</a>}
                   <Button look="ghost" emoji="🗑️" onClick={() => setThrowAway(job)}>Throw away</Button>
                 </div>
               </li>
@@ -245,6 +250,7 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
                   </small>
                 </div>
                 <div className="ph-job-btns">
+                  {job.partial_result && <a className="ph-partial-link" href={resultUrl(job.partial_result)} target="_blank" rel="noreferrer">Partial file</a>}
                   {job.state === "done" && job.kind === "draft" && (
                     <button type="button" className="ph-mini-btn" onClick={() => void fullJob(job.id)}>
                       Full
@@ -280,6 +286,16 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
         onConfirm={() => { if (throwAway) void forgetJob(throwAway.id); }}
         onClose={() => setThrowAway(null)}
       />
+    </div>
+  );
+}
+
+function JobPreview({ job }: { job: Job }) {
+  if (!job.items.some((item) => item.kind === "video") || job.preview_frames <= 0) return null;
+  return (
+    <div className="ph-job-preview">
+      <video key={`${job.id}-${job.preview_frames}`} src={jobPreviewUrl(job.id, job.preview_frames)} controls playsInline preload="metadata" />
+      <small className="ph-muted">{job.preview_frames.toLocaleString()} processed frames in this preview</small>
     </div>
   );
 }

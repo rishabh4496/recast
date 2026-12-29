@@ -63,13 +63,13 @@ def prepare(job, folder):
     job.items, job.folder = items, folder
 
 
-def mark(folder, message):
+def mark(folder, message, **changes):
     """What the job says if the server finds it at its next start."""
     path = folder / JOB_FILE
     try:
         if path.is_file():
             info = json.loads(path.read_text("utf-8"))
-            _write(path, lambda file: json.dump({**info, "message": message}, file), "w")
+            _write(path, lambda file: json.dump({**info, "message": message, **changes}, file), "w")
     except (OSError, ValueError):
         traceback.print_exc()
 
@@ -98,10 +98,25 @@ def is_done(target, folder):
     return _parts(target, folder).get("done", False)
 
 
+def frame_counts(job, folder):
+    """How many input frames are checkpointed, and how many kept video frames can be previewed."""
+    kept, preview = 0, 0
+    for target, start, end, _ in job.items:
+        if target.kind == "image":
+            kept += bool(result_of(target, folder))
+            continue
+        state = _parts(target, folder)
+        count = min(state["frames"], end - start)
+        kept += count
+        retained = sum(max(0, part.get("frames", 0) - len(part.get("dropped", ())))
+                       for part in state.get("parts", []))
+        preview += min(count, retained)
+    return kept, preview
+
+
 def kept_frames(job, folder):
-    """How many frames of the job are safely on disk."""
-    return sum(bool(result_of(target, folder)) if target.kind == "image" else min(_parts(target, folder)["frames"], end - start)
-               for target, start, end, _ in job.items)
+    """How many input frames of the job are safely on disk."""
+    return frame_counts(job, folder)[0]
 
 
 def _restore(folder):
@@ -114,8 +129,10 @@ def _restore(folder):
             raise FileNotFoundError(path)
         items.append((Target(path=path, **_target_values(item)), item["start"], item["end"], []))
     job = Job(items, SwapOptions.model_validate(info["options"]), [], [], info["batch"], info.get("kind", "swap"), id=info["id"], state="cancelled",
-              message=info["message"], created=info["created"], folder=folder)
-    job.done = job.kept = kept_frames(job, folder)
+              message=info["message"], created=info["created"], folder=folder,
+              partial_result=info.get("partial_result"))
+    job.kept, job.preview_frames = frame_counts(job, folder)
+    job.done = job.kept
     return job
 
 

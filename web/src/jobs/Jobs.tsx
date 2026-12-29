@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { resultUrl } from "../api/client";
+import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Result, Target } from "../api/types";
 import { currentSelection, type Trim, useRunningJob, useStore, useTarget } from "../store";
 import { Button, Panel } from "../ui/ui";
@@ -12,6 +12,7 @@ export function Jobs() {
     <Panel className="job-panel">
       <div className="job-body">
         <Running />
+        <Finalizing />
         <Launch />
         <Queue />
         <Unfinished />
@@ -107,12 +108,14 @@ function Running() {
   const job = useRunningJob();
   const targets = useStore((s) => s.targets);
   const cancelJob = useStore((s) => s.cancelJob);
+  const setPaused = useStore((s) => s.setPaused);
   if (!job) return null;
 
   const progress = Math.min(1, Math.max(0, job.progress));
   const percent = Math.round(progress * 100);
   const photos = arePhotos(job, targets);
-  const stopping = job.message === "Stopping";
+  const finalizing = job.message === "Putting the partial video together";
+  const stopping = job.message === "Stopping" || finalizing;
   const status = !job.message || job.message === "Swapping" ? timeLeft(job.seconds_left) : job.message;
   return (
     <section className="job-running" aria-label="Swap in progress">
@@ -130,10 +133,34 @@ function Running() {
       <div className="job-running-foot">
         <span className="job-status">{status}</span>
         <Button look="soft" emoji="⏹️" disabled={stopping} onClick={() => void cancelJob(job.id)}>
-          {stopping ? "Stopping" : photos ? "Cancel" : "Stop"}
+          {finalizing ? "Saving partial…" : stopping ? "Stopping" : photos ? "Cancel" : "Stop"}
         </Button>
       </div>
+      {!photos && <Button look="ghost" onClick={() => void setPaused(true, true)} disabled={stopping}>Pause now</Button>}
+      <JobPreview job={job} />
     </section>
+  );
+}
+
+function Finalizing() {
+  const allJobs = useStore((s) => s.jobs);
+  const jobs = useMemo(() => allJobs.filter((job) => job.state !== "running" && job.message === "Putting the partial video together"), [allJobs]);
+  if (!jobs.length) return null;
+  return (
+    <section className="job-finalizing" role="status" aria-live="polite">
+      <h3>Preparing partial video</h3>
+      {jobs.map((job) => <p key={job.id}>{jobNames(job)}: Recast is combining the saved frames with the untouched part of the video.</p>)}
+    </section>
+  );
+}
+
+function JobPreview({ job }: { job: Job }) {
+  if (!job.items.some((item) => item.kind === "video") || job.preview_frames <= 0) return null;
+  return (
+    <div className="job-preview">
+      <video key={`${job.id}-${job.preview_frames}`} src={jobPreviewUrl(job.id, job.preview_frames)} controls playsInline preload="metadata" />
+      <p>Preview: {job.preview_frames.toLocaleString()} processed frames</p>
+    </div>
   );
 }
 
@@ -154,6 +181,7 @@ function timeLeft(seconds: number | null) {
 function Queue() {
   const jobs = useStore((s) => s.jobs);
   const cancelJob = useStore((s) => s.cancelJob);
+  const setPaused = useStore((s) => s.setPaused);
   const queued = useMemo(
     () => jobs.filter((job) => job.state === "queued").sort((a, b) => a.created - b.created),
     [jobs],
@@ -172,9 +200,11 @@ function Queue() {
               <span className="job-row-text">
                 <span className="job-row-name" title={names}>{names}</span>
                 {jobMark(job)}
-                {job.kept > 0 && <span className="job-row-note">goes on at {keptPercent(job)}%</span>}
+                {job.kept > 0 && <span className="job-row-note">{job.message === "Paused" ? `Paused at ${keptPercent(job)}%` : `Goes on at ${keptPercent(job)}%`}</span>}
               </span>
+              {job.message === "Paused" && <Button look="soft" onClick={() => void setPaused(false)}>Resume</Button>}
               <Button look="ghost" aria-label={`Cancel ${names}`} onClick={() => void cancelJob(job.id)}>Cancel</Button>
+              {job.message === "Paused" && <JobPreview job={job} />}
             </li>
           );
         })}
@@ -248,8 +278,10 @@ function UnfinishedRow({ job }: { job: Job }) {
       </div>
       <p className="job-unfinished-meta">{progressText}</p>
       <p className={`job-unfinished-reason${job.state === "error" ? " is-error" : ""}`}>{reason}</p>
+      <JobPreview job={job} />
       <div className="job-unfinished-actions">
         <Button look="solid" emoji="▶️" aria-label={`Carry on ${names}`} onClick={() => void resumeJob(job.id)}>Carry on</Button>
+        {job.partial_result && <a className="job-partial-link" href={resultUrl(job.partial_result)} target="_blank" rel="noreferrer">Open partial result</a>}
         <Button look="ghost" emoji={armed ? "⚠️" : "🗑️"}
           className={armed ? "job-confirm-armed" : ""}
           aria-label={armed ? `Really throw away ${names}?` : `Throw away ${names}`}

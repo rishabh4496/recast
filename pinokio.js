@@ -47,8 +47,13 @@ module.exports = {
         return [{
           default: true,
           icon: "fa-solid fa-rocket",
-          text: "Open Recast",
+          text: "Open in Pinokio",
           href: local.url,
+        }, {
+          icon: "fa-solid fa-globe",
+          text: "Open in browser",
+          href: local.url,
+          popout: true,
         }, {
           icon: "fa-solid fa-terminal",
           text: "Terminal",
@@ -57,8 +62,8 @@ module.exports = {
       }
       return [{
         default: true,
-        icon: "fa-solid fa-terminal",
-        text: "Starting",
+        icon: "fa-solid fa-rocket",
+        text: "Starting Recast",
         href: "start.js",
       }]
     }

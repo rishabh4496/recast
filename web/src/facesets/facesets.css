@@ -253,6 +253,8 @@
 .fs-face:disabled { opacity: 0.5; cursor: not-allowed; }
 .fs-face-thumb { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: calc(var(--radius-s) - 3px); background: var(--raise-2); }
 .fs-face-label { font: 600 12px/1.25 var(--font-body); }
+.fs-face-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.fs-face-actions .btn { min-height: 30px; flex: 1 1 auto; padding-inline: 8px; font-size: 11px; }
 .fs-picker-note { min-height: 20px; font-size: 13px; line-height: 1.4; color: var(--ink); }
 .fs-picker-note-error { color: var(--bad); }
 .fs-picker-empty { padding: 16px; border: 1px dashed var(--line); border-radius: var(--radius-s); font-size: 13px; line-height: 1.45; color: var(--ink-2); text-align: center; }

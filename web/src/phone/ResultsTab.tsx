@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
-import { resultFrameUrl, resultUrl } from "../api/client";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { api, resultFrameUrl, resultUrl } from "../api/client";
 import type { Job, Result } from "../api/types";
 import { formatBytes } from "../settings/format";
 import { useStore } from "../store";
@@ -24,9 +24,22 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   const [openName, setOpenName] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Result | null>(null);
   const [swappingFurther, setSwappingFurther] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const openIndex = openName ? sorted.findIndex((r) => r.name === openName) : -1;
   const active = openIndex >= 0 ? sorted[openIndex] : null;
+
+  const refreshResults = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      useStore.setState({ results: await api.results() });
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "Could not refresh output files", "error");
+    } finally {
+      setRefreshing(false);
+    }
+  }, [toast]);
+  useEffect(() => { void refreshResults(); }, [refreshResults]);
 
   // Map result name -> originating draft job when still known.
   const draftJobFor = (name: string): Job | null =>
@@ -47,6 +60,9 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
       <section className="ph-card ph-results-shell">
         <header className="ph-card-head">
           <h2><span aria-hidden>✨</span> Results{sorted.length > 0 ? ` (${sorted.length})` : ""}</h2>
+          <button type="button" className="ph-mini-btn" disabled={refreshing} onClick={() => void refreshResults()}>
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
         </header>
 
         {sorted.length === 0 ? (
@@ -70,6 +86,7 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
                 <img src={resultFrameUrl(result.name, 0, 320)} alt="" loading="lazy" />
                 {result.kind === "video" && <span className="ph-badge-corner" aria-hidden>▶</span>}
                 {result.draft && <span className="ph-badge-draft">Draft</span>}
+                {isPartial(result.name) && <span className="ph-badge-partial">Partial</span>}
                 <span className="ph-result-caption">{result.name}</span>
               </button>
             ))}
@@ -138,6 +155,10 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   );
 }
 
+function isPartial(name: string) {
+  return name.toLowerCase().includes(" partial recast ");
+}
+
 function ResultViewer({
   result, index, total, draftJob, swappingFurther,
   onClose, onPrev, onNext, onSave, onShare, onSwapFurther, onFullQuality, onDelete,
@@ -192,7 +213,7 @@ function ResultViewer({
           <strong>{result.name}</strong>
           <small>
             {index + 1} of {total} · {formatBytes(result.size)} · {timeAgo(result.created)}
-            {result.draft ? " · Draft" : ""}
+            {result.draft ? " · Draft" : isPartial(result.name) ? " · Partial output" : ""}
           </small>
         </div>
         <button type="button" className="ph-close" aria-label="Close viewer" onClick={onClose}>✕</button>
