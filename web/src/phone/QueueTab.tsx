@@ -3,6 +3,7 @@ import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Night } from "../api/types";
 import { useRunningJob, useStore } from "../store";
 import { Button, Segmented, Toggle } from "../ui/ui";
+import { StageReportSummary, StageSteps } from "../jobs/StageSteps";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { clockInputToEpoch, epochToClockInput, timeLeft } from "./format";
 
@@ -78,6 +79,7 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
           >
             <span style={{ "--p": Math.min(1, Math.max(0, running.progress)) } as CSSProperties} />
           </div>
+          <StageSteps stages={running.stages} current={running.stage} />
           <div className="ph-running-stats">
             <span className="mono">{running.done.toLocaleString()} / {running.total.toLocaleString()}</span>
             {running.fps > 0 && <span className="mono">{running.fps.toFixed(1)} fps</span>}
@@ -205,6 +207,7 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
                   {job.kept > 0 ? `${job.kept.toLocaleString()} of ${job.total.toLocaleString()} done · ` : ""}
                   {reasonText(job)}
                 </p>
+                <StageSteps stages={job.stages} current={job.stage} />
                 <JobPreview job={job} />
                 <div className="ph-row-actions">
                   <Button look="solid" emoji="▶️" onClick={() => void resumeJob(job.id)}>Carry on</Button>
@@ -270,6 +273,12 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
                     ✕
                   </button>
                 </div>
+                {(job.stages?.length || job.report) && (
+                  <div className="ph-job-pipeline">
+                    <StageSteps stages={job.stages} current={job.stage} />
+                    <StageReportSummary report={job.report} />
+                  </div>
+                )}
               </li>
             ))}
           </ul>

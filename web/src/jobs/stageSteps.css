@@ -1,0 +1,112 @@
+/* Compact 4-stage pipeline steps (Scan -> Prepass -> Swap -> Finalize).
+   Uses only existing theme tokens from theme/themes.css; zero infinite animations. */
+.stage-steps {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stage-step {
+  display: grid;
+  align-content: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 4px 5px;
+  border: 1px solid var(--line);
+  border-radius: calc(var(--radius-s) - 2px);
+  background: var(--panel);
+  color: var(--ink-3);
+  font: 600 10.5px/1.15 var(--font-body);
+}
+
+.stage-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.stage-step-icon {
+  flex: none;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.stage-step-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-step[data-state="running"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  color: var(--ink);
+}
+.stage-step[data-state="running"] .stage-step-icon { color: var(--accent); }
+
+.stage-step[data-state="done"] {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  color: var(--ink-2);
+}
+.stage-step[data-state="done"] .stage-step-icon { color: var(--ok); }
+
+.stage-step[data-state="skipped"] {
+  border-style: dashed;
+  color: var(--ink-3);
+  opacity: 0.78;
+}
+
+.stage-step[data-state="failed"] {
+  border-color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 12%, var(--panel));
+  color: var(--bad);
+}
+
+.stage-step-track {
+  display: block;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--raise-2);
+}
+
+.stage-step-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transform-origin: 0 50%;
+  transform: scaleX(var(--stage-p, 0));
+  transition: transform 0.35s var(--ease);
+}
+
+/* Keep values current without overlapping transitions while rendering or under reduced motion. */
+:root[data-rendering] .stage-step-fill,
+[data-calm] .stage-step-fill { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .stage-step-fill { transition: none; }
+}
+
+/* Very narrow containers (e.g. default Studio jobs column): stack icon over label so all 4 stay readable. */
+@container (max-width: 290px) {
+  .stage-step { padding: 3px 2px; font-size: 10px; }
+  .stage-step-head { flex-direction: column; gap: 2px; }
+}
+
+.stage-report {
+  margin: 0;
+  color: var(--ink-2);
+  font: 550 11.5px/1.35 var(--font-body);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.stage-report.is-unverified { color: var(--bad); }

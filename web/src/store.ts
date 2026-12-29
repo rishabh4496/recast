@@ -349,6 +349,37 @@ const sameJobItems = (a: Job["items"], b: Job["items"]) =>
     return item.target_id === other.target_id && item.name === other.name &&
       item.kind === other.kind && item.start === other.start && item.end === other.end;
   });
+const sameStageStates = (a: Job["stages"], b: Job["stages"]) => {
+  if (!a?.length && !b?.length) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((stage, index) => {
+    const other = b[index];
+    return stage.id === other.id && stage.label === other.label && stage.state === other.state;
+  });
+};
+const sameStageProgress = (a: Job["stages"], b: Job["stages"]) => {
+  if (!a?.length && !b?.length) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((stage, index) => {
+    const other = b[index];
+    return stage.progress === other.progress && stage.detail === other.detail;
+  });
+};
+const sameJobReport = (a: Job["report"], b: Job["report"]) => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.active_ranges === b.active_ranges &&
+    a.active_frames === b.active_frames &&
+    a.total_frames === b.total_frames &&
+    a.skipped_frames_pct === b.skipped_frames_pct &&
+    a.effective_fps === b.effective_fps &&
+    a.verified === b.verified &&
+    a.wall_s.scan === b.wall_s.scan &&
+    a.wall_s.prepass === b.wall_s.prepass &&
+    a.wall_s.swap === b.wall_s.swap &&
+    a.wall_s.finalize === b.wall_s.finalize &&
+    sameStringList(a.warnings, b.warnings);
+};
 const hasDiscreteJobChange = (before: Job, after: Job) =>
   before.state !== after.state ||
   before.message !== after.message ||
@@ -359,6 +390,9 @@ const hasDiscreteJobChange = (before: Job, after: Job) =>
   before.batch !== after.batch ||
   before.kind !== after.kind ||
   before.created !== after.created ||
+  (before.stage ?? null) !== (after.stage ?? null) ||
+  !sameStageStates(before.stages, after.stages) ||
+  !sameJobReport(before.report, after.report) ||
   !sameStringList(before.results, after.results) ||
   !sameStringList(before.targets, after.targets) ||
   !sameJobItems(before.items, after.items);
@@ -368,7 +402,8 @@ const sameJobProgress = (before: Job, after: Job) =>
   before.fps === after.fps &&
   before.elapsed === after.elapsed &&
   before.seconds_left === after.seconds_left &&
-  before.kept === after.kept;
+  before.kept === after.kept &&
+  sameStageProgress(before.stages, after.stages);
 const subscribeJobProgress = (listener: () => void) => {
   jobProgressListeners.add(listener);
   return () => { jobProgressListeners.delete(listener); };

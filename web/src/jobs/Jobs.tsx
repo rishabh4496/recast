@@ -3,6 +3,7 @@ import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Result, Target } from "../api/types";
 import { currentSelection, type Trim, useJobProgress, useStore, useTarget } from "../store";
 import { Button, Panel } from "../ui/ui";
+import { StageReportSummary, StageSteps } from "./StageSteps";
 import "./jobs.css";
 
 type StoreState = ReturnType<typeof useStore.getState>;
@@ -127,6 +128,7 @@ function Running() {
       <div className="job-bar" role="progressbar" aria-label="Swap progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
         <span className="job-bar-fill" style={{ "--progress": progress } as CSSProperties} />
       </div>
+      <StageSteps stages={job.stages} current={job.stage} />
       <p className="job-stats">
         <span>{describeProgress(job, photos)}</span>
         {job.fps > 0 && <span><span aria-hidden>⚡</span> {job.fps.toFixed(1)} fps</span>}
@@ -278,6 +280,7 @@ function UnfinishedRow({ job }: { job: Job }) {
         <span className="job-bar-fill job-bar-fill-static" style={{ "--progress": ratio } as CSSProperties} />
       </div>
       <p className="job-unfinished-meta">{progressText}</p>
+      <StageSteps stages={job.stages} current={job.stage} />
       <p className={`job-unfinished-reason${job.state === "error" ? " is-error" : ""}`}>{reason}</p>
       <JobPreview job={job} />
       <div className="job-unfinished-actions">
@@ -306,6 +309,7 @@ function Failure() {
   return (
     <section className="job-alert">
       <h3>That swap did not finish <span aria-hidden>⚠️</span></h3>
+      <StageSteps stages={latest.stages} current={latest.stage} />
       <p>{latest.message}</p>
     </section>
   );
@@ -340,6 +344,7 @@ function Shelf() {
 
   if (!newest.length) return null; // the launch button already says what to do
   const draft = newest.find((result) => result.name === viewing && result.draft);
+  const viewingJob = viewing ? jobs.find((job) => job.state === "done" && job.results.includes(viewing)) : undefined;
   const draftJob = draft && jobs.find((job) => job.kind === "draft" && job.state === "done" && job.results.includes(draft.name));
   const fullItems = jobs.filter((job) => job.kind === "swap" && (job.state === "queued" || job.state === "running")).flatMap((job) => job.items);
   const fullAlreadyQueued = Boolean(draftJob?.items.some((item) => fullItems.some((full) =>
@@ -352,6 +357,7 @@ function Shelf() {
             arrived={!calm && arrived.includes(result.name)} />
         ))}
       </ul>
+      {viewingJob?.report && <StageReportSummary report={viewingJob.report} className="job-report" />}
       {draft && (draftJob
         ? fullAlreadyQueued
           ? <p className="job-draft-full-hint">Full quality is already queued or running.</p>
