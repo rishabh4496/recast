@@ -26,6 +26,54 @@ import {
 import "./timeline.css";
 
 const SNAP_PX = 8;
+const TRIM_DRAG_THRESHOLD_PX = 3;
+
+type TimelinePoint = { x: number; y: number };
+
+/** Map a viewport point through the inverse homography of a projected rectangle. */
+function projectedLocalX(quad: readonly TimelinePoint[], x: number, y: number, width: number, height: number): number | null {
+  if (quad.length !== 4 || width <= 0 || height <= 0) return null;
+  const local = [
+    { x: 0, y: 0 },
+    { x: width, y: 0 },
+    { x: width, y: height },
+    { x: 0, y: height },
+  ];
+  const rows: number[][] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const from = quad[i];
+    const to = local[i];
+    rows.push([from.x, from.y, 1, 0, 0, 0, -to.x * from.x, -to.x * from.y, to.x]);
+    rows.push([0, 0, 0, from.x, from.y, 1, -to.y * from.x, -to.y * from.y, to.y]);
+  }
+
+  // Solve the eight homography coefficients with partial-pivot Gaussian elimination.
+  for (let column = 0; column < 8; column += 1) {
+    let pivot = column;
+    for (let row = column + 1; row < 8; row += 1) {
+      if (Math.abs(rows[row][column]) > Math.abs(rows[pivot][column])) pivot = row;
+    }
+    if (Math.abs(rows[pivot][column]) < 1e-9) return null;
+    [rows[column], rows[pivot]] = [rows[pivot], rows[column]];
+    const divisor = rows[column][column];
+    for (let cell = column; cell < 9; cell += 1) rows[column][cell] /= divisor;
+    for (let row = 0; row < 8; row += 1) {
+      if (row === column) continue;
+      const factor = rows[row][column];
+      for (let cell = column; cell < 9; cell += 1) rows[row][cell] -= factor * rows[column][cell];
+    }
+  }
+
+  const a = rows[0][8];
+  const b = rows[1][8];
+  const c = rows[2][8];
+  const g = rows[6][8];
+  const h = rows[7][8];
+  const denominator = g * x + h * y + 1;
+  if (!Number.isFinite(denominator) || Math.abs(denominator) < 1e-9) return null;
+  const mapped = (a * x + b * y + c) / denominator;
+  return Number.isFinite(mapped) ? mapped : null;
+}
 
 const SHORTCUTS: { keys: string; desc: string }[] = [
   { keys: "Space", desc: "Play or pause" },
@@ -133,6 +181,8 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
   });
 
   const draggingRef = useRef<"none" | "scrub" | "start" | "end">("none");
+  const activePointerIdRef = useRef<number | null>(null);
+  const trimPointerRef = useRef<{ edge: "start" | "end"; pointerId: number; startX: number; moved: boolean } | null>(null);
   const fps = safeFps(target.fps);
   const trimStart = clamp(trim[0], 0, Math.max(0, target.frames - 1));
   const trimEnd = clamp(trim[1], trimStart + 1, target.frames);
@@ -149,7 +199,9 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
       setViewportWidth(nextW);
       setView((prev) => resizeView(prev, target.frames, fps, nextW));
     };
-    apply(node.getBoundingClientRect().width);
+    // clientWidth is in layout pixels. getBoundingClientRect() includes the
+    // perspective tilt applied to the timeline's parent.
+    apply(node.clientWidth);
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) apply(entry.contentRect.width);
     });
@@ -194,6 +246,10 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     const node = trackAreaRef.current;
     if (!node) return;
     const onWheel = (event: WheelEvent) => {
+      if (draggingRef.current !== "none") {
+        event.preventDefault();
+        return;
+      }
       const rect = node.getBoundingClientRect();
       if (event.ctrlKey || event.metaKey) {
         event.preventDefault();
@@ -235,7 +291,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
 
   const jumpTo = useCallback((frame: number) => {
     const clamped = clamp(Math.round(frame), 0, target.frames - 1);
-    setFrame(clamped);
+    setFrame(clamped, true);
     setView((prev) => ensureFrameVisible(prev, clamped));
   }, [target.frames, setFrame]);
 
@@ -263,7 +319,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
         event.preventDefault();
         const step = event.shiftKey ? Math.max(1, Math.round(fps)) : 1;
         const next = state.frame + (key === "ArrowRight" ? step : -step);
-        state.setFrame(next);
+        state.setFrame(next, !event.repeat);
         setView((prev) => ensureFrameVisible(prev, clamp(next, 0, target.frames - 1)));
       } else if ((key === "[" || key === "]") && state.paintMode) {
         return; // the size of the brush, see Stage
@@ -301,28 +357,47 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     });
   }, []);
 
-  const localX = (clientX: number) => {
-    const rect = stageRef.current?.getBoundingClientRect();
-    if (!rect) return 0;
-    return clamp(clientX - rect.left, 0, rect.width);
+  const localX = (clientX: number, clientY: number) => {
+    const stage = stageRef.current;
+    if (!stage) return 0;
+    const layoutWidth = viewRef.current.width;
+    const corners = (["tl", "tr", "br", "bl"] as const).map((corner) => {
+      const marker = stage.querySelector<HTMLElement>(`[data-tl-corner="${corner}"]`);
+      if (!marker) return null;
+      const rect = marker.getBoundingClientRect();
+      return { x: rect.left, y: rect.top };
+    });
+    if (corners.every((point): point is TimelinePoint => point !== null)) {
+      const x = projectedLocalX(corners, clientX, clientY, layoutWidth, stage.clientHeight);
+      if (x !== null) return clamp(x, 0, layoutWidth);
+    }
+
+    const rect = stage.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return clamp((clientX - rect.left) * (layoutWidth / rect.width), 0, layoutWidth);
   };
 
   // Pointer scrubbing on ruler / strip overlay.
   const startScrub = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
+    if (draggingRef.current !== "none") return;
     if ((event.target as HTMLElement).closest(".tl-trim-handle, .tl-face-pin")) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
+    activePointerIdRef.current = event.pointerId;
     draggingRef.current = "scrub";
     if (useStore.getState().playing) setPlaying(false);
-    const x = localX(event.clientX);
+    const x = localX(event.clientX, event.clientY);
     const f = xToFrameIndex(viewRef.current, x);
-    setFrame(f);
+    setFrame(f, true);
     placeBubble(x, f, true, true);
   };
 
   const moveTrack = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const x = localX(event.clientX);
+    const gesture = draggingRef.current;
+    if (gesture === "start" || gesture === "end") return;
+    if (gesture === "scrub" && activePointerIdRef.current !== event.pointerId) return;
+    const x = localX(event.clientX, event.clientY);
     const f = xToFrameIndex(viewRef.current, x);
     if (draggingRef.current === "scrub") {
       setFrame(f);
@@ -333,12 +408,13 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
   };
 
   const endScrub = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (draggingRef.current !== "scrub") return;
+    if (draggingRef.current !== "scrub" || activePointerIdRef.current !== event.pointerId) return;
     draggingRef.current = "none";
+    activePointerIdRef.current = null;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    const x = localX(event.clientX);
+    const x = localX(event.clientX, event.clientY);
     const f = xToFrameIndex(viewRef.current, x);
     placeBubble(x, f, event.currentTarget.matches(":hover"), false);
   };
@@ -351,23 +427,26 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
 
   // Trim handle pointer drag with magnetic snap to playhead.
   const startTrimDrag = (edge: "start" | "end") => (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || draggingRef.current !== "none") return;
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.setPointerCapture(event.pointerId);
+    activePointerIdRef.current = event.pointerId;
     draggingRef.current = edge;
+    trimPointerRef.current = { edge, pointerId: event.pointerId, startX: event.clientX, moved: false };
     setSnappedEdge(null);
-    updateTrimFromPointer(edge, event.clientX);
   };
 
-  const updateTrimFromPointer = (edge: "start" | "end", clientX: number) => {
+  const updateTrimFromPointer = (edge: "start" | "end", clientX: number, clientY: number) => {
     const curView = viewRef.current;
-    const x = localX(clientX);
+    const x = localX(clientX, clientY);
     const curFrame = useStore.getState().frame;
     const [curStart, curEnd] = useStore.getState().trims[target.id] ?? [0, target.frames];
+    const isInView = (frame: number) => frame >= curView.start - 0.5 && frame <= curView.start + curView.span + 0.5;
 
     if (edge === "start") {
       const snapX = frameToX(curView, curFrame);
-      const snapped = Math.abs(x - snapX) <= SNAP_PX && curFrame < curEnd;
+      const snapped = Math.abs(x - snapX) <= SNAP_PX && curFrame < curEnd && isInView(curFrame);
       const next = snapped ? curFrame : clamp(Math.round(curView.start + (x / curView.width) * curView.span), 0, curEnd - 1);
       setSnappedEdge(snapped ? "start" : null);
       setTrim(target.id, [next, curEnd]);
@@ -375,7 +454,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     } else {
       const snapEnd = curFrame + 1;
       const snapX = frameToX(curView, snapEnd);
-      const snapped = Math.abs(x - snapX) <= SNAP_PX && snapEnd > curStart;
+      const snapped = Math.abs(x - snapX) <= SNAP_PX && snapEnd > curStart && isInView(snapEnd);
       const next = snapped ? snapEnd : clamp(Math.round(curView.start + (x / curView.width) * curView.span), curStart + 1, target.frames);
       setSnappedEdge(snapped ? "end" : null);
       setTrim(target.id, [curStart, next]);
@@ -384,19 +463,48 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
   };
 
   const moveTrimDrag = (edge: "start" | "end") => (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (draggingRef.current !== edge) return;
+    if (draggingRef.current !== edge || activePointerIdRef.current !== event.pointerId) return;
     event.stopPropagation();
-    updateTrimFromPointer(edge, event.clientX);
+    const gesture = trimPointerRef.current;
+    if (!gesture || gesture.edge !== edge || gesture.pointerId !== event.pointerId) return;
+    if (!gesture.moved && Math.abs(event.clientX - gesture.startX) < TRIM_DRAG_THRESHOLD_PX) return;
+    gesture.moved = true;
+    updateTrimFromPointer(edge, event.clientX, event.clientY);
   };
 
   const endTrimDrag = (edge: "start" | "end") => (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (draggingRef.current !== edge) return;
+    if (draggingRef.current !== edge || activePointerIdRef.current !== event.pointerId) return;
     event.stopPropagation();
+    const gesture = trimPointerRef.current;
+    const moved = gesture?.edge === edge && gesture.pointerId === event.pointerId && gesture.moved;
+    if (event.type === "pointerup" && gesture?.edge === edge && gesture.pointerId === event.pointerId) {
+      const distance = Math.abs(event.clientX - gesture.startX);
+      if (moved || distance >= TRIM_DRAG_THRESHOLD_PX) {
+        updateTrimFromPointer(edge, event.clientX, event.clientY);
+      } else {
+        // A click on a trim grip should still seek to the frame underneath it.
+        const x = localX(event.clientX, event.clientY);
+        const frame = xToFrameIndex(viewRef.current, x);
+        setPlaying(false);
+        setFrame(frame, true);
+      }
+    }
     draggingRef.current = "none";
+    activePointerIdRef.current = null;
+    trimPointerRef.current = null;
     setSnappedEdge(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+    setBubbleState((prev) => ({ ...prev, visible: false, scrubbing: false }));
+  };
+
+  const handleLostPointerCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (activePointerIdRef.current !== event.pointerId) return;
+    activePointerIdRef.current = null;
+    draggingRef.current = "none";
+    trimPointerRef.current = null;
+    setSnappedEdge(null);
     setBubbleState((prev) => ({ ...prev, visible: false, scrubbing: false }));
   };
 
@@ -444,6 +552,18 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
   const trimEndX = clamp(frameToX(view, trimEnd), -20, view.width + 20);
   const startVisible = trimStart >= view.start - 0.5 && trimStart <= view.start + view.span + 0.5;
   const endVisible = trimEnd >= view.start - 0.5 && trimEnd <= view.start + view.span + 0.5;
+
+  useEffect(() => {
+    const gesture = draggingRef.current;
+    if ((gesture === "start" && !startVisible) || (gesture === "end" && !endVisible)) {
+      activePointerIdRef.current = null;
+      trimPointerRef.current = null;
+      draggingRef.current = "none";
+      setSnappedEdge(null);
+      setBubbleState((prev) => ({ ...prev, visible: false, scrubbing: false }));
+    }
+  }, [startVisible, endVisible]);
+
   const faceX = faceFrame !== undefined ? playheadToX(view, faceFrame) : null;
   const faceVisible = faceX !== null && faceX >= -10 && faceX <= view.width + 10;
   const facePinX = faceX !== null ? clamp(faceX, 11, Math.max(11, view.width - 11)) : 0;
@@ -530,8 +650,13 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
           onPointerMove={moveTrack}
           onPointerUp={endScrub}
           onPointerCancel={endScrub}
+          onLostPointerCapture={handleLostPointerCapture}
           onPointerLeave={leaveTrack}
         >
+          <i className="tl-coordinate-anchor" data-tl-corner="tl" aria-hidden="true" />
+          <i className="tl-coordinate-anchor" data-tl-corner="tr" aria-hidden="true" />
+          <i className="tl-coordinate-anchor" data-tl-corner="br" aria-hidden="true" />
+          <i className="tl-coordinate-anchor" data-tl-corner="bl" aria-hidden="true" />
           <div className="tl-ruler" aria-hidden="true">
             {paintFrames.map((frame) => <i key={frame} className="tl-paint-pin" style={{ transform: `translate3d(${frameToX(view, frame).toFixed(1)}px, 0, 0) translateX(-50%)` }} />)}
             {ticks.map((tick, index) => (

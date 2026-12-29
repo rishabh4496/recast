@@ -391,6 +391,17 @@
   touch-action: none;
 }
 
+.tl-coordinate-anchor {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.tl-coordinate-anchor[data-tl-corner="tl"] { left: 0; top: 0; }
+.tl-coordinate-anchor[data-tl-corner="tr"] { right: 0; top: 0; }
+.tl-coordinate-anchor[data-tl-corner="br"] { right: 0; bottom: 0; }
+.tl-coordinate-anchor[data-tl-corner="bl"] { left: 0; bottom: 0; }
+
 /* Ruler */
 .tl-ruler {
   position: relative;

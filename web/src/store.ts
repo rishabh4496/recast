@@ -105,7 +105,7 @@ type Actions = {
   updateEdit(edit: EditJob): void;
   removeTarget(id: string): Promise<void>;
   selectTarget(id: string): void;
-  setFrame(frame: number): void; // clamped to the target
+  setFrame(frame: number, immediate?: boolean): void; // clamped to the target
   setPlaying(playing: boolean): void;
   setTrim(id: string, trim: Trim): void; // clamped, at least one frame long
   findFaces(): Promise<void>; // in the current frame; also switches to mode "selected"
@@ -407,15 +407,28 @@ export const useStore = create<State & Actions>()((set, get) => {
     get().toast(error instanceof Error ? error.message : String(error), "error");
   };
   const dropPreview = () => {
+    clearTimeout(previewTimer);
     previewRequest?.abort();
+    previewRequest = null;
     const { url } = get().preview;
     if (url) URL.revokeObjectURL(url);
     set({ preview: NO_PREVIEW });
   };
-  /** Ask for a fresh preview once things have been quiet for a moment. */
+  /** Clear stale timing/error text and abort any in-flight preview that no longer matches the stage. */
+  const stalePreview = () => {
+    previewRequest?.abort();
+    previewRequest = null;
+    const { preview } = get();
+    if (preview.loading || preview.error !== null || preview.seconds !== null) {
+      set({ preview: { ...preview, loading: false, error: null, seconds: null } });
+    }
+  };
+  /** Ask for a fresh preview once things have been quiet for a moment, or immediately when `delay <= 0`. */
   const touch = (delay = 280) => {
     clearTimeout(previewTimer);
-    if (get().livePreview && !get().playing && !get().comparing) previewTimer = window.setTimeout(() => void get().refreshPreview(), delay);
+    if (!get().livePreview || get().playing || get().comparing) return;
+    if (delay <= 0) void get().refreshPreview();
+    else previewTimer = window.setTimeout(() => void get().refreshPreview(), delay);
   };
   /** Put the setup of `targetId` on the stage. */
   const showSetup = (targetId: string | null) => {
@@ -429,13 +442,21 @@ export const useStore = create<State & Actions>()((set, get) => {
     const options = { ...old.options, ...patch.options }, codecs = catalogue.codecs[options.video_format];
     if (!codecs.includes(options.video_codec)) options.video_codec = codecs[0];
     const setup: Setup = { options, sourceId: patch.sourceId === undefined ? old.sourceId : patch.sourceId };
+    const changed = setup.sourceId !== old.sourceId ||
+      (Object.keys(options) as (keyof SwapOptions)[]).some((key) => options[key] !== old.options[key]);
     if (targetId && setups[targetId]) set({ setups: { ...setups, [targetId]: setup } });
     else {
       save("options", setup.options);
       set({ shared: setup });
     }
     showSetup(get().targetId);
-    touch();
+    if (!changed) return;
+    const current = get().targetId;
+    const affectsCurrent = targetId ? targetId === current : !current || !get().setups[current];
+    if (affectsCurrent) {
+      stalePreview();
+      touch();
+    }
   };
   /** Undo and redo: take the last state from one pile and put the present one on the other. */
   const stepPaint = (from: "paintPast" | "paintFuture", to: "paintPast" | "paintFuture") => {
@@ -445,6 +466,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       [from]: { ...get()[from], [targetId]: get()[from][targetId].slice(0, -1) }, paint: { ...paint, [targetId]: state },
       [to]: { ...get()[to], [targetId]: [...(get()[to][targetId] ?? []), paint[targetId] ?? []] },
     } as Partial<State>);
+    stalePreview();
     touch();
   };
   /** Setups must not point at faces that are gone. */
@@ -856,7 +878,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         await api.deleteSource(id);
         const sources = get().sources.filter((source) => source.id !== id);
         checkSources(sources);
-        if (sources.length) touch(); else dropPreview();
+        if (sources.length) { stalePreview(); touch(); } else dropPreview();
       } catch (error) { fail(error); }
     },
     selectSource: (sourceId) => change(get().targetId, { sourceId }),
@@ -866,7 +888,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       set({ sources });
       try {
         await api.orderSources(sources.map((source) => source.id));
-        if (get().options?.mode === "in_order") touch();
+        if (get().options?.mode === "in_order") { stalePreview(); touch(); }
       } catch (error) { set({ sources: before }); fail(error); }
     },
 
@@ -944,13 +966,14 @@ export const useStore = create<State & Actions>()((set, get) => {
       showSetup(targetId);
       touch(0);
     },
-    setFrame(frame) {
+    setFrame(frame, immediate = false) {
       const target = get().targets.find((t) => t.id === get().targetId);
       if (!target) return;
       const next = clamp(Math.round(frame), 0, target.frames - 1);
       if (next === get().frame) return;
+      stalePreview();
       set({ frame: next });
-      touch();
+      touch(immediate ? 0 : undefined);
     },
     setPlaying(playing) {
       const target = get().targets.find((t) => t.id === get().targetId);
@@ -981,6 +1004,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     assign(faceId, sourceId) {
       const { [faceId]: _, ...rest } = get().assignments;
       set({ assignments: sourceId ? { ...rest, [faceId]: sourceId } : rest });
+      stalePreview();
       touch();
     },
 
@@ -1001,7 +1025,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       if (jobs.some((job) => job.state === "running")) return;
       previewRequest?.abort();
       const request = (previewRequest = new AbortController());
-      set({ preview: { ...get().preview, loading: true, error: null } });
+      set({ preview: { ...get().preview, loading: true, error: null, seconds: null } });
       try {
         const { blob, seconds } = await api.preview(selection, targetId, frame, request.signal, usefulPaint(get().paint[targetId]));
         if (request !== previewRequest || request.signal.aborted) return;
@@ -1010,7 +1034,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         if (old) window.setTimeout(() => URL.revokeObjectURL(old), 1000); // it may still be fading out
       } catch (error) {
         if (request !== previewRequest || request.signal.aborted) return;
-        set({ preview: { ...get().preview, loading: false, error: error instanceof ApiError ? error.message : String(error) } });
+        set({ preview: { ...get().preview, loading: false, error: error instanceof ApiError ? error.message : String(error), seconds: null } });
       }
     },
 
@@ -1048,6 +1072,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         paint: { ...paint, [targetId]: after }, paintFuture: { ...paintFuture, [targetId]: [] },
         paintPast: { ...paintPast, [targetId]: [...(paintPast[targetId] ?? []), before].slice(-100) },
       });
+      stalePreview();
       touch();
     },
     undoPaint() { stepPaint("paintPast", "paintFuture"); },
@@ -1055,8 +1080,13 @@ export const useStore = create<State & Actions>()((set, get) => {
     setOwnSetup(id, own) {
       const { shared, setups } = get(), { [id]: old, ...rest } = setups;
       if (!shared || own === Boolean(old)) return;
+      const beforeOptions = get().options, beforeSource = get().sourceId;
       set({ setups: own ? { ...setups, [id]: shared } : rest });
-      if (id === get().targetId) { showSetup(id); touch(); }
+      if (id === get().targetId) {
+        showSetup(id);
+        if (get().options !== beforeOptions || get().sourceId !== beforeSource) stalePreview();
+        touch();
+      }
     },
     editClips(ids, patch) {
       const { targets, setups } = get(), own = targets.some((target) => !setups[target.id] && !ids.includes(target.id));
@@ -1069,9 +1099,13 @@ export const useStore = create<State & Actions>()((set, get) => {
     copySetup(from, to) {
       const { shared, setups } = get(), setup = setups[from] ?? shared;
       if (!setup) return;
+      const beforeOptions = get().options, beforeSource = get().sourceId;
       set({ setups: { ...setups, ...Object.fromEntries(to.filter((id) => id !== from).map((id) => [id, setup])) } });
       showSetup(get().targetId);
-      touch();
+      if (get().options !== beforeOptions || get().sourceId !== beforeSource) {
+        stalePreview();
+        touch();
+      }
     },
     setSkipped: (id, skipped) => set({ skipped: { ...get().skipped, [id]: skipped } }),
     async duplicateTarget(id) {
@@ -1144,7 +1178,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
     setComparing(on) {
       set({ comparing: on });
-      if (on) { previewRequest?.abort(); clearTimeout(previewTimer); set({ preview: { ...get().preview, loading: false } }); } else touch(0);
+      if (on) { previewRequest?.abort(); previewRequest = null; clearTimeout(previewTimer); set({ preview: { ...get().preview, loading: false } }); } else touch(0);
     },
     async forgetJob(id) {
       try { await api.forgetJob(id); } catch (error) { fail(error); }
@@ -1198,6 +1232,7 @@ export const useStore = create<State & Actions>()((set, get) => {
           checkSources(sources);
           await api.deleteSource(old.id);
           await api.orderSources(sources.map((item) => item.id));
+          stalePreview();
           touch();
         } else {
           set({ sources: [...get().sources, source] });

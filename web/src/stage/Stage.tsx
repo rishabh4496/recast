@@ -133,6 +133,7 @@ function Status() {
   const picking = useStore((s) => s.options?.mode === "selected"), ready = useStore((s) => currentSelection(s) !== null);
   const refresh = useStore((s) => s.refreshPreview);
   const job = useRunningJob();
+  const matchesFrame = useStore((s) => !s.playing && s.preview.key !== null && s.preview.key === `${s.targetId}:${s.frame}`);
   const [emoji, text] = engine.state !== "ready" ? ["⏳", engine.message]
     : playing ? ["🎬", "Playing the original"]
     : job ? ["🚀", "Preview waits for the swap"]
@@ -140,7 +141,7 @@ function Status() {
     : preview.loading ? ["🪄", "Swapping this frame"]
     : preview.error ? ["⚠️", preview.error]
     : !live ? ["⚪", "Live preview is off"]
-    : preview.seconds !== null ? ["⚡", `Swapped in ${preview.seconds.toFixed(2)} s`] : ["✨", "Ready"];
+    : matchesFrame && preview.seconds !== null ? ["⚡", `Swapped in ${preview.seconds.toFixed(2)} s`] : ["✨", "Ready"];
   return (
     <div className="stage-bar stage-status stage-ui">
       <p role="status" title={text}><span aria-hidden className={preview.loading ? "is-busy" : ""}>{emoji}</span> {text}</p>
