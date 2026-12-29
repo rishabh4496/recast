@@ -7,6 +7,7 @@ ONNX export: huggingface.co/edgetools/transnetv2
 """
 import hashlib
 import os
+from contextlib import nullcontext
 
 import cv2
 import numpy as np
@@ -57,8 +58,9 @@ class Cuts:
     `add` the `small` of every frame and `finish` once. `known` says for how many
     frames from the first the answer in `starts()` will not change any more."""
 
-    def __init__(self, model=None):
+    def __init__(self, model=None, turn=nullcontext):
         self.model = model
+        self.turn = turn        # held while the graphics card is used, see ProcessMgr._gpu_turn
         self.held, self.likely = [], []     # thumbnails of the next windows, one number per frame
         self.count = 0
         self.known = 0
@@ -85,9 +87,10 @@ class Cuts:
         return [c for c in self._starts if c < self.count]
 
     def _window(self):
-        model = self.model = self.model or _model()
         stack = np.asarray(self.held[:WINDOW], np.float32)[None]
-        single = model.run(None, {model.get_inputs()[0].name: stack})[0]
+        with self.turn():
+            model = self.model = self.model or _model()
+            single = model.run(None, {model.get_inputs()[0].name: stack})[0]
         del self.held[:STEP]
         for value in np.ravel(single)[EDGE:EDGE + STEP]:
             number = len(self.likely)

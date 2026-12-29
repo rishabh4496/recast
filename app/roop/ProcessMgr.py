@@ -11,7 +11,7 @@ from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.paint import match as match_paint
 from roop.parts import WARM_UP, Parts, fingerprint
 from roop.prescan import ranges_of, scan
-from roop.shots import release as release_shots
+from roop.shots import Cuts, release as release_shots
 from roop.frame_times import go_to
 from roop.light import match_light
 from roop.steady import Link, steady
@@ -890,6 +890,7 @@ class ProcessMgr():
             cap.release()
             found = scan((frame for frame, _ in self._frames(source_video, frame_start, frame_end)), self._face_probe(),
                          total, fps, stopped=lambda: not roop.globals.processing, decided=gate.decided,
+                         cuts=Cuts(turn=_gpu_turn),
                          progress=lambda done, of: self._stage('scan', 'running', done / max(of, 1)))
             if found is not None:
                 mask, cuts = found

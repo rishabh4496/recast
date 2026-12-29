@@ -154,5 +154,22 @@ class StagesTest(unittest.TestCase):
         self.assertIsNone(stages.info())
 
 
+
+class GpuTurnTest(unittest.TestCase):
+    def test_the_shot_model_waits_for_its_turn(self):
+        lock, held = threading.Lock(), []
+
+        class Model(FakeModel):
+            def run(self, _, feed):
+                held.append(lock.locked())
+                return super().run(_, feed)
+
+        cuts = shots.Cuts(Model(), turn=lambda: lock)
+        for frame in clip((120, 40, True)):
+            cuts.add(shots.small(frame))
+        cuts.finish()
+        self.assertTrue(held and all(held))
+
+
 if __name__ == "__main__":
     unittest.main()
