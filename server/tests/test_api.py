@@ -50,7 +50,7 @@ class FakeEngine(Engine):
         return frame
 
     def run(self, items, output_dir, options, face_sets, target_faces, on_progress, draft=False):
-        for path, _, _, _, self.paints in items:
+        for path, start, end, _, self.paints in items:
             self.ran.append(path.stem)
             on_progress(1)
             while not self.release.wait(0.01):
@@ -59,7 +59,22 @@ class FakeEngine(Engine):
                     return 0
             if self.fail:
                 raise EngineError(self.fail)
-            (Path(output_dir) / path.name).write_bytes(path.read_bytes())
+            output = Path(output_dir) / path.name
+            if path.suffix.lower() in {".avi", ".mp4", ".mkv", ".mov", ".webm"}:
+                capture = cv2.VideoCapture(str(path))
+                fps = capture.get(cv2.CAP_PROP_FPS) or 25
+                width, height = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)), int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                writer = cv2.VideoWriter(str(output), cv2.VideoWriter_fourcc(*"MJPG"), fps, (width, height))
+                capture.set(cv2.CAP_PROP_POS_FRAMES, start)
+                for _ in range(max(0, end - start)):
+                    ok, frame = capture.read()
+                    if not ok:
+                        break
+                    writer.write(frame)
+                capture.release()
+                writer.release()
+            else:
+                output.write_bytes(path.read_bytes())
         return 0
 
 

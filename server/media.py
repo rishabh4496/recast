@@ -1,9 +1,11 @@
 """Uploaded pictures and videos: what they are, and how to read one frame."""
 import atexit
+import errno
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -758,13 +760,30 @@ def open_target(target_id, name, path: Path, publish=None, workspace=None):
     return target
 
 
-def save_result(source: Path, folder: Path, name: str):
+def save_result(source: Path, folder: Path, name: str, promote=None):
     """Move a finished file to `folder` as `name`, never replacing another one."""
     folder.mkdir(parents=True, exist_ok=True)
     stem, ext = os.path.splitext(name)
     for number in range(1, 10000):
         target = folder / (name if number == 1 else f"{stem} ({number}){ext}")
         if not target.exists():
-            shutil.move(source, target)
+            if promote is None:
+                shutil.move(source, target)
+            else:
+                try:
+                    promote(source, target)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    # A render folder and the output library can be on different volumes. Copy into
+                    # a private file beside the destination, then atomically promote that file.
+                    handle, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=folder)
+                    os.close(handle)
+                    try:
+                        shutil.copy2(source, temporary)
+                        promote(temporary, target)
+                        Path(source).unlink()
+                    finally:
+                        Path(temporary).unlink(missing_ok=True)
             return target
     raise MediaError("Too many results with the same name")
