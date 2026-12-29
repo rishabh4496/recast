@@ -17,6 +17,15 @@ from pathlib import Path
 TORCH_LINE = "torch==2.7.0 torchvision==0.22.0"
 TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
 INSIGHTFACE_WHEEL = "app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl"
+# The optional faster engine (TensorRT RTX). Its own folder, so app/env and its onnxruntime are never touched.
+TENSORRT_STEP = "TensorRT RTX"
+TENSORRT_DIR = "app/optional/tensorrt-rtx"
+TENSORRT_MINIMUM_FREE = 1024 ** 3  # about 0.2 GB of downloads, plus room to unpack
+TENSORRT_PACKAGES = [  # --no-deps: every dependency is listed here, numpy comes from app/env
+    "onnxconverter-common==1.16.0",
+    "tensorrt-rtx-cu12-libs==1.8.2.18",
+    "tensorrt-rtx-cu12-bindings==1.8.2.18",
+]
 STANDARD_MODELS = [
     "hyperswap_zero_256.onnx",
     "GPEN-BFR-256.onnx",
@@ -342,6 +351,39 @@ def _nearest_existing(path):
     return path
 
 
+def _canonical(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def tensorrt_satisfied(target):
+    """True when every optional package is in the folder, at its pinned version."""
+    if not Path(target).is_dir():
+        return False
+    found = {}
+    for dist in importlib.metadata.distributions(path=[str(target)]):
+        found[_canonical(dist.metadata["Name"] or "")] = dist.version
+    for requirement in TENSORRT_PACKAGES:
+        name, _, version = requirement.partition("==")
+        if _canonical(name) not in found or (version and found[_canonical(name)] != version):
+            return False
+    return True
+
+
+def remove_tensorrt(root):
+    """Delete the optional faster engine. Recast's own engine is not touched."""
+    target = Path(root) / TENSORRT_DIR
+    if not target.exists():
+        print(f"✔ {TENSORRT_STEP} is not installed", flush=True)
+        return 0
+    try:
+        shutil.rmtree(target)
+    except OSError:
+        print(f"Error: {TENSORRT_STEP} files are in use. Stop the faster engine and try again.", flush=True)
+        return 1
+    print(f"✔ {TENSORRT_STEP} removed", flush=True)
+    return 0
+
+
 class Setup:
     """Plan, run, and stamp the package, page, and model setup steps."""
 
@@ -353,6 +395,7 @@ class Setup:
         self.log = None
         self.last_tail = []
         self.now = None     # the step that runs
+        self.tensorrt = False  # True: install or repair the optional faster engine
 
     def _log_command(self, command, cwd):
         self.log.write("$ " + subprocess.list2cmdline(command) + "\n")
@@ -374,7 +417,7 @@ class Setup:
     def _commands(self, name, commands):
         for command, cwd in commands:
             result = self._log_command(command, cwd)
-            if result.code and name in ("Python packages", "Page packages") and NETWORK_FAILURE.search("\n".join(result.lines)):
+            if result.code and name in ("Python packages", "Page packages", TENSORRT_STEP) and NETWORK_FAILURE.search("\n".join(result.lines)):
                 result = self._log_command(command, cwd)
             if result.code:
                 self.last_tail = result.lines[-25:]
@@ -487,6 +530,29 @@ class Setup:
             ),
         ]
 
+    def _tensorrt_step(self):
+        target = self.root / TENSORRT_DIR
+
+        def install():
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+            except OSError as exc:
+                raise SetupFailure(f"{TENSORRT_STEP} files are in use. Stop the faster engine and try again.") from exc
+            command = pip_install() + ["--no-deps", "--target", str(target), *TENSORRT_PACKAGES]
+            self._commands(TENSORRT_STEP, [(command, self.root)])
+
+        return Step(
+            TENSORRT_STEP,
+            fingerprint(self.root, [], (*TENSORRT_PACKAGES, python_version())),
+            target / ".recast-setup-tensorrt.json",
+            target,
+            TENSORRT_MINIMUM_FREE,
+            lambda: tensorrt_satisfied(target),
+            install,
+            lambda: tensorrt_satisfied(target),
+        )
+
     def _rotate_log(self):
         folder = self.root / "data/logs"
         folder.mkdir(parents=True, exist_ok=True)
@@ -526,11 +592,20 @@ class Setup:
                 old_state = {}
             revision = self._revision()
             steps = self._steps()
+            if self.tensorrt or (self.root / TENSORRT_DIR).is_dir():
+                steps.append(self._tensorrt_step())
             self.screen.begin([step.name for step in steps])
             self._show_new_commits(old_state.get("revision"), revision)
             python_changed = False
             for index, step in enumerate(steps):
                 force = all_steps or (step.name == "Models and engine" and python_changed)
+                if step.name == TENSORRT_STEP and not self.tensorrt:
+                    # Updates never fail for an optional part: the main app still works without it.
+                    try:
+                        self._apply(step, force)
+                    except SetupFailure:
+                        self.screen.output(step.name, "not updated this time; Recast still works without it")
+                    continue
                 changed = self._apply(step, force)
                 if index < 2 and changed:
                     python_changed = True
@@ -576,10 +651,16 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Set up only the parts of Recast that changed.")
     parser.add_argument("--all", action="store_true", help="repair every setup step")
+    parser.add_argument("--tensorrt", action="store_true", help="install or repair the optional faster engine")
+    parser.add_argument("--remove-tensorrt", action="store_true", help="delete the optional faster engine")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
+    if args.remove_tensorrt:
+        return remove_tensorrt(root)
     fresh = not (root / "web/dist/index.html").is_file()
-    return Setup(root, choose_screen(root, "Installing Recast" if fresh else "Updating Recast")).run(args.all)
+    runner = Setup(root, choose_screen(root, "Installing Recast" if fresh else "Updating Recast"))
+    runner.tensorrt = args.tensorrt
+    return runner.run(args.all)
 
 
 if __name__ == "__main__":

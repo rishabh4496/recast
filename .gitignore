@@ -21,6 +21,7 @@ logs
 # App runtime directories (also covered by app/.gitignore)
 app/env
 app/models
+app/optional
 app/temp
 app/output
 app/config.yaml

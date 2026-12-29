@@ -74,7 +74,10 @@ class Enhance_GPEN():
         if face.shape[0] > size:
             face = resized(face, size)
         if session.get_inputs()[0].name == 'face':     # see gpen_graph.py
-            return session.run([kind], {'face': face[None]})[0][0]
+            result = session.run([kind], {'face': face[None]})[0][0]
+            if result.dtype != np.uint8:
+                result = np.rint(result).clip(0, 255).astype(np.uint8)
+            return result
 
         planes = cv2.dnn.blobFromImage(
             resized(face, size), scalefactor=1 / 127.5,

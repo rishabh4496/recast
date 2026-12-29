@@ -187,6 +187,13 @@ class LockedSession:
 
 
 def create_inference_session(model_path: str, sess_options, providers) -> Any:
+    """The faster engine (TensorRT RTX) when it is on and ready for this model; otherwise the session as before."""
+    from roop import faster
+    folder = resolve_relative_path('../optional/tensorrt-rtx')
+    return faster.session(model_path, providers, lambda: _plain_session(model_path, sess_options, providers), folder)
+
+
+def _plain_session(model_path: str, sess_options, providers) -> Any:
     """Thin wrapper around onnxruntime.InferenceSession that logs when the
     TensorRT execution provider is compiling a fresh engine for a model.
     First use per model/resolution can take several minutes (see README.md

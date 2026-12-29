@@ -223,6 +223,17 @@ It costs next to no time and hardly changes the likeness; 0% turns it off.
 
 Models that are not part of the default settings are downloaded when they are first used.
 
+## Faster engine (TensorRT), optional
+
+On an NVIDIA RTX card, Recast can run its models with TensorRT RTX instead of CUDA.
+
+1. Open **Settings**, **Engine**, and press **Install faster engine**. It downloads about 0.2 GB from the official package index into `app/optional`, under NVIDIA's licence.
+2. Choose **TensorRT RTX** under *Processing engine* and restart Recast. The first start takes longer, because every model is prepared for your card once.
+
+Precision: **Mixed** (the default) uses half precision where the picture stays nearly the same, **FP32** keeps full precision, **FP16** uses half precision nearly everywhere.
+
+Measured on an RTX 4070 with two faces at 720p and the standard settings: CUDA about 10 frames per second, TensorRT about 14, in Mixed and in FP32 alike. Other videos and cards differ. A model that TensorRT cannot run stays on CUDA.
+
 ## Use it from a program
 
 Everything the page does goes through `http://127.0.0.1:8600/api`; the full list is at

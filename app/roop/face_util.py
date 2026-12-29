@@ -12,7 +12,7 @@ from insightface.model_zoo.scrfd import SCRFD
 from skimage import transform as trans
 from roop.any_angle import find_faces, measure
 from roop.fast_models import open_model
-from roop.utilities import LockedSession, resolve_relative_path
+from roop.utilities import LockedSession, create_inference_session, resolve_relative_path
 
 SCANNER_FILE = 'scrfd_34g_gnkps.onnx'
 FACE_ANALYSER = None
@@ -55,7 +55,22 @@ def get_face_analyser() -> Any:
                 det_size=(640, 640) if roop.globals.default_det_size else (320, 320),
                 det_thresh=desired_thresh,
             )
-            for model in FACE_ANALYSER.models.values():
+            files = {
+                'detection': 'det_10g.onnx',
+                'recognition': 'w600k_r50.onnx',
+                'landmark_2d_106': '2d106det.onnx',
+                'landmark_3d_68': '1k3d68.onnx',
+            }
+            for name, model in FACE_ANALYSER.models.items():
+                if not roop.globals.CFG.force_cpu and roop.globals.tensorrt_wanted:
+                    path = getattr(model, 'model_file', None) or getattr(model.session, '_model_path', None)
+                    if not path:
+                        path = resolve_relative_path(f'../models/buffalo_l/{files.get(name, "")}')
+                    if path and os.path.isfile(path):
+                        try:
+                            model.session = create_inference_session(path, None, roop.globals.execution_providers)
+                        except Exception as exc:
+                            print(f'[face_util] {os.path.basename(path)} stays on CUDA: {exc!r}')
                 model.session = LockedSession(model.session)
             # Places 68 points much more steadily than the detector does its five,
             # also on faces seen from the side, above or below.

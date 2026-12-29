@@ -126,6 +126,11 @@ export type ServerSettings = {
   keep_models: boolean;
   output_dir: string; // what was typed; empty for the standard folder
   output_folder: string; // the folder in use, read only
+  engine: "cuda" | "tensorrt"; // tensorrt: the optional faster engine, once installed; applies after a restart
+  precision: "mixed" | "fp32" | "fp16"; // of the faster engine; applies after a restart
+  faster_installed: boolean; // the faster engine files are in place
+  faster_busy: boolean; // installing or removing right now
+  faster_note: string; // "on", "off", or why the faster engine is not used
 };
 type Size = { count: number; bytes: number };
 export type Storage = { results: Size; uploads: Size; facesets: Size; models: Size; free: number };

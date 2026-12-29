@@ -25,7 +25,7 @@ from roop.gpen_graph import lean_gpen
 from roop.utilities import create_inference_session, resolve_relative_path
 
 # Raise this when a rewrite below changes, so old files are built again.
-_VERSION = 2
+_VERSION = 4
 _BUILD_LOCK = threading.Lock()
 
 

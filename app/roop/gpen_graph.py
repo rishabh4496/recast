@@ -204,8 +204,10 @@ def _gpen(net, w, picture):
 
 def _picture_in(net, name):
     """8-bit BGR rows -> RGB planes from -1 to 1."""
-    x = net.add('Gather', net.add('Transpose', name, perm=[0, 3, 1, 2]), net.ints(2, 1, 0), axis=1)
-    x = net.add('Div', net.cast(x, np.float32), net.weight(127.5))
+    # TensorRT's ONNX parser does not accept Transpose on UInt8 tensors.
+    x = net.add('Gather', net.add('Transpose', net.cast(name, np.float32), perm=[0, 3, 1, 2]),
+                net.ints(2, 1, 0), axis=1)
+    x = net.add('Div', x, net.weight(127.5))
     return net.add('Sub', x, net.weight(1.0))
 
 
@@ -222,10 +224,10 @@ def _shrunk(net, x, side):
 
 
 def _picture_out(net, x, name):
-    """RGB planes from -1 to 1 -> 8-bit BGR rows."""
+    """RGB planes from -1 to 1 -> integer-valued float BGR rows."""
     x = net.add('Mul', net.add('Add', net.cast(x, np.float32), net.weight(1.0)), net.weight(127.5))
     x = net.add('Clip', net.add('Round', x), net.weight(0.0), net.weight(255.0))
-    x = net.add('Gather', net.cast(x, np.uint8), net.ints(2, 1, 0), axis=1)
+    x = net.add('Gather', x, net.ints(2, 1, 0), axis=1)
     return net.add('Transpose', x, perm=[0, 2, 3, 1], name=name)
 
 
@@ -246,4 +248,4 @@ def lean_gpen(model):
     missing = net.add('Conv', missing, net.weight(blur), group=3, kernel_shape=[3, 3])
     _picture_out(net, net.add('Add', result, _resized(net, missing, w.size, 'linear')), 'detail')
     return net.model([('face', np.uint8, [1, 'side', 'side', 3])],
-                     [(name, np.uint8, [1, w.size, w.size, 3]) for name in ('result', 'detail')])
+                     [(name, np.float32, [1, w.size, w.size, 3]) for name in ('result', 'detail')])

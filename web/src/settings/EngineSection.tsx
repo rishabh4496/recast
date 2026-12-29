@@ -1,6 +1,8 @@
 import { useEffect, useId, useState, type CSSProperties } from "react";
+import { api } from "../api/client";
+import type { ServerSettings } from "../api/types";
 import { useStore } from "../store";
-import { Button, Toggle } from "../ui/ui";
+import { Button, Segmented, Toggle } from "../ui/ui";
 import { formatBytes } from "./format";
 
 const NORMAL_THREADS = 2;
@@ -28,6 +30,29 @@ export function EngineSection() {
   const setKeep = async (keep_models: boolean) => {
     if (!useStore.getState().settings) return;
     await changeSettings({ keep_models });
+  };
+
+  const [notice, setNotice] = useState<string | null>(null);
+  const installed = settings?.faster_installed ?? false;
+  const busy = settings?.faster_busy ?? false;
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setInterval(() => { void api.settings().then((s) => useStore.setState({ settings: s })).catch(() => undefined); }, 2000);
+    return () => clearInterval(timer);
+  }, [busy]);
+  const chooseEngine = (choice: "cuda" | "tensorrt") => {
+    if (choice === "tensorrt" && !installed) { setNotice("Install the faster engine first. Until then Recast uses CUDA."); return; }
+    setNotice(null);
+    void changeSettings({ engine: choice });
+  };
+  const changeFaster = async (action: "install" | "remove") => {
+    setNotice(null);
+    try {
+      const next = action === "install" ? await api.installFaster() : await api.removeFaster();
+      useStore.setState({ settings: next });
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "The faster engine could not be changed.");
+    }
   };
 
   return (
@@ -62,8 +87,53 @@ export function EngineSection() {
           </div>
         )}
       </div>
+      <div className="set-block">
+        <h3 className="set-h3">Processing engine</h3>
+        {settings ? (
+          <div className="set-card set-stack">
+            <Segmented label="Processing engine" value={settings.engine} onChange={chooseEngine} options={[
+              { value: "cuda", label: "CUDA", emoji: "🟢", hint: "The normal engine. Always works." },
+              { value: "tensorrt", label: "TensorRT RTX", emoji: "⚡", hint: "Faster on RTX cards. Needs the optional install." },
+            ]} />
+            <p className="set-hint" role="status">{engineLine(settings, installed)}</p>
+            {notice && <p className="set-hint" role="alert">{notice}</p>}
+            {settings.engine === "tensorrt" && installed && (
+              <>
+                <Segmented label="Precision" value={settings.precision} onChange={(precision) => void changeSettings({ precision })} options={[
+                  { value: "mixed", label: "Mixed", emoji: "🎯", hint: "Fastest with nearly the same picture. Recommended." },
+                  { value: "fp32", label: "FP32", emoji: "🔬", hint: "Full precision. Slower." },
+                  { value: "fp16", label: "FP16", emoji: "🪶", hint: "Half precision everywhere. Masks and faces can differ visibly." },
+                ]} />
+                <p className="set-hint">A new precision applies after Recast restarts, and its first start takes longer.</p>
+              </>
+            )}
+            {busy ? (
+              <p className="set-hint" role="status">Working on the faster engine. This can take a few minutes.</p>
+            ) : installed ? (
+              <div>
+                <Button look="ghost" emoji="🗑️" disabled={settings.faster_note === "on"} onClick={() => void changeFaster("remove")}>Remove faster engine</Button>
+                {settings.faster_note === "on" && <p className="set-hint">Restart Recast before removing it.</p>}
+              </div>
+            ) : (
+              <div>
+                <Button look="soft" emoji="📦" onClick={() => void changeFaster("install")}>Install faster engine</Button>
+                <p className="set-hint">Optional. It downloads about 0.2 GB and needs 1 GB free. Recast works without it.</p>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </div>
     </section>
   );
+}
+
+function engineLine(s: ServerSettings, installed: boolean) {
+  const running = s.faster_note === "on";
+  if (s.engine === "cuda") return running ? "Swaps use the faster engine until Recast restarts." : "Swaps use CUDA. This is the normal choice.";
+  if (!installed) return "Install the faster engine first. Until then Recast uses CUDA.";
+  if (running) return "Swaps use the faster engine.";
+  if (s.faster_note === "off") return "Applies after Recast restarts.";
+  return `Recast uses CUDA. Reason: ${s.faster_note}`;
 }
 
 function EngineFact({ tone, label, line }: { tone: "ok" | "hot" | "bad"; label: string; line: string }) {

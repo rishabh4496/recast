@@ -4,7 +4,7 @@ import os
 import threading
 import uuid
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
@@ -17,6 +17,8 @@ class AppSettings(BaseModel):
     threads: Annotated[int, Field(ge=1, le=8)] = 2
     keep_models: bool = True  # faster next swap, but the graphics memory stays in use
     output_dir: str = ""  # empty: data/output
+    engine: Literal["cuda", "tensorrt"] = "cuda"  # tensorrt: the optional faster engine, once installed; applies after a restart
+    precision: Literal["mixed", "fp32", "fp16"] = "mixed"  # of the faster engine
 
     @field_validator("output_dir")
     @classmethod

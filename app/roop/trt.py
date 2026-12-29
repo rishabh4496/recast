@@ -1,0 +1,609 @@
+"""Small native TensorRT ONNX session with an ONNX Runtime-like surface.
+
+TensorRT is imported only when a session is constructed, so importing this file
+does not make the rest of Recast depend on TensorRT.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Mapping
+
+
+_DLL_HANDLES = []
+_DLL_LOCK = threading.Lock()
+_BUILD_LOCKS = {}
+_BUILD_LOCKS_LOCK = threading.Lock()
+_CACHE_SAVE_LOCKS = {}
+_CACHE_SAVE_LOCKS_LOCK = threading.Lock()
+_GRAPH_REWRITE_VERSION = 7
+
+
+def _file_hash(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(8 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _add_dll_dirs(package_dir):
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+    package_dir = Path(package_dir).resolve()
+    with _DLL_LOCK:
+        seen = {str(p) for p in getattr(_add_dll_dirs, "_seen", set())}
+        paths = {str(p.parent) for p in package_dir.rglob("*.dll")}
+        for path in paths - seen:
+            _DLL_HANDLES.append(os.add_dll_directory(path))
+            seen.add(path)
+        _add_dll_dirs._seen = seen
+
+
+def _runtime_identity(torch):
+    gpu = "unknown-gpu"
+    driver = "unknown-driver"
+    try:
+        gpu = torch.cuda.get_device_name(0)
+    except Exception:
+        pass
+    try:
+        row = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            text=True, stderr=subprocess.DEVNULL, timeout=3,
+        ).splitlines()[0]
+        driver = row.strip()
+    except Exception:
+        pass
+    safe = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_") or "unknown"
+    return safe(gpu), safe(driver)
+
+
+def _shape_key(shapes):
+    parts = []
+    for name, profile in sorted(shapes.items()):
+        raw_name = re.sub(r"[^A-Za-z0-9_.=-]+", "_", name)
+        if isinstance(profile, Mapping):
+            dims = ["x".join(map(str, profile[k])) for k in ("min", "opt", "max")]
+            parts.append(f"{raw_name}=min{dims[0]}_opt{dims[1]}_max{dims[2]}")
+        else:
+            parts.append(f"{raw_name}={'x'.join(map(str, profile))}")
+    raw = "-".join(parts)
+    return re.sub(r"[^A-Za-z0-9_.=-]+", "_", raw) or "static"
+
+
+def _repair_mixed_constant_types(model):
+    """Match scalar Constant types to their all-half elementwise consumers."""
+    import copy
+    import onnx
+    from onnx import numpy_helper
+
+    dtypes = {value.name: value.data_type for value in model.graph.initializer}
+    for value in list(model.graph.input) + list(model.graph.output) + list(model.graph.value_info):
+        if value.type.HasField("tensor_type"):
+            dtypes[value.name] = value.type.tensor_type.elem_type
+
+    consumers = {}
+    for node in model.graph.node:
+        for name in node.input:
+            consumers.setdefault(name, []).append(node)
+        if node.op_type == "Constant":
+            tensor = next((attr.t for attr in node.attribute if attr.name == "value"), None)
+            if tensor is not None:
+                dtypes[node.output[0]] = tensor.data_type
+
+    repaired = 0
+
+    def half_consumers(name):
+        result = []
+        for consumer in consumers.get(name, []):
+            other_types = [dtypes[input_name] for input_name in consumer.input
+                           if input_name != name and input_name in dtypes]
+            if other_types and all(dtype == onnx.TensorProto.FLOAT16 for dtype in other_types):
+                result.append(consumer)
+        return result
+
+    def make_half_tensor(tensor, name):
+        half = numpy_helper.from_array(numpy_helper.to_array(tensor).astype("float16"), name=name)
+        tensor.CopyFrom(half)
+
+    for initializer in list(model.graph.initializer):
+        name = initializer.name
+        if initializer.data_type != onnx.TensorProto.FLOAT:
+            continue
+        half_uses = half_consumers(name)
+        if not half_uses:
+            continue
+        all_uses = consumers.get(name, [])
+        if len(half_uses) != len(all_uses):
+            clone = copy.deepcopy(initializer)
+            clone.name = name + "__trt_fp16"
+            make_half_tensor(clone, clone.name)
+            model.graph.initializer.append(clone)
+            for consumer in half_uses:
+                for index, input_name in enumerate(consumer.input):
+                    if input_name == name:
+                        consumer.input[index] = clone.name
+            initializer = clone
+            name = clone.name
+        else:
+            make_half_tensor(initializer, name)
+        dtypes[name] = onnx.TensorProto.FLOAT16
+        repaired += 1
+
+    added_nodes = []
+    for node in list(model.graph.node):
+        if node.op_type != "Constant" or not node.output:
+            continue
+        attr = next((attr for attr in node.attribute if attr.name == "value"), None)
+        if attr is None or attr.t.data_type != onnx.TensorProto.FLOAT:
+            continue
+        name = node.output[0]
+        half_uses = half_consumers(name)
+        if not half_uses:
+            continue
+        all_uses = consumers.get(name, [])
+        if len(half_uses) != len(all_uses):
+            clone = copy.deepcopy(node)
+            clone.output[0] = name + "__trt_fp16"
+            added_nodes.append(clone)
+            for consumer in half_uses:
+                for index, input_name in enumerate(consumer.input):
+                    if input_name == name:
+                        consumer.input[index] = clone.output[0]
+            name, attr = clone.output[0], next(a for a in clone.attribute if a.name == "value")
+        make_half_tensor(attr.t, attr.t.name)
+        dtypes[name] = onnx.TensorProto.FLOAT16
+        repaired += 1
+    model.graph.node.extend(added_nodes)
+
+    for value in model.graph.value_info:
+        if value.name in dtypes and dtypes[value.name] == onnx.TensorProto.FLOAT16:
+            value.type.tensor_type.elem_type = onnx.TensorProto.FLOAT16
+    return repaired
+
+
+class TensorRTSession:
+    """Run a fixed-shape ONNX model in native TensorRT.
+
+    `input_shapes` maps each dynamic input name to a concrete shape. The first
+    built engine uses that exact shape as its min/opt/max profile. FP16 and
+    MIXED precision are encoded into a converted ONNX graph before TensorRT
+    builds the engine. MIXED can use ModelOpt AutoCast when installed with its
+    ONNX extras and given representative `.npz` data; otherwise the prototype
+    preserves the final backbone half and output head in FP32.
+    """
+
+    def __init__(self, model_path, *, precision="FP32", input_shapes=None,
+                 calibration_data=None, cache_dir=None, package_dir=None,
+                 modelopt_dir=None,
+                 workspace_bytes=2 << 30, runtime_module="tensorrt",
+                 runtime_cache_path=None):
+        self.model_path = Path(model_path).resolve()
+        self.precision = precision.upper()
+        if self.precision not in {"FP32", "FP16", "MIXED"}:
+            raise ValueError("precision must be FP32, FP16, or MIXED")
+        # Keep min/opt/max profile dictionaries intact; `_resolve_input_shapes`
+        # validates and normalizes both profiles and exact shapes.
+        self.input_shapes = {str(k): v for k, v in (input_shapes or {}).items()}
+        self.calibration_data = str(Path(calibration_data).resolve()) if calibration_data else None
+        self.cache_dir = Path(cache_dir or self.model_path.parent / ".trt_cache").resolve()
+        self.package_dir = str(Path(package_dir).resolve()) if package_dir else None
+        self.modelopt_dir = str(Path(modelopt_dir).resolve()) if modelopt_dir else None
+        self.workspace_bytes = int(workspace_bytes)
+        self.runtime_module = runtime_module
+        self.runtime_cache_path = Path(runtime_cache_path).resolve() if runtime_cache_path else None
+        self._lock = threading.Lock()
+        self._init_runtime()
+
+    def _init_runtime(self):
+        if self.package_dir:
+            _add_dll_dirs(self.package_dir)
+            sys.path.insert(0, self.package_dir)
+        if self.modelopt_dir:
+            sys.path.insert(0, self.modelopt_dir)
+        try:
+            import torch
+            try:
+                trt = __import__(self.runtime_module)
+            except ModuleNotFoundError:
+                if self.runtime_module != "tensorrt_rtx":
+                    raise
+                trt = __import__("tensorrt_rtx_bindings")
+        except Exception as exc:
+            raise RuntimeError("Native TensorRT needs its Python bindings and DLLs on sys.path") from exc
+        if not torch.cuda.is_available():
+            raise RuntimeError("TensorRT inference requires an available CUDA device")
+        self._torch = torch
+        self._trt = trt
+        self._logger = trt.Logger(trt.Logger.WARNING)
+        self._runtime = trt.Runtime(self._logger)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._model_for_build, self._graph_path = self._prepare_graph()
+        self._input_profiles = self._resolve_input_shapes()
+        self._input_shapes = {name: profile["opt"] for name, profile in self._input_profiles.items()}
+        source_digest = _file_hash(self.model_path)[:16]
+        graph_digest = _file_hash(self._model_for_build)[:12]
+        gpu, driver = _runtime_identity(torch)
+        trt_version = re.sub(r"[^A-Za-z0-9_.-]+", "_", trt.__version__)
+        shapes = _shape_key(self._input_profiles) or "static"
+        self.engine_path = self.cache_dir / (
+            f"{self.model_path.stem}.{source_digest}.{graph_digest}.{self.precision.lower()}.{shapes}."
+            f"trt{trt_version}.{gpu}.drv{driver}.plan"
+        )
+        with _BUILD_LOCKS_LOCK:
+            build_lock = _BUILD_LOCKS.setdefault(str(self.engine_path), threading.Lock())
+        with build_lock:
+            self.engine_cache_hit = self.engine_path.is_file()
+            self.build_seconds = 0.0
+            if not self.engine_cache_hit:
+                build_started = time.perf_counter()
+                self._build()
+                self.build_seconds = time.perf_counter() - build_started
+        load_started = time.perf_counter()
+        self._engine = self._runtime.deserialize_cuda_engine(self.engine_path.read_bytes())
+        self.engine_load_seconds = time.perf_counter() - load_started
+        if self._engine is None:
+            raise RuntimeError(f"TensorRT could not deserialize {self.engine_path}")
+        self.runtime_cache_loaded = False
+        self._runtime_config = self._runtime_cache = None
+        context_started = time.perf_counter()
+        if self.runtime_module == "tensorrt_rtx":
+            self._runtime_config = self._engine.create_runtime_config()
+            self._runtime_cache = self._runtime_config.create_runtime_cache()
+            if self.runtime_cache_path and self.runtime_cache_path.is_file():
+                self.runtime_cache_loaded = bool(self._runtime_cache.deserialize(self.runtime_cache_path.read_bytes()))
+            self._runtime_config.set_runtime_cache(self._runtime_cache)
+            self._context = self._engine.create_execution_context(self._runtime_config)
+        else:
+            self._context = self._engine.create_execution_context()
+        self.context_seconds = time.perf_counter() - context_started
+        if self._context is None:
+            raise RuntimeError("TensorRT could not create an execution context")
+        self._stream = torch.cuda.Stream(device=0)
+        self._inputs = [self._describe(i) for i in range(self._engine.num_io_tensors)
+                        if self._engine.get_tensor_mode(self._engine.get_tensor_name(i)) == trt.TensorIOMode.INPUT]
+        self._outputs = [self._describe(i) for i in range(self._engine.num_io_tensors)
+                         if self._engine.get_tensor_mode(self._engine.get_tensor_name(i)) == trt.TensorIOMode.OUTPUT]
+
+    def _prepare_graph(self):
+        if self.precision == "FP32":
+            self.precision_method = "original FP32 graph"
+            return self.model_path, None
+        if (self.precision in {"MIXED", "FP16"}
+                and self.model_path.name.lower().startswith("gpen-bfr-")):
+            # A second conversion breaks it. Recast's lean GPEN rewrite already marks convolution weights and
+            # activations as FP16 while keeping style normalization in FP32.
+            self.precision_method = "existing typed GPEN graph: FP16 convolutions, FP32 style normalization"
+            return self.model_path, None
+        if (self.precision == "MIXED"
+                and self.model_path.name.lower().startswith("hyperswap_zero_256")):
+            # The blended model already contains explicit FP16 parameters and
+            # casts; retain those typed regions instead of converting twice.
+            self.precision_method = "existing typed HyperSwap Zero graph"
+            return self.model_path, None
+        if (self.precision == "MIXED"
+                and self.model_path.stem.lower().startswith("scrfd_34g_gnkps")):
+            # FP16 changes the post-NMS landmark positions by several tenths
+            # of a pixel, so this graph stays FP32 to preserve points.
+            self.precision_method = "FP32 retained for SCRFD landmark accuracy"
+            return self.model_path, None
+        import onnx
+        from onnxconverter_common.float16 import DEFAULT_OP_BLOCK_LIST, convert_float_to_float16
+
+        tag = "fp16" if self.precision == "FP16" else "mixed"
+        calibration_digest = (_file_hash(self.calibration_data)[:12]
+                              if self.calibration_data and Path(self.calibration_data).is_file() else "none")
+        graph_path = self.cache_dir / (
+            f"{self.model_path.stem}.{tag}.r{_GRAPH_REWRITE_VERSION}."
+            f"{_file_hash(self.model_path)[:16]}.{calibration_digest}.onnx"
+        )
+        method_path = graph_path.with_suffix(".method.txt")
+        if not graph_path.is_file():
+            model = onnx.load(str(self.model_path))
+            converted = None
+            self.precision_method = "onnxconverter-common all FP16 internal ops"
+            if self.precision == "MIXED" and self.calibration_data:
+                try:
+                    from modelopt.onnx.autocast import convert_to_mixed_precision
+                    converted = convert_to_mixed_precision(
+                        onnx_path=str(self.model_path), low_precision_type="fp16",
+                        keep_io_types=True, calibration_data=self.calibration_data,
+                        providers=["cpu"],
+                    )
+                    self.precision_method = "ModelOpt AutoCast with calibration data"
+                except Exception as exc:
+                    self.precision_method = f"operator block list fallback; ModelOpt unavailable: {type(exc).__name__}"
+            if converted is None:
+                block_list = []
+                node_block_list = []
+                if self.precision == "MIXED":
+                    block_list = []
+                    if self.model_path.stem.lower().startswith("xseg"):
+                        # XSeg expresses instance normalization as a square and
+                        # global average. Keeping the pointwise/reduction chain
+                        # in FP32 avoids FP16 mask boundary drift while the
+                        # convolution-heavy body remains half precision.
+                        sensitive = {"Add", "GlobalAveragePool", "Max", "Mul", "Reciprocal", "Sqrt"}
+                        node_block_list = [node.name for node in model.graph.node if node.op_type in sensitive]
+                        self.precision_method = "onnxconverter-common; XSeg pointwise and normalization ops in FP32"
+                    else:
+                        block_indices = [
+                            int(match.group(1)) for node in model.graph.node
+                            if (match := re.search(r"/model/backbone/inner/blocks\.(\d+)/", node.name))
+                        ]
+                        first_fp32_block = (max(block_indices) + 1) // 2 if block_indices else None
+                        for node in model.graph.node:
+                            match = re.search(r"/model/backbone/inner/blocks\.(\d+)/", node.name)
+                            in_final_backbone_half = (
+                                match is not None and int(match.group(1)) >= first_fp32_block
+                            )
+                            if (in_final_backbone_half or any(
+                                    tag in node.name for tag in ("/decoder/", "/coord_head/", "/vis_head/")
+                            )):
+                                node_block_list.append(node.name)
+                        self.precision_method = (
+                            "onnxconverter-common with sensitive graph regions in FP32"
+                            if node_block_list else "onnxconverter-common all FP16 internal ops"
+                        )
+                converted = convert_float_to_float16(
+                    model, keep_io_types=True, min_positive_val=5.960464477539063e-08,
+                    max_finite_val=65504.0,
+                    op_block_list=block_list, node_block_list=node_block_list,
+                    check_fp16_ready=False,
+                )
+                if self.precision == "MIXED":
+                    repaired = _repair_mixed_constant_types(converted)
+                    self.precision_method += f"; converted {repaired} scalar constants to matching FP16"
+            temp = graph_path.with_suffix(graph_path.suffix + ".part")
+            onnx.save(converted, temp)
+            os.replace(temp, graph_path)
+            method_path.write_text(self.precision_method, encoding="utf-8")
+        else:
+            self.precision_method = (method_path.read_text(encoding="utf-8")
+                                     if method_path.is_file() else "cached converted graph (method unknown)")
+        return graph_path, graph_path
+
+    def _resolve_input_shapes(self):
+        import onnx
+        model = onnx.load(str(self._model_for_build), load_external_data=False)
+        initializers = {x.name for x in model.graph.initializer}
+        profiles = {}
+        for value in model.graph.input:
+            if value.name in initializers:
+                continue
+            dims = []
+            for dim in value.type.tensor_type.shape.dim:
+                dims.append(dim.dim_value if dim.dim_value > 0 else None)
+            requested = self.input_shapes.get(value.name)
+            if isinstance(requested, Mapping):
+                try:
+                    profile = {key: tuple(map(int, requested[key])) for key in ("min", "opt", "max")}
+                except (KeyError, TypeError) as exc:
+                    raise ValueError(f"{value.name} profile needs min, opt, and max shapes") from exc
+            elif requested is not None:
+                exact = tuple(map(int, requested))
+                profile = {key: exact for key in ("min", "opt", "max")}
+            elif not any(x is None for x in dims):
+                exact = tuple(dims)
+                profile = {key: exact for key in ("min", "opt", "max")}
+            else:
+                raise ValueError(f"Dynamic input {value.name} needs an entry in input_shapes")
+
+            for key, shape in profile.items():
+                if len(shape) != len(dims):
+                    raise ValueError(f"Wrong rank for {value.name} {key} shape: expected {len(dims)}, got {shape}")
+                if any(fixed is not None and fixed != actual for fixed, actual in zip(dims, shape)):
+                    raise ValueError(f"Shape {shape} conflicts with static dimensions {dims} for {value.name}")
+                if any(actual < 1 for actual in shape):
+                    raise ValueError(f"Invalid {key} shape for {value.name}: {shape}")
+            if any(not (lo <= opt <= hi) for lo, opt, hi in zip(profile["min"], profile["opt"], profile["max"])):
+                raise ValueError(f"Expected min <= opt <= max for {value.name}, got {profile}")
+            profiles[value.name] = profile
+        unknown = set(self.input_shapes) - set(profiles)
+        if unknown:
+            raise ValueError(f"Unknown input shape names: {sorted(unknown)}")
+        return profiles
+
+    def _build(self):
+        trt = self._trt
+        builder = trt.Builder(self._logger)
+        network = builder.create_network()
+        parser = trt.OnnxParser(network, self._logger)
+        if not parser.parse_from_file(str(self._model_for_build)):
+            errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
+            raise RuntimeError(f"TensorRT ONNX parse failed:\n{errors}")
+        config = builder.create_builder_config()
+        config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, self.workspace_bytes)
+        dynamic = any(-1 in tuple(network.get_input(i).shape) for i in range(network.num_inputs))
+        if dynamic:
+            profile = builder.create_optimization_profile()
+            for i in range(network.num_inputs):
+                tensor = network.get_input(i)
+                spec = self._input_profiles[tensor.name]
+                profile.set_shape(tensor.name, spec["min"], spec["opt"], spec["max"])
+            config.add_optimization_profile(profile)
+        serialized = builder.build_serialized_network(network, config)
+        if serialized is None:
+            raise RuntimeError("TensorRT failed to build the engine")
+        temp = self.engine_path.with_suffix(self.engine_path.suffix + ".part")
+        temp.write_bytes(bytes(serialized))
+        os.replace(temp, self.engine_path)
+
+    def _describe(self, index):
+        name = self._engine.get_tensor_name(index)
+        shape = tuple(self._engine.get_tensor_shape(name))
+        dtype = self._engine.get_tensor_dtype(name)
+        np_dtype = self._numpy_dtype(dtype)
+        return SimpleNamespace(name=name, shape=[None if d < 0 else d for d in shape],
+                               type=f"tensor({np_dtype.name})")
+
+    def _numpy_dtype(self, dtype):
+        trt = self._trt
+        import numpy as np
+        return {
+            trt.DataType.FLOAT: np.dtype("float32"),
+            trt.DataType.HALF: np.dtype("float16"),
+            trt.DataType.INT32: np.dtype("int32"),
+            trt.DataType.INT64: np.dtype("int64"),
+            trt.DataType.INT8: np.dtype("int8"),
+            trt.DataType.UINT8: np.dtype("uint8"),
+            trt.DataType.BOOL: np.dtype("bool"),
+        }[dtype]
+
+    def _torch_dtype(self, dtype):
+        import numpy as np
+        return {
+            np.dtype("float32"): self._torch.float32,
+            np.dtype("float16"): self._torch.float16,
+            np.dtype("int32"): self._torch.int32,
+            np.dtype("int64"): self._torch.int64,
+            np.dtype("int8"): self._torch.int8,
+            np.dtype("uint8"): self._torch.uint8,
+            np.dtype("bool"): self._torch.bool,
+        }[dtype]
+
+    def get_inputs(self):
+        return list(self._inputs)
+
+    def get_outputs(self):
+        return list(self._outputs)
+
+    def get_providers(self):
+        return ["TensorRTExecutionProvider"]
+
+    def io_binding(self):
+        """ONNX Runtime-compatible CPU binding for callers that use io_binding.
+
+        TensorRT's normal `run_torch` path remains the zero-copy CUDA API. This
+        small adapter keeps existing CPU-bound Recast processors working.
+        """
+        return _TensorRTBinding()
+
+    def run_with_iobinding(self, binding, run_options=None):
+        if not isinstance(binding, _TensorRTBinding):
+            raise TypeError("TensorRTSession accepts bindings created by io_binding()")
+        names = binding.output_names or [item.name for item in self._outputs]
+        binding.outputs = self.run(names, binding.inputs)
+
+    def run_torch(self, output_names, inputs: Mapping[str, "torch.Tensor"]):
+        """Zero-host-copy CUDA entry point; inputs and outputs are torch tensors."""
+        torch = self._torch
+        if output_names is None or len(output_names) == 0:
+            wanted = [item.name for item in self._outputs]
+        else:
+            wanted = list(output_names)
+        by_name = {item.name: item for item in self._inputs}
+        if set(inputs) != set(by_name):
+            raise ValueError(f"Expected inputs {sorted(by_name)}, got {sorted(inputs)}")
+        device = next(iter(inputs.values())).device
+        if device.type != "cuda":
+            raise ValueError("run_torch expects CUDA tensors")
+        with self._lock:
+            for name, info in by_name.items():
+                tensor = inputs[name]
+                if not tensor.is_cuda or tensor.device != device or not tensor.is_contiguous():
+                    raise ValueError(f"{name} must be contiguous on one CUDA device")
+                shape = tuple(tensor.shape)
+                profile = self._input_profiles[name]
+                if len(shape) != len(profile["min"]):
+                    raise ValueError(f"{name} has rank {len(shape)}; expected {len(profile['min'])}")
+                if any(size < low or size > high for size, low, high in
+                       zip(shape, profile["min"], profile["max"])):
+                    raise ValueError(f"{name} shape {shape} is outside profile {profile}")
+                if tensor.dtype != self._torch_dtype(self._numpy_dtype(self._engine.get_tensor_dtype(name))):
+                    raise ValueError(f"{name} has wrong dtype {tensor.dtype}")
+                if not self._context.set_input_shape(name, tuple(tensor.shape)):
+                    raise RuntimeError(f"TensorRT rejected input shape for {name}")
+                if not self._context.set_tensor_address(name, tensor.data_ptr()):
+                    raise RuntimeError(f"Could not bind input {name}")
+            outputs = {}
+            for info in self._outputs:
+                shape = tuple(self._context.get_tensor_shape(info.name))
+                if any(dim < 0 for dim in shape):
+                    raise RuntimeError(f"Unresolved output shape for {info.name}: {shape}")
+                dtype = self._torch_dtype(self._numpy_dtype(self._engine.get_tensor_dtype(info.name)))
+                tensor = torch.empty(shape, dtype=dtype, device=device)
+                if not self._context.set_tensor_address(info.name, tensor.data_ptr()):
+                    raise RuntimeError(f"Could not bind output {info.name}")
+                outputs[info.name] = tensor
+            caller_stream = torch.cuda.current_stream(device)
+            stream = self._stream
+            stream.wait_stream(caller_stream)
+            with torch.cuda.stream(stream):
+                if not self._context.execute_async_v3(stream.cuda_stream):
+                    raise RuntimeError("TensorRT enqueue failed")
+                for tensor in [*inputs.values(), *outputs.values()]:
+                    tensor.record_stream(stream)
+            stream.synchronize()
+            return [outputs[name] for name in wanted]
+
+    def save_runtime_cache(self):
+        """Persist TensorRT-RTX's JIT cache after a completed inference."""
+        if self._runtime_cache is None or self.runtime_cache_path is None:
+            return False
+        if not self._runtime_cache.has_unserialized_changes():
+            return False
+        serialized = self._runtime_cache.serialize()
+        if serialized is None:
+            return False
+        payload = bytes(serialized)
+        self.runtime_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        key = str(self.runtime_cache_path)
+        with _CACHE_SAVE_LOCKS_LOCK:
+            lock = _CACHE_SAVE_LOCKS.setdefault(key, threading.Lock())
+        with lock:
+            temp = self.runtime_cache_path.with_suffix(self.runtime_cache_path.suffix + ".part")
+            temp.write_bytes(payload)
+            os.replace(temp, self.runtime_cache_path)
+        return True
+
+    def run(self, output_names, input_feed):
+        import numpy as np
+        torch = self._torch
+        torch_inputs = {}
+        by_name = {item.name: item for item in self._inputs}
+        if set(input_feed) != set(by_name):
+            raise ValueError(f"Expected inputs {sorted(by_name)}, got {sorted(input_feed)}")
+        for name, info in by_name.items():
+            value = np.asarray(input_feed[name])
+            dtype = self._torch_dtype(self._numpy_dtype(self._engine.get_tensor_dtype(name)))
+            torch_inputs[name] = torch.as_tensor(np.ascontiguousarray(value), dtype=dtype, device="cuda")
+        return [tensor.cpu().numpy() for tensor in self.run_torch(output_names, torch_inputs)]
+
+    def worker_context(self):
+        """Return a session with a separate execution context over the same engine."""
+        worker = object.__new__(TensorRTSession)
+        worker.__dict__ = self.__dict__.copy()
+        worker._lock = threading.Lock()
+        worker._context = (self._engine.create_execution_context(self._runtime_config)
+                           if self._runtime_config is not None else self._engine.create_execution_context())
+        if worker._context is None:
+            raise RuntimeError("TensorRT could not create a worker execution context")
+        worker._stream = self._torch.cuda.Stream(device=0)
+        return worker
+
+
+class _TensorRTBinding:
+    """The CPU input/output part of ONNX Runtime's IOBinding surface."""
+
+    def __init__(self):
+        self.inputs = {}
+        self.output_names = []
+        self.outputs = []
+
+    def bind_cpu_input(self, name, value):
+        self.inputs[name] = value
+
+    def bind_output(self, name, device_type=None, device_id=0, element_type=None, shape=None, buffer_ptr=None):
+        self.output_names.append(name)
+
+    def copy_outputs_to_cpu(self):
+        return self.outputs

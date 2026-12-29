@@ -30,6 +30,7 @@ from .facesets import MAX_FSZ_BYTES, Facesets, clean_tags, read_about
 from .jobs import Job, JobQueue
 from .media import MediaError
 from .options import MODELS_DIR, SwapOptions, catalogue
+from .faster import Faster
 from .settings import PresetData, Store
 from .unfinished import load, restore_all
 
@@ -225,11 +226,13 @@ def create_app(engine=None, data_dir=None):
     data = Path(data_dir) if data_dir else data_folder()
     uploads, work = data / "uploads", data / "jobs"
     saved, facesets = Store(data), Facesets(data / "facesets", engine)
+    installer = Faster()
     hub, sources, targets, sounds = Hub(), {}, {}, {}
     keep = threading.Lock()  # a file cannot be deleted while an edit with it is being added
 
     def apply_settings():
         engine.threads, engine.keep_models = saved.settings.threads, saved.settings.keep_models
+        engine.engine_choice, engine.precision = saved.settings.engine, saved.settings.precision
     apply_settings()
 
     async def call(functions):
@@ -912,7 +915,8 @@ def create_app(engine=None, data_dir=None):
         saved.delete_preset(key)
 
     def settings_info():
-        return {**saved.settings.model_dump(), "output_folder": str(saved.output)}
+        return {**saved.settings.model_dump(), "output_folder": str(saved.output), "faster_installed": installer.installed(),
+                "faster_busy": installer.busy(), "faster_note": engine.faster}
 
     @app.get("/api/settings")
     def get_settings():
@@ -927,6 +931,26 @@ def create_app(engine=None, data_dir=None):
         except OSError:
             raise HTTPException(422, "This folder cannot be used")
         apply_settings()
+        return settings_info()
+
+    @app.post("/api/faster/install")
+    def install_faster():
+        if engine.faster == "on":
+            raise HTTPException(409, "Restart Recast before changing the faster engine")
+        try:
+            installer.install()
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc))
+        return settings_info()
+
+    @app.post("/api/faster/remove")
+    def remove_faster():
+        if engine.faster == "on":
+            raise HTTPException(409, "Restart Recast before removing the faster engine")
+        try:
+            installer.remove()
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc))
         return settings_info()
 
     @app.get("/api/storage")

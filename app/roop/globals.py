@@ -24,6 +24,8 @@ no_face_action = 1
 
 processing = False
 draft = False  # videos are read at half their size
+tensorrt_wanted = False  # the faster engine, set by the server from the settings at start
+tensorrt_precision = "MIXED"  # FP32, FP16 or MIXED, set by the server from the settings
 
 g_current_face_analysis = None
 g_desired_face_analysis = None
