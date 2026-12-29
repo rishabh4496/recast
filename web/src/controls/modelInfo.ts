@@ -94,15 +94,15 @@ export const NO_FACE_OPTIONS: { value: SwapOptions["no_face"]; label: string; hi
 ];
 
 export const CODEC_LINES: Record<SwapOptions["video_codec"], string> = {
-  libx264: "Plays everywhere.",
+  libx264: "Made on the processor. Keeps the most grain.",
   libx265: "Smaller files.",
-  h264_nvenc: "Made on the graphics card, fast.",
-  hevc_nvenc: "Made on the graphics card, fast.",
+  h264_nvenc: "Made on the graphics card, fast. Plays everywhere.",
+  hevc_nvenc: "Made on the graphics card, smaller files.",
   "libvpx-vp9": "For the web.",
 };
 
 export const CODEC_NAMES: Record<SwapOptions["video_codec"], string> = {
-  libx264: "H.264 (standard)",
+  libx264: "H.264 on the processor",
   libx265: "H.265 (smaller files)",
   h264_nvenc: "H.264 on the graphics card",
   hevc_nvenc: "H.265 on the graphics card",

@@ -39,8 +39,8 @@ SWAPPERS = {
 NO_FACE = ["keep", "retry_rotated", "skip", "skip_if_other_person", "repeat_last"]
 MODES = {"all": "all", "first": "first", "in_order": "all_input", "selected": "selected"}
 CODECS = {
-    "mp4": ["libx264", "libx265", "h264_nvenc", "hevc_nvenc"],
-    "mkv": ["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "libvpx-vp9"],
+    "mp4": ["h264_nvenc", "libx264", "hevc_nvenc", "libx265"],
+    "mkv": ["h264_nvenc", "libx264", "hevc_nvenc", "libx265", "libvpx-vp9"],
     "webm": ["libvpx-vp9"],
 }
 
@@ -91,7 +91,7 @@ class SwapOptions(BaseModel):
     # output
     image_format: Literal["png", "jpg", "webp"] = "png"
     video_format: Literal["mp4", "mkv", "webm"] = "mp4"
-    video_codec: Literal["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "libvpx-vp9"] = "libx264"
+    video_codec: Literal["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "libvpx-vp9"] = "h264_nvenc"
     video_quality: Annotated[int, Field(ge=0, le=51)] = 14
     keep_audio: bool = True
 

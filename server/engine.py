@@ -52,6 +52,20 @@ def encodes_on_gpu(path):
         video.release()
 
 
+def encoder_for(codec, paths):
+    """NVIDIA's encoder if it can write every one of these videos, else the processor's."""
+    from roop.ffmpeg_writer import usable
+    for path in paths:
+        video = cv2.VideoCapture(str(path))
+        try:
+            size = (int(video.get(cv2.CAP_PROP_FRAME_WIDTH)), int(video.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        finally:
+            video.release()
+        if min(size) > 0:       # not a video otherwise
+            codec = usable(codec, size)
+    return codec
+
+
 def read_image(data: bytes):
     return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
 
@@ -283,6 +297,8 @@ class Engine:
             options = options.model_copy(update=DRAFT)
             if self.provider not in ("CUDA", "Tensorrt") or not all(encodes_on_gpu(path) for path, *_ in items):
                 options = options.model_copy(update={"video_codec": "libx264"})
+        if options.video_codec.endswith("_nvenc"):
+            options = options.model_copy(update={"video_codec": encoder_for(options.video_codec, [p for p, *_ in items])})
 
         def progress(position, **_):
             nonlocal manager

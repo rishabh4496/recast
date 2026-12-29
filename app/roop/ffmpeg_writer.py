@@ -21,9 +21,42 @@ DEVNULL = -3
 
 FFMPEG_BINARY = "ffmpeg"
 
-def quality_args(codec, quality):
-    """NVIDIA's encoders silently ignore -crf; their equivalent is -cq."""
-    return ['-cq' if codec.endswith('_nvenc') else '-crf', str(quality)]
+def quality_args(codec, quality, size=None):
+    """NVIDIA's encoders silently ignore -crf; their equivalent is -cq.
+
+    They also need a high ceiling for the bitrate: without one, ffmpeg holds H.264 at about 12 Mbit/s,
+    so a lower -cq changes nothing and fine grain is lost. `size` is (width, height) of the picture.
+    """
+    if not codec.endswith('_nvenc'):
+        return ['-crf', str(quality)]
+    top = 60 if size and size[0] * size[1] <= 1920 * 1088 else 160
+    return ['-preset', 'p7', '-tune', 'hq', '-rc', 'vbr', '-multipass', 'fullres', '-cq', str(quality),
+            '-b:v', '0', '-maxrate', f'{top}M', '-bufsize', f'{2 * top}M']
+
+
+# the largest side that each of NVIDIA's encoders takes; below 160 they refuse the picture too
+NVENC_SIDES = {'h264_nvenc': 4096, 'hevc_nvenc': 8192}
+_encodes = {}
+
+
+def usable(codec, size=None):
+    """`codec`, or the processor's encoder for the same kind of file where NVIDIA's cannot do the work:
+    no NVIDIA card, a driver that is too old, or a picture that is too small or too large."""
+    if codec not in NVENC_SIDES:
+        return codec
+    if codec not in _encodes:
+        try:
+            _encodes[codec] = sp.run(
+                [FFMPEG_BINARY, '-v', 'error', '-f', 'lavfi', '-i', 'color=s=256x256', '-frames:v', '1',
+                 '-c:v', codec, *quality_args(codec, 23), '-pix_fmt', 'yuv420p', '-f', 'null', '-'],
+                stdout=DEVNULL, stderr=DEVNULL, timeout=30,
+                creationflags=0x08000000 if os.name == 'nt' else 0).returncode == 0
+        except (OSError, sp.SubprocessError):
+            _encodes[codec] = False
+    fits = size is None or (min(size) >= 160 and max(size) <= NVENC_SIDES[codec])
+    if _encodes[codec] and fits:
+        return codec
+    return 'libx264' if codec == 'h264_nvenc' else 'libx265'
 
 
 class FFMPEG_VideoWriter:
@@ -112,7 +145,7 @@ class FFMPEG_VideoWriter:
 
         cmd.extend([
             '-vcodec', codec,
-            *quality_args(codec, crf)
+            *quality_args(codec, crf, size)
             #'-preset', preset,
         ])
         if ffmpeg_params is not None:

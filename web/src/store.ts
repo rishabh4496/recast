@@ -193,7 +193,11 @@ const savedOptions = () => {
   if (saved("optionsVersion", 1) < 4) {
     const now = saved<Partial<SwapOptions>>("options", {});
     if (now.mask === "xseg") save("options", { ...now, mask: "xseg_zero" });
-    save("optionsVersion", 4);
+  }
+  if (saved("optionsVersion", 1) < 5) {
+    const now = saved<Partial<SwapOptions>>("options", {});
+    if (now.video_codec === "libx264") save("options", { ...now, video_codec: "h264_nvenc" });
+    save("optionsVersion", 5);
   }
   return saved<Partial<SwapOptions>>("options", {});
 };
@@ -559,6 +563,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         ]);
         if (generation !== initGeneration) return;
         const { targetId } = get();
+        const toNvenc = saved("optionsVersion", 1) < 5;  // read before savedOptions() moves it on
         const trims = Object.fromEntries(targets.map((t) => [t.id, get().trims[t.id] ?? ([0, t.frames] as Trim)]));
         set({
           catalogue, targets, results, trims, presets, settings, facesets: null, projects,
@@ -570,6 +575,12 @@ export const useStore = create<State & Actions>()((set, get) => {
           sessionApplied = true;
           const restored = sessionPage(savedSession.state, sources, targets, catalogue.defaults);
           if (restored) {
+            // the last session keeps its own setups, which still name the old default encoder
+            if (toNvenc) {
+              for (const setup of [restored.page.shared, ...Object.values(restored.page.setups)]) {
+                if (setup?.options.video_codec === "libx264") setup.options.video_codec = "h264_nvenc";
+              }
+            }
             if (restored.page.projectId && !projects.some((item) => item.id === restored.page.projectId)) {
               restored.page.projectId = null;
               restored.page.projectName = "Untitled project";

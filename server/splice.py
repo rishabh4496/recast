@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from . import engine    # noqa: F401  puts the folder of roop on the path
-from roop.ffmpeg_writer import quality_args
+from roop.ffmpeg_writer import quality_args, usable
 from roop.frame_times import _frame_times, real_times
 from roop.parts import Parts
 from roop.util_ffmpeg import create_gif_from_video, restore_audio, run_ffmpeg
@@ -55,7 +55,7 @@ class Writer:
     def __init__(self, path, size, fps, codec, quality, colours):
         self.process = subprocess.Popen(
             ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{size[0]}x{size[1]}", "-r", str(fps), *colours,
-             "-i", "-", "-c:v", codec, *quality_args(codec, quality), *(("-b:v", "0") if codec == "libvpx-vp9" else ()),
+             "-i", "-", "-c:v", codec, *quality_args(codec, quality, size), *(("-b:v", "0") if codec == "libvpx-vp9" else ()),
              "-pix_fmt", "yuv420p", *colours, str(path)],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **NO_WINDOW)
 
@@ -88,7 +88,7 @@ def splice_result(old, replacements, output, codec="", quality=14):
     if times is not None:
         frames, times = len(times), times - times[0]
     fitting = ENCODERS["vp9"] if output.suffix.lower() == ".webm" else ENCODERS.get(found["codec_name"], ENCODERS["h264"])
-    codec = codec if codec in fitting else fitting[0]
+    codec = usable(codec if codec in fitting else fitting[0], size)
     colours = [part for option, name in (("-color_range", "color_range"), ("-colorspace", "color_space"),
                                          ("-color_trc", "color_transfer"), ("-color_primaries", "color_primaries"))
                if (value := found.get(name)) and value not in ("unknown", "reserved", "gbr") for part in (option, value)]
