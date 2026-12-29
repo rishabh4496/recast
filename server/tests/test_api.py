@@ -1,4 +1,5 @@
 """API behaviour with a stand-in engine, so no models are needed."""
+import asyncio
 import builtins
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 from fastapi.testclient import TestClient
+from fastapi import HTTPException
 from starlette.requests import ClientDisconnect, Request
 
 from server.app import _TargetUploadStream, create_app
@@ -355,6 +357,8 @@ class TargetUploadStreamTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             uploads = Path(folder, "uploads")
             uploads.mkdir()
+            opened = []
+            real_open = builtins.open
             payload = b"x" * (1024 * 1024 + 128)
             head = (b"--upload-once\r\nContent-Disposition: form-data; name=\"files\"; "
                     b"filename=\"large.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
@@ -365,8 +369,92 @@ class TargetUploadStreamTest(unittest.IsolatedAsyncioTestCase):
 
             request = Request({"type": "http", "method": "POST", "path": "/api/targets",
                                "headers": [(b"content-type", b"multipart/form-data; boundary=upload-once")]}, receive)
-            staged = await _TargetUploadStream(uploads).parse(request)
+            def record_open(path, *args, **kwargs):
+                if args and args[0] == "wb" and Path(path).parent.parent == uploads:
+                    opened.append(Path(path))
+                return real_open(path, *args, **kwargs)
+            with patch("builtins.open", side_effect=record_open):
+                staged = await _TargetUploadStream(uploads).parse(request)
+            self.assertEqual(len(opened), 1)
             self.assertEqual(staged[0][2].read_bytes(), payload)
+
+    async def test_truncated_multipart_after_completed_part_is_rejected_and_cleaned(self):
+        with tempfile.TemporaryDirectory() as folder:
+            uploads = Path(folder, "uploads")
+            uploads.mkdir()
+            body = (b"--bad\r\nContent-Disposition: form-data; name=\"files\"; filename=\"first.bin\"\r\n"
+                    b"Content-Type: application/octet-stream\r\n\r\nfirst\r\n--bad\r\nContent-Dispos")
+
+            async def receive():
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            request = Request({"type": "http", "method": "POST", "path": "/api/targets",
+                               "headers": [(b"content-type", b"multipart/form-data; boundary=bad")]}, receive)
+            with self.assertRaises(HTTPException) as raised:
+                await _TargetUploadStream(uploads).parse(request)
+            self.assertEqual(raised.exception.status_code, 400)
+            self.assertEqual(list(uploads.iterdir()), [])
+
+    async def test_non_file_part_named_files_is_rejected_and_cleaned(self):
+        with tempfile.TemporaryDirectory() as folder:
+            uploads = Path(folder, "uploads")
+            uploads.mkdir()
+            body = (b"--mixed\r\nContent-Disposition: form-data; name=\"files\"; filename=\"first.bin\"\r\n"
+                    b"Content-Type: application/octet-stream\r\n\r\nfirst\r\n--mixed\r\n"
+                    b"Content-Disposition: form-data; name=\"files\"\r\n\r\nnot-a-file\r\n--mixed--\r\n")
+
+            async def receive():
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            request = Request({"type": "http", "method": "POST", "path": "/api/targets",
+                               "headers": [(b"content-type", b"multipart/form-data; boundary=mixed")]}, receive)
+            with self.assertRaises(HTTPException) as raised:
+                await _TargetUploadStream(uploads).parse(request)
+            self.assertEqual(raised.exception.status_code, 422)
+            self.assertEqual(list(uploads.iterdir()), [])
+
+    async def test_repeated_cancel_waits_for_write_batch_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            uploads = Path(folder, "uploads")
+            uploads.mkdir()
+            entered = threading.Event()
+            release = threading.Event()
+            original_write = _TargetUploadStream._write_batch
+            head = (b"--cancel\r\nContent-Disposition: form-data; name=\"files\"; "
+                    b"filename=\"partial.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+            body = head + b"x" * (1024 * 1024 + 128)
+            messages = iter((
+                {"type": "http.request", "body": body, "more_body": True},
+                {"type": "http.disconnect"},
+            ))
+
+            async def receive():
+                return next(messages)
+
+            request = Request({"type": "http", "method": "POST", "path": "/api/targets",
+                               "headers": [(b"content-type", b"multipart/form-data; boundary=cancel")]}, receive)
+
+            def blocked_write(writes, finished):
+                entered.set()
+                release.wait(timeout=5)
+                original_write(writes, finished)
+
+            with patch.object(_TargetUploadStream, "_write_batch", new=staticmethod(blocked_write)):
+                task = asyncio.create_task(_TargetUploadStream(uploads).parse(request))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                    upload_dir = next(uploads.iterdir())
+                    task.cancel()
+                    await asyncio.sleep(0.02)
+                    task.cancel()
+                    await asyncio.sleep(0.02)
+                    self.assertFalse(task.done())
+                    self.assertTrue(upload_dir.exists())
+                finally:
+                    release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertEqual(list(uploads.iterdir()), [])
 
     async def test_disconnect_removes_a_partially_written_upload(self):
         with tempfile.TemporaryDirectory() as folder:

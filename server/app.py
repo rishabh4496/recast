@@ -109,6 +109,7 @@ class _TargetUploadStream:
         self.finished = []
         self.buffers = {}
         self.completed = []
+        self.ended = False
 
     @staticmethod
     def _decode(value: bytes, charset: str) -> str:
@@ -159,9 +160,15 @@ class _TargetUploadStream:
             self.buffers[item["id"]] = bytearray()
             self.active = item
             return
+        if self.field_name == "files":
+            raise HTTPException(422, detail=[{"type": "value_error", "loc": ["body", "files"],
+                                             "msg": "Expected file upload.", "input": None}])
         self.field_count += 1
         if self.field_count > self.MAX_FIELDS:
             raise HTTPException(400, f"Too many fields. Maximum number of fields is {self.MAX_FIELDS}.")
+
+    def _end(self):
+        self.ended = True
 
     def _part_data(self, data, start, end):
         if self.is_file_part:
@@ -214,12 +221,16 @@ class _TargetUploadStream:
             finished = []
         if writes or finished:
             task = asyncio.create_task(asyncio.to_thread(self._write_batch, writes, finished))
+            cancellation = None
             try:
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    await task
-                    raise
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError as exc:
+                        cancellation = exc
+                await task
+                if cancellation is not None:
+                    raise cancellation
             finally:
                 for _, view in buffers:
                     view.release()
@@ -249,6 +260,7 @@ class _TargetUploadStream:
             "on_header_value": self._header_value,
             "on_header_end": self._header_end,
             "on_headers_finished": lambda: self._headers_finished(charset),
+            "on_end": self._end,
         }
         try:
             parser = MultipartParser(boundary, callbacks)
@@ -258,6 +270,8 @@ class _TargetUploadStream:
                     await self._flush()
             parser.finalize()
             await self._flush(final=True)
+            if not self.ended:
+                raise HTTPException(400, "Invalid multipart data.")
             if self.active is not None:
                 raise HTTPException(400, "Invalid multipart data.")
             if not self.completed:
