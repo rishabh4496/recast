@@ -287,7 +287,8 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         if source_video:  # nothing to compare with otherwise
             for key in _COLOR_FIELDS:
                 # an untagged source says nothing, so tagging the result is no change
-                if source_video.get(key) and source_video.get(key) != output_video.get(key):
+                # the encoder converts to BT.709 on purpose
+                if source_video.get(key) and output_video.get(key) not in (source_video.get(key), "bt709", "tv"):
                     changed.append(key)
         checks["colour_tags"] = not changed
         if changed:

@@ -165,6 +165,15 @@ is then turned upright, enlarged and checked by a second one, which also places 
 with 849 computer-made faces it found 88% instead of 82%, and of those between 36 and 90 pixels 94% instead of 58%,
 without a single false find in 100 pictures without a face. Faces under 36 pixels are mostly too small for a swap.
 
+### How a video is rendered
+
+1. **Scan.** A face detector looks at a frame every quarter second, and [TransNetV2](https://github.com/soCzech/TransNetV2) (MIT) finds where the shots begin. Stretches with nobody in them are written through as they are. Turn this off with **Skip stretches without a face**.
+2. **Prepass.** Faces are found and followed a little ahead of the swap, so who a person is has been decided before their frames are swapped.
+3. **Swap.**
+4. **Finalize.** The finished video is checked (frame count, length, size, sound, last seconds decode) before it is saved. A video that fails is not handed out, and the job can be carried on.
+
+The three first steps run side by side. Skipping saves the most on videos with long stretches without a face; where a face is in every frame it saves nothing. The shot model (31 MB) is downloaded the first time it is needed.
+
 ### Painted masks
 
 **Paint** above the picture (key **B**) lets you decide by hand what gets swapped: **Keep original** for glasses, hair or
