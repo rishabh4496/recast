@@ -486,6 +486,7 @@ def create_app(engine=None, data_dir=None):
         threading.Thread(target=start, name="engine-start", daemon=True).start()
         yield
         hdr.stop_all()
+        media.release_all()
         await call(ctx.on_stop)
         await asyncio.to_thread(app.state.editor.close)
         await asyncio.to_thread(app.state.jobs.close)
@@ -696,6 +697,7 @@ def create_app(engine=None, data_dir=None):
             if app.state.jobs.uses(target) or app.state.editor.uses(target):
                 raise HTTPException(409, "A job is still using this file")
             targets.pop(target_id, None)
+        target.close()
         shutil.rmtree(target.path.parent, ignore_errors=True)
 
     @app.get("/api/targets/{target_id}/file")
