@@ -18,3 +18,5 @@ keystore.properties
 *.iml
 .vscode/
 *.log
+
+/dist/
