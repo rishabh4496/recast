@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 from .finalize import promote, verify_output
+from .stages import Stages
 from .media import clean_name, save_result
 from .options import SwapOptions
 from .unfinished import _parts, frame_counts, is_done, load, mark, prepare, result_of
@@ -46,6 +47,7 @@ class Job:
     preview_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     made: list = field(default_factory=list)  # [(result name, target id, start, end)]
     report: dict = field(default_factory=dict)
+    stages: Stages = field(default_factory=Stages, repr=False)
     pausing: bool = False  # stopped to pause the queue: it waits again at the front
     again: Callable | None = field(default=None, repr=False)  # makes this job anew, for one with files of its own
 
@@ -84,7 +86,7 @@ class Job:
                 "items": [{"target_id": t.id, "name": t.name, "kind": t.kind, "start": start, "end": end}
                           for t, start, end, _ in self.items],
                 "batch": self.batch, "kind": self.kind, "results": self.results, "created": self.created,
-                "report": self.report}
+                "report": self.report or None, "stages": self.stages.info(), "stage": self.stages.current()}
 
 
 class JobQueue:
@@ -437,8 +439,17 @@ class JobQueue:
 
     def _run(self, job, folder):
         folder.mkdir(parents=True, exist_ok=True)
-        job.report.pop("finalize", None)
+        job.report = {}
+        job.stages = Stages(job.has_video)
         last_told = 0
+
+        def stage(name, state, progress=None, detail="", stats=None):
+            changed = job.stages.set(name, state, progress, detail, stats)
+            if changed or time.monotonic() - told[0] > 0.1:
+                told[0] = time.monotonic()
+                self._tell(job)
+
+        told = [0]
 
         def progress(done):
             nonlocal last_told
@@ -455,6 +466,7 @@ class JobQueue:
 
         # A video that is done but has no file was handed out just before the computer went off.
         handed_out = {target.id for target, *_ in job.items if is_done(target, folder) and not result_of(target, folder)}
+        self.engine.on_stage = stage
         failed = self.engine.run([(t.path, start, end, t.fps, paints) for t, start, end, paints in job.items], folder,
                                  job.options, job.face_sets, job.target_faces, progress, draft=job.kind == "draft")
         with self.lock:
@@ -497,7 +509,8 @@ class JobQueue:
                 continue
             if target.kind == "video":
                 job.message = "Verifying the result"
-                self._tell(job)
+                stage("swap", "done", 1)
+                stage("finalize", "running")
                 state = _parts(target, folder)
                 dropped = 0
                 if job.options.no_face in {"skip", "skip_if_other_person"}:
@@ -508,6 +521,8 @@ class JobQueue:
                 )
                 record_finalize(report)
                 if not report["verified"]:
+                    stage("finalize", "failed", detail="; ".join(report["errors"]))
+                    job.report.update(job.stages.report(job.total, time.time() - job.started, job.report["finalize"]))
                     first_error = report["errors"][0] if report["errors"] else "output did not pass verification"
                     return "error", f"Verification failed: {first_error}"
                 result = save_result(
@@ -523,6 +538,10 @@ class JobQueue:
             return "error", f"No result for: {', '.join(missing)}"
         job.done = job.total
         finalize_report = job.report.get("finalize")
+        if job.has_video:
+            stage("swap", "done", 1)
+            stage("finalize", "done", 1, "Checked" if finalize_report else "")
+            job.report.update(job.stages.report(job.total, time.time() - job.started, finalize_report))
         warning_suffix = ("; verification warnings: " + "; ".join(finalize_report["warnings"])
                           if finalize_report and finalize_report.get("warnings") else "")
         if failed:

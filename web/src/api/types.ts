@@ -34,6 +34,7 @@ export type SwapOptions = {
   detection_threshold: number; // 0.3 to 0.8
   auto_rotate: boolean;
   no_face: "keep" | "retry_rotated" | "skip" | "skip_if_other_person" | "repeat_last";
+  skip_faceless: boolean;
   swapper: "hyperswap_zero" | "inswapper" | "hyperswap" | "alphaface";
   enhancer: "none" | "gpen_zero" | "gpen_256" | "gpen" | "gpen_1024" | "gfpgan" | "codeformer" | "restoreformer" | "dmdnet";
   enhancer_blend: number; // 0 to 1

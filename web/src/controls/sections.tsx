@@ -147,6 +147,10 @@ export function FaceSection({ options, catalogue }: SectionProps) {
         onChange={(value) => setOption("no_face", value)} />
       <Caption>{noFace.hint}</Caption>
       {options.no_face === "skip" && <p className="ctl-note"><span aria-hidden>✂️ </span>Frames without a face are removed from the video.</p>}
+      {(options.no_face === "keep" || options.no_face === "retry_rotated") && (
+        <Toggle label="Skip stretches without a face" emoji="⏩" checked={options.skip_faceless} hint="Scans the video first and writes frames with nobody to swap as they are. Faster for videos with long stretches without a face."
+          onChange={(value) => setOption("skip_faceless", value)} />
+      )}
     </div>
   );
 }

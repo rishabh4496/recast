@@ -830,10 +830,10 @@ class ProcessMgr():
 
 
     @staticmethod
-    def _stage(stage, state, progress=None, detail=''):
+    def _stage(stage, state, progress=None, detail='', stats=None):
         tell = getattr(roop.globals, 'on_stage', None)
         if tell is not None:
-            tell(stage, state, progress, detail)
+            tell(stage, state, progress, detail, stats)
 
 
     def _may_skip_faceless(self):
@@ -897,7 +897,8 @@ class ProcessMgr():
                 self.scanned.append({'ranges': len(ranges_of(mask)), 'active': active, 'total': len(mask),
                                      'shots': len(cuts) + 1})
                 self._stage('scan', 'done', 1,
-                            f'{len(cuts) + 1} shot(s), {len(mask) - active} of {len(mask)} frames have no face to swap')
+                            f'{len(cuts) + 1} shot(s), {len(mask) - active} of {len(mask)} frames have no face to swap',
+                            self.scanned[-1])
         except Exception as exc:
             print(f'[ProcessMgr] The scan failed, every remaining frame is searched: {exc!r}')
             self._stage('scan', 'failed', detail='Every frame is searched')

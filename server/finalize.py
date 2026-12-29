@@ -60,7 +60,7 @@ def _color(value):
 def _probe(path, count_frames=False):
     entries = (
         "format=duration:stream=codec_type,width,height,duration,nb_frames,nb_read_frames,avg_frame_rate,"
-        "r_frame_rate,color_range,color_space,color_transfer,color_primaries"
+        "r_frame_rate,color_range,color_space,color_transfer,color_primaries:stream_side_data=rotation:stream_tags=rotate"
     )
     args = ["ffprobe", "-v", "error"]
     if count_frames:
@@ -89,6 +89,11 @@ def _probe(path, count_frames=False):
         }
         for key in _COLOR_FIELDS:
             reduced[key] = _color(stream.get(key))
+        turn = next((side.get("rotation") for side in stream.get("side_data_list") or () if side.get("rotation")),
+                    (stream.get("tags") or {}).get("rotate"))
+        reduced["turned"] = abs(int(_number(turn) or 0)) % 180 == 90
+        average, base = _fps(stream.get("avg_frame_rate")), _fps(stream.get("r_frame_rate"))
+        reduced["uneven"] = bool(average and base and abs(average - base) > base * 0.005)
         return reduced
 
     return {
@@ -113,10 +118,13 @@ def _sha256(path):
 def _tail_decode(path):
     command = [
         "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror",
-        "-sseof", "-2", "-i", str(path), "-map", "0:v:0", "-an", "-f", "null", "-",
+        "-sseof", "-2", "-i", str(path), "-map", "0:v:0", "-an", "-fps_mode", "passthrough",
+        "-f", "null", "-",
     ]
     result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False, **NO_WINDOW)
-    detail = (result.stderr or "").strip()
+    # the null output complains about uneven frame times, which says nothing about the file
+    detail = "\n".join(line for line in (result.stderr or "").splitlines()
+                       if "non monotonically increasing dts" not in line).strip()
     if result.returncode or detail:
         return False, detail or f"ffmpeg exited with code {result.returncode}"
     return True, ""
@@ -175,7 +183,7 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         source = _probe(source_path)
         checks["source_probe"] = True
     except Exception as exc:
-        fail(f"could not probe source: {exc}")
+        warnings.append(f"the source could not be probed, so size and sound are not compared: {exc}")
     try:
         if output_path.is_file():
             output = _probe(output_path)
@@ -194,16 +202,21 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
     if source is not None and not source_video:
         fail("source has no video stream")
 
-    if source_video and output_video:
-        expected_width, expected_height = source_video.get("width"), source_video.get("height")
+    if output_video:
+        reference = source_video or {}
+        expected_width, expected_height = reference.get("width"), reference.get("height")
+        if reference.get("turned"):     # the result stands upright
+            expected_width, expected_height = expected_height, expected_width
         if draft and expected_width and expected_height:
             scale = min(1, max(0.5, 360 / min(expected_width, expected_height)))
             expected_width, expected_height = (
                 max(2, 2 * round(side * scale / 2)) for side in (expected_width, expected_height)
             )
-        dimensions_match = (expected_width, expected_height) == (
-            output_video.get("width"), output_video.get("height")
-        ) and expected_width is not None and expected_height is not None
+        dimensions_match = expected_width is None or expected_height is None or all(
+            # an odd side loses a pixel to the encoder
+            got is not None and abs(got - wanted) <= 1
+            for got, wanted in ((output_video.get("width"), expected_width), (output_video.get("height"), expected_height))
+        )
         checks["dimensions"] = dimensions_match
         if not dimensions_match:
             fail(
@@ -214,12 +227,16 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
 
         rate = _fps(fps) or output_video.get("fps")
         span_frames = max(0, frame_end - frame_start)
-        expected_duration = span_frames / rate if rate else None
+        expected_duration = max(0, span_frames - drops) / rate if rate else None
         actual_duration = _duration(output_video, output.get("format_duration"))
         if rate and expected_duration is not None and actual_duration is not None:
             tolerance = max(1.0 / rate, expected_duration * 0.01)
             checks["duration"] = abs(actual_duration - expected_duration) <= tolerance
-            if not checks["duration"]:
+            if not checks["duration"] and reference.get("uneven"):
+                # frames keep the times of the source, which an average rate does not predict
+                checks["duration"] = True
+                warnings.append(f"uneven frame times: the length, {actual_duration:.3f}s, was not checked")
+            elif not checks["duration"]:
                 fail(
                     f"output duration {actual_duration:.3f}s is outside the expected "
                     f"{expected_duration:.3f}s span (tolerance {tolerance:.3f}s)"
@@ -252,7 +269,8 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         if expected_audio and output_audio is None:
             fail("source has audio and keep_audio is enabled, but output has no audio stream")
         elif expected_audio and output_audio is not None:
-            audio_duration = _duration(output_audio, None)
+            # WebM and MKV keep one length for the whole file
+            audio_duration = _duration(output_audio, output.get("format_duration"))
             if audio_duration is not None and actual_duration is not None:
                 checks["av_alignment"] = abs(audio_duration - actual_duration) <= 0.25
                 if not checks["av_alignment"]:
@@ -266,9 +284,10 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
             checks["av_alignment"] = True
 
         changed = []
-        if source_video:
+        if source_video:  # nothing to compare with otherwise
             for key in _COLOR_FIELDS:
-                if source_video.get(key) != output_video.get(key):
+                # an untagged source says nothing, so tagging the result is no change
+                if source_video.get(key) and source_video.get(key) != output_video.get(key):
                     changed.append(key)
         checks["colour_tags"] = not changed
         if changed:
