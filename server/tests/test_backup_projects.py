@@ -86,6 +86,16 @@ class ProjectRoundTripTest(unittest.TestCase):
         self.assertEqual(opened.status_code, 200, opened.text)
         return opened.json()
 
+    def test_a_project_without_files_survives_backup_and_restore(self):
+        with server(self.folder("idea")) as client:
+            project = client.post("/api/projects", json={"name": "Idea", "state": {"v": 1}}).json()
+            made = make_backup(client)
+        with server(self.folder("fresh")) as fresh:
+            checked = check(fresh, made)
+            self.assertEqual([i["state"] for i in checked["parts"]["projects"]["items"]], ["new"])
+            restore(fresh, checked, "keep")
+            self.assertEqual(self.open_project(fresh, project["id"])["state"], {"v": 1})
+
     def test_project_with_video_face_and_paint_survives_backup_and_restore(self):
         with server(self.folder("first")) as client:
             source = client.post("/api/sources", files=[("files", ("me.png", PICTURE))]).json()[0]["id"]

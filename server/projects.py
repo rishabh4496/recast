@@ -230,7 +230,8 @@ def _read(folder, allow_dot=False, verify_arrays=True):
         if arrays_path is None or not arrays_path.is_file():
             return None
         files_folder = (root / "files").resolve()
-        if not files_folder.is_relative_to(root) or not files_folder.is_dir():
+        # A zip keeps no empty folders, so a project without pictures comes out of a backup without this one.
+        if not files_folder.is_relative_to(root) or (info.get("targets") and not files_folder.is_dir()):
             return None
         names, total = set(), 0
         with zipfile.ZipFile(arrays_path) as archive:
