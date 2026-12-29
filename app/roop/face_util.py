@@ -34,12 +34,10 @@ def get_face_analyser() -> Any:
     with THREAD_LOCK_ANALYSER:
         desired_thresh = getattr(roop.globals, 'det_score_threshold', 0.5)
         if (FACE_ANALYSER is None
-                or roop.globals.g_current_face_analysis != roop.globals.g_desired_face_analysis
-                or _current_det_thresh != desired_thresh):
+                or roop.globals.g_current_face_analysis != roop.globals.g_desired_face_analysis):
             model_path = resolve_relative_path('..')
             allowed_modules = roop.globals.g_desired_face_analysis
             roop.globals.g_current_face_analysis = roop.globals.g_desired_face_analysis
-            _current_det_thresh = desired_thresh
             if roop.globals.CFG.force_cpu:
                 print("Forcing CPU for Face Analysis")
                 FACE_ANALYSER = insightface.app.FaceAnalysis(
@@ -85,6 +83,14 @@ def get_face_analyser() -> Any:
                     FACE_ANALYSER.scanner = SCRFD(session=open_model(SCANNER_FILE, providers=providers))
                 except Exception as exc:    # faces are still found without it, only fewer
                     print(f'[face_util] {SCANNER_FILE} cannot be used: {exc!r}')
+
+        # InsightFace keeps the active detector threshold on both FaceAnalysis
+        # and its SCRFD model. Updating those fields changes postprocessing only;
+        # the detector and its (possibly TensorRT-wrapped) session stay loaded.
+        if _current_det_thresh != desired_thresh:
+            FACE_ANALYSER.det_thresh = desired_thresh
+            FACE_ANALYSER.det_model.det_thresh = desired_thresh
+            _current_det_thresh = desired_thresh
     return FACE_ANALYSER
 
 

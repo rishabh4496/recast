@@ -559,6 +559,7 @@ class ProcessMgr():
                         kick_ahead()
                     while searches and (frame is None or len(searches) > 3) and roop.globals.processing:
                         _, picture, found, ahead = searches.popleft()
+                        tracker.threshold = getattr(roop.globals, 'det_score_threshold', 0.5)
                         tracker.add(picture, found.result() if found else None, ahead)
                         kick_ahead()
                         hand_over()
