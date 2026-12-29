@@ -24,6 +24,7 @@ LAG = 12                # frames held back
 BRIDGE = 3              # longest gap that is filled without seeing the face
 MIN_FRAMES = 3          # a real face shows up at least this often within the lag
 RESEARCH = 1.0          # share of the detection threshold when we know where to look (see any_angle.CONFIRM)
+AHEAD_DRIFT = 0.12      # largest share of a face size a look-ahead guess may drift before re-measuring
 MAX_UNSURE = 25         # frames in a row that only the less strict search may carry
 SAME_PERSON = 0.75      # ArcFace cosine distance that rules out the same person
 FRONTAL = 40            # degrees of yaw or pitch up to which identity can be trusted
@@ -165,14 +166,45 @@ class Tracker:
         self.tracks = []
         self.born = 0
 
-    def add(self, picture, faces):
+    def look_ahead(self, index, picture, submit, ahead=None):
+        """Start measuring known tracks for an upcoming frame ahead of `add`."""
+        ahead = {} if ahead is None else ahead
+        if self.research is None:
+            return ahead
+        for track in self.tracks:
+            if track.number not in ahead and index - track.last <= self.lag and track.unsure < MAX_UNSURE:
+                points = self._points(track, index)
+                ahead[track.number] = (points, submit(self.research, picture, points))
+        return ahead
+
+    def add(self, picture, faces, ahead=None):
         """`faces` comes from a search of the whole picture, None if there was none."""
         index = self.count
         self.count += 1
         self.buffer.append((index, picture))
         alive = [t for t in self.tracks if index - t.last <= self.lag and t.unsure < MAX_UNSURE]
         found = [(face, True) for face in faces or []]
-        for face in self.side_by_side(lambda track: self._look(track, index, picture), alive):
+        need = [track for track in alive if not self._already_found(track, index, found)]
+        reused, fresh = {}, []
+        for track in need:
+            entry = ahead.get(track.number) if ahead else None
+            if entry is not None:
+                old_points, future = entry
+                points = self._points(track, index)
+                size = 112 * np.exp(track.predict(index)[3])
+                if np.hypot(*(points - old_points).T).max() <= AHEAD_DRIFT * size:
+                    reused[track.number] = future
+                    continue
+                future.cancel()
+            fresh.append(track)
+        if ahead:
+            used = set(reused)
+            for number, (_, future) in ahead.items():
+                if number not in used:
+                    future.cancel()
+        measured = iter(self.side_by_side(lambda track: self._look(track, index, picture), fresh))
+        for track in need:
+            face = reused[track.number].result() if track.number in reused else next(measured)
             if face is not None and not any(_overlap(face, other) for other, _ in found):
                 found.append((face, False))
 
@@ -192,12 +224,27 @@ class Tracker:
     def _sure(self, face):
         return face.get('det_score', 1.0) >= self.threshold
 
+    def _points(self, track, index):
+        back = np.linalg.inv(np.vstack([_matrix(track.predict(index)), [0, 0, 1]]))[:2]
+        return move(TEMPLATE, back)
+
+    @staticmethod
+    def _already_found(track, index, found):
+        """True when a whole-frame search already returned a face right where this track expects it."""
+        if not found:
+            return False
+        expected = track.predict(index)
+        for other, _ in found:
+            pose = _pose(other)
+            if np.hypot(*(pose[:2] - expected[:2])) < 35 * np.exp(min(pose[3], expected[3])):
+                return True
+        return False
+
     def _look(self, track, index, picture):
         """The face where this track expects it."""
         if self.research is None:
             return None
-        back = np.linalg.inv(np.vstack([_matrix(track.predict(index)), [0, 0, 1]]))[:2]
-        return self.research(picture, move(TEMPLATE, back))
+        return self.research(picture, self._points(track, index))
 
     def _occupied(self, face, index):
         """A second hit on a face that already has a track."""

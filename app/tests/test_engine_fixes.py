@@ -48,7 +48,7 @@ def manager(mode="all", targets=()):
     m._unused_models = lambda: set()    # would load the models to find out
     m.options = SimpleNamespace(
         swap_mode=mode, selected_index=0, face_distance_threshold=0.5,
-        max_num_reuse_frame=15, steady_video=False)
+        max_num_reuse_frame=15, steady_video=False, subsample_size=128)
     m.process_face = lambda index, f, frame: frame + 1
     return m
 
@@ -123,7 +123,7 @@ class VideoJobs(unittest.TestCase):
 
     def run_video(self, m, faces=(), threads=2, start=0, paints=()):
         g.processing, g.video_encoder, g.video_quality = True, "libx264", 20
-        m.find_faces = lambda frame, skip=(): list(faces)
+        m.find_faces = lambda frame, skip=(), side_by_side=map: list(faces)
         out, error = str(Path(self.dir.name, "out.mp4")), []
         shutil.rmtree(Path(self.dir.name, "parts"), ignore_errors=True)
 

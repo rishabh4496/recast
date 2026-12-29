@@ -272,7 +272,7 @@ def yaw_of(outline):
     return float(np.degrees(np.arcsin(np.clip(2 * nose - 1, -1, 1)))) * 0.7
 
 
-def find_faces(analyser, frame, threshold, lenient=False, skip=()):
+def find_faces(analyser, frame, threshold, lenient=False, skip=(), side_by_side=map):
     """All faces from left to right. `lenient` also accepts less certain sideways hits."""
     scanner, guesses = getattr(analyser, 'scanner', None), []
     for border in (0, CLOSE_UP_BORDER):
@@ -281,24 +281,24 @@ def find_faces(analyser, frame, threshold, lenient=False, skip=()):
         else:
             strong, weak = _scan(analyser.det_model, frame, border, threshold)
         guesses += weak
-        faces = _measured(analyser, frame, strong, threshold, skip)
+        faces = _measured(analyser, frame, strong, threshold, skip, side_by_side)
         if faces:
-            return faces if border else _with_close_up(analyser, frame, faces, threshold, skip)
+            return faces if border else _with_close_up(analyser, frame, faces, threshold, skip, side_by_side)
     if not lenient:
         return []
     if scanner is not None:     # the turned views of the other detector are one more chance
         guesses = sum(_scan(analyser.det_model, frame, 0, threshold), [])
-    return _measured(analyser, frame, guesses, threshold, skip)
+    return _measured(analyser, frame, guesses, threshold, skip, side_by_side)
 
 
-def _with_close_up(analyser, frame, faces, threshold, skip):
+def _with_close_up(analyser, frame, faces, threshold, skip, side_by_side=map):
     """The detector can miss a face that fills the frame and see only an ear, or somebody small behind it.
     When all faces are small, one quick look with a border around the frame tells."""
     room = CLOSE_UP_SIZE * min(frame.shape[:2])
     if max(np.ptp(face.bbox.reshape(2, 2), 0).max() for face in faces) >= room:
         return faces
     strong, _ = _scan(analyser.det_model, frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN)
-    large = [face for face in _measured(analyser, frame, strong, threshold, skip)
+    large = [face for face in _measured(analyser, frame, strong, threshold, skip, side_by_side)
              if np.ptp(face.bbox.reshape(2, 2), 0).max() >= room]
     # The large face comes first: what was seen in it, or uncertainly at its edge, like the ear, goes.
     kept = large + [face for face in faces if not any(
@@ -312,8 +312,8 @@ def _covered(small, large):
     return sides.prod() / max((small[2:4] - small[:2]).prod(), 1e-6)
 
 
-def _measured(analyser, frame, hits, threshold, skip):
-    faces = [measure(analyser, frame, points, threshold, skip) for points in _best_per_place(hits)]
+def _measured(analyser, frame, hits, threshold, skip, side_by_side=map):
+    faces = list(side_by_side(lambda points: measure(analyser, frame, points, threshold, skip), _best_per_place(hits)))
     return sorted(_one_per_head([face for face in faces if face is not None]), key=lambda face: face.bbox[0])
 
 

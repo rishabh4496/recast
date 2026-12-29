@@ -123,10 +123,10 @@ def get_all_faces(frame: Frame) -> Any:
         return None
 
 
-def get_all_faces_any_orientation(frame: Frame, lenient=False, skip=()) -> Any:
+def get_all_faces_any_orientation(frame: Frame, lenient=False, skip=(), side_by_side=map) -> Any:
     """Faces at ANY angle, see any_angle.py. [] if there are none, None on an error."""
     try:
-        return find_faces(get_face_analyser(), frame, _det_threshold(), lenient, skip)
+        return find_faces(get_face_analyser(), frame, _det_threshold(), lenient, skip, side_by_side)
     except Exception as exc:
         print(f"[face_util] Face detection failed: {exc!r}")
         return None
@@ -141,11 +141,11 @@ def _det_threshold():
     return float(getattr(roop.globals, 'det_score_threshold', 0.5))
 
 
-def get_all_faces_auto(frame: Frame, lenient=False, skip=()) -> Any:
+def get_all_faces_auto(frame: Frame, lenient=False, skip=(), side_by_side=map) -> Any:
     """get_all_faces(), upgraded to any-orientation detection when the
     'Auto rotate tilted Faces' option is on."""
     if getattr(roop.globals, 'autorotate_faces', False):
-        return get_all_faces_any_orientation(frame, lenient, skip)
+        return get_all_faces_any_orientation(frame, lenient, skip, side_by_side)
     return get_all_faces(frame)
 
 

@@ -135,6 +135,10 @@ def _detect_face_in_roi(frame: np.ndarray, last_bbox: np.ndarray):
 REUSE_LAST = object()   # 'show the last swapped frame again', known only when writing in order
 
 
+def _boxes_overlap(a, b):
+    return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
+
 def draft_size(width, height):
     """Half the size, in even numbers, but not so small that faces get lost."""
     scale = min(1, max(0.5, 360 / min(width, height)))
@@ -194,6 +198,7 @@ class ProcessMgr():
         self.last_links = {}            # (track, face set) -> steady.Link of the latest frame
         self.num_failed_frames = 0      # frames written unswapped because of a GPU error
         self.worker_error = None        # first exception raised in a video worker thread
+        self._face_pool = None          # shared by _swap_chosen during a video job
 
         if progress is not None:
             self.progress_gradio = progress
@@ -493,9 +498,19 @@ class ProcessMgr():
         self.last_links = {}
         frame = ()      # until the first one arrives
 
+        serial = _gpu_turn() is _gpu_lock
+        side_by_side = map if serial else None
+
         def look(frame):
             with _gpu_turn():
-                return self.find_faces(frame, skip)
+                return self.find_faces(frame, skip, side_by_side=side_by_side)
+
+        def kick_ahead():
+            if serial or not turned:
+                return
+            for fidx, pic, found, ahead in searches:
+                if found is None:
+                    tracker.look_ahead(fidx, pic, followers.submit, ahead)
 
         def hand_over(end=False):
             nonlocal handed
@@ -517,16 +532,19 @@ class ProcessMgr():
                 for link in links:
                     link.finish()
 
-        if self.options.steady_video and _gpu_turn() is _gpu_lock:
+        if self.options.steady_video and serial:
             threads = 1     # a frame waits for the one before, which could not get its turn
-        with ThreadPoolExecutor(threads, thread_name_prefix='swap') as swappers, \
+        with ThreadPoolExecutor(max(3, threads * 3), thread_name_prefix='face') as face_pool, \
+             ThreadPoolExecutor(threads, thread_name_prefix='swap') as swappers, \
              ThreadPoolExecutor(2, thread_name_prefix='find') as finders, \
-             ThreadPoolExecutor(4, thread_name_prefix='follow') as followers:
+             ThreadPoolExecutor(6, thread_name_prefix='follow') as followers:
+            side_by_side = map if serial else followers.map
+            self._face_pool = None if serial else face_pool
             try:
                 skip = self._unused_models()
                 tracker = Tracker((lambda picture, points: measure_face(picture, points, RESEARCH, skip)) if turned else None,
                                   getattr(roop.globals, 'det_score_threshold', 0.5),
-                                  side_by_side=map if _gpu_turn() is _gpu_lock else followers.map)
+                                  side_by_side=side_by_side)
                 while True:
                     frame = frames.get()
                     if frame is not None and roop.globals.processing:
@@ -535,11 +553,14 @@ class ProcessMgr():
                             continue
                         # Upright detection cannot follow a face, so it looks every time.
                         due = not turned or number % SEARCH_EVERY == 0
-                        searches.append((frame, finders.submit(look, frame) if due else None))
+                        ahead = {}
+                        searches.append((number, frame, finders.submit(look, frame) if due else None, ahead))
                         number += 1
+                        kick_ahead()
                     while searches and (frame is None or len(searches) > 3) and roop.globals.processing:
-                        picture, found = searches.popleft()
-                        tracker.add(picture, found.result() if found else None)
+                        _, picture, found, ahead = searches.popleft()
+                        tracker.add(picture, found.result() if found else None, ahead)
+                        kick_ahead()
                         hand_over()
                     if frame is None:
                         break
@@ -550,8 +571,14 @@ class ProcessMgr():
                 while frame is not None:
                     frame = frames.get()
             finally:
+                for _, _, found, ahead in searches:
+                    if found is not None:
+                        found.cancel()
+                    for _, future in ahead.values():
+                        future.cancel()
                 self.last_links = {}
                 results.put(None)
+        self._face_pool = None
 
 
     def run_batch_inmem(self, source_video, target_video, frame_start, frame_end, fps, threads:int = 1, skip_audio=False, paints=()):
@@ -692,9 +719,9 @@ class ProcessMgr():
         return {'recognition', 'landmark_3d_68', 'landmark_2d_106'} - needed
 
 
-    def find_faces(self, frame, skip=()):
+    def find_faces(self, frame, skip=(), side_by_side=map):
         lenient = roop.globals.no_face_action == eNoFaceAction.RETRY_ROTATED
-        return get_all_faces_auto(frame, lenient=lenient, skip=skip) or []
+        return get_all_faces_auto(frame, lenient=lenient, skip=skip, side_by_side=side_by_side) or []
 
 
     def swap_faces(self, frame, paints=(), number=0):
@@ -814,10 +841,57 @@ class ProcessMgr():
         return list(links.values())
 
 
+    def _face_bounds(self, face, frame_shape):
+        """Conservative pixel box enclosing everything process_face reads or writes."""
+        swap_p = next((p for p in self.processors if p.type == 'swap'), None)
+        model_output_size = getattr(swap_p, 'model_output_size', 128)
+        subsample_size = max(self.options.subsample_size, model_output_size)
+        M = self.crop_matrix(face, subsample_size)
+        scale = scale_of(M)
+        if scale < 1e-3:
+            return None
+        back = cv2.invertAffineTransform(M)
+        corners = move([[0, 0], [subsample_size, 0], [subsample_size, subsample_size], [0, subsample_size]], back)
+        frame_h, frame_w = frame_shape[:2]
+        min_factor = min(1.0, (256 if roop.globals.draft else 512) / subsample_size)
+        pad = np.ceil(2 / (scale * min_factor) + 0.5 / scale) + 4
+        x0, y0 = np.clip(np.floor(corners.min(0) - pad), 0, [frame_w, frame_h]).astype(int)
+        x1, y1 = np.clip(np.ceil(corners.max(0) + pad), 0, [frame_w, frame_h]).astype(int)
+        return (int(x0), int(y0), int(x1), int(y1))
+
     def _swap_chosen(self, frame, pairs):
         temp_frame = frame.copy()
-        for index, face in pairs:
-            temp_frame = self.process_face(index, face, temp_frame)
+        parallel = (
+            len(pairs) >= 2
+            and self._face_pool is not None
+            and _gpu_turn() is not _gpu_lock
+            and not getattr(self.options, 'restore_original_mouth', False)
+            and getattr(self.options, 'inner_mouth_blend', 0.0) <= 0.0
+            and (not getattr(self.options, 'steady_video', False) or len(pairs) <= 4)
+        )
+        if parallel:
+            boxes = [self._face_bounds(face, temp_frame.shape) for _, face in pairs]
+            if (any(b is None for b in boxes)
+                    or any(_boxes_overlap(boxes[i], boxes[j]) for i in range(len(boxes)) for j in range(i + 1, len(boxes)))):
+                parallel = False
+        if not parallel:
+            for index, face in pairs:
+                temp_frame = self.process_face(index, face, temp_frame)
+            return temp_frame
+        futures = [self._face_pool.submit(self.process_face, index, face, temp_frame) for index, face in pairs[1:]]
+        error = None
+        try:
+            self.process_face(pairs[0][0], pairs[0][1], temp_frame)
+        except Exception as exc:
+            error = exc
+        for future in futures:
+            try:
+                future.result()
+            except Exception as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
         return temp_frame
 
 
