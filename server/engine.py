@@ -9,8 +9,10 @@ import os
 import shutil
 import sys
 import threading
+import time
 import uuid
 import zipfile
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -93,10 +95,40 @@ def crop_face(frame, face, padding=0.35):
     return frame[max(0, int(y1 - pad)):min(h, int(y2 + pad)), max(0, int(x1 - pad)):min(w, int(x2 + pad))]
 
 
+class _TurnTicket:
+    def __init__(self, kind, client_key=None, on_change=None):
+        self.kind = kind              # "preview" or "batch"
+        self.client_key = client_key  # (scope_id, client_id) or None
+        self.state = "queued"         # queued | granted | cancelled | done
+        self.reason = None            # abandoned | superseded | timeout | None
+        self.cancelled = threading.Event()
+        self.granted = threading.Event()
+        self._on_change = on_change
+
+    def _notify(self):
+        callback = self._on_change
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
+
+
+class _BatchCancelled(Exception):
+    pass
+
+
 class Engine:
     def __init__(self):
         self.lock = threading.Lock()
         self._naming = threading.Lock()
+        self._sched = threading.Condition()
+        self._turn_active = False
+        self._preview_queue = deque()
+        self._batch_queue = deque()
+        self._queued_preview = {}
+        self._active_preview = {}
+        self._turn_held = threading.local()
         self.state = "starting"  # starting, ready or error
         self.message = "Starting"
         self.provider = None
@@ -147,16 +179,181 @@ class Engine:
         if self.state != "ready":
             raise EngineError(self.message)
 
+    def _grant_next_locked(self):
+        if self._turn_active:
+            return None
+        while self._preview_queue:
+            ticket = self._preview_queue.popleft()
+            if ticket.client_key is not None and self._queued_preview.get(ticket.client_key) is ticket:
+                self._queued_preview.pop(ticket.client_key, None)
+            if ticket.cancelled.is_set() or ticket.state != "queued":
+                continue
+            ticket.state = "granted"
+            if ticket.client_key is not None:
+                self._active_preview[ticket.client_key] = ticket
+            self._turn_active = True
+            ticket.granted.set()
+            return ticket
+        while self._batch_queue:
+            ticket = self._batch_queue.popleft()
+            if ticket.cancelled.is_set() or ticket.state != "queued":
+                continue
+            ticket.state = "granted"
+            self._turn_active = True
+            ticket.granted.set()
+            return ticket
+        return None
+
+    def submit_preview(self, client_key=None, on_change=None):
+        """Queue an interactive preview with priority over batch work.
+
+        A newer preview from the same `client_key` immediately cancels that
+        client's earlier queued preview (so it never runs) and marks any
+        in-flight preview from the same client cancelled (so it skips later
+        decode/encode/GPU steps). Requests from other clients or with
+        `client_key=None` are left alone.
+        """
+        superseded = []
+        with self._sched:
+            if client_key is not None:
+                prev_queued = self._queued_preview.pop(client_key, None)
+                if prev_queued is not None and prev_queued.state == "queued":
+                    prev_queued.state = "cancelled"
+                    prev_queued.reason = "superseded"
+                    prev_queued.cancelled.set()
+                    try:
+                        self._preview_queue.remove(prev_queued)
+                    except ValueError:
+                        pass
+                    superseded.append(prev_queued)
+                prev_active = self._active_preview.get(client_key)
+                if prev_active is not None and not prev_active.cancelled.is_set():
+                    prev_active.reason = "superseded"
+                    prev_active.cancelled.set()
+            ticket = _TurnTicket("preview", client_key=client_key, on_change=on_change)
+            self._preview_queue.append(ticket)
+            if client_key is not None:
+                self._queued_preview[client_key] = ticket
+            granted = self._grant_next_locked()
+            self._sched.notify_all()
+        for old in superseded:
+            old._notify()
+        if granted is not None:
+            granted._notify()
+        return ticket
+
+    def _submit_batch(self):
+        with self._sched:
+            ticket = _TurnTicket("batch")
+            self._batch_queue.append(ticket)
+            granted = self._grant_next_locked()
+            self._sched.notify_all()
+        if granted is not None:
+            granted._notify()
+        return ticket
+
+    def cancel_ticket(self, ticket, reason="abandoned"):
+        """Cancel a ticket. Returns True if it was cancelled while still queued."""
+        removed_from_queue = False
+        with self._sched:
+            if ticket.state == "done":
+                return False
+            if not ticket.cancelled.is_set():
+                ticket.reason = reason
+                ticket.cancelled.set()
+            if ticket.state == "queued":
+                ticket.state = "cancelled"
+                if ticket.kind == "preview":
+                    try:
+                        self._preview_queue.remove(ticket)
+                    except ValueError:
+                        pass
+                    if ticket.client_key is not None and self._queued_preview.get(ticket.client_key) is ticket:
+                        self._queued_preview.pop(ticket.client_key, None)
+                else:
+                    try:
+                        self._batch_queue.remove(ticket)
+                    except ValueError:
+                        pass
+                removed_from_queue = True
+                self._sched.notify_all()
+        if removed_from_queue:
+            ticket._notify()
+        return removed_from_queue
+
+    def release_ticket(self, ticket):
+        """Idempotently drop a queued ticket or release a granted turn."""
+        granted = None
+        with self._sched:
+            if ticket.state in ("done", "cancelled"):
+                return
+            if ticket.state == "queued":
+                ticket.state = "cancelled"
+                ticket.cancelled.set()
+                if ticket.kind == "preview":
+                    try:
+                        self._preview_queue.remove(ticket)
+                    except ValueError:
+                        pass
+                    if ticket.client_key is not None and self._queued_preview.get(ticket.client_key) is ticket:
+                        self._queued_preview.pop(ticket.client_key, None)
+                else:
+                    try:
+                        self._batch_queue.remove(ticket)
+                    except ValueError:
+                        pass
+            elif ticket.state == "granted":
+                ticket.state = "done"
+                if ticket.kind == "preview" and ticket.client_key is not None and self._active_preview.get(ticket.client_key) is ticket:
+                    self._active_preview.pop(ticket.client_key, None)
+                self._turn_active = False
+                granted = self._grant_next_locked()
+            self._sched.notify_all()
+        if granted is not None:
+            granted._notify()
+
     @contextmanager
-    def _turn(self):
-        """Wait briefly for the engine; a running job would take too long."""
+    def _turn(self, timeout=20):
+        """Wait briefly for the engine with preview priority; a running job would take too long."""
         self.require_ready()
-        if not self.lock.acquire(timeout=20):
-            raise EngineBusy("Recast is busy swapping. Wait for the job to finish, or stop it.")
+        ticket = self.submit_preview(None)
         try:
-            yield
+            deadline = time.monotonic() + timeout
+            while not ticket.granted.wait(min(0.05, max(0.0, deadline - time.monotonic()))):
+                if ticket.cancelled.is_set():
+                    raise EngineBusy("Preview was cancelled.")
+                if time.monotonic() >= deadline:
+                    self.cancel_ticket(ticket, "timeout")
+                    raise EngineBusy("Recast is busy swapping. Wait for the job to finish, or stop it.")
+            if ticket.state != "granted" or ticket.cancelled.is_set():
+                raise EngineBusy("Preview was cancelled.")
+            remaining = max(0.01, deadline - time.monotonic())
+            if not self.lock.acquire(timeout=remaining):
+                raise EngineBusy("Recast is busy swapping. Wait for the job to finish, or stop it.")
+            try:
+                yield
+            finally:
+                self.lock.release()
         finally:
-            self.lock.release()
+            self.release_ticket(ticket)
+
+    @contextmanager
+    def _batch_turn(self):
+        """Acquire the engine after any queued previews have run."""
+        ticket = self._submit_batch()
+        try:
+            while not ticket.granted.wait(0.05):
+                if self._cancel.is_set():
+                    self.cancel_ticket(ticket, "abandoned")
+                    raise _BatchCancelled()
+            if self._cancel.is_set():
+                raise _BatchCancelled()
+            with self.lock:
+                if self._cancel.is_set():
+                    raise _BatchCancelled()
+                yield
+        finally:
+            self.release_ticket(ticket)
 
     # ── faces ────────────────────────────────────────────────────────────────
     def detect(self, frame):
@@ -271,18 +468,23 @@ class Engine:
         from roop.paint import Paint
         return Paint(embedding, keys)
 
-    def preview(self, frame, options: SwapOptions, face_sets, target_faces, paints=(), number=0):
+    def _preview_unlocked(self, frame, options: SwapOptions, face_sets, target_faces, paints=(), number=0):
         from roop.ProcessOptions import ProcessOptions
+        self._apply(options, face_sets, target_faces)
+        return self.core.live_swap(frame, ProcessOptions(
+            self.core.get_processing_plugins(self._mask(options), SWAPPERS[options.swapper][0]), options.max_face_distance,
+            options.enhancer_blend, MODES[options.mode], 0, options.mask_text,
+            options.swap_steps, options.resolution, options.restore_mouth,
+            use_3d_recon=options.match_pose, use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0],
+            inner_mouth_blend=options.inner_mouth_blend,
+            expression_strength=options.expression_strength, expression_preset=self._expression(options),
+            match_light=options.match_light), paints, number)
+
+    def preview(self, frame, options: SwapOptions, face_sets, target_faces, paints=(), number=0):
+        if getattr(self._turn_held, "active", False):
+            return self._preview_unlocked(frame, options, face_sets, target_faces, paints, number)
         with self._turn():
-            self._apply(options, face_sets, target_faces)
-            return self.core.live_swap(frame, ProcessOptions(
-                self.core.get_processing_plugins(self._mask(options), SWAPPERS[options.swapper][0]), options.max_face_distance,
-                options.enhancer_blend, MODES[options.mode], 0, options.mask_text,
-                options.swap_steps, options.resolution, options.restore_mouth,
-                use_3d_recon=options.match_pose, use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0],
-                inner_mouth_blend=options.inner_mouth_blend,
-                expression_strength=options.expression_strength, expression_preset=self._expression(options),
-                match_light=options.match_light), paints, number)
+            return self._preview_unlocked(frame, options, face_sets, target_faces, paints, number)
 
     def run(self, items, output_dir, options: SwapOptions, face_sets, target_faces, on_progress, draft=False):
         """Swap whole files. `items` is [(path, start, end, fps, paints)] with `end` exclusive.
@@ -307,25 +509,31 @@ class Engine:
                 g.processing = False
             on_progress(position[0])
 
-        with self.lock:
-            self._apply(options, face_sets, target_faces)
-            g.output_path, g.draft = str(output_dir), draft
-            try:
-                core.batch_process_regular(
-                    [core.ProcessEntry(str(path), start, end, fps, paints) for path, start, end, fps, paints in items],
-                    self._mask(options), options.mask_text, options.restore_mouth,
-                    options.swap_steps, progress, 0, use_3d_recon=options.match_pose,
-                    use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0], inner_mouth_blend=options.inner_mouth_blend,
-                    expression_strength=options.expression_strength, expression_preset=self._expression(options),
-                    steady_video=options.steady_video, match_light=options.match_light)
-            except Exception:
-                core.release_resources()  # a failed job may have left the graphics memory full
-                raise
-            finally:
-                g.processing = g.draft = False
-                self._cancel.clear()
+        try:
+            with self._batch_turn():
+                self._apply(options, face_sets, target_faces)
+                g.output_path, g.draft = str(output_dir), draft
+                try:
+                    core.batch_process_regular(
+                        [core.ProcessEntry(str(path), start, end, fps, paints) for path, start, end, fps, paints in items],
+                        self._mask(options), options.mask_text, options.restore_mouth,
+                        options.swap_steps, progress, 0, use_3d_recon=options.match_pose,
+                        use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0], inner_mouth_blend=options.inner_mouth_blend,
+                        expression_strength=options.expression_strength, expression_preset=self._expression(options),
+                        steady_video=options.steady_video, match_light=options.match_light)
+                except Exception:
+                    core.release_resources()  # a failed job may have left the graphics memory full
+                    raise
+                finally:
+                    g.processing = g.draft = False
+        except _BatchCancelled:
+            return 0
+        finally:
+            self._cancel.clear()
         return manager.num_failed_frames if manager else 0
 
     def cancel(self):
         self._cancel.set()
         self.g.processing = False
+        with self._sched:
+            self._sched.notify_all()

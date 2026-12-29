@@ -734,17 +734,122 @@ def create_app(engine=None, data_dir=None):
         return Response(find(find(targets, target_id, "file").faces, face_id, "face")[1], media_type="image/jpeg")
 
     # ── swapping ─────────────────────────────────────────────────────────────
+    def _preview_client_key(request: Request):
+        raw = (request.headers.get("x-recast-client") or "").strip()
+        if not raw or len(raw) > 128:
+            return None
+        device = request.scope.get("recast.device")
+        scope_id = f"phone:{device['id']}" if isinstance(device, dict) and device.get("id") else "local"
+        return (scope_id, raw)
+
     @app.post("/api/preview", response_class=Response)
-    def preview(request: PreviewRequest):
+    async def preview(body: PreviewRequest, request: Request):
         """The chosen frame with the swap applied, as a JPEG."""
-        target = find(targets, request.target_id, "file")
-        face_sets, faces = choose(request)
-        for _ in range(1 + request.measure):
-            started = time.perf_counter()
-            frame = engine.preview(target.frame(request.frame), request.options, face_sets, faces,
-                                   paints(target, request.paint), request.frame)
-        return Response(media.jpeg(frame, quality=95), media_type="image/jpeg",
-                        headers={"X-Swap-Seconds": f"{time.perf_counter() - started:.3f}"})
+        target = find(targets, body.target_id, "file")
+        face_sets, faces = choose(body)
+        painted = paints(target, body.paint)
+        engine.require_ready()
+        client_key = _preview_client_key(request)
+
+        loop = asyncio.get_running_loop()
+        wake = asyncio.Event()
+
+        def notify():
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(wake.set)
+
+        ticket = engine.submit_preview(client_key, on_change=notify)
+
+        def cancelled_response():
+            return JSONResponse({"detail": "Preview cancelled"}, 499)
+
+        try:
+            if ticket.state == "queued":
+                if await request.is_disconnected():
+                    engine.cancel_ticket(ticket, "abandoned")
+                    return cancelled_response()
+
+                async def watch_queued():
+                    while not ticket.cancelled.is_set() and ticket.state == "queued":
+                        if await request.is_disconnected():
+                            engine.cancel_ticket(ticket, "abandoned")
+                            return
+                        await asyncio.sleep(0.005)
+
+                watcher = asyncio.create_task(watch_queued())
+                wait_wake = asyncio.create_task(wake.wait())
+                deadline = time.monotonic() + 20.0
+                try:
+                    while ticket.state == "queued" and not ticket.cancelled.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            engine.cancel_ticket(ticket, "timeout")
+                            raise EngineBusy("Recast is busy swapping. Wait for the job to finish, or stop it.")
+                        done, _ = await asyncio.wait({wait_wake, watcher}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                        if wait_wake in done or watcher in done:
+                            break
+                finally:
+                    watcher.cancel()
+                    wait_wake.cancel()
+                    await asyncio.gather(watcher, wait_wake, return_exceptions=True)
+
+            if ticket.cancelled.is_set() or ticket.state != "granted":
+                return cancelled_response()
+            if await request.is_disconnected():
+                engine.cancel_ticket(ticket, "abandoned")
+                return cancelled_response()
+
+            stop_watch = asyncio.Event()
+
+            async def watch_running():
+                while not stop_watch.is_set() and not ticket.cancelled.is_set():
+                    if await request.is_disconnected():
+                        engine.cancel_ticket(ticket, "abandoned")
+                        return
+                    await asyncio.sleep(0.01)
+
+            run_watcher = asyncio.create_task(watch_running())
+
+            def execute():
+                if ticket.cancelled.is_set():
+                    return None, 0.0
+                if not engine.lock.acquire(timeout=20):
+                    raise EngineBusy("Recast is busy swapping. Wait for the job to finish, or stop it.")
+                try:
+                    if ticket.cancelled.is_set():
+                        return None, 0.0
+                    engine._turn_held.active = True
+                    try:
+                        frame = None
+                        started = 0.0
+                        for _ in range(1 + body.measure):
+                            if ticket.cancelled.is_set():
+                                return None, 0.0
+                            started = time.perf_counter()
+                            raw = target.frame(body.frame)
+                            if ticket.cancelled.is_set():
+                                return None, 0.0
+                            frame = engine.preview(raw, body.options, face_sets, faces, painted, body.frame)
+                        if ticket.cancelled.is_set():
+                            return None, 0.0
+                        return media.jpeg(frame, quality=95), time.perf_counter() - started
+                    finally:
+                        engine._turn_held.active = False
+                finally:
+                    engine.lock.release()
+
+            try:
+                data, elapsed = await asyncio.to_thread(execute)
+            finally:
+                stop_watch.set()
+                run_watcher.cancel()
+                await asyncio.gather(run_watcher, return_exceptions=True)
+
+            if data is None or ticket.cancelled.is_set():
+                return cancelled_response()
+            return Response(data, media_type="image/jpeg", headers={"X-Swap-Seconds": f"{elapsed:.3f}"})
+        finally:
+            engine.release_ticket(ticket)
 
     @app.get("/api/jobs")
     def list_jobs():
