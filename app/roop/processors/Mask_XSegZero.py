@@ -49,9 +49,17 @@ class Mask_XSegZero():
 
     def Run(self, img1, keywords:str) -> Frame:
         """1 where the original stays, 0 where the new face goes (256 x 256 x 1)."""
-        face = cv2.resize(img1, (256, 256)).astype(np.float32)[None] / 255
+        face = cv2.resize(img1, (256, 256)).astype(np.float32)
+        face /= 255
+        face = face[None]
         found = [session.run(None, {session.get_inputs()[0].name: face})[0][0] for session in self.sessions]
-        return 1 - np.clip(0.5 + (np.mean(found, axis=0) - 0.5) / SOFT, 0, 1)
+        result = np.mean(found, axis=0)
+        result -= 0.5
+        result /= SOFT
+        result += 0.5
+        np.clip(result, 0, 1, out=result)
+        np.subtract(1, result, out=result)
+        return result
 
 
     def Release(self):

@@ -79,7 +79,8 @@ class FaceSwapInsightFace():
     def Run(self, source_face: Face, target_face: Face, tiles) -> np.ndarray:
         """Swap several tiles (N, 3, size, size), RGB from 0 to 1, of one face."""
         latent = self._latent(source_face)
-        tiles = (tiles - self.scale_in[0]) / self.scale_in[1]
+        tiles = tiles - self.scale_in[0]
+        tiles /= self.scale_in[1]
         tiles = tiles.astype(np.float32)
         # Use the standard run() API rather than io_binding: binding the output
         # leaves its placement to TensorRT, which cannot be copied back.
@@ -89,7 +90,9 @@ class FaceSwapInsightFace():
             result = np.concatenate([self.session.run(None, {"target": tile[None], "source": latent})[0] for tile in tiles])
         else:
             result = self.session.run(None, {"target": tiles, "source": np.repeat(latent, len(tiles), axis=0)})[0]
-        return result * self.scale_out[1] + self.scale_out[0]
+        result = result * self.scale_out[1]
+        result += self.scale_out[0]
+        return result
 
 
     def Release(self):

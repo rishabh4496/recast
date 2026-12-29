@@ -44,9 +44,11 @@ class Enhance_GFPGAN():
         temp_frame = cv2.resize(temp_frame, (512, 512), cv2.INTER_CUBIC)
 
         temp_frame = cv2.cvtColor(temp_frame, cv2.COLOR_BGR2RGB)
-        temp_frame = temp_frame.astype('float32') / 255.0
-        temp_frame = (temp_frame - 0.5) / 0.5
-        temp_frame = np.expand_dims(temp_frame, axis=0).transpose(0, 3, 1, 2)
+        temp_frame = temp_frame.astype(np.float32)
+        temp_frame /= 255.0
+        temp_frame -= 0.5
+        temp_frame /= 0.5
+        temp_frame = temp_frame[None].transpose(0, 3, 1, 2)
 
         io_binding = self.model_gfpgan.io_binding()           
         io_binding.bind_cpu_input("input", temp_frame)
@@ -56,10 +58,11 @@ class Enhance_GFPGAN():
         result = ort_outs[0][0]
 
         # post-process
-        result = np.clip(result, -1, 1)
-        result = (result + 1) / 2
-        result = result.transpose(1, 2, 0) * 255.0
-        result = cv2.cvtColor(result, cv2.COLOR_RGB2BGR)
+        result = result.transpose(1, 2, 0)[:, :, ::-1].copy()
+        np.clip(result, -1, 1, out=result)
+        result += 1
+        result /= 2
+        result *= 255.0
         scale_factor = int(result.shape[1] / input_size)       
         return result.astype(np.uint8), scale_factor
 

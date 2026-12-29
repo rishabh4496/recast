@@ -36,8 +36,8 @@ class Mask_XSeg():
 
 
     def Run(self, img1, keywords:str) -> Frame:
-        temp_frame = cv2.resize(img1, (256, 256), cv2.INTER_CUBIC)
-        temp_frame = temp_frame.astype('float32') / 255.0
+        temp_frame = cv2.resize(img1, (256, 256), cv2.INTER_CUBIC).astype(np.float32)
+        temp_frame /= 255.0
         temp_frame = temp_frame[None, ...]
         io_binding = self.model_xseg.io_binding()           
         io_binding.bind_cpu_input(self.model_inputs[0].name, temp_frame)
@@ -45,10 +45,10 @@ class Mask_XSeg():
         self.model_xseg.run_with_iobinding(io_binding)
         ort_outs = io_binding.copy_outputs_to_cpu()
         result = ort_outs[0][0]
-        result = np.clip(result, 0, 1.0)
+        np.clip(result, 0, 1.0, out=result)
         result[result < 0.1] = 0
         # invert values to mask areas to keep
-        result = 1.0 - result
+        np.subtract(1.0, result, out=result)
         return result       
 
 

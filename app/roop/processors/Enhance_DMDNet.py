@@ -8,8 +8,6 @@ import threading
 
 from math import sqrt
 
-from torchvision.transforms.functional import normalize
-
 from roop.typing import Face, Frame, FaceSet
 from roop.any_angle import warp_shrinking
 from roop.model_files import fetch as fetch_files
@@ -122,8 +120,11 @@ class Enhance_DMDNet():
                 print(f'Error {e} there may be something wrong with the detected component locations.')
                 return temp_frame
 
-        result = (generic if specific is None else specific) * 0.5 + 0.5
-        result = np.clip(result.squeeze(0).permute(1, 2, 0).float().cpu().numpy(), 0, 1) * 255.0
+        result = (generic if specific is None else specific) * 0.5
+        result += 0.5
+        result = result.squeeze(0).permute(1, 2, 0).float().cpu().numpy()
+        np.clip(result, 0, 1, out=result)
+        result *= 255.0
         return cv2.cvtColor(result.astype(np.uint8), cv2.COLOR_RGB2BGR)
 
 
@@ -146,11 +147,11 @@ class Enhance_DMDNet():
 
 
 def read_img_tensor(Img): #bgr picture -> rgb -1~1
-    Img = Img[:, :, ::-1].transpose((2, 0, 1))/255.0
-    Img = torch.from_numpy(Img).float()
-    normalize(Img, [0.5,0.5,0.5], [0.5,0.5,0.5], inplace=True)
-    ImgTensor = Img.unsqueeze(0)
-    return ImgTensor
+    Img = Img[:, :, ::-1].transpose((2, 0, 1)).astype(np.float32)
+    Img /= 255.0
+    Img -= 0.5
+    Img /= 0.5
+    return torch.from_numpy(Img).unsqueeze(0)
 
 
 def get_component_location(Landmarks, re_read=False):
