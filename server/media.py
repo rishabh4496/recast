@@ -2,6 +2,7 @@
 import os
 import re
 import shutil
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,12 @@ import numpy as np
 
 IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
 VIDEOS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".gif"}
+
+
+# The timeline, the picture and the preview each ask for single frames, often several at once. Uncapped, every one of
+# them starts a decoder on every core, and the page stalls while they fight over the processor.
+DECODE_THREADS = 4
+_SINGLE_READS = threading.BoundedSemaphore(4)
 
 
 class MediaError(Exception):
@@ -78,12 +85,13 @@ class Target:
         else:
             from roop.colour import Video
             from roop.frame_times import go_to
-            capture = Video(self.path)
-            try:
-                go_to(capture, index, str(self.path))
-                frame = capture.read()[1]
-            finally:
-                capture.release()
+            with _SINGLE_READS:
+                capture = Video(self.path, DECODE_THREADS)
+                try:
+                    go_to(capture, index, str(self.path))
+                    frame = capture.read()[1]
+                finally:
+                    capture.release()
         if frame is None:
             raise MediaError("This frame could not be read")
         return frame

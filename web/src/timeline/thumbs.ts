@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { frameUrl } from "../api/client";
 
 const DEFAULT_WIDTH = 160;
-const MAX_CONCURRENT = 4;
+const MAX_CONCURRENT = 2; // each one makes the server decode a video frame
 const MAX_CACHE = 260;
 const MAX_FAILURES = 260;
 const FAILURE_TTL_MS = 20_000;

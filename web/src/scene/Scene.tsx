@@ -74,6 +74,9 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
   slotsRef.current = slots;
   const [version, setVersion] = useState(0);
 
+  // Asking for the stage's place makes the browser lay the page out, so ask now and then, not in every picture.
+  const measured = useRef<{ at: number; box?: DOMRect }>({ at: 0 });
+
   // Sync discrete state into env synchronously so calm frames render accurately on demand.
   const syncEnv = useCallback(() => {
     const env = envRef.current;
@@ -96,7 +99,9 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
     env.aspect = size.width / Math.max(1, size.height);
     env.dpr = gl.getPixelRatio();
 
-    const box = stage.current?.getBoundingClientRect();
+    const now = performance.now();
+    if (!measured.current.box || now - measured.current.at > 250) measured.current = { at: now, box: stage.current?.getBoundingClientRect() };
+    const box = measured.current.box;
     if (box && box.width > 0 && box.height > 0 && size.width > 0 && size.height > 0) {
       const unit = viewport.width / size.width;
       env.stage.x = (box.left + box.width / 2 - size.width / 2) * unit;
@@ -209,9 +214,21 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
   );
 }
 
+/** While there is work on the screen the background moves at a few pictures a second. At the screen's full rate every
+    blurred panel over it is made again each time, which slows the timeline and takes power from the engine. */
+function SlowFrames({ rate }: { rate: number }) {
+  const invalidate = useThree((s) => s.invalidate);
+  useEffect(() => {
+    const timer = setInterval(() => invalidate(), 1000 / rate);
+    return () => clearInterval(timer);
+  }, [rate, invalidate]);
+  return null;
+}
+
 export function Scene({ stage }: { stage: RefObject<HTMLElement | null> }) {
   const calm = useStore((s) => s.calm);
   const busy = useRunningJob() !== null; // leave the graphics card to the engine
+  const working = useStore((s) => s.targetId !== null || s.viewing !== null) || busy;
   const [hidden, setHidden] = useState(document.hidden);
   useEffect(() => {
     const move = (event: PointerEvent) => {
@@ -230,11 +247,12 @@ export function Scene({ stage }: { stage: RefObject<HTMLElement | null> }) {
     <div className="scene" aria-hidden>
       <Canvas
         dpr={busy ? 1 : [1, 1.5]}
-        frameloop={hidden ? "never" : calm ? "demand" : "always"}
+        frameloop={hidden ? "never" : calm || working ? "demand" : "always"}
         camera={{ position: [0, 0, 30], fov: 40 }}
         gl={{ antialias: false, powerPreference: "low-power" }}
       >
         <SceneHost stage={stage} />
+        {working && !calm && !hidden && <SlowFrames rate={20} />}
       </Canvas>
     </div>
   );

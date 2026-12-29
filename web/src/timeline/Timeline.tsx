@@ -126,10 +126,9 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
 
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [snappedEdge, setSnappedEdge] = useState<"start" | "end" | null>(null);
-  const [bubbleState, setBubbleState] = useState<{ visible: boolean; frame: number; x: number; scrubbing: boolean }>({
+  const [bubbleState, setBubbleState] = useState<{ visible: boolean; frame: number; scrubbing: boolean }>({
     visible: false,
     frame: 0,
-    x: 0,
     scrubbing: false,
   });
 
@@ -295,10 +294,10 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
       el.style.transform = `translate3d(${clampedX.toFixed(1)}px, 0, 0) translateX(-50%)`;
     }
     setBubbleState((prev) => {
-      if (prev.visible === visible && prev.frame === frame && prev.scrubbing === scrubbing && Math.abs(prev.x - x) < 1) {
+      if (prev.visible === visible && prev.frame === frame && prev.scrubbing === scrubbing) {
         return prev;
       }
-      return { visible, frame, x, scrubbing };
+      return { visible, frame, scrubbing };
     });
   }, []);
 
@@ -670,6 +669,15 @@ function TimeReadout({ fps, totalFrames, selectedFrames }: { fps: number; totalF
   );
 }
 
+function useRested<T>(value: T, ms: number): T {
+  const [rested, setRested] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setRested(value), ms);
+    return () => clearTimeout(timer);
+  }, [value, ms]);
+  return rested;
+}
+
 const ScrubBubble = forwardRef<HTMLDivElement, {
   targetId: string;
   fps: number;
@@ -677,7 +685,9 @@ const ScrubBubble = forwardRef<HTMLDivElement, {
   frame: number;
   scrubbing: boolean;
 }>(function ScrubBubble({ targetId, fps, visible, frame, scrubbing }, ref) {
-  const { url, loading } = useThumb(visible ? targetId : null, visible ? frame : null, { width: 160, priority: scrubbing ? -100 : -10 });
+  // The time follows the pointer at once; the picture is asked for when the pointer rests, not for every frame passed.
+  const rested = useRested(frame, 80);
+  const { url, loading } = useThumb(visible ? targetId : null, visible ? rested : null, { width: 160, priority: scrubbing ? -100 : -10 });
   return (
     <div ref={ref} className={`tl-bubble${visible ? " is-open" : ""}${scrubbing ? " is-scrub" : ""}`} aria-hidden="true">
       <div className="tl-bubble-frame">
