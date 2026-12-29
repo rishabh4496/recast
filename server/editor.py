@@ -427,7 +427,6 @@ class Editor:
                 capturer._load_animated_webp(str(target.path))
                 frames = (capturer._awebp_frames or [])[part.start:part.end]
             source = ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{target.width}x{target.height}", "-r", str(fps), "-i", "-"]
-            chain = f"scale=out_color_matrix=bt709:out_range=tv,format=yuv444p,{chain}"      # not the colours of small video
         elif target.path.suffix == ".gif":  # its frames can last differently long, but count as equally long everywhere in Recast
             source = ["-i", str(target.path)]
             chain = f"trim=start_frame={part.start}:end_frame={part.end},settb=1/90000,setpts=N/({fps})/TB,{chain}"

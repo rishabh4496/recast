@@ -2,7 +2,9 @@
 
 OpenCV turns every video into RGB with the formula of old standard definition
 video (BT.601). HD video, and so nearly every phone and camera file, is made
-with another one (BT.709), and came out with its colours a little off.
+with another one (BT.709), and came out with its colours a little off. Some
+files are made with BT.2020, and 10-bit files that are full range (not "TV"
+range) come out with their contrast off, because OpenCV takes them for TV range.
 """
 import os
 from functools import lru_cache
@@ -19,30 +21,43 @@ def _to_rgb(kr, kb):
     return np.array([[1, 0, 2 * (1 - kr)], [1, -2 * kb * (1 - kb) / kg, -2 * kr * (1 - kr) / kg], [1, 2 * (1 - kb), 0]])
 
 
-# What OpenCV made of a BT.709 picture -> what it should be, for pictures in BGR order.
-FIX = (_to_rgb(0.2126, 0.0722) @ np.linalg.inv(_to_rgb(0.299, 0.114)))[::-1, ::-1].astype(np.float32)
+MATRICES = {"bt601": _to_rgb(0.299, 0.114), "bt709": _to_rgb(0.2126, 0.0722), "bt2020": _to_rgb(0.2627, 0.0593)}
+FLIP = np.eye(3)[::-1]    # RGB and BGR order
 
 
 @lru_cache(maxsize=64)
-def _is_709(path, _changed):
+def _fix_of(path, _changed):
     found = dict(line.split("=", 1) for line in
-                 _ffprobe(path, "-show_entries", "stream=width,height,pix_fmt,color_space", "-of", "default=nw=1").decode("utf-8", "replace").split()
+                 _ffprobe(path, "-show_entries", "stream=width,height,pix_fmt,color_space,color_range", "-of", "default=nw=1").decode("utf-8", "replace").split()
                  if "=" in line)
     if not found.get("pix_fmt", "").startswith(("yuv", "nv", "p0")):
-        return False    # made of RGB to begin with, like a GIF
+        return None    # made of RGB to begin with, like a GIF
     space = found.get("color_space", "unknown")
-    if space != "unknown":
-        return space == "bt709"
-    # A file that does not say: players take HD for BT.709.
-    return int(found.get("height") or 0) >= 720 or int(found.get("width") or 0) >= 1280
+    if space in MATRICES or space in ("bt2020nc", "bt2020c"):
+        matrix = "bt2020" if space.startswith("bt2020") else space
+    elif space == "unknown" and (int(found.get("height") or 0) >= 720 or int(found.get("width") or 0) >= 1280):
+        matrix = "bt709"    # a file that does not say: players take HD for BT.709
+    else:
+        matrix = "bt601"
+    # OpenCV takes 10-bit full range pictures for TV range, so its contrast is off.
+    wide = "10" in found["pix_fmt"] and found.get("color_range") == "pc"
+    if matrix == "bt601" and not wide:
+        return None
+    scale, offset = np.eye(3), np.zeros(3)
+    if wide:
+        scale = np.diag([876 / 1023, 896 / 1023, 896 / 1023])
+        offset = 255 * MATRICES[matrix] @ np.array([64 / 1023, 0, 0])
+    # What OpenCV made of a picture (BT.601, TV range) -> what it should be, in BGR order.
+    fix = MATRICES[matrix] @ scale @ np.linalg.inv(MATRICES["bt601"])
+    return np.hstack([FLIP @ fix @ FLIP, (FLIP @ offset)[:, None]]).astype(np.float32)
 
 
-def is_709(path):
+def fix_of(path):
     try:
         changed = os.stat(path).st_mtime_ns
     except OSError:
-        return False
-    return _is_709(str(path), changed)
+        return None
+    return _fix_of(str(path), changed)
 
 
 class Video:
@@ -50,15 +65,15 @@ class Video:
 
     def __init__(self, path):
         self._video = cv2.VideoCapture(str(path))
-        self._fix = is_709(path)
+        self._fix = fix_of(path)
 
     def __getattr__(self, name):
         return getattr(self._video, name)
 
     def _right(self, answer):
         ok, frame = answer
-        if ok and self._fix:
-            frame = cv2.transform(frame, FIX)
+        if ok and self._fix is not None:
+            frame = cv2.transform(frame, self._fix)
         return ok, frame
 
     def read(self):

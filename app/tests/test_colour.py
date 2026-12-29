@@ -54,6 +54,25 @@ class ColourTest(unittest.TestCase):
                 self.assertLessEqual(max(off), 6, off)
                 self.assertLessEqual(np.mean(off), 3.5, off)
 
+    def test_wide_and_full_range_videos_come_back_as_they_were(self):
+        picture = np.zeros((720, 1280, 3), np.uint8)
+        for i, patch in enumerate(PATCHES):
+            picture[i // 4 * 360:(i // 4 + 1) * 360, i % 4 * 320:(i % 4 + 1) * 320] = patch
+        kinds = {"10-bit full range": ("bt709", "yuv420p10le", "pc", "bt709"), "BT.2020 10-bit": ("bt2020nc", "yuv420p10le", "tv", "bt2020nc")}
+        with tempfile.TemporaryDirectory() as folder:
+            for name, (matrix, pix, rng, space) in kinds.items():
+                path = str(Path(folder, f"{name.replace(' ', '_')}.mp4"))
+                subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "1280x720", "-i", "-",
+                                "-vf", f"scale=out_color_matrix={matrix}:out_range={rng},format={pix}", "-c:v", "libx264", "-crf", "4",
+                                "-colorspace", space, "-color_range", rng, path], input=picture.tobytes(), check=True)
+                video = colour.Video(path)
+                read = video.read()[1]
+                video.release()
+                off = [np.abs(read[i // 4 * 360 + 180, i % 4 * 320 + 160].astype(int) - patch).max() for i, patch in enumerate(PATCHES)]
+                with self.subTest(name):
+                    self.assertLessEqual(max(off), 6, off)
+                    self.assertLessEqual(np.mean(off), 3.5, off)
+
 
 if __name__ == "__main__":
     unittest.main()
