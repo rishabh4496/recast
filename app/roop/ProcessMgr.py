@@ -5,6 +5,7 @@ import psutil
 
 from roop.ProcessOptions import ProcessOptions
 
+from roop.colour import Video
 from roop.any_angle import TEMPLATE, move, scale_of, similarity, warp_shrinking
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.paint import match as match_paint
@@ -401,7 +402,7 @@ class ProcessMgr():
             for frame in frames[frame_start:frame_end if frame_end > frame_start else None]:
                 yield frame, None
             return
-        cap = cv2.VideoCapture(source_video)
+        cap = Video(source_video)
         try:
             length = 1 / (cap.get(cv2.CAP_PROP_FPS) or 25)
             time, timed = None, not source_video.lower().endswith('.gif')    # a new GIF gets an even pace

@@ -99,9 +99,12 @@ class Checker:
     def frames(self, wanted=None):
         """(number, frame of the result, frame of the original). Without a jump, which would miss frames in
         videos with an uneven pace. Only those in `wanted` are decoded, all if it is None."""
-        videos = [cv2.VideoCapture(str(self.result.path))]
+        from . import engine  # noqa: F401, puts the engine on the path
+        from roop.colour import Video
+
+        videos = [Video(self.result.path)]
         if self.original is not None:
-            videos.append(cv2.VideoCapture(str(self.original.path)))
+            videos.append(Video(self.original.path))
         try:
             for _ in range(self.offset if self.original is not None else 0):
                 videos[1].grab()

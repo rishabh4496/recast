@@ -76,8 +76,9 @@ class Target:
         elif self.kind == "image":
             frame = cv2.imdecode(np.fromfile(self.path, np.uint8), cv2.IMREAD_COLOR)
         else:
+            from roop.colour import Video
             from roop.frame_times import go_to
-            capture = cv2.VideoCapture(str(self.path))
+            capture = Video(self.path)
             try:
                 go_to(capture, index, str(self.path))
                 frame = capture.read()[1]

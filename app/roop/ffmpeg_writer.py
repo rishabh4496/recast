@@ -122,8 +122,9 @@ class FFMPEG_VideoWriter:
                 '-b', bitrate
             ])
 
-        # scale to a resolution divisible by 2 if not even
-        cmd.extend(['-vf', f'scale={w}:{h}' if w != size[0] or h != size[1] else 'colorspace=bt709:iall=bt601-6-625:fast=1'])
+        # BT.709, the colours of HD video, and said so in the file. The sides must be even.
+        cmd.extend(['-vf', f'scale={w}:{h}:out_color_matrix=bt709:out_range=tv,'
+                    'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709'])
 
         if threads is not None:
             cmd.extend(["-threads", str(threads)])

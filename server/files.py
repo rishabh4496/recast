@@ -209,7 +209,8 @@ def add_routes(ctx):
         if KINDS[path.suffix.lower()] == "image" and path.stat().st_size <= MAX_THUMB:
             frame = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
         elif KINDS[path.suffix.lower()] == "video":
-            capture = cv2.VideoCapture(str(path))
+            from roop.colour import Video
+            capture = Video(path)
             try:
                 frame = capture.read()[1]
             finally:
