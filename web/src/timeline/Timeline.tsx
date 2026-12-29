@@ -235,7 +235,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
 
   const jumpTo = useCallback((frame: number) => {
     const clamped = clamp(Math.round(frame), 0, target.frames - 1);
-    setFrame(clamped);
+    setFrame(clamped, true);
     setView((prev) => ensureFrameVisible(prev, clamped));
   }, [target.frames, setFrame]);
 
@@ -263,7 +263,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
         event.preventDefault();
         const step = event.shiftKey ? Math.max(1, Math.round(fps)) : 1;
         const next = state.frame + (key === "ArrowRight" ? step : -step);
-        state.setFrame(next);
+        state.setFrame(next, !event.repeat);
         setView((prev) => ensureFrameVisible(prev, clamp(next, 0, target.frames - 1)));
       } else if ((key === "[" || key === "]") && state.paintMode) {
         return; // the size of the brush, see Stage
@@ -317,7 +317,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     if (useStore.getState().playing) setPlaying(false);
     const x = localX(event.clientX);
     const f = xToFrameIndex(viewRef.current, x);
-    setFrame(f);
+    setFrame(f, true);
     placeBubble(x, f, true, true);
   };
 
