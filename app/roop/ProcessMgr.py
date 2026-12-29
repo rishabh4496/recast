@@ -6,10 +6,12 @@ import psutil
 from roop.ProcessOptions import ProcessOptions
 
 from roop.colour import Video
-from roop.any_angle import TEMPLATE, move, scale_of, similarity, warp_shrinking
+from roop.any_angle import TEMPLATE, anyone, move, scale_of, similarity, warp_shrinking
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.paint import match as match_paint
 from roop.parts import WARM_UP, Parts, fingerprint
+from roop.prescan import ranges_of, scan
+from roop.shots import release as release_shots
 from roop.frame_times import go_to
 from roop.light import match_light
 from roop.steady import Link, steady
@@ -19,9 +21,10 @@ from roop.utilities import compute_cosine_distance, get_device, str_to_class
 
 from typing import Any, List, Callable
 from roop.typing import Frame, Face
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
-from threading import Thread, Lock
+from threading import Condition, Thread, Lock
+from types import SimpleNamespace
 from collections import deque
 from functools import lru_cache
 from pathlib import Path
@@ -31,6 +34,7 @@ from queue import Full, Queue
 # corrupt its CUDA context (error 999). Whole frames take turns there. Plain
 # CUDA only needs one run at a time per model, see utilities.LockedSession.
 _gpu_lock = Lock()
+SCAN_SHARE = 0.8    # Stage 1 takes less certain hits too: missing a face costs more than a swap too many
 
 
 def _gpu_turn():
@@ -139,6 +143,69 @@ def _boxes_overlap(a, b):
     return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
 
 
+class Gate:
+    """Stage 1's answers, handed to the later stages as they become certain."""
+
+    def __init__(self):
+        self.mask = np.zeros(0, bool)
+        self.done = False
+        self.changed = Condition()
+
+    def decided(self, mask):
+        with self.changed:
+            self.mask = mask
+            self.changed.notify_all()
+
+    def finish(self):
+        with self.changed:
+            self.done = True
+            self.changed.notify_all()
+
+    def skipped(self, position):
+        """Whether nobody is in this frame. Waits until Stage 1 knows; a frame
+        it never decides is swapped."""
+        with self.changed:
+            while position >= len(self.mask) and not self.done and roop.globals.processing:
+                self.changed.wait(0.2)
+            return position < len(self.mask) and not self.mask[position]
+
+
+class Ahead:
+    """What Stage 2 found, frame by frame, handed to Stage 3 while Stage 2 is
+    still reading on. Stage 3 stays `lead` frames behind, so who a person is has
+    been decided from that much more than what it is swapping, and Stage 2 waits
+    when it is `room` frames in front, which bounds the memory."""
+
+    def __init__(self, lead=48, room=600):
+        self.lead, self.room = lead, max(room, lead + 1)
+        self.records = {}
+        self.made = self.taken = 0
+        self.done = False
+        self.changed = Condition()
+
+    def put(self, record):
+        with self.changed:
+            while self.made - self.taken >= self.room and roop.globals.processing:
+                self.changed.wait(0.2)
+            self.records[self.made] = record
+            self.made += 1
+            self.changed.notify_all()
+
+    def finish(self):
+        with self.changed:
+            self.done = True
+            self.changed.notify_all()
+
+    def get(self, index):
+        """The record of frame `index`, None if there will be none."""
+        with self.changed:
+            while not self.done and self.made <= index + self.lead and roop.globals.processing:
+                self.changed.wait(0.2)
+            self.taken = index + 1
+            self.changed.notify_all()
+            return self.records.pop(index, None)
+
+
 def draft_size(width, height):
     """Half the size, in even numbers, but not so small that faces get lost."""
     scale = min(1, max(0.5, 360 / min(width, height)))
@@ -198,6 +265,8 @@ class ProcessMgr():
         self.last_links = {}            # (track, face set) -> steady.Link of the latest frame
         self.num_failed_frames = 0      # frames written unswapped because of a GPU error
         self.worker_error = None        # first exception raised in a video worker thread
+        self.scanned = []               # what Stage 1 found, per video
+        self.gate, self.mask_start = None, 0
         self._face_pool = None          # shared by _swap_chosen during a video job
 
         if progress is not None:
@@ -220,6 +289,7 @@ class ProcessMgr():
         self.skipped_frame_indices = []
         self.num_failed_frames = 0
         self.worker_error = None
+        self.scanned = []
         self.first_track = None
         self.options = options
         devicename = get_device()
@@ -487,23 +557,23 @@ class ProcessMgr():
             progress()
 
 
-    def _swap_frames(self, frames, results, threads, paints=(), first=0, new=0):
-        """Find the faces, follow them, and hand each frame to a swap worker.
-        `first` is the number of the first frame in the whole file, and the frames
-        before `new` were swapped earlier, by a job that was stopped."""
-        looking = len(self.input_face_datas) > 0
+    def _skipped(self, number):
+        """Whether Stage 1 found nobody in this frame of the file."""
+        return self.gate is not None and self.gate.skipped(number - self.mask_start)
+
+
+    def _follow(self, frames, emit, first=0):
+        """Stage 2: find the faces in the frames of the queue `frames` and follow
+        them. `emit([(track, face)], tracks alive)` is called once per frame, in
+        order. `first` is the number of the first frame in the whole file."""
         turned = getattr(roop.globals, 'autorotate_faces', False)
         searches, number = deque(), 0
-        handed = first
-        self.last_links = {}
         frame = ()      # until the first one arrives
-
         serial = _gpu_turn() is _gpu_lock
-        side_by_side = map if serial else None
 
         def look(frame):
             with _gpu_turn():
-                return self.find_faces(frame, skip, side_by_side=side_by_side)
+                return self.find_faces(frame, skip, side_by_side=map if serial else followers.map)
 
         def kick_ahead():
             if serial or not turned:
@@ -513,58 +583,47 @@ class ProcessMgr():
                     tracker.look_ahead(fidx, pic, followers.submit, ahead)
 
         def hand_over(end=False):
-            nonlocal handed
-            for picture, tracked in tracker.ready(end):
-                if handed >= new:
-                    self.met_before = []
-                chosen = self._choose_tracked(tracked, tracker)
-                if paints:
-                    self._paint_tracked(tracked, paints, handed)
-                handed += 1
-                links = self._link_faces(tracked, chosen) if self.options.steady_video else []
-                people = [(track.identity, track.choice, track is self.first_track) for track, _ in tracked]
-                results.put((swappers.submit(swap, picture, chosen, links), people))
+            for _, tracked in tracker.ready(end):
+                emit(tracked, tuple(tracker.tracks))
 
-        def swap(frame, chosen, links):
-            try:
-                return frame, self._process_video_frame(frame, chosen)
-            finally:
-                for link in links:
-                    link.finish()
+        def take():
+            _, picture, found, ahead = searches.popleft()
+            tracker.threshold = getattr(roop.globals, 'det_score_threshold', 0.5)
+            tracker.add(picture, found.result() if found else None, ahead)
+            kick_ahead()
+            hand_over()
 
-        if self.options.steady_video and serial:
-            threads = 1     # a frame waits for the one before, which could not get its turn
-        with ThreadPoolExecutor(max(3, threads * 3), thread_name_prefix='face') as face_pool, \
-             ThreadPoolExecutor(threads, thread_name_prefix='swap') as swappers, \
-             ThreadPoolExecutor(2, thread_name_prefix='find') as finders, \
+        with ThreadPoolExecutor(2, thread_name_prefix='find') as finders, \
              ThreadPoolExecutor(6, thread_name_prefix='follow') as followers:
-            side_by_side = map if serial else followers.map
-            self._face_pool = None if serial else face_pool
             try:
                 skip = self._unused_models()
                 tracker = Tracker((lambda picture, points: measure_face(picture, points, RESEARCH, skip)) if turned else None,
                                   getattr(roop.globals, 'det_score_threshold', 0.5),
-                                  side_by_side=side_by_side)
+                                  side_by_side=map if serial else followers.map)
                 while True:
                     frame = frames.get()
-                    if frame is not None and roop.globals.processing:
-                        if not looking:
-                            results.put((swappers.submit(lambda f=frame: (f, self._process_video_frame(f, []))), []))
-                            continue
-                        # Upright detection cannot follow a face, so it looks every time.
-                        due = not turned or number % SEARCH_EVERY == 0
-                        ahead = {}
-                        searches.append((number, frame, finders.submit(look, frame) if due else None, ahead))
+                    if frame is None or not roop.globals.processing:
+                        if frame is None:
+                            break
+                        continue
+                    if self._skipped(first + number):
+                        while searches and roop.globals.processing:     # finish those held back
+                            take()
+                        hand_over(end=True)
+                        tracker.skip()
                         number += 1
-                        kick_ahead()
-                    while searches and (frame is None or len(searches) > 3) and roop.globals.processing:
-                        _, picture, found, ahead = searches.popleft()
-                        tracker.threshold = getattr(roop.globals, 'det_score_threshold', 0.5)
-                        tracker.add(picture, found.result() if found else None, ahead)
-                        kick_ahead()
-                        hand_over()
-                    if frame is None:
-                        break
+                        emit([], ())
+                        continue
+                    # Upright detection cannot follow a face, so it looks every time.
+                    due = not turned or number % SEARCH_EVERY == 0
+                    ahead = {}
+                    searches.append((number, frame, finders.submit(look, frame) if due else None, ahead))
+                    number += 1
+                    kick_ahead()
+                    while len(searches) > 3 and roop.globals.processing:
+                        take()
+                while searches and roop.globals.processing:
+                    take()
                 if roop.globals.processing:
                     hand_over(end=True)
             except Exception as exc:
@@ -577,6 +636,94 @@ class ProcessMgr():
                         found.cancel()
                     for _, future in ahead.values():
                         future.cancel()
+
+
+    def _prepass(self, source_video, begin, frame_end, counted_from, ahead):
+        """Stage 2 over everything that is still to swap, into `ahead`: per frame
+        [(track, face)] and the tracks alive."""
+        self._stage('prepass', 'running', 0)
+        total = max(1, frame_end - begin)
+        frames, people, faces = Queue(4), set(), 0
+
+        def emit(tracked, alive):
+            nonlocal faces
+            faces += len(tracked)
+            people.update(track.number for track, _ in tracked)
+            ahead.put((tracked, alive))
+            if ahead.made % 10 == 0:
+                self._stage('prepass', 'running', min(1, ahead.made / total))
+
+        reader = Thread(target=self._read_frames, args=(source_video, begin, frame_end, frames, deque(), counted_from))
+        try:
+            reader.start()
+            self._follow(frames, emit, begin)
+            reader.join()
+            if roop.globals.processing:
+                self._stage('prepass', 'done', 1, f'{len(people)} tracks, {faces} faces in {ahead.made} frames')
+        except Exception as exc:
+            self._fail(exc)
+        finally:
+            ahead.finish()
+
+
+    def _swap_frames(self, frames, results, records, threads, paints=(), first=0, new=0):
+        """Stage 3: hand each frame with what Stage 2 found in it to a swap
+        worker. `first` is the number of the first frame in the whole file, and
+        the frames before `new` were swapped earlier, by a job that was stopped."""
+        handed = first
+        self.last_links = {}
+        frame = ()      # until the first one arrives
+        serial = _gpu_turn() is _gpu_lock
+
+        def swap(frame, chosen, links):
+            try:
+                return frame, self._process_video_frame(frame, chosen)
+            finally:
+                for link in links:
+                    link.finish()
+
+        if self.options.steady_video and serial:
+            threads = 1     # a frame waits for the one before, which could not get its turn
+        with ThreadPoolExecutor(max(3, threads * 3), thread_name_prefix='face') as face_pool, \
+             ThreadPoolExecutor(threads, thread_name_prefix='swap') as swappers:
+            self._face_pool = None if serial else face_pool
+            try:
+                while True:
+                    frame = frames.get()
+                    if frame is None:
+                        break
+                    if not roop.globals.processing:
+                        continue
+                    if records is None:     # nobody to swap with
+                        results.put((swappers.submit(swap, frame, [], []), []))
+                        continue
+                    if handed >= new:
+                        self.met_before = []
+                    record = records.get(handed - first)
+                    if record is None:
+                        if roop.globals.processing:
+                            raise RuntimeError('The video gave more frames than when it was first read')
+                        continue
+                    tracked, alive = record
+                    if self._skipped(handed):
+                        handed += 1
+                        self.last_links = {}
+                        done = Future()
+                        done.set_result((frame, frame))     # written as it is, without the GPU
+                        results.put((done, []))
+                        continue
+                    chosen = self._choose_tracked(tracked, SimpleNamespace(tracks=alive))
+                    if paints:
+                        self._paint_tracked(tracked, paints, handed)
+                    handed += 1
+                    links = self._link_faces(tracked, chosen) if self.options.steady_video else []
+                    people = [(track.identity, track.choice, track is self.first_track) for track, _ in tracked]
+                    results.put((swappers.submit(swap, frame, chosen, links), people))
+            except Exception as exc:
+                self._fail(exc)
+                while frame is not None:
+                    frame = frames.get()
+            finally:
                 self.last_links = {}
                 results.put(None)
         self._face_pool = None
@@ -635,23 +782,127 @@ class ProcessMgr():
             if seen is None or fingerprint(seen) != before["check"]:
                 counted_from = frame_start
 
+        self.gate, self.mask_start = None, frame_start
+        scanner = None
+        if self._may_skip_faceless():
+            self.gate = Gate()
+            scanner = Thread(target=self._scan_faceless, args=(source_video, frame_start, frame_end, self.gate))
+        else:
+            self._stage('scan', 'skipped', detail='Every frame is searched')
+        records = follower = None
+        if len(self.input_face_datas) > 0 and roop.globals.processing:
+            records = Ahead()
+            follower = Thread(target=self._prepass, args=(source_video, begin, frame_end, counted_from, records))
+        else:
+            self._stage('prepass', 'skipped', detail='There is nobody to look for')
+        if not roop.globals.processing:
+            parts.close()
+            if self.worker_error is not None:
+                raise RuntimeError(f'Video processing failed: {self.worker_error}') from self.worker_error
+            return
+        self._stage('swap', 'running')
+
         # Both queues are short: they bound how many pictures are in memory.
         frames, results, times = Queue(4), Queue(threads + 2), deque()
         progress_bar_format = '{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]'
         with tqdm(total=self.total_frames, initial=parts.frames, desc='Processing', unit='frames', dynamic_ncols=True, bar_format=progress_bar_format) as progress:
             reader = Thread(target=self._read_frames, args=(source_video, begin, frame_end, frames, times, counted_from))
             writer = Thread(target=self._write_frames, args=(results, times, parts, warm_up, lambda: self.update_progress(progress)))
+            if scanner is not None:
+                scanner.start()
+            if follower is not None:
+                follower.start()
             reader.start()
             writer.start()
-            self._swap_frames(frames, results, threads, paints, begin, begin + warm_up)
+            self._swap_frames(frames, results, records, threads, paints, begin, begin + warm_up)
             writer.join()
             reader.join()
+            if follower is not None:
+                follower.join()
+            if scanner is not None:
+                scanner.join()
         try:
             parts.close()       # what was done before a stop or an error stays
         except Exception as exc:
             self._fail(exc)
         if self.worker_error is not None:
             raise RuntimeError(f'Video processing failed: {self.worker_error}') from self.worker_error
+
+
+    @staticmethod
+    def _stage(stage, state, progress=None, detail=''):
+        tell = getattr(roop.globals, 'on_stage', None)
+        if tell is not None:
+            tell(stage, state, progress, detail)
+
+
+    def _may_skip_faceless(self):
+        """Only when a frame without a face comes out as it went in."""
+        return (getattr(roop.globals, 'skip_faceless', False) and len(self.input_face_datas) > 0
+                and roop.globals.no_face_action in (eNoFaceAction.USE_ORIGINAL_FRAME, eNoFaceAction.RETRY_ROTATED))
+
+
+    def _face_probe(self):
+        """has_face(picture) for the scan: is there anyone here that might be swapped?"""
+        targets = ([target.embedding for target in self.target_face_datas]
+                   if self.options.swap_mode == 'selected' else [])
+        limit = self.options.face_distance_threshold + 0.12     # a sample may show the person badly
+        turns = [None]
+        if roop.globals.no_face_action == eNoFaceAction.RETRY_ROTATED and not getattr(roop.globals, 'autorotate_faces', False):
+            turns += [rotate_clockwise, rotate_anticlockwise]
+        skip = self._unused_models()
+
+        turned = getattr(roop.globals, 'autorotate_faces', False)
+        threshold = getattr(roop.globals, 'det_score_threshold', 0.5) * SCAN_SHARE
+
+        def has_face(picture):
+            if not targets:     # anyone will do: the detector alone answers that
+                try:
+                    with _gpu_turn():
+                        found = anyone(get_face_analyser(), picture, threshold, turned or len(turns) > 1)
+                        if found is None:       # doubtful hits: measure them as the swap would
+                            found = bool(get_all_faces_auto(picture, lenient=True, skip=skip | {'recognition'}))
+                        return found
+                except Exception as exc:
+                    print(f'[ProcessMgr] The search failed: {exc!r}')
+                    return True     # swap rather than guess
+            for turn in turns:
+                with _gpu_turn():
+                    faces = get_all_faces_auto(picture if turn is None else np.ascontiguousarray(turn(picture)),
+                                               lenient=True, skip=skip)
+                if faces is None:
+                    return True     # the search failed: swap rather than guess
+                if any(face.get('embedding') is None
+                       or min(compute_cosine_distance(one, face.embedding) for one in targets) <= limit
+                       for face in faces):
+                    return True
+            return False
+        return has_face
+
+
+    def _scan_faceless(self, source_video, frame_start, frame_end, gate):
+        """Stage 1, telling `gate` which frames to swap as soon as it knows."""
+        self._stage('scan', 'running', 0)
+        total = frame_end - frame_start
+        try:
+            cap = cv2.VideoCapture(source_video)
+            fps = cap.get(cv2.CAP_PROP_FPS) or 25
+            cap.release()
+            found = scan((frame for frame, _ in self._frames(source_video, frame_start, frame_end)), self._face_probe(),
+                         total, fps, stopped=lambda: not roop.globals.processing, decided=gate.decided,
+                         progress=lambda done, of: self._stage('scan', 'running', done / max(of, 1)))
+            if found is not None:
+                mask, cuts = found
+                active = int(mask.sum())
+                self.scanned.append({'ranges': len(ranges_of(mask)), 'active': active, 'total': len(mask),
+                                     'shots': len(cuts) + 1})
+                self._stage('scan', 'done', 1,
+                            f'{len(cuts) + 1} shot(s), {len(mask) - active} of {len(mask)} frames have no face to swap')
+        except Exception as exc:
+            print(f'[ProcessMgr] The scan failed, every remaining frame is searched: {exc!r}')
+            self._stage('scan', 'failed', detail='Every frame is searched')
+        finally:
+            gate.finish()
 
 
     def update_progress(self, progress: Any = None) -> None:
@@ -1480,6 +1731,7 @@ class ProcessMgr():
 
 
     def release_resources(self):
+        release_shots()
         for p in self.processors:
             p.Release()
         self.processors.clear()

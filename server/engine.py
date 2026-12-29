@@ -442,6 +442,7 @@ class Engine:
         g.det_score_threshold = options.detection_threshold
         g.face_swap_mode = MODES[options.mode]
         g.no_face_action = NO_FACE.index(options.no_face)
+        g.skip_faceless = options.skip_faceless
         g.autorotate_faces = options.auto_rotate
         g.subsample_size = options.resolution
         g.skip_audio = not options.keep_audio

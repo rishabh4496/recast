@@ -63,6 +63,7 @@ class SwapOptions(BaseModel):
     steady_video: bool = True       # averages the change to the face over time
     resolution: Literal[128, 256, 512] = 256
     swap_steps: Annotated[int, Field(ge=1, le=5)] = 1
+    skip_faceless: bool = True      # scans a video first and writes stretches without a face as they are
 
     # masking
     mask: Literal["none", "xseg_zero", "xseg", "clip"] = "xseg_zero"

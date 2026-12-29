@@ -272,6 +272,23 @@ def yaw_of(outline):
     return float(np.degrees(np.arcsin(np.clip(2 * nose - 1, -1, 1)))) * 0.7
 
 
+def anyone(analyser, frame, threshold, turned=True):
+    """Whether the detector sees a face: True, False, or None when it only has
+    doubtful hits. Much cheaper than `find_faces`, nothing is measured, and the
+    first sure hit ends the search."""
+    doubt = False
+    # upright, then a face that fills the frame, then turned: the last two at
+    # half the size, which is a quarter of the work and enough to say "look closer"
+    for border, side, views in ((0, SCAN, 1), (CLOSE_UP_BORDER, SCAN // 2, 1), (0, SCAN // 2, 4)):
+        if views > 1 and not turned:
+            continue
+        strong, weak = _scan(analyser.det_model, frame, border, threshold, side=side, views=views)
+        if strong:
+            return True
+        doubt = doubt or bool(weak)
+    return None if doubt else False
+
+
 def find_faces(analyser, frame, threshold, lenient=False, skip=(), side_by_side=map):
     """All faces from left to right. `lenient` also accepts less certain sideways hits."""
     scanner, guesses = getattr(analyser, 'scanner', None), []

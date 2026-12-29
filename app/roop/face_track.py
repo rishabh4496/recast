@@ -264,6 +264,10 @@ class Tracker:
             track.add(earlier, before, self._sure(before))
         track.unsure = 0
 
+    def skip(self, frames=1):
+        """Frames pass that nobody looks at. Take everything `ready` first."""
+        self.count += frames
+
     def ready(self, end=False):
         """[(picture, [(track, face), ...]), ...] that no later frame can change."""
         while self.buffer and (end or self.buffer[0][0] <= self.count - 1 - self.lag):
