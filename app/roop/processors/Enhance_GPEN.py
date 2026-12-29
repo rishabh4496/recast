@@ -76,9 +76,15 @@ class Enhance_GPEN():
         if session.get_inputs()[0].name == 'face':     # see gpen_graph.py
             return session.run([kind], {'face': face[None]})[0][0]
 
-        planes = resized(face, size)[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 127.5 - 1
+        planes = cv2.dnn.blobFromImage(
+            resized(face, size), scalefactor=1 / 127.5,
+            size=(size, size), mean=(127.5, 127.5, 127.5), swapRB=True,
+            crop=False, ddepth=cv2.CV_32F)
         planes = session.run(None, {session.get_inputs()[0].name: planes})[0][0]
-        result = ((planes.transpose(1, 2, 0)[:, :, ::-1] + 1) * 127.5).clip(0, 255)
+        np.add(planes, 1, out=planes)
+        np.multiply(planes, 127.5, out=planes)
+        result = cv2.merge((planes[2], planes[1], planes[0]))
+        np.clip(result, 0, 255, out=result)
         if kind == 'detail':
             side = min(face.shape[0], MIX_AT)
             missing = resized(face, side).astype(np.float32) - resized(result, side)

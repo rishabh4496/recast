@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from threading import Thread, Lock
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 from queue import Full, Queue
 
@@ -823,10 +824,6 @@ class ProcessMgr():
     def process_face(self, face_index, target_face:Face, frame:Frame):
         # Every step below works in the upright face, whatever its angle in the
         # picture: one warp out of the untouched frame and one back into it.
-        # The options that bring back original details need the picture as it was.
-        original = frame
-        if self.options.restore_original_mouth or getattr(self.options, 'inner_mouth_blend', 0.0) > 0:
-            original = frame.copy()
 
         enhanced_frame = None
         paint = target_face.get('paint') if isinstance(target_face, dict) else None
@@ -1022,6 +1019,29 @@ class ProcessMgr():
         mask_offsets = [0, 0, 0, 0, 20.0, 10.0] if inputface is None else inputface.mask_offsets
         face_lm = target_face.landmark_2d_106 if hasattr(target_face, 'landmark_2d_106') and target_face.landmark_2d_106 is not None else None
         outline = target_face.get('landmark_68') if isinstance(target_face, dict) else None
+        _imb = getattr(self.options, 'inner_mouth_blend', 0.0)
+        _inner_mask = None
+        _inner_box = None
+        _inner_original = None
+        if _imb > 0.0 and face_lm is not None:
+            _inner_mask = self.create_inner_mouth_mask(face_lm, frame.shape, mask_offsets[4])
+            if _inner_mask is not None:
+                _pts = face_lm[_INNER_LIP_IDX].astype(np.int32)
+                _mouth_w = max(1, int(np.ptp(_pts[:, 0])))
+                _mouth_h = max(1, int(np.ptp(_pts[:, 1])))
+                _blur_px = max(1, int(max(1, int(np.sqrt(_mouth_w * _mouth_h))) * mask_offsets[4] / 300))
+                _x0 = max(0, int(_pts[:, 0].min()) - _blur_px)
+                _y0 = max(0, int(_pts[:, 1].min()) - _blur_px)
+                _x1 = min(frame.shape[1], int(_pts[:, 0].max()) + _blur_px + 1)
+                _y1 = min(frame.shape[0], int(_pts[:, 1].max()) + _blur_px + 1)
+                if _x1 > _x0 and _y1 > _y0:
+                    _inner_box = (_x0, _y0, _x1, _y1)
+                    _inner_original = frame[_y0:_y1, _x0:_x1].copy()
+
+        _mouth_data = None
+        if self.options.restore_original_mouth:
+            _mouth_data = self.create_mouth_mask(target_face, frame, mask_offsets)
+
         result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, paint,
                                  target_face.get('visible', 1.0) if isinstance(target_face, dict) else 1.0,
                                  target_face.get('steady') if isinstance(target_face, dict) else None)
@@ -1031,17 +1051,16 @@ class ProcessMgr():
         # inswapper artefacts on teeth and tongue are replaced with the crisp
         # source pixels.  Only affects the area enclosed by the 8 inner-lip
         # landmarks — the outer lips and the rest of the face are untouched.
-        _imb = getattr(self.options, 'inner_mouth_blend', 0.0)
-        if _imb > 0.0 and face_lm is not None:
-            _inner_mask = self.create_inner_mouth_mask(face_lm, frame.shape, mask_offsets[4])
-            if _inner_mask is not None:
-                _m3 = _inner_mask[:, :, np.newaxis]
-                result = (result.astype(np.float32) * (1.0 - _imb * _m3) +
-                          original.astype(np.float32) * (_imb * _m3)).astype(np.uint8)
+        if _imb > 0.0 and _inner_mask is not None and _inner_box is not None:
+            _x0, _y0, _x1, _y1 = _inner_box
+            _m3 = _inner_mask[_y0:_y1, _x0:_x1, np.newaxis]
+            _roi = result[_y0:_y1, _x0:_x1]
+            _weight = _imb * _m3
+            _roi[:] = (_roi.astype(np.float32) * (1.0 - _weight) +
+                       _inner_original.astype(np.float32) * _weight).astype(np.uint8)
 
-        if self.options.restore_original_mouth:
-            mouth_cutout, mouth_bb, mouth_polygon = self.create_mouth_mask(target_face, original, mask_offsets)
-            result = self.apply_mouth_area(result, mouth_cutout, mouth_bb, mouth_polygon, mask_offsets[5])
+        if _mouth_data is not None:
+            result = self.apply_mouth_area(result, *_mouth_data, mask_offsets[5])
 
         return result
 
@@ -1152,6 +1171,7 @@ class ProcessMgr():
 
 
     @staticmethod
+    @lru_cache(maxsize=16)
     def _border_fade(size, width=8):
         ramp = np.clip(np.minimum(np.arange(size), np.arange(size)[::-1]) / width, 0, 1).astype(np.float32)
         return np.minimum(ramp[None, :], ramp[:, None])
