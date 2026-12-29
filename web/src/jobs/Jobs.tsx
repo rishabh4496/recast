@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Result, Target } from "../api/types";
-import { currentSelection, type Trim, useRunningJob, useStore, useTarget } from "../store";
+import { currentSelection, type Trim, useJobProgress, useStore, useTarget } from "../store";
 import { Button, Panel } from "../ui/ui";
 import "./jobs.css";
 
@@ -58,7 +58,7 @@ function Launch() {
   const targetCount = useStore((s) => s.targets.length);
   const trim = useStore((s) => (s.targetId ? s.trims[s.targetId] : undefined));
   const target = useTarget();
-  const running = useRunningJob();
+  const running = useStore((s) => s.jobs.some((job) => job.state === "running"));
   const startJob = useStore((s) => s.startJob);
   const startDraft = useStore((s) => s.startDraft);
 
@@ -105,7 +105,8 @@ function describeTrim(target: Target, [start, end]: Trim) {
 }
 
 function Running() {
-  const job = useRunningJob();
+  const jobId = useStore((s) => s.jobs.find((job) => job.state === "running")?.id ?? null);
+  const job = useJobProgress(jobId);
   const targets = useStore((s) => s.targets);
   const cancelJob = useStore((s) => s.cancelJob);
   const setPaused = useStore((s) => s.setPaused);

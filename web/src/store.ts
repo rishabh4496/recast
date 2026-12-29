@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
@@ -324,6 +325,55 @@ function sessionPage(raw: unknown, sources: Source[], targets: Target[], default
   return page ? { page, dirty: raw.dirty === true } : null;
 }
 
+const JOB_PROGRESS_MS = 750;     // Running progress updates (~1.33 Hz; responsive without churning React)
+const JOB_STORE_SYNC_MS = 3000;  // Sync running progress into `useStore().jobs` on Studio (keeps 3D env.progress moving without R3F commit spam)
+const pendingJobs = new Map<string, Job>();
+const emittedJobs = new Map<string, Job>();
+const jobProgressListeners = new Set<() => void>();
+let jobProgressTimer = 0;
+let jobProgressEmittedAt = 0;
+let jobStoreSyncedAt = 0;
+
+const notifyJobProgress = () => {
+  for (const listener of jobProgressListeners) listener();
+};
+const clearJobProgressTimer = () => {
+  clearTimeout(jobProgressTimer);
+  jobProgressTimer = 0;
+};
+const sameStringList = (a: string[], b: string[]) =>
+  a.length === b.length && a.every((item, index) => item === b[index]);
+const sameJobItems = (a: Job["items"], b: Job["items"]) =>
+  a.length === b.length && a.every((item, index) => {
+    const other = b[index];
+    return item.target_id === other.target_id && item.name === other.name &&
+      item.kind === other.kind && item.start === other.start && item.end === other.end;
+  });
+const hasDiscreteJobChange = (before: Job, after: Job) =>
+  before.state !== after.state ||
+  before.message !== after.message ||
+  before.preview_frames !== after.preview_frames ||
+  before.partial_result !== after.partial_result ||
+  before.can_resume !== after.can_resume ||
+  before.total !== after.total ||
+  before.batch !== after.batch ||
+  before.kind !== after.kind ||
+  before.created !== after.created ||
+  !sameStringList(before.results, after.results) ||
+  !sameStringList(before.targets, after.targets) ||
+  !sameJobItems(before.items, after.items);
+const sameJobProgress = (before: Job, after: Job) =>
+  before.done === after.done &&
+  before.progress === after.progress &&
+  before.fps === after.fps &&
+  before.elapsed === after.elapsed &&
+  before.seconds_left === after.seconds_left &&
+  before.kept === after.kept;
+const subscribeJobProgress = (listener: () => void) => {
+  jobProgressListeners.add(listener);
+  return () => { jobProgressListeners.delete(listener); };
+};
+
 let toastId = 0;
 let previewTimer = 0;
 let previewRequest: AbortController | null = null;
@@ -409,10 +459,69 @@ export const useStore = create<State & Actions>()((set, get) => {
     });
     showSetup(get().targetId);
   };
+  const flushPendingJobs = (forceStore = false) => {
+    clearJobProgressTimer();
+    if (!pendingJobs.size) return;
+    const now = performance.now();
+    const entries = [...pendingJobs.values()];
+    pendingJobs.clear();
+    for (const job of entries) emittedJobs.set(job.id, job);
+    jobProgressEmittedAt = now;
+    const syncStore = forceStore || onPhone() || get().page === "batch" || now - jobStoreSyncedAt >= JOB_STORE_SYNC_MS;
+    if (syncStore) {
+      const updates = new Map(entries.map((job) => [job.id, job]));
+      const jobs = get().jobs;
+      const next = jobs.map((other) => updates.get(other.id) ?? other);
+      for (const job of entries) if (!jobs.some((other) => other.id === job.id)) next.push(job);
+      jobStoreSyncedAt = now;
+      set({ jobs: next });
+    }
+    notifyJobProgress();
+  };
+  const syncStoreJobs = () => {
+    clearJobProgressTimer();
+    const now = performance.now();
+    let emitted = false;
+    if (pendingJobs.size) {
+      for (const job of pendingJobs.values()) emittedJobs.set(job.id, job);
+      pendingJobs.clear();
+      jobProgressEmittedAt = now;
+      emitted = true;
+    }
+    const jobs = get().jobs;
+    let changed = false;
+    const next = jobs.map((job) => {
+      const live = emittedJobs.get(job.id);
+      if (live && live !== job) { changed = true; return live; }
+      return job;
+    });
+    if (changed) {
+      jobStoreSyncedAt = now;
+      set({ jobs: next });
+    }
+    if (emitted || changed) notifyJobProgress();
+  };
   const updateJob = (job: Job) => {
-    const known = get().jobs.some((other) => other.id === job.id);
-    const before = get().jobs.find((other) => other.id === job.id)?.state;
-    set({ jobs: known ? get().jobs.map((other) => (other.id === job.id ? job : other)) : [...get().jobs, job] });
+    const jobs = get().jobs;
+    const prev = jobs.find((other) => other.id === job.id);
+    if (prev && job.state === "running" && !hasDiscreteJobChange(prev, job)) {
+      const latest = pendingJobs.get(job.id) ?? emittedJobs.get(job.id) ?? prev;
+      if (sameJobProgress(latest, job)) return;
+      pendingJobs.set(job.id, job);
+      const wait = JOB_PROGRESS_MS - (performance.now() - jobProgressEmittedAt);
+      if (wait <= 0) flushPendingJobs();
+      else if (!jobProgressTimer) jobProgressTimer = window.setTimeout(() => flushPendingJobs(), wait);
+      return;
+    }
+    const before = prev?.state;
+    const now = performance.now();
+    pendingJobs.delete(job.id);
+    if (!pendingJobs.size) clearJobProgressTimer();
+    emittedJobs.set(job.id, job);
+    jobProgressEmittedAt = now;
+    jobStoreSyncedAt = now;
+    set({ jobs: prev ? jobs.map((other) => (other.id === job.id ? job : other)) : [...jobs, job] });
+    notifyJobProgress();
     if (before === job.state) return;
     if (job.state === "done") {
       const { prefs, page } = get();
@@ -615,7 +724,14 @@ export const useStore = create<State & Actions>()((set, get) => {
           if (event.type === "problems_removed") return set({ problems: Object.fromEntries(Object.entries(get().problems).filter(([name]) => name !== event.result)) });
           if (event.type === "phone") return set({ phonesChanged: get().phonesChanged + 1 });
           if (event.type === "models") return get().setModelsState(event.models);
-          if (event.type === "job_removed") return set({ jobs: get().jobs.filter((job) => job.id !== event.id) });
+          if (event.type === "job_removed") {
+            pendingJobs.delete(event.id);
+            emittedJobs.delete(event.id);
+            if (!pendingJobs.size) clearJobProgressTimer();
+            set({ jobs: get().jobs.filter((job) => job.id !== event.id) });
+            notifyJobProgress();
+            return;
+          }
           if (event.type === "backup") return;
           if (event.type === "engine") {
             set({ engine: event.engine });
@@ -623,11 +739,17 @@ export const useStore = create<State & Actions>()((set, get) => {
             return;
           }
           if (event.type !== "hello") return;
+          clearJobProgressTimer();
+          pendingJobs.clear();
+          emittedJobs.clear();
+          for (const job of event.jobs) emittedJobs.set(job.id, job);
+          jobStoreSyncedAt = performance.now();
           set({
             engine: event.engine, jobs: event.jobs, queue: event.queue, edits: event.edits, night: event.night ?? null,
             phonesChanged: get().phonesChanged + 1,
             problems: Object.fromEntries((event.problems ?? []).map((scan) => [scan.result, scan])),
           });
+          notifyJobProgress();
           load().catch(fail);
         },
         (connected) => set({ connected }),
@@ -642,6 +764,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         clearTimeout(previewTimer);
         if (generation === initGeneration) {
           initGeneration++;
+          clearJobProgressTimer();
           sessionUnsubscribe?.();
           sessionVisibilityCleanup?.();
           clearTimeout(sessionTimer);
@@ -706,6 +829,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     setTheme(themeId) { save("theme", themeId); set({ themeId }); },
     setCalm(calm) { save("calm", calm); set({ calm }); },
     setPage(page) {
+      if (page === "batch") syncStoreJobs();
       set({ page, playing: false });
       if (page === "studio") touch(0);
     },
@@ -1170,6 +1294,11 @@ export function missingFor(state: State, targetId: string): string | null {
 
 export const useTarget = () => useStore((s) => s.targets.find((target) => target.id === s.targetId) ?? null);
 export const useRunningJob = () => useStore((s) => s.jobs.find((job) => job.state === "running") ?? null);
+export const useJobProgress = (jobId: string | null): Job | null =>
+  useSyncExternalStore(
+    subscribeJobProgress,
+    () => (jobId ? emittedJobs.get(jobId) ?? useStore.getState().jobs.find((job) => job.id === jobId) ?? null : null),
+  );
 
 // A file whose frames are not evenly timed gets their real times when it first shows up in the list, and again from here
 // when the list is loaded anew.
