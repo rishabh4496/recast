@@ -1,5 +1,6 @@
 """Recast's HTTP and WebSocket API. Everything lives under /api."""
 import asyncio
+import json
 import mimetypes
 import os
 import re
@@ -745,6 +746,7 @@ def create_app(engine=None, data_dir=None):
     @app.post("/api/preview", response_class=Response)
     async def preview(body: PreviewRequest, request: Request):
         """The chosen frame with the swap applied, as a JPEG."""
+        request_started = time.perf_counter()
         target = find(targets, body.target_id, "file")
         face_sets, faces = choose(body)
         painted = paints(target, body.paint)
@@ -812,34 +814,47 @@ def create_app(engine=None, data_dir=None):
 
             def execute():
                 if ticket.cancelled.is_set():
-                    return None, 0.0
+                    return None, None
                 if not engine.lock.acquire(timeout=20):
                     raise EngineBusy("Recast is busy swapping. Wait for the job to finish, or stop it.")
                 try:
                     if ticket.cancelled.is_set():
-                        return None, 0.0
+                        return None, None
                     engine._turn_held.active = True
                     try:
                         frame = None
-                        started = 0.0
                         for _ in range(1 + body.measure):
                             if ticket.cancelled.is_set():
-                                return None, 0.0
+                                return None, None
                             started = time.perf_counter()
                             raw = target.frame(body.frame)
                             if ticket.cancelled.is_set():
-                                return None, 0.0
-                            frame = engine.preview(raw, body.options, face_sets, faces, painted, body.frame)
+                                return None, None
+                            decoded = time.perf_counter()
+                            stages = dict.fromkeys(("analysis", "swap", "mask", "enhance", "composite"), 0.0)
+                            frame = engine.preview(raw, body.options, face_sets, faces, painted, body.frame,
+                                                   stage_timings=stages)
+                            swapped = time.perf_counter()
                         if ticket.cancelled.is_set():
-                            return None, 0.0
-                        return media.jpeg(frame, quality=95), time.perf_counter() - started
+                            return None, None
+                        content = media.jpeg(frame, quality=95)
+                        ended = time.perf_counter()
+                        # A measured preview is timed from its second pass, after the warm-up one.
+                        total = ended - (started if body.measure else request_started)
+                        timings = {"setup": 0.0 if body.measure else started - request_started,
+                                   "decode": decoded - started, "engine": swapped - decoded, "encode": ended - swapped}
+                        timings["other"] = max(0.0, total - sum(timings.values()))
+                        timings["total"] = total
+                        timings = {name: value * 1000 for name, value in timings.items()}
+                        timings["stages"] = {name: value * 1000 for name, value in stages.items()}
+                        return content, timings
                     finally:
                         engine._turn_held.active = False
                 finally:
                     engine.lock.release()
 
             try:
-                data, elapsed = await asyncio.to_thread(execute)
+                data, timings = await asyncio.to_thread(execute)
             finally:
                 stop_watch.set()
                 run_watcher.cancel()
@@ -847,7 +862,9 @@ def create_app(engine=None, data_dir=None):
 
             if data is None or ticket.cancelled.is_set():
                 return cancelled_response()
-            return Response(data, media_type="image/jpeg", headers={"X-Swap-Seconds": f"{elapsed:.3f}"})
+            return Response(data, media_type="image/jpeg", headers={
+                "X-Swap-Seconds": f"{timings['total'] / 1000:.3f}",
+                "X-Stage-Timings": json.dumps(timings, separators=(",", ":"))})
         finally:
             engine.release_ticket(ticket)
 

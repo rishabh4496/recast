@@ -126,6 +126,11 @@ export type Result = { name: string; size: number; created: number; kind: "image
 export type Selection = {
   options: SwapOptions; source_ids: string[]; assignments: { face_id: string; source_id: string }[];
 };
+/** Server request wall-time partition plus accumulated per-face pipeline stage time, in milliseconds. */
+export type PreviewTimings = {
+  setup: number; decode: number; engine: number; encode: number; other: number; total: number;
+  stages: Partial<Record<"analysis" | "swap" | "mask" | "enhance" | "composite", number>>;
+};
 export type JobRequest = Selection & { targets: { target_id: string; start: number; end: number; paint?: Paint[] }[]; batch?: string; draft?: boolean };
 
 /** Pictures of one person, saved on disk. The first picture is the cover. */

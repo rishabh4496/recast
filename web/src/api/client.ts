@@ -1,6 +1,6 @@
 import type {
   FacesetCheck, FacesetImport, Me, Night, Pairing, PhoneAccess, ProblemScan, SharedFolder, SharedList,
-  About, Catalogue, EditJob, EditPart, EditRequest, Faceset, Job, JobRequest, Preset, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage, SwapOptions,
+  About, Catalogue, EditJob, EditPart, EditRequest, Faceset, Job, JobRequest, Preset, PreviewTimings, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage, SwapOptions,
   Paint, ProjectRecord, ProjectSummary, OpenedProject, Sound, Target, TargetFace,
   BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary,
 } from "./types";
@@ -73,7 +73,18 @@ export const api = {
       method: "POST", headers: { "Content-Type": "application/json", "X-Recast-Client": PREVIEW_CLIENT_ID }, signal,
       body: JSON.stringify({ ...selection, target_id, frame, ...(paint?.length ? { paint } : {}), ...(measure ? { measure } : {}) }),
     });
-    return { blob: await response.blob(), seconds: Number(response.headers.get("X-Swap-Seconds")) };
+    const rawTimings = response.headers.get("X-Stage-Timings");
+    let timings: PreviewTimings | null = null;
+    if (rawTimings) {
+      try {
+        const value = JSON.parse(rawTimings) as Partial<PreviewTimings>;
+        if ([value.setup, value.decode, value.engine, value.encode, value.other, value.total].every(Number.isFinite)
+          && value.stages && Object.values(value.stages).every(Number.isFinite)) {
+          timings = value as PreviewTimings;
+        }
+      } catch { /* older servers may omit or return an invalid timing header */ }
+    }
+    return { blob: await response.blob(), seconds: Number(response.headers.get("X-Swap-Seconds")), timings };
   },
   jobs: () => get<Job[]>("/api/jobs"),
   /** All of the jobs are added, or none. */

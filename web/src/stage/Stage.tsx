@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
-import type { Target } from "../api/types";
+import type { PreviewTimings, Target } from "../api/types";
 import { PaintBar } from "../paint/PaintBar";
 import { currentSelection, useRunningJob, useStore, useTarget } from "../store";
 import { Button } from "../ui/ui";
@@ -127,6 +127,16 @@ function Editor({ target, viewport, stage }: { target: Target; viewport: Viewpor
 }
 
 /** One line about the preview: what it is doing, or what it needs. */
+function timingDetails(timings: PreviewTimings) {
+  const stageValues: [string, number | undefined][] = [
+    ["Decode", timings.decode], ["Face", timings.stages.analysis], ["Swap", timings.stages.swap],
+    ["Mask", timings.stages.mask], ["Enhance", timings.stages.enhance], ["Blend", timings.stages.composite], ["JPEG", timings.encode],
+  ];
+  const values = stageValues.flatMap(([name, value]) => value === undefined ? [] : [`${name} ${Math.round(value)}`]);
+  const requests = `setup ${timings.setup.toFixed(1)}, decode ${timings.decode.toFixed(1)}, engine ${timings.engine.toFixed(1)}, JPEG ${timings.encode.toFixed(1)}, other ${timings.other.toFixed(1)}`;
+  return { label: `${values.join(" · ")} ms`, title: `Server total ${timings.total.toFixed(1)} ms. Request stages in ms: ${requests}. Face stage times are accumulated across processed faces.` };
+}
+
 function Status() {
   const preview = useStore((s) => s.preview), playing = useStore((s) => s.playing), live = useStore((s) => s.livePreview);
   const engine = useStore((s) => s.engine);
@@ -134,6 +144,7 @@ function Status() {
   const refresh = useStore((s) => s.refreshPreview);
   const job = useRunningJob();
   const matchesFrame = useStore((s) => !s.playing && s.preview.key !== null && s.preview.key === `${s.targetId}:${s.frame}`);
+  const details = matchesFrame && preview.timings ? timingDetails(preview.timings) : null;
   const [emoji, text] = engine.state !== "ready" ? ["⏳", engine.message]
     : playing ? ["🎬", "Playing the original"]
     : job ? ["🚀", "Preview waits for the swap"]
@@ -141,10 +152,12 @@ function Status() {
     : preview.loading ? ["🪄", "Swapping this frame"]
     : preview.error ? ["⚠️", preview.error]
     : !live ? ["⚪", "Live preview is off"]
-    : matchesFrame && preview.seconds !== null ? ["⚡", `Swapped in ${preview.seconds.toFixed(2)} s`] : ["✨", "Ready"];
+    : matchesFrame && preview.seconds !== null ? ["⚡", `Swapped in ${preview.seconds.toFixed(3)} s`] : ["✨", "Ready"];
   return (
     <div className="stage-bar stage-status stage-ui">
-      <p role="status" title={text}><span aria-hidden className={preview.loading ? "is-busy" : ""}>{emoji}</span> {text}</p>
+      <p role="status" title={text}><span aria-hidden className={preview.loading ? "is-busy" : ""}>{emoji}</span> {text}
+        {details && !preview.loading && <small className="stage-timing" title={details.title}>{details.label}</small>}
+      </p>
       {ready && !playing && !job && (
         <button type="button" className="icon-btn" title="Swap this frame again" aria-label="Swap this frame again" disabled={preview.loading} onClick={() => void refresh()}>
           <span aria-hidden>🔄</span><small className="word" aria-hidden>Again</small></button>

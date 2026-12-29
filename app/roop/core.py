@@ -249,7 +249,7 @@ def get_processing_plugins(masking_engine, swap_model='inswapper'):
     return processors
 
 
-def live_swap(frame, options, paints=(), number=0):
+def live_swap(frame, options, paints=(), number=0, stage_timings=None):
     global _preview_process_mgr
 
     if frame is None:
@@ -260,7 +260,11 @@ def live_swap(frame, options, paints=(), number=0):
             _preview_process_mgr = ProcessMgr(None)
 
         _preview_process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
-        newframe = _preview_process_mgr.process_frame(frame, paints=paints, number=number)
+        _preview_process_mgr._preview_stage_timings = stage_timings
+        try:
+            newframe = _preview_process_mgr.process_frame(frame, paints=paints, number=number)
+        finally:
+            _preview_process_mgr._preview_stage_timings = None
     if newframe is None:
         return frame
     return newframe

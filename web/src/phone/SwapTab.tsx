@@ -232,8 +232,10 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
                     </button>
                   )}
                   {preview.seconds !== null && hasFreshPreview && !showOriginal && (
-                    <span className="ph-preview-pill ph-pill-bottom-left mono">
-                      {preview.seconds.toFixed(1)} s
+                    <span className="ph-preview-pill ph-pill-bottom-left mono" title={preview.timings
+                      ? `Server stages in milliseconds: setup ${preview.timings.setup.toFixed(1)}, decode ${preview.timings.decode.toFixed(1)}, engine ${preview.timings.engine.toFixed(1)}, JPEG ${preview.timings.encode.toFixed(1)}, other ${preview.timings.other.toFixed(1)}`
+                      : undefined}>
+                      {preview.seconds.toFixed(3)} s
                     </span>
                   )}
                   <span className="ph-preview-pill ph-pill-bottom-right">

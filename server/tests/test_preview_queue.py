@@ -59,7 +59,7 @@ class GateFakeEngine(Engine):
     def _apply(self, options, face_sets, target_faces):
         pass
 
-    def _fake_live_swap(self, frame, opts, paints=(), number=0):
+    def _fake_live_swap(self, frame, opts, paints=(), number=0, stage_timings=None):
         self._record(f"preview:{number}")
         if number in self.hold_preview_frames:
             self.preview_started.set()

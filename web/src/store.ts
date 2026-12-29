@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
-  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
+  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, PreviewTimings, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
 } from "./api/types";
 import { usefulPaint } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
@@ -15,7 +15,7 @@ export type Toast = { id: number; kind: "info" | "success" | "error"; text: stri
 export type Preview = {
   url: string | null; // object URL of the swapped frame
   key: string | null; // `${targetId}:${frame}` that `url` shows
-  loading: boolean; error: string | null; seconds: number | null;
+  loading: boolean; error: string | null; seconds: number | null; timings: PreviewTimings | null;
 };
 export type Trim = [start: number, end: number]; // frames from 0, `end` exclusive
 export type Page = "studio" | "editor" | "batch" | "facesets" | "settings";
@@ -166,7 +166,7 @@ type Actions = {
   deleteResults(): Promise<void>;
 };
 
-const NO_PREVIEW: Preview = { url: null, key: null, loading: false, error: null, seconds: null };
+const NO_PREVIEW: Preview = { url: null, key: null, loading: false, error: null, seconds: null, timings: null };
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const saved = <T,>(key: string, fallback: T): T => {
   try {
@@ -455,7 +455,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     previewRequest = null;
     const { preview } = get();
     if (preview.loading || preview.error !== null || preview.seconds !== null) {
-      set({ preview: { ...preview, loading: false, error: null, seconds: null } });
+      set({ preview: { ...preview, loading: false, error: null, seconds: null, timings: null } });
     }
   };
   /** Ask for a fresh preview once things have been quiet for a moment, or immediately when `delay <= 0`. */
@@ -1060,16 +1060,16 @@ export const useStore = create<State & Actions>()((set, get) => {
       if (jobs.some((job) => job.state === "running")) return;
       previewRequest?.abort();
       const request = (previewRequest = new AbortController());
-      set({ preview: { ...get().preview, loading: true, error: null, seconds: null } });
+      set({ preview: { ...get().preview, loading: true, error: null, seconds: null, timings: null } });
       try {
-        const { blob, seconds } = await api.preview(selection, targetId, frame, request.signal, usefulPaint(get().paint[targetId]));
+        const { blob, seconds, timings } = await api.preview(selection, targetId, frame, request.signal, usefulPaint(get().paint[targetId]));
         if (request !== previewRequest || request.signal.aborted) return;
         const old = get().preview.url;
-        set({ preview: { url: URL.createObjectURL(blob), key: `${targetId}:${frame}`, loading: false, error: null, seconds } });
+        set({ preview: { url: URL.createObjectURL(blob), key: `${targetId}:${frame}`, loading: false, error: null, seconds, timings } });
         if (old) window.setTimeout(() => URL.revokeObjectURL(old), 1000); // it may still be fading out
       } catch (error) {
         if (request !== previewRequest || request.signal.aborted) return;
-        set({ preview: { ...get().preview, loading: false, error: error instanceof ApiError ? error.message : String(error), seconds: null } });
+        set({ preview: { ...get().preview, loading: false, error: error instanceof ApiError ? error.message : String(error), seconds: null, timings: null } });
       }
     },
 

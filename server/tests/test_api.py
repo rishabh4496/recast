@@ -1,6 +1,7 @@
 """API behaviour with a stand-in engine, so no models are needed."""
 import asyncio
 import builtins
+import json
 import shutil
 import subprocess
 import tempfile
@@ -45,7 +46,7 @@ class FakeEngine(Engine):
     def _face_set(self, pairs):
         return SimpleNamespace(faces=[f for f, _ in pairs], ref_images=[i for _, i in pairs])
 
-    def preview(self, frame, options, face_sets, target_faces, paints=(), number=0):
+    def preview(self, frame, options, face_sets, target_faces, paints=(), number=0, stage_timings=None):
         self.seen, self.paints = (options, face_sets, target_faces), paints
         return frame
 
@@ -115,6 +116,30 @@ class ApiCase(unittest.TestCase):
 
 
 class ApiTest(ApiCase):
+    def test_preview_stage_timings_partition_the_server_clock(self):
+        source, target = self.ready()
+        original_preview = self.engine.preview
+
+        def slow_preview(frame, options, face_sets, target_faces, paints=(), number=0, stage_timings=None):
+            time.sleep(0.025)
+            if stage_timings is not None:
+                stage_timings["analysis"] = 0.004
+            return original_preview(frame, options, face_sets, target_faces, paints, number, stage_timings)
+
+        self.engine.preview = slow_preview
+        response = self.client.post("/api/preview", json={"source_ids": [source], "target_id": target})
+        self.assertEqual(response.status_code, 200, response.text)
+        seconds = float(response.headers["X-Swap-Seconds"])
+        timings = json.loads(response.headers["X-Stage-Timings"])
+        self.assertEqual(set(timings), {"setup", "decode", "engine", "encode", "other", "total", "stages"})
+        self.assertEqual(set(timings["stages"]), {"analysis", "swap", "mask", "enhance", "composite"})
+        self.assertEqual(timings["stages"]["analysis"], 4.0)
+        self.assertGreater(timings["engine"], 20)
+        self.assertTrue(all(value >= 0 for name, value in timings.items() if name != "stages"))
+        stages = sum(timings[name] for name in ("setup", "decode", "engine", "encode", "other"))
+        self.assertLessEqual(abs(stages - timings["total"]), 0.01)
+        self.assertLessEqual(abs(timings["total"] / 1000 - seconds), max(0.001, seconds * 0.05))
+
     def test_target_uploads_are_written_once_and_keep_identical_bytes(self):
         uploads = Path(self.dir.name, "uploads")
         opened_for_write = []

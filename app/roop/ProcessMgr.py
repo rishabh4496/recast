@@ -1,4 +1,5 @@
 import os
+import time
 import cv2 
 import numpy as np
 import psutil
@@ -273,9 +274,16 @@ class ProcessMgr():
         self.scanned = []               # what Stage 1 found, per video
         self.gate, self.mask_start = None, 0
         self._face_pool = None          # shared by _swap_chosen during a video job
+        self._preview_stage_timings = None
+        self._preview_timing_lock = Lock()
 
         if progress is not None:
             self.progress_gradio = progress
+
+    def _add_preview_time(self, stage, elapsed):
+        if self._preview_stage_timings is not None:
+            with self._preview_timing_lock:
+                self._preview_stage_timings[stage] = self._preview_stage_timings.get(stage, 0.0) + elapsed
 
     def reuseOldProcessor(self, name:str):
         for p in self.processors:
@@ -985,10 +993,13 @@ class ProcessMgr():
 
     def swap_faces(self, frame, paints=(), number=0):
         """(faces in the picture, faces swapped, picture) for a picture on its own."""
+        analysis_started = time.perf_counter() if self._preview_stage_timings is not None else None
         faces = self.find_faces(frame, self._unused_models())
         # Temporal hint: if detection failed, retry each last-known face region
         if not faces and self.last_found_bboxes is not None:
             faces = [f for f in (_detect_face_in_roi(frame, bbox) for bbox in self.last_found_bboxes) if f is not None]
+        if analysis_started is not None:
+            self._add_preview_time("analysis", time.perf_counter() - analysis_started)
         if not faces:
             return 0, 0, frame
         self.last_found_bboxes = np.array([f.bbox for f in faces])
@@ -1297,6 +1308,7 @@ class ProcessMgr():
         fake_frame = aligned_for_swap
 
         for p in self.processors:
+            stage_started = time.perf_counter() if self._preview_stage_timings is not None else None
             if p.type == 'swap':
                 tiles = self.implode_pixel_boost(aligned_for_swap, model_output_size, subsample_total)
                 tiles = tiles[..., ::-1].transpose(0, 3, 1, 2).astype(np.float32) / 255.0
@@ -1312,10 +1324,16 @@ class ProcessMgr():
                         fake_frame = defrontalize_crop(fake_frame, M_frontal)
                     except Exception as e:
                         print(f"[ProcessMgr] Defrontalization failed: {e}")
+                if stage_started is not None:
+                    self._add_preview_time("swap", time.perf_counter() - stage_started)
             elif p.type == 'mask':
                 fake_frame = self.process_mask(p, aligned_img, fake_frame, paint)
+                if stage_started is not None:
+                    self._add_preview_time("mask", time.perf_counter() - stage_started)
             else:
                 enhanced_frame, _ = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
+                if stage_started is not None:
+                    self._add_preview_time("enhance", time.perf_counter() - stage_started)
 
         # ── Expression warp (post-swap, pre-paste) ───────────────────────────
         # Warps the swapped face crop toward the user-supplied expression
@@ -1375,6 +1393,7 @@ class ProcessMgr():
         if self.options.restore_original_mouth:
             _mouth_data = self.create_mouth_mask(target_face, frame, mask_offsets)
 
+        composite_started = time.perf_counter() if self._preview_stage_timings is not None else None
         result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, paint,
                                  target_face.get('visible', 1.0) if isinstance(target_face, dict) else 1.0,
                                  target_face.get('steady') if isinstance(target_face, dict) else None)
@@ -1395,6 +1414,8 @@ class ProcessMgr():
         if _mouth_data is not None:
             result = self.apply_mouth_area(result, *_mouth_data, mask_offsets[5])
 
+        if composite_started is not None:
+            self._add_preview_time("composite", time.perf_counter() - composite_started)
         return result
 
 
