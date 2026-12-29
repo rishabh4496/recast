@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from "react";
-import { frameUrl } from "../api/client";
+import { api, frameUrl } from "../api/client";
 import { frameStart } from "../api/timing";
-import type { Catalogue, Faceset, Source, SwapOptions, Target } from "../api/types";
+import type { Catalogue, Faceset, Source, SwapOptions, Target, TargetFace } from "../api/types";
 import { CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
 import { missingFor, useRunningJob, useStore, useTarget } from "../store";
 import { useHdrStore } from "../hdr/store";
@@ -40,6 +40,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
   const frame = useStore((s) => s.frame);
   const trim = useStore((s) => (s.targetId ? s.trims[s.targetId] : undefined));
   const people = useStore((s) => (s.targetId ? s.people[s.targetId] : undefined)) ?? [];
+  const peopleFrame = useStore((s) => (s.targetId ? s.peopleFrame[s.targetId] : undefined));
   const assignments = useStore((s) => s.assignments);
   const findingFaces = useStore((s) => s.findingFaces);
   const engine = useStore((s) => s.engine);
@@ -77,6 +78,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
   const [showOriginal, setShowOriginal] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [facesetOpen, setFacesetOpen] = useState(false);
+  const [angleCapture, setAngleCapture] = useState<{ face: TargetFace; number: number } | null>(null);
   const [removeTargetConfirm, setRemoveTargetConfirm] = useState<Target | null>(null);
   const [removeSourceConfirm, setRemoveSourceConfirm] = useState<Source | null>(null);
   const [starting, setStarting] = useState(false);
@@ -125,6 +127,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
   const conversion = upload?.kind === "target"
     ? Object.values(conversions).find((item) => upload.names.includes(item.name))
     : undefined;
+  const facesAreCurrent = Boolean(target && peopleFrame === frame);
 
   const hintText = useMemo(() => {
     if (!target) return "Add a photo or video to start";
@@ -452,6 +455,17 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
                                   </button>
                                 ))}
                               </div>
+                              {target?.kind === "video" && (
+                                <div className="ph-angle-actions">
+                                  <Button look="soft" emoji="📐" className="ph-angle-trigger"
+                                    disabled={!facesAreCurrent}
+                                    title={facesAreCurrent ? "Capture this person's clearest views across the video" : "Find faces again at the current frame first"}
+                                    onClick={() => setAngleCapture({ face: person, number: index + 1 })}>
+                                    Capture face angles
+                                  </Button>
+                                  {!facesAreCurrent && <small>Find faces again at the current frame to capture this person.</small>}
+                                </div>
+                              )}
                             </div>
                           </div>
                         );
@@ -617,6 +631,15 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
         }}
       />
 
+      <CaptureAnglesSheet
+        open={angleCapture !== null}
+        targetId={target?.id ?? null}
+        targetName={target?.name ?? "Video"}
+        face={angleCapture?.face ?? null}
+        personNumber={angleCapture?.number ?? 1}
+        onClose={() => setAngleCapture(null)}
+      />
+
       {/* More settings sheet */}
       {options && catalogue && (
         <MoreSettingsSheet
@@ -703,6 +726,103 @@ function FacesetSheet({ open, onClose, onPick }: {
           ))}
         </div>
       )}
+    </Sheet>
+  );
+}
+
+function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, onClose }: {
+  open: boolean;
+  targetId: string | null;
+  targetName: string;
+  face: TargetFace | null;
+  personNumber: number;
+  onClose: () => void;
+}) {
+  const facesets = useStore((s) => s.facesets);
+  const loadFacesets = useStore((s) => s.loadFacesets);
+  const [destinationId, setDestinationId] = useState("");
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setDestinationId("");
+    setName(`${targetName} · Person ${personNumber}`.slice(0, 60));
+    setNote(null);
+  }, [open, targetName, personNumber]);
+
+  useEffect(() => {
+    if (open && facesets === null) void loadFacesets();
+  }, [open, facesets, loadFacesets]);
+
+  const capture = async (createNew: boolean) => {
+    if (!targetId || !face || busy) return;
+    setBusy(true);
+    setNote({ text: "Scanning up to 48 spaced frames. This can take up to 50 seconds…" });
+    let createdId: string | null = null;
+    try {
+      let setId = destinationId;
+      let setName = facesets?.find((set) => set.id === setId)?.name ?? "";
+      if (createNew) {
+        if (!name.trim()) throw new Error("Enter a name for the new face set.");
+        const created = await api.addFaceset(name.trim());
+        setId = created.id;
+        createdId = created.id;
+        setName = created.name;
+      }
+      if (!setId) throw new Error("Choose a face set first.");
+
+      const result = await api.captureFacesetAngles(setId, targetId, face.id);
+      await loadFacesets();
+      await useStore.getState().useFaceset(setId);
+      const updated = useStore.getState().sources.find((source) => source.faceset_id === setId);
+      if (updated) useStore.getState().assign(face.id, updated.id);
+
+      const views = result.views.length ? result.views.join(", ") : "none";
+      const missing = result.missing.length ? ` Missing: ${result.missing.join(", ")}.` : " All five view groups were found.";
+      const limit = result.timed_out ? " Scan stopped at the 50 second limit." : "";
+      setNote({ text: `Scanned ${result.scanned} frames and added ${result.added} views (${views}) to ${setName}. The face set is selected and assigned to Person ${personNumber}.${missing}${limit}` });
+    } catch (error) {
+      if (createdId) {
+        try { await api.deleteFaceset(createdId); } catch { /* Keep the scan error visible. */ }
+      }
+      await loadFacesets();
+      setNote({ text: error instanceof Error ? error.message : String(error), error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet open={open} onClose={onClose} title={`Capture angles · Person ${personNumber}`} emoji="📐">
+      <div className="ph-angle-sheet">
+        <p className="ph-muted">Recast scans up to 48 spaced frames and saves the clearest frontal, left, right, up, and down views it finds. It can only capture angles that appear in the video.</p>
+        <label className="ph-field">New face set name
+          <input className="ph-input" value={name} maxLength={60} onChange={(event) => setName(event.target.value)} />
+        </label>
+        <Button look="solid" emoji={busy ? "⏳" : "✨"} disabled={busy || !name.trim()} onClick={() => void capture(true)}>
+          {busy ? "Capturing…" : "Create set and capture"}
+        </Button>
+        {facesets === null ? (
+          <p className="ph-muted">Loading saved face sets…</p>
+        ) : facesets.length === 0 ? (
+          <p className="ph-muted ph-small-note">No saved sets yet. Create a new one to capture these angles.</p>
+        ) : (
+          <>
+            <label className="ph-field">Or add to a saved set
+              <select className="ph-select" value={destinationId} onChange={(event) => setDestinationId(event.target.value)}>
+                <option value="">Choose a face set</option>
+                {facesets.map((set: Faceset) => <option key={set.id} value={set.id}>{set.name}</option>)}
+              </select>
+            </label>
+            <Button disabled={busy || !destinationId} onClick={() => void capture(false)}>
+              {busy ? "Capturing…" : "Capture into selected set"}
+            </Button>
+          </>
+        )}
+        {note && <p className={`ph-angle-note${note.error ? " is-error" : ""}`} role="status">{note.text}</p>}
+      </div>
     </Sheet>
   );
 }

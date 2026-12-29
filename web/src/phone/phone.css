@@ -457,6 +457,13 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
 .ph-person-info { flex: 1; min-width: 0; display: grid; gap: 6px; }
 .ph-person-info strong { font-size: 13px; }
 .ph-person-choices { display: flex; flex-wrap: wrap; gap: 6px; }
+.ph-angle-actions { display: grid; justify-items: start; gap: 5px; margin-top: 2px; }
+.ph-angle-trigger { min-height: 44px !important; }
+.ph-angle-actions small { color: var(--ink-2); font-size: 12px; line-height: 1.35; }
+.ph-angle-sheet { display: grid; gap: 14px; padding: 2px 0 6px; }
+.ph-angle-sheet .ph-field { min-width: 0; font-size: 13px; font-weight: 600; color: var(--ink-2); }
+.ph-angle-note { padding: 10px 12px; border-radius: var(--radius-s); background: var(--raise); color: var(--ink); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.ph-angle-note.is-error { color: var(--bad); }
 
 /* Settings inside swap card */
 .ph-settings-card { gap: 14px; }

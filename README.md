@@ -114,7 +114,9 @@ private networks. Then click **Connect a phone** and scan the code with the came
   app. Android asks whether the browser may install apps, because the app does not come from the Play Store. The app
   tells you when a swap is done and takes photos and videos from the **Share** menu of other apps.
   The same app is under [Releases](https://github.com/rishabh4496/recast/releases) on GitHub, for phones that are
-  signed in to an account that can see this repository.
+  signed in to an account that can see this repository. In the Android app, open **Settings → App updates** and enter
+  a fine-grained GitHub token with **Contents: read-only** access to this repository once. Recast checks Releases when
+  it opens and Android installs a downloaded APK over the current app after the user approves the system prompt.
 - **Other phones:** connect right there in the browser.
 
 The browser warns about the connection once, because Recast makes its own certificate. The app does not need the

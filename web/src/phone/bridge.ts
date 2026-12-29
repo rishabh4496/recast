@@ -3,6 +3,7 @@ export type RecastAppBridge = {
   share?: (url: string, name: string) => void;
   working?: (count: number) => void;
   disconnected?: () => void;
+  manageUpdates?: () => void; // native Android updater; token stays in Android Keystore storage
   theme?: (dark: boolean) => void; // for the colour of the clock and battery icons
 };
 

@@ -6,7 +6,7 @@ import { useStore } from "../store";
 import { pickTheme } from "../theme/pick";
 import { themes } from "../theme/themes";
 import { Button, Toggle } from "../ui/ui";
-import { reportDisconnected } from "./bridge";
+import { bridge, reportDisconnected } from "./bridge";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { showView } from "./onPhone";
 
@@ -232,6 +232,20 @@ export function SettingsTab({ me, onDisconnected }: {
           </p>
         )}
       </section>
+
+      {bridge()?.manageUpdates && (
+        <section className="ph-card ph-settings-stack">
+          <header className="ph-card-head">
+            <h2><span aria-hidden>⬆️</span> App updates</h2>
+          </header>
+          <p className="ph-muted ph-small-note">
+            Check private Recast GitHub releases. A read-only GitHub token is encrypted and kept on this phone.
+          </p>
+          <Button look="soft" emoji="🔄" className="ph-wide-btn" onClick={() => bridge()?.manageUpdates?.()}>
+            Check or manage Android updates
+          </Button>
+        </section>
+      )}
 
       <ConfirmSheet
         open={unpairOpen}

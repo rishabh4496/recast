@@ -29,7 +29,8 @@ class RecastJsBridge(
     private val onWorkingChanged: (Int) -> Unit,
     private val onDisconnected: () -> Unit,
     private val onPageTheme: (Boolean) -> Unit,
-    private val onNeedNotificationPermission: () -> Unit
+    private val onNeedNotificationPermission: () -> Unit,
+    private val onManageUpdates: () -> Unit
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -81,6 +82,14 @@ class RecastJsBridge(
     fun disconnected() {
         runIfPageTrusted {
             onDisconnected()
+        }
+    }
+
+    /** Opens native update settings; the GitHub token never crosses into the WebView. */
+    @JavascriptInterface
+    fun manageUpdates() {
+        runIfPageTrusted {
+            onManageUpdates()
         }
     }
 

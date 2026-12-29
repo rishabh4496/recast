@@ -78,6 +78,35 @@ class SecureStore(context: Context) {
             .apply()
     }
 
+    /** GitHub fine-grained token for read-only release checks, encrypted with the Android Keystore key. */
+    fun loadGitHubToken(): String? = decryptToken(prefs.getString(KEY_GITHUB_TOKEN_ENC, null))
+        ?.takeIf { it.isNotBlank() }
+
+    fun saveGitHubToken(token: String) {
+        val clean = token.trim()
+        require(clean.isNotEmpty()) { "Enter a GitHub token" }
+        prefs.edit().putString(KEY_GITHUB_TOKEN_ENC, encryptToken(clean)).apply()
+    }
+
+    fun clearGitHubToken() {
+        prefs.edit().remove(KEY_GITHUB_TOKEN_ENC).apply()
+    }
+
+    fun hasDismissedUpdateSetup(): Boolean = prefs.getBoolean(KEY_UPDATE_SETUP_DISMISSED, false)
+
+    fun dismissUpdateSetup() {
+        prefs.edit().putBoolean(KEY_UPDATE_SETUP_DISMISSED, true).apply()
+    }
+
+    fun savePendingUpdateApk(path: String?) {
+        prefs.edit().apply {
+            if (path.isNullOrBlank()) remove(KEY_PENDING_UPDATE_APK) else putString(KEY_PENDING_UPDATE_APK, path)
+        }.apply()
+    }
+
+    fun loadPendingUpdateApk(): File? = prefs.getString(KEY_PENDING_UPDATE_APK, null)
+        ?.takeIf { it.isNotBlank() }?.let(::File)
+
     fun pendingShareDir(): File = File(appContext.filesDir, "pending_share").apply { mkdirs() }
 
     fun getPendingSharedFiles(): List<File> {
@@ -154,5 +183,8 @@ class SecureStore(context: Context) {
         private const val KEY_TOKEN_ENC = "token_enc"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_GITHUB_TOKEN_ENC = "github_read_token_enc"
+        private const val KEY_UPDATE_SETUP_DISMISSED = "update_setup_dismissed"
+        private const val KEY_PENDING_UPDATE_APK = "pending_update_apk"
     }
 }
