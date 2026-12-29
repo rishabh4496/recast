@@ -16,7 +16,7 @@ A small companion app for your own phone that connects to Recast on your compute
 Attach the signed APK to each published GitHub release with this exact name, using the APK's `versionName`:
 
 ```text
-Recast-Android-1.0.5.apk
+Recast-Android-1.0.6.apk
 ```
 
 The updater picks the highest numeric Android APK version on the latest release and compares it with the installed app. Keep `applicationId` and the release signing key unchanged, and increase `versionCode` for every APK. The Android installer then updates the existing app and keeps its data.
