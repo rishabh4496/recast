@@ -24,7 +24,7 @@ export function Menu({ emoji, label, hint, wide, children }: {
       <button ref={button} type="button" className="btn btn-soft menu-button" aria-expanded={open} aria-haspopup="true" title={hint} onClick={() => setOpen(!open)}>
         <span className="btn-emoji" aria-hidden>{emoji}</span><span className="menu-label">{label}</span>
       </button>
-      {open && <div className={`menu-panel${wide ? " menu-wide" : ""}`}>{children(() => setOpen(false))}</div>}
+      {open && <div className={`menu-panel${wide ? " menu-wide" : ""}`}>{children(() => { setOpen(false); button.current?.focus(); })}</div>}
     </div>
   );
 }

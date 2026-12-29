@@ -28,7 +28,7 @@ export function ProjectMenu() {
   const atRisk = useStore((state) => state.projectDirty || (!state.projectId && state.sources.length + state.targets.length > 0));
   const [saveName, setSaveName] = useState(""), [renameName, setRenameName] = useState("");
   const [pending, setPending] = useState<Pending | null>(null);
-  const root = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDivElement>(null), saveField = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (!pending) return;
     const clearOutside = (event: PointerEvent) => {
@@ -80,9 +80,9 @@ export function ProjectMenu() {
             </header>
 
             <div className="project-menu-tools">
-              <form className="project-name-form" onSubmit={(event) => { event.preventDefault(); void saveAs(saveName); setSaveName(""); }}>
+              <form className="project-name-form" onSubmit={(event) => { event.preventDefault(); void saveAs(saveName); setSaveName(""); saveField.current?.focus(); }}>
                 <label htmlFor="project-save-name">Save as</label>
-                <input id="project-save-name" value={saveName} maxLength={120} placeholder="Name this project" onChange={(event) => setSaveName(event.target.value)} />
+                <input id="project-save-name" ref={saveField} value={saveName} maxLength={120} placeholder="Name this project" onChange={(event) => setSaveName(event.target.value)} />
                 <Button type="submit" emoji={"\u2795"} disabled={!saveName.trim()}>Save a copy</Button>
               </form>
               <form className="project-name-form" onSubmit={(event) => { event.preventDefault(); void rename(renameName); }}>

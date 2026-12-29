@@ -144,7 +144,8 @@ export function BackupSection() {
 
   // What the file holds appears below the buttons: bring it into view once.
   const checkBox = useRef<HTMLDivElement>(null);
-  useEffect(() => checkBox.current?.scrollIntoView({ block: "start" }), [check?.id]);
+  // Braces: newer browsers return a promise here, which React would take for the clean-up and crash on.
+  useEffect(() => { checkBox.current?.scrollIntoView({ block: "start" }); }, [check?.id]);
 
   const forgetCheck = async (id: string) => {
     await api.dropBackup(id).catch(() => undefined);
