@@ -30,13 +30,6 @@ module.exports = {
       params: {
         ready: true
       }
-    },
-    {
-      method: "web.open",
-      params: {
-        uri: "{{local.url}}",
-        target: "_top"
-      }
     }
   ]
 }
