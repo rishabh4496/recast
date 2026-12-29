@@ -371,7 +371,7 @@ def _make_project(folder, project_id, name, state, sources, targets, created):
             raise HTTPException(422, f"The file name for {target.name} cannot be saved")
         file_name = f"{target.id}{suffix}"
         _link_or_copy(target.path, files_folder / file_name)
-        attrs = arrays.pack({field.name: getattr(target, field.name) for field in fields(target) if field.name != "path"})
+        attrs = arrays.pack({field.name: getattr(target, field.name) for field in _target_fields() if field.name != "path"})
         faces = arrays.pack(target.faces)
         people = arrays.pack(target.people)
         if attrs is _DROP or faces is _DROP or people is _DROP:
@@ -496,12 +496,17 @@ def _read_source(folder, record, arrays, ctx):
     return source
 
 
+def _target_fields():
+    """The Target fields that are saved and restored; private runtime state (init=False) is not."""
+    return [field for field in fields(media.Target) if field.init]
+
+
 def _read_target(folder, record, arrays, path):
     values = _unpack(record["attrs"], arrays)
     values["id"], values["name"], values["path"] = record["id"], record["name"], path
     values["faces"] = _unpack(record["faces"], arrays)
     values["people"] = _unpack(record["people"], arrays)
-    allowed = {field.name for field in fields(media.Target)}
+    allowed = {field.name for field in _target_fields()}
     return media.Target(**{key: value for key, value in values.items() if key in allowed})
 
 
@@ -569,7 +574,7 @@ def _open(ctx, folder, info):
             for record, target in rows:
                 existing = current.get(target.id)
                 if existing is not None:
-                    values = {field.name: getattr(target, field.name) for field in fields(media.Target) if field.name != "path"}
+                    values = {field.name: getattr(target, field.name) for field in _target_fields() if field.name != "path"}
                     values["path"] = existing.path
                     values["faces"] = {**target.faces, **existing.faces}
                     values["people"] = {**target.people, **existing.people}

@@ -186,8 +186,13 @@ class PausingNowTest(NightCase):
         self.queue(paused=True, now=True)
         self.when(lambda: self.job_now(job["id"])["message"] == "Paused")
         response = self.client.post(f"/api/jobs/{job['id']}/cancel")
-        self.assertEqual((response.json()["state"], response.json()["message"]), ("cancelled", "Stopped"))
-        self.assertEqual((response.json()["kept"], response.json()["can_resume"]), (3, True))
+        # A stopped clip that kept frames has its partial video put together in the background. Until that
+        # is done it says so and cannot be resumed; then it is plain "Stopped" again (or says why not).
+        self.assertEqual((response.json()["state"], response.json()["message"]), ("cancelled", "Putting the partial video together"))
+        self.assertEqual((response.json()["kept"], response.json()["can_resume"]), (3, False))
+        settled = self.when(lambda: (info := self.job_now(job["id"]))["message"] != "Putting the partial video together" and info, 30)
+        self.assertEqual((settled["state"], settled["can_resume"], settled["kept"]), ("cancelled", True, 3))
+        self.assertTrue(settled["message"].startswith("Stopped"), settled["message"])
         self.assertEqual(self.client.get("/api/queue").json()["order"], [])
 
     def test_pausing_twice_stops_the_clip_once(self):

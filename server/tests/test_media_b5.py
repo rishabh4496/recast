@@ -16,7 +16,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app"))
 
 from roop import colour, frame_times as ft
-from server import media
+from server import hdr, media
 
 
 def _reference_frame(path: Path, index: int) -> np.ndarray:
@@ -60,6 +60,7 @@ def _safe_seek_pts(pts: np.ndarray, kfs: np.ndarray, index: int, fps: float) -> 
 class MediaB5Test(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        hdr.start()     # an earlier test's app shutdown leaves the converter stopped, and every open_target would be refused
         cls.dir = tempfile.TemporaryDirectory()
         cls.root = Path(cls.dir.name)
         cls.has_ffmpeg = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
