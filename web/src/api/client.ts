@@ -5,6 +5,11 @@ import type {
   BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary,
 } from "./types";
 
+const PREVIEW_CLIENT_ID =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -65,7 +70,7 @@ export const api = {
   /** `measure` swaps the frame twice, so that `seconds` leaves out the time for loading the models. */
   preview: async (selection: Selection, target_id: string, frame: number, signal: AbortSignal, paint?: Paint[], measure = false) => {
     const response = await request("/api/preview", {
-      method: "POST", headers: { "Content-Type": "application/json" }, signal,
+      method: "POST", headers: { "Content-Type": "application/json", "X-Recast-Client": PREVIEW_CLIENT_ID }, signal,
       body: JSON.stringify({ ...selection, target_id, frame, ...(paint?.length ? { paint } : {}), ...(measure ? { measure } : {}) }),
     });
     return { blob: await response.blob(), seconds: Number(response.headers.get("X-Swap-Seconds")) };
