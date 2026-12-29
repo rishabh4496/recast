@@ -221,6 +221,7 @@ class Console:
     LOG_MAX_BYTES = 5_000_000        # then the file becomes `<path>.1` (replacing the older one) and a new file starts
     HOLD_PARTIAL = 8000              # characters of an unfinished line kept; more is a bar that never ends
     FULL_EVERY_S = 60.0              # a complete repaint this often: C libraries write past Python and can spoil the picture
+    SETTLE_S, QUIET_S = 0.3, 1.5     # the silence before and after `announce()`
 
     def __init__(self, out=None, sieve=None, log_path=None):
         self._out = out if out is not None else sys.stdout
@@ -238,6 +239,7 @@ class Console:
         self._cur = 0                # the cursor's row, counted from the top of the panel
         self._painted_at = None      # when the last complete repaint was
         self._painted_size = None
+        self._quiet_until = 0        # no panel before this time, see `announce()`
         self._clock = time.monotonic
         self._started = self._stopped = False
         self._orig = None
@@ -343,6 +345,8 @@ class Console:
             if self._stopped:
                 return
             self._shown = rows
+            if self._clock() < self._quiet_until:
+                return
             width, height = self.size()
             fitted = self._fit(rows)
             buf = []
@@ -358,6 +362,22 @@ class Console:
     def above(self, lines):
         """Print `lines` permanently above the panel, into the scroll history. Plain text when not live."""
         self._emit_above(_rows(list(lines), keep_color=self._live))
+
+    def announce(self, text):
+        """Print one line that a program watching the terminal must not miss. Pinokio searches only the last 300
+        characters of each piece of output, so a line sent together with a repaint of the panel is never seen: the
+        panel goes away first, the line goes out alone, and the panel comes back a moment later."""
+        with self._lock:
+            if self._live and not self._stopped and self._panel:
+                buf = []
+                self._goto(buf, 0)
+                self._raw("".join(buf) + ERASE_BELOW)
+                self._panel = []
+            if self._live:
+                time.sleep(self.SETTLE_S)        # the pseudo console joins writes that follow each other closely
+                self._quiet_until = self._clock() + self.QUIET_S
+                self._painted_at = None
+            self._raw("".join(row + "\n" for row in _rows([text], keep_color=False)))
 
     def log(self, text):
         """Write one line with the time to the log file only. Never the screen, never an exception."""
@@ -442,7 +462,7 @@ class Console:
         if not rows:
             return
         with self._lock:
-            if not self._live or self._stopped:
+            if not self._live or self._stopped or self._clock() < self._quiet_until:
                 self._raw("".join(row + "\n" for row in rows))
                 return
             buf = []

@@ -92,8 +92,8 @@ class Terminal:
 
     def ready(self, url):
         """The server listens. Pinokio opens the first address that it sees, so nothing shows one before this."""
-        # This line is deliberately printed above the live panel so Pinokio can see its ready event.
-        self.console.above([f"Recast is running on {url}"])
+        # start.js waits for this line. Without it Pinokio never offers the page inside its own window.
+        self.console.announce(f"Recast is running on {url}")
         self.url = url
         self._wake()
 
