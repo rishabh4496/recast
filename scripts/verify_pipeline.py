@@ -148,6 +148,7 @@ def compare_videos(candidate: Path, reference: Path, strips_dir: Path | None, ta
     if not cap_r.isOpened():
         raise SetupError(f"Could not open reference video: {reference}")
     reference_container = int(cap_r.get(cv2.CAP_PROP_FRAME_COUNT))
+    rates = {"reference": cap_r.get(cv2.CAP_PROP_FPS), "candidate": cap_c.get(cv2.CAP_PROP_FPS)}
     strip_at = {0, reference_container // 2, reference_container - 1} if reference_container > 0 else {0}
 
     ssims: list[float] = []
@@ -201,6 +202,8 @@ def compare_videos(candidate: Path, reference: Path, strips_dir: Path | None, ta
         "candidate_frames_decoded": counts["candidate"],
         "frames_compared": len(ssims),
         "resolution_match": size_match,
+        "reference_fps": round(rates["reference"], 4),
+        "candidate_fps": round(rates["candidate"], 4),
         "ssim_mean": round(float(ssim_array.mean()), 6) if ssims else None,
         "ssim_min": round(float(ssim_array.min()), 6) if ssims else None,
         "ssim_min_frame": int(np.argmin(ssim_array)) if ssims else None,
@@ -220,6 +223,8 @@ def comparison_checks(result: dict, tag: str) -> list[dict]:
               result["candidate_frames_decoded"] == result["reference_frames_decoded"] and result["frames_compared"] > 0,
               f"candidate {result['candidate_frames_decoded']}, reference {result['reference_frames_decoded']}"),
         check(f"{tag}: resolution matches the reference", result["resolution_match"], ""),
+        check(f"{tag}: plays at the same frame rate", abs(result["candidate_fps"] - result["reference_fps"]) < 0.01,
+              f"candidate {result['candidate_fps']}, reference {result['reference_fps']}"),
         check(f"{tag}: SSIM mean >= {SSIM_MIN}",
               result["ssim_mean"] is not None and result["ssim_mean"] >= SSIM_MIN,
               f"mean {result['ssim_mean']}"),
@@ -565,7 +570,12 @@ def link_models(code: Path, assets: Path) -> Path | None:
             raise SetupError(f"{link} exists and is not a folder")
         return None  # the code folder brings its own models; they are used as they are
     target = assets / MODELS_REL
-    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    try:
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    except BaseException:   # Ctrl+C here can come after Windows made the junction and before anyone knows of it
+        if os.path.lexists(link):
+            os.rmdir(link)  # takes away the junction only, never what it points to
+        raise
     if made.returncode != 0 or not link.is_dir():
         raise SetupError(f"Could not create the models junction {link}: {made.stdout}{made.stderr}".strip())
     return link
@@ -722,6 +732,10 @@ def run_mode(args) -> int:
             raise SetupError(f"Missing {label}: {file}")
     if args.engine == "tensorrt" and not (assets / TRT_REL / TRT_MARKER).is_file():
         raise SetupError(f"TensorRT is not installed in {assets / TRT_REL}")
+    for protected in (assets / MODELS_REL, assets / "app" / "optional", code / MODELS_REL):
+        inside, outer = (os.path.normcase(os.path.realpath(path)) for path in (work, protected))
+        if inside == outer or inside.startswith(outer + os.sep):
+            raise SetupError(f"The work folder must not be inside {protected}: {work}")
     if work.exists():
         raise SetupError(f"The work folder already exists; choose a new one: {work}")
     work.mkdir(parents=True)
@@ -780,6 +794,11 @@ def run_mode(args) -> int:
                 fallbacks = run["stage_measurements"]["silent_or_logged_cuda_fallbacks"]
                 checks.append(check(f"{label}: no TensorRT model stayed on CUDA", not fallbacks and run["faster_note"] == "on",
                                     f"faster note {run['faster_note']!r}, fallbacks {fallbacks}"))
+                # A model that fell back before the measuring began leaves no fallback to record, only its backend.
+                base = base_warm.get("stage_measurements", {}).get("model_backends_final", {})
+                slow = {model: backend for model, backend in run["stage_measurements"]["model_backends_final"].items()
+                        if not backend.startswith("TensorRT") and base.get(model, "TensorRT").startswith("TensorRT")}
+                checks.append(check(f"{label}: every model ends on the backend of the baseline", not slow, f"{slow or 'all'}"))
             checks.append(check(f"{label}: threads used = requested", run["threads_used"] == args.threads,
                                 f"used {run['threads_used']}, requested {args.threads}"))
 
