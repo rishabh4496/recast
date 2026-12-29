@@ -214,8 +214,8 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
   );
 }
 
-/** While there is work on the screen the background moves at a few pictures a second. At the screen's full rate every
-    blurred panel over it is made again each time, which slows the timeline and takes power from the engine. */
+/** Move the background at a capped frame rate (30 fps idle, 20 fps while media is open or a job runs). At the screen's
+    full rate every blurred panel over it is made again each time, which wastes GPU power and slows the timeline. */
 function SlowFrames({ rate }: { rate: number }) {
   const invalidate = useThree((s) => s.invalidate);
   useEffect(() => {
@@ -247,12 +247,12 @@ export function Scene({ stage }: { stage: RefObject<HTMLElement | null> }) {
     <div className="scene" aria-hidden>
       <Canvas
         dpr={busy ? 1 : [1, 1.5]}
-        frameloop={hidden ? "never" : calm || working ? "demand" : "always"}
+        frameloop={hidden ? "never" : "demand"}
         camera={{ position: [0, 0, 30], fov: 40 }}
         gl={{ antialias: false, powerPreference: "low-power" }}
       >
         <SceneHost stage={stage} />
-        {working && !calm && !hidden && <SlowFrames rate={20} />}
+        {!calm && !hidden && <SlowFrames rate={working ? 20 : 30} />}
       </Canvas>
     </div>
   );
