@@ -92,8 +92,7 @@ class Terminal:
 
     def ready(self, url):
         """The server listens. Pinokio opens the first address that it sees, so nothing shows one before this."""
-        # A plain marker lets Pinokio capture the URL even while this terminal repaints its ANSI dashboard.
-        print(f"RECAST_READY_URL={url}", flush=True)
+        # This line is deliberately printed above the live panel so Pinokio can see its ready event.
         self.console.above([f"Recast is running on {url}"])
         self.url = url
         self._wake()

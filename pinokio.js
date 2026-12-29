@@ -44,7 +44,7 @@ module.exports = {
     } else if (running.start) {
       let local = info.local("start.js")
       let ready = typeof info.ready !== "function" || info.ready("start.js")
-      if (ready && local && local.url) {
+      if (ready && local && local.ready && local.url) {
         return [{
           default: true,
           icon: "fa-solid fa-rocket",

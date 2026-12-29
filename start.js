@@ -4,7 +4,8 @@ module.exports = {
     {
       method: "local.set",
       params: {
-        port: "{{port}}"
+        port: "{{port}}",
+        ready: false
       }
     },
     {
@@ -19,9 +20,15 @@ module.exports = {
         venv: "app/env",
         message: "python -m server --port {{local.port}}",
         on: [{
-          event: "/RECAST_READY_URL=(http:\\/\\/127\\.0\\.0\\.1:\\d+)/",
+          event: "/Recast is running on http:\\/\\/127\\.0\\.0\\.1:\\d+/",
           done: true
         }]
+      }
+    },
+    {
+      method: "local.set",
+      params: {
+        ready: true
       }
     },
     {
