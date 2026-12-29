@@ -19,6 +19,9 @@ from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
+from python_multipart import MultipartParser
+from python_multipart.exceptions import FormParserError
+from python_multipart.multipart import parse_options_header
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
@@ -84,6 +87,205 @@ class Hub:
         for client in self.clients:
             if client.qsize() < 500:
                 client.put_nowait(event)
+
+
+class _TargetUploadStream:
+    """Stream target multipart parts straight into their final upload files."""
+    MAX_FILES = 1000
+    MAX_FIELDS = 1000
+    MAX_FIELD_BYTES = 1024 * 1024
+    WRITE_CHUNK = 1024 * 1024
+
+    def __init__(self, uploads: Path):
+        self.uploads_dir = uploads
+        self.headers: dict[bytes, bytes] = {}
+        self.field_name = ""
+        self.field_bytes = 0
+        self.file_count = 0
+        self.field_count = 0
+        self.active = None
+        self.is_file_part = False
+        self.staged = []
+        self.finished = []
+        self.buffers = {}
+        self.completed = []
+
+    @staticmethod
+    def _decode(value: bytes, charset: str) -> str:
+        try:
+            return value.decode(charset)
+        except (UnicodeDecodeError, LookupError):
+            return value.decode("latin-1")
+
+    def _part_begin(self):
+        self.headers = {}
+        self._partial_name = self._partial_value = b""
+        self.active = None
+        self.is_file_part = False
+        self.field_bytes = 0
+
+    def _header_field(self, data, start, end):
+        self._partial_name = getattr(self, "_partial_name", b"") + data[start:end]
+
+    def _header_value(self, data, start, end):
+        self._partial_value = getattr(self, "_partial_value", b"") + data[start:end]
+
+    def _header_end(self):
+        self.headers[self._partial_name.lower()] = self._partial_value
+        self._partial_name = self._partial_value = b""
+
+    def _headers_finished(self, charset):
+        disposition = self.headers.get(b"content-disposition")
+        if disposition is None:
+            raise HTTPException(400, 'The Content-Disposition header field "name" must be provided.')
+        _, options = parse_options_header(disposition)
+        if b"name" not in options:
+            raise HTTPException(400, 'The Content-Disposition header field "name" must be provided.')
+        self.field_name = self._decode(options[b"name"], charset)
+        if b"filename" in options:
+            self.is_file_part = True
+            self.file_count += 1
+            if self.file_count > self.MAX_FILES:
+                raise HTTPException(400, f"Too many files. Maximum number of files is {self.MAX_FILES}.")
+            if self.field_name != "files":
+                return
+            filename = self._decode(options[b"filename"], charset)
+            stem, ext = media.clean_name(filename)
+            file_id = uuid.uuid4().hex
+            path = self.uploads_dir / file_id / f"{file_id}{ext}"
+            path.parent.mkdir()
+            item = {"id": file_id, "name": stem + ext, "path": path, "file": None}
+            self.staged.append(item)
+            self.buffers[item["id"]] = bytearray()
+            self.active = item
+            return
+        self.field_count += 1
+        if self.field_count > self.MAX_FIELDS:
+            raise HTTPException(400, f"Too many fields. Maximum number of fields is {self.MAX_FIELDS}.")
+
+    def _part_data(self, data, start, end):
+        if self.is_file_part:
+            if self.active is not None:
+                self.buffers[self.active["id"]].extend(data[start:end])
+        else:
+            self.field_bytes += end - start
+            if self.field_bytes > self.MAX_FIELD_BYTES:
+                raise HTTPException(400, "Part exceeded maximum size of 1024KB.")
+
+    def _part_end(self):
+        if self.active is not None:
+            self.finished.append(self.active)
+            self.completed.append((self.active["id"], self.active["name"], self.active["path"]))
+        self.active = None
+        self.is_file_part = False
+
+    @staticmethod
+    def _write_batch(writes, finished):
+        for item, data in writes:
+            if item["file"] is None:
+                item["file"] = open(item["path"], "wb", buffering=1024 * 1024)
+            if data:
+                item["file"].write(data)
+        for item in finished:
+            if item["file"] is None:
+                item["file"] = open(item["path"], "wb", buffering=1024 * 1024)
+            item["file"].close()
+            item["file"] = None
+
+    async def _flush(self, final=False):
+        writes = []
+        buffers = []
+        finished_ids = {item["id"] for item in self.finished}
+        for item in self.staged:
+            buffer = self.buffers[item["id"]]
+            if item["id"] not in finished_ids and (len(buffer) >= self.WRITE_CHUNK or (final and buffer)):
+                view = memoryview(buffer)
+                writes.append((item, view))
+                buffers.append((buffer, view))
+        if self.finished:
+            for item in self.finished:
+                buffer = self.buffers[item["id"]]
+                if buffer:
+                    view = memoryview(buffer)
+                    writes.append((item, view))
+                    buffers.append((buffer, view))
+            finished, self.finished = self.finished, []
+        else:
+            finished = []
+        if writes or finished:
+            task = asyncio.create_task(asyncio.to_thread(self._write_batch, writes, finished))
+            try:
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await task
+                    raise
+            finally:
+                for _, view in buffers:
+                    view.release()
+            for buffer, _ in buffers:
+                buffer.clear()
+
+    async def parse(self, request: Request):
+        content_type = request.headers.get("content-type", "")
+        try:
+            media_type, params = parse_options_header(content_type)
+        except Exception as exc:
+            raise HTTPException(400, "Invalid multipart data.") from exc
+        if media_type != b"multipart/form-data":
+            raise HTTPException(422, detail=[{"type": "missing", "loc": ["body", "files"],
+                                             "msg": "Field required", "input": None}])
+        boundary = params.get(b"boundary")
+        if not boundary:
+            raise HTTPException(400, "Missing boundary in multipart.")
+        charset = params.get(b"charset", b"utf-8")
+        if isinstance(charset, bytes):
+            charset = charset.decode("latin-1")
+        callbacks = {
+            "on_part_begin": self._part_begin,
+            "on_part_data": self._part_data,
+            "on_part_end": self._part_end,
+            "on_header_field": self._header_field,
+            "on_header_value": self._header_value,
+            "on_header_end": self._header_end,
+            "on_headers_finished": lambda: self._headers_finished(charset),
+        }
+        try:
+            parser = MultipartParser(boundary, callbacks)
+            async for chunk in request.stream():
+                if chunk:
+                    parser.write(chunk)
+                    await self._flush()
+            parser.finalize()
+            await self._flush(final=True)
+            if self.active is not None:
+                raise HTTPException(400, "Invalid multipart data.")
+            if not self.completed:
+                raise HTTPException(422, detail=[{"type": "missing", "loc": ["body", "files"],
+                                                 "msg": "Field required", "input": None}])
+            return self.completed
+        except FormParserError as exc:
+            await self.cleanup()
+            raise HTTPException(400, "Invalid multipart data.") from exc
+        except BaseException:
+            await self.cleanup()
+            raise
+
+    async def cleanup(self):
+        opened = [item for item in self.staged if item["file"] is not None]
+        if opened:
+            await asyncio.to_thread(self._close_batch, opened)
+        for item in self.staged:
+            shutil.rmtree(item["path"].parent, ignore_errors=True)
+
+    @staticmethod
+    def _close_batch(items):
+        for item in items:
+            try:
+                item["file"].close()
+            except OSError:
+                pass
+            item["file"] = None
 
 
 class Source:
@@ -423,35 +625,42 @@ def create_app(engine=None, data_dir=None):
     def list_targets():
         return [target.info() for target in targets.values()]
 
-    @app.post("/api/targets", status_code=201)
-    async def add_targets(files: list[UploadFile], request: Request):
-        engine.require_ready()
+    @app.post("/api/targets", status_code=201, openapi_extra={"requestBody": {
+        "required": True, "content": {"multipart/form-data": {"schema": {
+            "type": "object", "required": ["files"],
+            "properties": {"files": {"type": "array", "items": {"type": "string", "format": "binary"}}},
+        }}}
+    }})
+    async def add_targets(request: Request):
+        staged = await _TargetUploadStream(uploads).parse(request)
+        pending = {path for _, _, path in staged}
         added = []
-        for upload in files:
-            file_id, name, path = await asyncio.to_thread(store, upload)
-            hdr.begin(path)
-            opening = asyncio.create_task(asyncio.to_thread(media.open_target, file_id, name, path, hub.publish))
-            try:
-                while not opening.done():
-                    await asyncio.sleep(0.1)
-                    if await request.is_disconnected():
-                        hdr.cancel(path)
-                        await asyncio.gather(opening, return_exceptions=True)
-                        raise MediaError(f"Adding {name} was stopped")
-                target = await opening
-            except asyncio.CancelledError:
-                hdr.cancel(path)
-                await asyncio.gather(opening, return_exceptions=True)
+        try:
+            engine.require_ready()
+            for file_id, name, path in staged:
+                hdr.begin(path)
+                opening = asyncio.create_task(asyncio.to_thread(media.open_target, file_id, name, path, hub.publish))
+                try:
+                    while not opening.done():
+                        await asyncio.sleep(0.1)
+                        if await request.is_disconnected():
+                            hdr.cancel(path)
+                            await asyncio.gather(opening, return_exceptions=True)
+                            raise MediaError(f"Adding {name} was stopped")
+                    target = await opening
+                except asyncio.CancelledError:
+                    hdr.cancel(path)
+                    await asyncio.gather(opening, return_exceptions=True)
+                    raise
+                finally:
+                    hdr.finish(path)
+                targets[target.id] = target
+                added.append(target.info())
+                pending.remove(path)
+            return added
+        finally:
+            for path in pending:
                 shutil.rmtree(path.parent, ignore_errors=True)
-                raise
-            except Exception:
-                shutil.rmtree(path.parent, ignore_errors=True)
-                raise
-            finally:
-                hdr.finish(path)
-            targets[target.id] = target
-            added.append(target.info())
-        return added
 
     @app.post("/api/targets/{target_id}/copy", status_code=201)
     def copy_target(target_id: str):
