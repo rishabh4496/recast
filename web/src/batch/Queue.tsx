@@ -3,6 +3,7 @@ import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job } from "../api/types";
 import { useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
+import { StageReportSummary, StageSteps } from "../jobs/StageSteps";
 import { Overnight } from "./Overnight";
 
 const JOB_DRAG = "application/x-recast-batch-job";
@@ -192,6 +193,7 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(job.progress * 100)}>
               <span style={{ width: `${Math.min(100, Math.max(0, job.progress * 100))}%` }} />
             </div>
+            <StageSteps stages={job.stages} current={job.stage} />
             <p className="bat-job-meta">{finalizing ? job.message : `${Math.round(job.progress * 100)}% · ${job.done.toLocaleString()} of ${job.total.toLocaleString()} ${unit}${job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}`}</p>
           </>
         ) : job.state === "queued" ? (
@@ -204,12 +206,20 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
               <span style={{ width: `${percent}%` }} />
             </div>
             <p className="bat-job-meta">{job.kept > 0 ? `${job.kept.toLocaleString()} of ${job.total.toLocaleString()} ${unit} done` : "Nothing finished yet"}</p>
+            <StageSteps stages={job.stages} current={job.stage} />
             <p className={`bat-job-meta${job.state === "error" ? " bat-job-error" : ""}`}>{reason}</p>
           </>
         ) : job.state === "error" ? (
-          <p className="bat-job-meta bat-job-error">{job.message}</p>
+          <>
+            <StageSteps stages={job.stages} current={job.stage} />
+            <p className="bat-job-meta bat-job-error">{job.message}</p>
+          </>
         ) : job.state === "done" ? (
-          <p className="bat-job-meta">Finished in {duration(job.elapsed)}</p>
+          <>
+            <StageSteps stages={job.stages} current={job.stage} />
+            <p className="bat-job-meta">Finished in {duration(job.elapsed)}</p>
+            <StageReportSummary report={job.report} />
+          </>
         ) : (
           <p className="bat-job-meta">{job.message}</p>
         )}

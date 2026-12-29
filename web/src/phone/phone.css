@@ -755,6 +755,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 32px; }
 .ph-job-info strong { font-size: 13px; }
 .ph-job-info small { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ph-job-btns { display: flex; align-items: center; gap: 4px; flex: none; }
+.ph-job-pipeline { flex: 1 0 100%; display: grid; gap: 5px; min-width: 0; }
 .ph-job-preview { flex: 1 0 100%; display: grid; gap: 5px; min-width: 0; }
 .ph-job-preview video {
   display: block;

@@ -94,6 +94,17 @@ export type Catalogue = {
 };
 
 export type JobState = "queued" | "running" | "done" | "cancelled" | "error";
+export type StageId = "scan" | "prepass" | "swap" | "finalize";
+export type StageState = "pending" | "running" | "done" | "skipped" | "failed";
+export type JobStage = {
+  id: StageId; label: string; state: StageState; progress: number; // 0 to 1
+  detail: string;
+};
+export type JobReport = {
+  active_ranges: number; active_frames: number; total_frames: number; skipped_frames_pct: number;
+  wall_s: Record<StageId, number>; effective_fps: number;
+  verified: boolean; warnings: string[];
+};
 export type Job = {
   id: string; state: JobState; message: string; done: number; total: number; progress: number; // 0 to 1
   fps: number; elapsed: number; seconds_left: number | null; targets: string[]; results: string[]; created: number;
@@ -103,6 +114,9 @@ export type Job = {
   can_resume: boolean; kept: number; // stopped or failed, but can go on after the first `kept` frames
   preview_frames: number; // checkpointed video frames available in the live preview
   partial_result: string | null; // full-length video with the processed frames and untouched remainder
+  stages?: JobStage[]; // 4-stage render pipeline telemetry; absent for older jobs or images
+  stage?: StageId | null;
+  report?: JobReport | null;
 };
 /** `order` holds the ids of the waiting jobs, next one first. */
 export type Queue = { paused: boolean; order: string[] };
