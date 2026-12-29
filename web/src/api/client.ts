@@ -122,10 +122,10 @@ export const api = {
     upload<{ faceset: Faceset; added: number; skipped: string[] }>(`/api/facesets/${id}/pictures`, files),
   /** Adds a face that `findFaces` has found in a photo or video. */
   addFacesetFace: (id: string, target_id: string, face_id: string) => send<Faceset>("POST", `/api/facesets/${id}/faces`, { target_id, face_id }),
-  /** Samples up to 48 evenly spaced frames and adds the clearest views of this tracked person. */
+  /** Samples up to 24 evenly spaced frames and adds the clearest views of this tracked person. */
   captureFacesetAngles: (id: string, target_id: string, face_id: string) =>
     send<{ faceset: Faceset; scanned: number; added: number; views: string[]; missing: string[]; timed_out: boolean }>(
-      "POST", `/api/facesets/${id}/capture-angles`, { target_id, face_id }),
+      "POST", `/api/facesets/${id}/capture-angles`, { target_id, face_id, max_frames: 24 }),
   deleteFacesetPicture: (id: string, picture: string) => send<Faceset>("DELETE", `/api/facesets/${id}/pictures/${picture}`),
   /** Puts the set among the source faces. */
   useFaceset: (id: string) => send<Source>("POST", `/api/facesets/${id}/use`),

@@ -217,7 +217,12 @@ class Facesets:
             key = uuid.uuid4().hex
             (self.folder / key).mkdir(parents=True)
             self.sets[key] = {"name": name, "pictures": [], **meta({"created": time.time(), "tags": list(tags)})}
-            self.add(key, crops)
+            try:
+                self.add(key, crops)
+            except BaseException:
+                self.sets.pop(key, None)
+                shutil.rmtree(self.folder / key, ignore_errors=True)
+                raise
             return key
 
     def add(self, key, crops):
@@ -225,11 +230,23 @@ class Facesets:
             pictures = self.sets[key]["pictures"]
             if len(pictures) + len(crops) > MAX_FACESET_IMAGES:
                 raise EngineError(f"A face set can hold {MAX_FACESET_IMAGES} pictures")
-            for crop in crops:
-                picture = uuid.uuid4().hex
-                self.file(key, picture).write_bytes(cv2.imencode(".png", crop)[1].tobytes())
-                pictures.append(picture)
-            self._save(key)
+            original = list(pictures)
+            made = []
+            try:
+                for crop in crops:
+                    ok, encoded = cv2.imencode(".png", crop)
+                    if not ok:
+                        raise EngineError("A captured face picture could not be encoded")
+                    picture = uuid.uuid4().hex
+                    made.append(picture)
+                    self.file(key, picture).write_bytes(encoded.tobytes())
+                pictures.extend(made)
+                self._save(key)
+            except BaseException:
+                self.sets[key]["pictures"] = original
+                for picture in made:
+                    self.file(key, picture).unlink(missing_ok=True)
+                raise
 
     def change(self, key, name=None, pictures=None, favourite=None, tags=None, note=None):
         with self.lock:

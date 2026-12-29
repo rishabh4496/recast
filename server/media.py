@@ -88,6 +88,36 @@ class Target:
             raise MediaError("This frame could not be read")
         return frame
 
+    def frames_at(self, indices):
+        """Read a small ordered selection of video frames using one decoder."""
+        numbers = sorted({int(index) for index in indices})
+        if any(index < 0 or index >= self.frames for index in numbers):
+            raise MediaError(f"This file has frames 0 to {self.frames - 1}")
+        if self.kind != "video" or self.path.suffix.lower() == ".webp":
+            for index in numbers:
+                try:
+                    yield index, self.frame(index)
+                except MediaError:
+                    continue
+            return
+
+        from roop.colour import Video
+        from roop.frame_times import go_to
+
+        capture = Video(self.path)
+        try:
+            for position, index in enumerate(numbers):
+                following = numbers[position + 1] if position + 1 < len(numbers) else None
+                try:
+                    go_to(capture, index, str(self.path), following)
+                    ok, frame = capture.read()
+                except (cv2.error, OSError, ValueError):
+                    continue
+                if ok and frame is not None:
+                    yield index, frame
+        finally:
+            capture.release()
+
 
 def open_target(target_id, name, path: Path, publish=None, workspace=None):
     """Check that an uploaded file really is a picture or video we can read."""

@@ -2,26 +2,32 @@ module.exports = {
   daemon: true,
   run: [
     {
-      method: "shell.run",
+      method: "local.set",
       params: {
-        venv: "app/env",
-        message: "python -m server",  // takes the next free port by itself
-        on: [{
-          event: "/(http:\\/\\/[0-9.:]+)/",
-          done: true
-        }]
+        port: "{{port}}"
       }
     },
     {
       method: "local.set",
       params: {
-        url: "{{input.event[1]}}"
+        url: "http://127.0.0.1:{{local.port}}"
+      }
+    },
+    {
+      method: "shell.run",
+      params: {
+        venv: "app/env",
+        message: "python -m server --port {{local.port}}",
+        on: [{
+          event: "/RECAST_READY_URL=(http:\\/\\/127\\.0\\.0\\.1:\\d+)/",
+          done: true
+        }]
       }
     },
     {
       method: "web.open",
       params: {
-        uri: "{{input.event[1]}}",
+        uri: "{{local.url}}",
         target: "_top"
       }
     }

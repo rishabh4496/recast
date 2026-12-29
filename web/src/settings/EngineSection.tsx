@@ -16,7 +16,11 @@ export function EngineSection() {
   const tone = !connected ? "bad" : engine.state === "ready" ? "ok" : engine.state === "error" ? "bad" : "hot";
   const stateWord = !connected ? "Not connected" : engine.state === "ready" ? "Engine ready" : engine.state === "error" ? "Engine has a problem" : "Starting up";
   const stateLine = !connected ? "Recast's engine is not answering. Is it still running?"
-    : engine.state === "ready" ? (engine.provider ? `Swaps run on ${engine.provider}.` : "Ready for swaps.")
+    : engine.state === "ready" ? (settings?.engine === "tensorrt"
+      ? settings.faster_note === "on"
+        ? "TensorRT RTX is active on the NVIDIA CUDA GPU."
+        : `TensorRT RTX is not active; swaps use CUDA. ${settings.faster_note}`
+      : engine.provider ? `Swaps run on ${engine.provider}.` : "Ready for swaps.")
     : engine.message || "Loading the models.";
 
   const applyThreads = async (value: number) => {

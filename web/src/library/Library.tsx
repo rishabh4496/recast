@@ -283,7 +283,7 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
   const runCapture = async (face: TargetFace, createNew: boolean) => {
     if (!targetId || target?.kind !== "video" || capturing || !currentFrame) return;
     setCapturing(true);
-    setCaptureNote({ text: "Scanning up to 48 spaced frames for this person…" });
+    setCaptureNote({ text: "Scanning up to 24 spaced frames for this person…" });
     let createdSetId: string | null = null;
     try {
       let setId = destinationId;
@@ -301,7 +301,7 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
       await loadFacesets();
       const views = answer.views.length ? answer.views.join(", ") : "none";
       const missing = answer.missing.length ? ` Missing: ${answer.missing.join(", ")}.` : " All five view groups were found.";
-      const limit = answer.timed_out ? " Scan stopped at the 50 second limit." : "";
+      const limit = answer.timed_out ? " Scan stopped at the 35 second limit." : "";
       setCaptureNote({ text: `Scanned ${answer.scanned} frames and added ${answer.added} views (${views}) to ${setName}.${missing}${limit}` });
     } catch (error) {
       if (createdSetId) {
@@ -360,7 +360,7 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
                       </Button>
                       {captureFace === face.id && (
                         <div className="lib-angle-panel">
-                          <p>Scan up to 48 spaced frames for the clearest views of this person. It can only save angles that appear in the video; the scan stops after 50 seconds.</p>
+                          <p>Scan up to 24 spaced frames for the clearest views of this person. It can only save angles that appear in the video; the scan stops after 35 seconds.</p>
                           <label className="lib-angle-field">New face set name
                             <input value={captureName} maxLength={60} onChange={(event) => setCaptureName(event.target.value)} />
                           </label>
