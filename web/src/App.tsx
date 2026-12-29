@@ -1,5 +1,5 @@
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
-import { Component, lazy, Suspense, useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { Batch } from "./batch/Batch";
 import { Countdown } from "./batch/Countdown";
 import { Compare } from "./compare/Compare";
@@ -15,6 +15,7 @@ const Scene = lazy(() => import("./scene/Scene").then((module) => ({ default: mo
 
 export function App() {
   const themeId = useStore((s) => s.themeId), calm = useStore((s) => s.calm), page = useStore((s) => s.page);
+  const rendering = useStore((s) => s.jobs.some((job) => job.state === "running"));
   const labels = useStore((s) => s.prefs.labels), textSize = useStore((s) => s.prefs.textSize);
   const room = useWindowSize().width / textSize;
   const stage = useRef<HTMLElement>(null);
@@ -34,6 +35,11 @@ export function App() {
     root.toggleAttribute("data-calm", calm);
     root.toggleAttribute("data-labels", labels);
   }, [themeId, calm, labels]);
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.toggleAttribute("data-rendering", rendering);
+    return () => root.removeAttribute("data-rendering");
+  }, [rendering]);
   return (
     <MotionConfig reducedMotion={calm ? "always" : "never"}>
       <Backdrop><Suspense><Scene stage={stage} /></Suspense></Backdrop>

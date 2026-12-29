@@ -55,6 +55,9 @@
   animation: job-sweep 1.6s linear infinite;
 }
 @keyframes job-sweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+/* The values stay current without an overlapping transition; the decorative sweep stops. */
+:root[data-rendering] .job-bar-fill { transition: none; }
+:root[data-rendering] .job-bar-fill::after { display: none; }
 .job-stats { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--ink-2); font-size: 12px; }
 .job-running-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .job-status { color: var(--ink-2); font-size: 12px; }
