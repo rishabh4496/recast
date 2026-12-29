@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .finalize import promote, verify_output
 from .media import clean_name, save_result
 from .options import SwapOptions
 from .unfinished import _parts, frame_counts, is_done, load, mark, prepare, result_of
@@ -44,6 +45,7 @@ class Job:
     partial_result: str | None = None
     preview_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     made: list = field(default_factory=list)  # [(result name, target id, start, end)]
+    report: dict = field(default_factory=dict)
     pausing: bool = False  # stopped to pause the queue: it waits again at the front
     again: Callable | None = field(default=None, repr=False)  # makes this job anew, for one with files of its own
 
@@ -81,7 +83,8 @@ class Job:
                 "targets": [target.name for target, *_ in self.items],
                 "items": [{"target_id": t.id, "name": t.name, "kind": t.kind, "start": start, "end": end}
                           for t, start, end, _ in self.items],
-                "batch": self.batch, "kind": self.kind, "results": self.results, "created": self.created}
+                "batch": self.batch, "kind": self.kind, "results": self.results, "created": self.created,
+                "report": self.report}
 
 
 class JobQueue:
@@ -434,6 +437,7 @@ class JobQueue:
 
     def _run(self, job, folder):
         folder.mkdir(parents=True, exist_ok=True)
+        job.report.pop("finalize", None)
         last_told = 0
 
         def progress(done):
@@ -466,19 +470,63 @@ class JobQueue:
             job.done = job.total
             return "done", "Finished"
         word = "draft" if job.kind == "draft" else "recast"
+        finalize_reports = []
+
+        def record_finalize(report):
+            finalize_reports.append(report)
+            if len(finalize_reports) == 1:
+                job.report["finalize"] = report
+                return
+            keys = set.intersection(*(set(item["checks"]) for item in finalize_reports))
+            job.report["finalize"] = {
+                "verified": all(item["verified"] for item in finalize_reports),
+                "errors": [error for item in finalize_reports for error in item["errors"]],
+                "warnings": [warning for item in finalize_reports for warning in item["warnings"]],
+                "checks": {key: all(item["checks"][key] for item in finalize_reports) for key in keys},
+                "wall_s": round(sum(item["wall_s"] for item in finalize_reports), 3),
+                "output_bytes": sum(item["output_bytes"] for item in finalize_reports),
+                "sha256": [item["sha256"] for item in finalize_reports],
+                "outputs": finalize_reports,
+            }
+
         for target, start, end, _ in job.items:
             made = result_of(target, folder)
             if made is None:
                 if target.id not in handed_out:
                     missing.append(target.name)
                 continue
-            result = save_result(made, self.store.output, f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}")
+            if target.kind == "video":
+                job.message = "Verifying the result"
+                self._tell(job)
+                state = _parts(target, folder)
+                dropped = 0
+                if job.options.no_face in {"skip", "skip_if_other_person"}:
+                    dropped = sum(len(part.get("dropped", ())) for part in state.get("parts", []))
+                report = verify_output(
+                    target.path, made, start, end, job.options.keep_audio, target.fps,
+                    allowed_drop=dropped, draft=job.kind == "draft",
+                )
+                record_finalize(report)
+                if not report["verified"]:
+                    first_error = report["errors"][0] if report["errors"] else "output did not pass verification"
+                    return "error", f"Verification failed: {first_error}"
+                result = save_result(
+                    made, self.store.output, f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}", promote,
+                )
+            else:
+                result = save_result(made, self.store.output,
+                                     f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}")
             job.results.append(result.name)
             job.made.append((result.name, target.id, start, end))
         if missing:
             shutil.rmtree(folder, ignore_errors=True)   # the results are out, so there is nothing to go on with
             return "error", f"No result for: {', '.join(missing)}"
         job.done = job.total
+        finalize_report = job.report.get("finalize")
+        warning_suffix = ("; verification warnings: " + "; ".join(finalize_report["warnings"])
+                          if finalize_report and finalize_report.get("warnings") else "")
         if failed:
-            return "done", f"Finished, but {failed} frames were left unswapped because of GPU errors"
+            return "done", f"Finished, but {failed} frames were left unswapped because of GPU errors{warning_suffix}"
+        if warning_suffix:
+            return "done", "Finished" + warning_suffix
         return "done", "Finished"
