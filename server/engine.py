@@ -106,6 +106,7 @@ class Engine:
 
     # ── start ────────────────────────────────────────────────────────────────
     def start(self):
+        self._cancel.clear()
         try:
             with self.lock:
                 self._start()
@@ -139,9 +140,146 @@ class Engine:
         if not core.pre_check():
             raise EngineError("the engine's own check failed")
         self.message = "Loading the face detector"
-        face_util.get_face_analyser()
+        analyser = face_util.get_face_analyser()
         from roop import faster
+        self._warm_up(analyser)
         self.faster = faster.note
+
+    def _warm_up(self, analyser):
+        """Run the default models once before the first job.
+
+        ``create_app`` calls ``start`` from a worker thread, so this can take
+        time without holding up the server or the UI. Keep the warmed processor
+        set in roop's preview slot: the first batch can take it over instead of
+        constructing a second copy of the models.
+        """
+        if not self.keep_models:
+            return
+
+        manager = None
+        try:
+            self.message = "Warming the face models"
+            # The default path uses detection, recognition, HRFFA, and the
+            # scanner. InsightFace also loads two landmark networks that this
+            # path does not run, so don't allocate their TensorRT plans here.
+            used_face_sessions = [
+                (name, model.session) for name, model in analyser.models.items()
+                if name in ("detection", "recognition")
+            ]
+            if analyser.landmarker is not None:
+                used_face_sessions.append(("landmarker", analyser.landmarker))
+            if analyser.scanner is not None:
+                used_face_sessions.append(("scanner", analyser.scanner.session))
+            for name, session in used_face_sessions:
+                self._check_warm_up_cancelled()
+                # Detection runs at the full 640x640 size on the default path.
+                # Use the max profile here so its first real frame doesn't need
+                # a second TensorRT shape setup after the warm-up.
+                self._warm_session(session, profile_name="max" if name == "detection" else "opt")
+
+            from roop.ProcessOptions import ProcessOptions
+
+            options = SwapOptions()
+            self._apply(options, [], [])
+            manager = self.core.ProcessMgr(None)
+            manager.initialize([], [], ProcessOptions(
+                self.core.get_processing_plugins(self._mask(options), SWAPPERS[options.swapper][0]),
+                options.max_face_distance, options.enhancer_blend, MODES[options.mode], 0,
+                options.mask_text, options.swap_steps, options.resolution,
+                options.restore_mouth, use_3d_recon=options.match_pose,
+                use_source_bank=options.source_bank,
+                swap_model=SWAPPERS[options.swapper][0],
+                inner_mouth_blend=options.inner_mouth_blend,
+                expression_strength=options.expression_strength,
+                expression_preset=self._expression(options),
+                match_light=options.match_light,
+            ))
+
+            self.message = "Warming the default swap models"
+            warmed = set()
+            for processor in manager.processors:
+                for session in self._processor_sessions(processor):
+                    if id(session) in warmed:
+                        continue
+                    self._check_warm_up_cancelled()
+                    self._warm_session(session)
+                    warmed.add(id(session))
+
+            self._check_warm_up_cancelled()
+            # Startup runs only once, before requests can use these globals.
+            # Protect the same slot that live previews use so later handover
+            # and release remain serialized with them.
+            with self.core._preview_lock:
+                self.core._preview_process_mgr = manager
+        except BaseException:
+            if manager is not None:
+                try:
+                    manager.release_resources()
+                except Exception as cleanup_error:
+                    print(f"[engine] Could not release the warm-up processor: {cleanup_error!r}")
+            try:
+                self.core.release_resources()
+            except Exception as cleanup_error:
+                print(f"[engine] Could not release warmed models: {cleanup_error!r}")
+            raise
+
+    def _check_warm_up_cancelled(self):
+        if self._cancel.is_set():
+            raise EngineError("Engine warm-up was cancelled")
+
+    @staticmethod
+    def _processor_sessions(processor):
+        """Return the ONNX sessions owned directly by a processor."""
+        found = []
+        for value in vars(processor).values():
+            if hasattr(value, "get_inputs") and hasattr(value, "run"):
+                found.append(value)
+            elif isinstance(value, dict):
+                found.extend(item for item in value.values()
+                             if hasattr(item, "get_inputs") and hasattr(item, "run"))
+            elif isinstance(value, (list, tuple)):
+                found.extend(item for item in value
+                             if hasattr(item, "get_inputs") and hasattr(item, "run"))
+        return found
+
+    @staticmethod
+    def _warm_session(session, profile_name="opt"):
+        """Execute one zero-filled inference using each model's declared shape."""
+        types = {
+            "tensor(float)": np.float32,
+            "tensor(float32)": np.float32,
+            "tensor(float16)": np.float16,
+            "tensor(double)": np.float64,
+            "tensor(int8)": np.int8,
+            "tensor(int64)": np.int64,
+            "tensor(int32)": np.int32,
+            "tensor(uint8)": np.uint8,
+            "tensor(bool)": np.bool_,
+        }
+        native = session
+        while True:
+            if hasattr(native, "_session"):
+                native = native._session
+            elif getattr(native, "fast", None) is not None:
+                native = native.fast
+            else:
+                break
+        profiles = getattr(native, "_input_profiles", {})
+        inputs = {}
+        for arg in session.get_inputs():
+            dtype = types.get(arg.type)
+            if dtype is None:
+                raise EngineError(f"Cannot warm model input {arg.name} with type {arg.type}")
+            input_profile = profiles.get(arg.name)
+            if input_profile:
+                shape = input_profile[profile_name]
+            else:
+                shape = [dim if isinstance(dim, int) and dim > 0 else (1 if axis == 0 else 256)
+                         for axis, dim in enumerate(arg.shape)]
+            inputs[arg.name] = np.zeros(shape, dtype=dtype)
+        if not inputs:
+            raise EngineError("Cannot warm a model with no inputs")
+        session.run(None, inputs)
 
     def require_ready(self):
         if self.state != "ready":
@@ -328,4 +466,5 @@ class Engine:
 
     def cancel(self):
         self._cancel.set()
-        self.g.processing = False
+        if hasattr(self, "g"):
+            self.g.processing = False
