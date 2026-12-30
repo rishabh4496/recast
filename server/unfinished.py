@@ -11,6 +11,7 @@ import os
 import pickle
 import shutil
 import traceback
+from pathlib import Path, PureWindowsPath
 
 from .media import Target
 from .options import SwapOptions
@@ -135,7 +136,14 @@ def _restore(folder):
     info = json.loads((folder / JOB_FILE).read_text("utf-8"))
     items = []
     for item in info["items"]:
-        path = folder / "inputs" / item["file"]
+        name = item["file"]
+        inputs = folder / "inputs"
+        if (not isinstance(name, str) or not name or name in (".", "..") or "\x00" in name or
+                Path(name).name != name or PureWindowsPath(name).name != name):
+            raise ValueError("Saved job input filename is not safe")
+        path = inputs / name
+        if path.resolve().parent != inputs.resolve():
+            raise ValueError("Saved job input is outside its folder")
         if not path.is_file():
             raise FileNotFoundError(path)
         items.append((Target(path=path, **_target_values(item)), item["start"], item["end"], []))

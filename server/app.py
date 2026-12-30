@@ -11,7 +11,7 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from importlib import metadata
 from pathlib import Path
@@ -39,23 +39,41 @@ from .settings import PresetData, Store
 from .unfinished import load, restore_all
 
 MAX_PICTURE = 100 * 1024 * 1024
+MAX_EDITOR_SOUNDS = 20
+MAX_SOUND_BYTES = 100 * 1024 * 1024
+MAX_SOUNDS_BYTES = 250 * 1024 * 1024
+SOUND_EXTENSIONS = {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"} | (media.VIDEOS - {".gif"})
 # Only files with a name that Recast gave them are results; the output folder may hold other things.
-RESULT_NAME = re.compile(r".+ (recast|draft|edited|partial recast) \d{8}-\d{6}( \(\d+\))?\.\w+")
+RESULT_EXTENSIONS = "|".join(re.escape(ext[1:]) for ext in sorted(media.IMAGES | media.VIDEOS))
+RESULT_NAME = re.compile(rf".+ (recast|draft|edited|partial recast) \d{{8}}-\d{{6}}( \(\d+\))?\.(?:{RESULT_EXTENSIONS})", re.I)
 
 
 def is_local(host):
     """Only pages served from this computer may use the API. Without this check
     any website open in the browser could send requests to it."""
     try:
-        name = urlsplit(f"//{host}").hostname or ""
+        parsed = urlsplit(f"//{host}")
+        name = parsed.hostname or ""
+        parsed.port  # validate malformed and out-of-range ports
     except ValueError:
         return False
-    return name in ("127.0.0.1", "::1", "localhost") or name.endswith(".localhost")
+    return (parsed.netloc.lower() == host.lower() and not parsed.path and not parsed.username and not parsed.password
+            and name in ("127.0.0.1", "::1", "localhost"))
 
 
 def allowed(headers):
     origin = headers.get("origin")
-    return is_local(headers.get("host", "")) and (origin is None or is_local(urlsplit(origin).netloc))
+    host = headers.get("host", "")
+    if not is_local(host) or origin is None:
+        return origin is None and is_local(host)
+    try:
+        parsed = urlsplit(origin)
+        parsed.port
+        return (parsed.scheme.lower() == "http" and parsed.netloc.lower() == host.lower() and
+                not parsed.path and not parsed.query and not parsed.fragment and
+                parsed.username is None and parsed.password is None)
+    except ValueError:
+        return False
 
 
 class LocalOnly:
@@ -72,7 +90,14 @@ class LocalOnly:
                 else:
                     await JSONResponse({"detail": "Recast only accepts requests from this computer"}, 403)(scope, receive, send)
                 return
-        await self.app(scope, receive, send)
+        async def guarded_send(message):
+            if scope.get("path", "").startswith("/api/") and message.get("type") == "http.response.start":
+                headers = [(key, value) for key, value in message.get("headers", ())
+                           if key.lower() != b"x-content-type-options"]
+                headers.append((b"x-content-type-options", b"nosniff"))
+                message = {**message, "headers": headers}
+            await send(message)
+        await self.app(scope, receive, guarded_send)
 
 
 class Hub:
@@ -450,7 +475,9 @@ def create_app(engine=None, data_dir=None):
     saved, facesets = Store(data), Facesets(data / "facesets", engine)
     installer = Faster()
     hub, sources, targets, sounds = Hub(), {}, {}, {}
-    keep = threading.Lock()  # a file cannot be deleted while an edit with it is being added
+    table_lock = threading.RLock()
+    keep = threading.RLock()  # a file cannot be deleted while an edit or read is using it
+    target_users = {}
 
     def apply_settings():
         engine.threads, engine.keep_models = saved.settings.threads, saved.settings.keep_models
@@ -505,9 +532,32 @@ def create_app(engine=None, data_dir=None):
         return JSONResponse({"detail": str(exc)}, status)
 
     def find(table, key, what):
-        if key not in table:
-            raise HTTPException(404, f"This {what} does not exist any more")
-        return table[key]
+        with table_lock:
+            if key not in table:
+                raise HTTPException(404, f"This {what} does not exist any more")
+            return table[key]
+
+    def hold_target(target_id):
+        with keep:
+            target = find(targets, target_id, "file")
+            target_users[target_id] = target_users.get(target_id, 0) + 1
+            return target
+
+    def release_target(target_id):
+        with keep:
+            users = target_users.get(target_id, 0) - 1
+            if users > 0:
+                target_users[target_id] = users
+            else:
+                target_users.pop(target_id, None)
+
+    @contextmanager
+    def using_target(target_id):
+        target = hold_target(target_id)
+        try:
+            yield target
+        finally:
+            release_target(target_id)
 
     def engine_info():
         return {"state": engine.state, "message": engine.message, "provider": engine.provider}
@@ -547,8 +597,10 @@ def create_app(engine=None, data_dir=None):
         """The face sets and target faces the engine should use, in matching order."""
         if selection.options.mode == "selected":
             faces, chosen = [], []
+            with table_lock:
+                current_targets = tuple(targets.values())
             for item in selection.assignments:
-                face = next((t.faces[item.face_id] for t in targets.values() if item.face_id in t.faces), None)
+                face = next((t.faces[item.face_id] for t in current_targets if item.face_id in t.faces), None)
                 if face is None:
                     raise HTTPException(404, "This face does not exist any more")
                 faces.append(face[0])
@@ -591,7 +643,9 @@ def create_app(engine=None, data_dir=None):
     # ── source faces ─────────────────────────────────────────────────────────
     @app.get("/api/sources")
     def list_sources():
-        return [source.info() for source in sources.values()]
+        with table_lock:
+            current = tuple(sources.values())
+        return [source.info() for source in current]
 
     @app.post("/api/sources", status_code=201)
     def add_sources(files: list[UploadFile]):
@@ -605,7 +659,8 @@ def create_app(engine=None, data_dir=None):
                 added += read_sources(path, name)
             finally:
                 shutil.rmtree(path.parent, ignore_errors=True)
-        sources.update((source.id, source) for source in added)
+        with table_lock:
+            sources.update((source.id, source) for source in added)
         return [source.info() for source in added]
 
     def read_sources(path: Path, name):
@@ -624,16 +679,18 @@ def create_app(engine=None, data_dir=None):
     def sources_from_file(path: Path, name):
         engine.require_ready()
         added = read_sources(path, name)
-        sources.update((source.id, source) for source in added)
+        with table_lock:
+            sources.update((source.id, source) for source in added)
         return [source.info() for source in added]
 
     @app.put("/api/sources/order")
     def order_sources(order: Order):
-        if sorted(order.ids) != sorted(sources):
-            raise HTTPException(409, "The list of source faces has changed")
-        ordered = [(key, sources[key]) for key in order.ids]
-        sources.clear()
-        sources.update(ordered)
+        with table_lock:
+            if sorted(order.ids) != sorted(sources):
+                raise HTTPException(409, "The list of source faces has changed")
+            ordered = [(key, sources[key]) for key in order.ids]
+            sources.clear()
+            sources.update(ordered)
         return list_sources()
 
     @app.get("/api/sources/{source_id}/thumb")
@@ -642,13 +699,16 @@ def create_app(engine=None, data_dir=None):
 
     @app.delete("/api/sources/{source_id}", status_code=204)
     def delete_source(source_id: str):
-        find(sources, source_id, "source face")
-        del sources[source_id]
+        with table_lock:
+            find(sources, source_id, "source face")
+            del sources[source_id]
 
     # ── targets ──────────────────────────────────────────────────────────────
     @app.get("/api/targets")
     def list_targets():
-        return [target.info() for target in targets.values()]
+        with table_lock:
+            current = tuple(targets.values())
+        return [target.info() for target in current]
 
     @app.post("/api/targets", status_code=201, openapi_extra={"requestBody": {
         "required": True, "content": {"multipart/form-data": {"schema": {
@@ -679,7 +739,8 @@ def create_app(engine=None, data_dir=None):
                     raise
                 finally:
                     hdr.finish(path)
-                targets[target.id] = target
+                with table_lock:
+                    targets[target.id] = target
                 added.append(target.info())
                 pending.remove(path)
             return added
@@ -690,53 +751,58 @@ def create_app(engine=None, data_dir=None):
     @app.post("/api/targets/{target_id}/copy", status_code=201)
     def copy_target(target_id: str):
         """The same file once more, so that it can be swapped in another way too."""
-        target = find(targets, target_id, "file")
-        file_id, path = take(target.path)
-        stem, ext = os.path.splitext(target.name)
-        stem = re.sub(r" \(\d+\)$", "", stem)
-        names = {t.name for t in targets.values()}
-        name = next(n for i in range(2, 100000) if (n := f"{stem} ({i}){ext}") not in names)
-        copy = replace(target, id=file_id, name=name, path=path, faces={}, people=dict(target.people))
-        targets[copy.id] = copy
+        with keep, table_lock:
+            target = find(targets, target_id, "file")
+            file_id, path = take(target.path)
+            stem, ext = os.path.splitext(target.name)
+            stem = re.sub(r" \(\d+\)$", "", stem)
+            names = {t.name for t in targets.values()}
+            name = next(n for i in range(2, 100000) if (n := f"{stem} ({i}){ext}") not in names)
+            copy = replace(target, id=file_id, name=name, path=path, faces={}, people=dict(target.people))
+            targets[copy.id] = copy
         return copy.info()
 
     @app.delete("/api/targets/{target_id}", status_code=204)
     def delete_target(target_id: str):
-        target = find(targets, target_id, "file")
         with keep:
-            if app.state.jobs.uses(target) or app.state.editor.uses(target):
+            target = find(targets, target_id, "file")
+            if target_users.get(target_id) or app.state.jobs.uses(target) or app.state.editor.uses(target):
                 raise HTTPException(409, "A job is still using this file")
-            targets.pop(target_id, None)
+            with table_lock:
+                targets.pop(target_id, None)
         target.close()
         shutil.rmtree(target.path.parent, ignore_errors=True)
 
     @app.get("/api/targets/{target_id}/file")
     def target_file(target_id: str):
-        target = find(targets, target_id, "file")
-        return FileResponse(target.path, media_type=mimetypes.guess_type(target.path.name)[0])
+        target = hold_target(target_id)
+        return FileResponse(target.path, media_type=mimetypes.guess_type(target.path.name)[0],
+                            background=BackgroundTask(release_target, target_id))
 
     @app.get("/api/targets/{target_id}/times")
     def target_times(target_id: str):
         """Seconds at which each frame is shown, for a file that is not evenly timed; null for the others."""
-        return find(targets, target_id, "file").times
+        with using_target(target_id) as target:
+            return target.times
 
     @app.get("/api/targets/{target_id}/frames/{index}")
     def target_frame(target_id: str, index: int, width: Annotated[int | None, Query(ge=16, le=4096)] = None):
-        frame = find(targets, target_id, "file").frame(index)
+        with using_target(target_id) as target:
+            frame = target.frame(index)
         return Response(media.jpeg(frame, width), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
     @app.post("/api/targets/{target_id}/faces")
     def target_faces(target_id: str, frame: Annotated[int, Query(ge=0)] = 0):
         """Find the faces in one frame, so they can be used in `assignments` or painted on.
         `person` stays the same for the same person in every frame of the file."""
-        target = find(targets, target_id, "file")
-        found, answer = engine.find_faces(target.frame(frame)), []
-        for (face, thumb), person in zip(found, identify(found, target.people)):
-            face_id = uuid.uuid4().hex
-            target.faces[face_id] = (face, media.jpeg(thumb, 256), frame)
-            answer.append({"id": face_id, "person": person, "box": [round(float(v), 1) for v in face.bbox[:4]],
-                           "to_face": engine.square(face), "score": round(float(face.det_score), 3),
-                           "thumb": f"/api/targets/{target_id}/faces/{face_id}/thumb"})
+        with using_target(target_id) as target:
+            found, answer = engine.find_faces(target.frame(frame)), []
+            for (face, thumb), person in zip(found, identify(found, target.people)):
+                face_id = uuid.uuid4().hex
+                target.faces[face_id] = (face, media.jpeg(thumb, 256), frame)
+                answer.append({"id": face_id, "person": person, "box": [round(float(v), 1) for v in face.bbox[:4]],
+                               "to_face": engine.square(face), "score": round(float(face.det_score), 3),
+                               "thumb": f"/api/targets/{target_id}/faces/{face_id}/thumb"})
         return answer
 
     @app.get("/api/targets/{target_id}/faces/{face_id}/thumb")
@@ -770,6 +836,11 @@ def create_app(engine=None, data_dir=None):
                 loop.call_soon_threadsafe(wake.set)
 
         ticket = engine.submit_preview(client_key, on_change=notify)
+        try:
+            target = hold_target(body.target_id)
+        except Exception:
+            engine.release_ticket(ticket)
+            raise
 
         def cancelled_response():
             return JSONResponse({"detail": "Preview cancelled"}, 499)
@@ -876,6 +947,7 @@ def create_app(engine=None, data_dir=None):
                 "X-Stage-Timings": json.dumps(timings, separators=(",", ":"))})
         finally:
             engine.release_ticket(ticket)
+            release_target(body.target_id)
 
     @app.get("/api/jobs")
     def list_jobs():
@@ -956,7 +1028,8 @@ def create_app(engine=None, data_dir=None):
         with keep:
             items = []
             for target, start, end, item_paints in old.items:
-                current = targets.get(target.id)
+                with table_lock:
+                    current = targets.get(target.id)
                 if current is None:
                     if not target.path.is_file():
                         raise HTTPException(409, "A file of this job has been removed")
@@ -1013,7 +1086,7 @@ def create_app(engine=None, data_dir=None):
     def list_results():
         files = [(path, path.stat()) for path in result_files()]
         return [{"name": path.name, "size": stat.st_size, "created": stat.st_mtime,
-                 "kind": "image" if path.suffix in media.IMAGES else "video",
+                 "kind": "image" if path.suffix.lower() in media.IMAGES else "video",
                  "draft": RESULT_NAME.fullmatch(path.name)[1] == "draft"}
                 for path, stat in sorted(files, key=lambda item: -item[1].st_mtime)]
 
@@ -1062,31 +1135,51 @@ def create_app(engine=None, data_dir=None):
     def open_copy(source: Path, name):
         file_id, path = take(source)
         try:
-            targets[file_id] = media.open_target(file_id, name, path, hub.publish)
+            target = media.open_target(file_id, name, path, hub.publish)
+            with table_lock:
+                targets[file_id] = target
         except Exception:
             shutil.rmtree(path.parent, ignore_errors=True)
             raise
-        return targets[file_id].info()
+        return target.info()
 
     # ── editor ───────────────────────────────────────────────────────────────
     @app.post("/api/editor/sounds", status_code=201)
     def add_sounds(files: list[UploadFile]):
         """Music or speech to put under a video. A video file gives its sound."""
+        if len(files) > MAX_EDITOR_SOUNDS:
+            raise HTTPException(413, f"Add no more than {MAX_EDITOR_SOUNDS} sound files at once")
         added = []
+        total = 0
         for upload in files:
-            file_id, name, path = store(upload)
+            stem, ext = media.clean_name(upload.filename)
+            if ext not in SOUND_EXTENSIONS:
+                raise HTTPException(415, f"{stem}{ext} is not a supported sound file")
+            remaining = MAX_SOUNDS_BYTES - total
+            if remaining <= 0:
+                raise HTTPException(413, "The sound files are too large")
+            try:
+                file_id, name, path = store(upload, min(MAX_SOUND_BYTES, remaining))
+            except MediaError as exc:
+                if " is too large" in str(exc):
+                    raise HTTPException(413, "The sound files are too large") from None
+                raise
+            total += path.stat().st_size
             info = probe(str(path))
             if not info["audio"] or info["duration"] <= 0:
                 shutil.rmtree(path.parent, ignore_errors=True)
                 raise MediaError(f"{name} has no sound that can be read")
-            sounds[file_id] = (name, path)
+            with table_lock:
+                sounds[file_id] = (name, path)
             added.append({"id": file_id, "name": name, "duration": round(info["duration"], 2)})
         return added
 
     @app.get("/api/editor/sounds/{sound_id}/file")
     def sound_file(sound_id: str):
         path = find(sounds, sound_id, "sound")[1]
-        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0])
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0], filename=path.name,
+                            content_disposition_type="attachment",
+                            headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"})
 
     def check_part(part, target):
         end = target.frames if part.end is None else part.end
@@ -1097,7 +1190,8 @@ def create_app(engine=None, data_dir=None):
     @app.post("/api/edits", status_code=202)
     def add_edit(edit: Edit):
         """Makes a new file from parts of others. The files themselves stay as they are."""
-        used = {part.target_id: find(targets, part.target_id, "file") for part in edit.parts}
+        with keep:
+            used = {part.target_id: find(targets, part.target_id, "file") for part in edit.parts}
         photo = any(target.kind == "image" for target in used.values())
         if photo and len(edit.parts) > 1:
             raise HTTPException(422, "A photo can only be edited on its own")
@@ -1123,14 +1217,15 @@ def create_app(engine=None, data_dir=None):
     @app.post("/api/editor/frame", status_code=201)
     def save_frame(request: FrameRequest):
         """One frame with the turn and crop of its part: as a photo in the results, as a new file to swap, or as source faces."""
-        target = find(targets, request.part.target_id, "file")
-        picture = change_picture(target.frame(request.frame), request.part)
+        with using_target(request.part.target_id) as target:
+            picture = change_picture(target.frame(request.frame), request.part)
         if request.to == "face":
             engine.require_ready()
             found = [Source(target.name, face_set, thumb) for face_set, thumb in engine.sources_from_image(picture)]
             if not found:
                 raise HTTPException(422, "No face found in this frame")
-            sources.update((source.id, source) for source in found)
+            with table_lock:
+                sources.update((source.id, source) for source in found)
             return {"sources": [source.info() for source in found]}
         stem = MADE.sub("", os.path.splitext(target.name)[0])
         with tempfile.TemporaryDirectory(dir=work) as folder:
@@ -1325,7 +1420,8 @@ def create_app(engine=None, data_dir=None):
         """Puts the face set among the source faces."""
         engine.require_ready()
         source = Source(facesets.sets[faceset(key)]["name"], *facesets.source(key), key)
-        sources[source.id] = source
+        with table_lock:
+            sources[source.id] = source
         facesets.mark_used(key)
         return source.info()
 
@@ -1386,8 +1482,11 @@ def create_app(engine=None, data_dir=None):
                 "faster_can_remove": faster_can_remove}
 
     @app.get("/api/settings")
-    def get_settings():
-        return settings_info()
+    def get_settings(request: Request):
+        info = settings_info()
+        if request.scope.get("recast.device"):
+            info.update(output_dir="", output_folder="")
+        return info
 
     @app.patch("/api/settings")
     def change_settings(patch: dict):
@@ -1402,6 +1501,8 @@ def create_app(engine=None, data_dir=None):
 
     @app.post("/api/faster/install")
     def install_faster():
+        if engine.state == "starting":
+            raise HTTPException(409, "Wait for the engine to finish starting before installing the faster engine")
         if engine.faster == "on":
             raise HTTPException(409, "Restart Recast before changing the faster engine")
         try:
@@ -1473,6 +1574,8 @@ def create_app(engine=None, data_dir=None):
     ctx = Context(app, engine, data, saved, facesets, sources, targets, hub.publish, find, lambda path, name: open_copy(path, name),
                   sources_from_file, result_path, open_result)
     ctx.keep = keep
+    ctx.table_lock = table_lock
+    ctx.target_in_use = lambda target: bool(target_users.get(target.id, 0))
     app.state.context = ctx     # for terminal.py
     for module in (quality, problems, night, files, remote, models, projects, backup):
         module.add_routes(ctx)

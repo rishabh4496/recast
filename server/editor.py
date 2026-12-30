@@ -27,7 +27,7 @@ import cv2
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .media import MediaError, clean_name, save_result
+from .media import INPUT_OPTIONS, MediaError, clean_name, save_result
 
 RATE = 48000                # samples per second of the finished sound
 MAX_SIDE = 7680
@@ -165,7 +165,8 @@ def probe(path):
     """What ffmpeg knows about a file: {audio, matrix, delay, duration}. `delay` is how much
     later than the file the picture starts, in seconds."""
     answer = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_entries",
-                             "format=start_time,duration:stream=codec_type,start_time,color_space:stream_disposition=attached_pic", path],
+                             "format=start_time,duration:stream=codec_type,start_time,color_space:stream_disposition=attached_pic",
+                             *INPUT_OPTIONS, path],
                             capture_output=True, **NO_WINDOW)
     try:
         info = json.loads(answer.stdout or b"{}")
@@ -401,15 +402,16 @@ class Editor:
         self._tell(job)
         listing = folder / "parts.txt"
         listing.write_text("".join(f"file '{index}.{ending}'\n" for index in range(len(counts))), "utf-8")
-        inputs, output = ["-f", "concat", "-safe", "0", "-i", str(listing)], ["-c:v", "copy"]
+        inputs, output = ["-protocol_whitelist", "file,pipe", "-f", "concat", "-safe", "0", "-i", str(listing)], ["-c:v", "copy"]
         if edit.format == "gif":
             output = ["-filter_complex", "[0:v]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a", "-loop", "0"]
         elif sound:
             self._sound(job, targets, counts, rate, folder / "sound.raw")
-            inputs += ["-f", "s16le", "-ar", str(RATE), "-ac", "2", "-i", str(folder / "sound.raw")]
+            inputs += ["-f", "s16le", "-ar", str(RATE), "-ac", "2", "-protocol_whitelist", "file,pipe",
+                       "-i", str(folder / "sound.raw")]
             mix = "[1:a]anull[out]"
             if edit.music:
-                inputs += [*(["-stream_loop", "-1"] if edit.music.loop else []), "-i", str(job.music)]
+                inputs += [*(["-stream_loop", "-1"] if edit.music.loop else []), *INPUT_OPTIONS, "-i", str(job.music)]
                 mix = (f"[2:a:0]aresample={RATE},aformat=channel_layouts=stereo,volume={edit.music.volume}[m];"
                        "[1:a][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.98:level=false:latency=true[out]")
             output = ["-filter_complex", mix, "-map", "0:v:0", "-map", "[out]", "-c:v", "copy",
@@ -428,18 +430,19 @@ class Editor:
                 frames = (capturer._awebp_frames or [])[part.start:part.end]
             source = ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{target.width}x{target.height}", "-r", str(fps), "-i", "-"]
         elif target.path.suffix == ".gif":  # its frames can last differently long, but count as equally long everywhere in Recast
-            source = ["-i", str(target.path)]
+            source = [*INPUT_OPTIONS, "-i", str(target.path)]
             chain = f"trim=start_frame={part.start}:end_frame={part.end},settb=1/90000,setpts=N/({fps})/TB,{chain}"
         else:
             times = real_times(target)
             if times is None:  # half a frame early, so that rounded time stamps cannot drop the first one
                 seek = ["-ss", f"{delay + (part.start - 0.5) / float(fps):.6f}"] if part.start else []
-                source = [*seek, "-t", f"{(part.end - part.start) / float(fps) + (0 if part.start else delay):.6f}", "-i", str(target.path)]
+                source = [*seek, "-t", f"{(part.end - part.start) / float(fps) + (0 if part.start else delay):.6f}",
+                          *INPUT_OPTIONS, "-i", str(target.path)]
             else:
                 _, video_seek, video_t, _ = part_span(part, target, times)
                 seek = ["-ss", f"{video_seek:.6f}"] if video_seek is not None else []
                 limit = ["-t", f"{video_t:.6f}"] if video_t is not None else []
-                source = [*seek, *limit, "-i", str(target.path)]
+                source = [*seek, *limit, *INPUT_OPTIONS, "-i", str(target.path)]
         if edit.format == "webm":
             codec = ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", VIDEO_QUALITY["webm"][edit.quality], "-deadline", "good", "-cpu-used", "4", "-row-mt", "1"]
         elif edit.format == "gif":
@@ -473,7 +476,7 @@ class Editor:
                     chain = [f"aresample={RATE}:async=1:first_pts=0", "aformat=channel_layouts=stereo",
                              *(f"atempo={value}" for value in tempo if value != 1), f"volume={part.volume}"]
                     args = [*seek, "-t", f"{length:.6f}",
-                            "-i", str(target.path), "-map", "0:a:0", "-vn", "-af", ",".join(chain), "-f", "s16le", "-ar", RATE, "-ac", "2", "-"]
+                            *INPUT_OPTIONS, "-i", str(target.path), "-map", "0:a:0", "-vn", "-af", ",".join(chain), "-f", "s16le", "-ar", RATE, "-ac", "2", "-"]
                     with tempfile.TemporaryFile() as log, self._started(job, args, stdout=subprocess.PIPE, stderr=log) as process:
                         while left and (data := process.stdout.read(min(left, 1 << 20))):
                             out.write(data)

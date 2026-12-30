@@ -12,8 +12,8 @@ from collections import OrderedDict
 
 LEVELS = ("info", "good", "warn", "bad")
 MAX_TEXT = 300
-GPU_FRAME_OOM = "The graphics card ran out of memory. One picture was left unswapped"
-GPU_FRAME = "The graphics card reported a problem. One picture was left unswapped"
+GPU_FRAME_OOM = "The graphics card ran out of memory. One frame was left unchanged"
+GPU_FRAME = "The graphics card reported a problem. One frame was left unchanged"
 
 PROBLEM = re.compile(r"error|failed|failure|exception|out of memory|cannot|can't|could not|couldn't|denied|not found|"
                      r"no such|invalid|unable|timed out|timeout|corrupt|missing|not installed|crash|killed|refused|"

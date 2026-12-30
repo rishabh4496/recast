@@ -236,9 +236,11 @@ class FinalizeTest(unittest.TestCase):
         queue.store = SimpleNamespace(output=self.folder / "library")
         queue.lock = threading.Condition()
         queue._tell = lambda current: None
-        state, message = queue._run(job, self.folder / "work")
+        with self.assertLogs("server.jobs", level="ERROR") as logged:
+            state, message = queue._run(job, self.folder / "work")
         self.assertEqual(state, "error")
-        self.assertTrue(message.startswith("Verification failed: "))
+        self.assertEqual(message, "The result did not pass its checks. Try this file again.")
+        self.assertIn("moov atom not found", "\n".join(logged.output))
         self.assertEqual(job.results, [])
         self.assertFalse((self.folder / "library").exists())
         self.assertFalse(job.report["finalize"]["verified"])

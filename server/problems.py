@@ -62,7 +62,8 @@ def _original_for(ctx, result_name):
         for name, target_id, start, end in reversed(job.made):
             if name != result_name:
                 continue
-            target = ctx.targets.get(target_id)
+            with ctx.table_lock:
+                target = ctx.targets.get(target_id)
             if target is None or not target.path.is_file():
                 return job, None, start, end
             return job, target, start, end

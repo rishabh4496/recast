@@ -1,8 +1,8 @@
 """A queue that swaps files one job at a time on a background thread."""
 import shutil
+import logging
 import threading
 import time
-import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -111,7 +111,7 @@ class JobQueue:
                 try:
                     prepare(job, folder)
                 except Exception:   # it can still run, only not after a restart
-                    traceback.print_exc()
+                    logging.getLogger(__name__).exception("Could not save restart data for job %s", job.id)
                     shutil.rmtree(folder, ignore_errors=True)
         infos = [job.info() for job in jobs]
         with self.lock:
@@ -194,8 +194,9 @@ class JobQueue:
         return True
 
     def uses(self, target):
-        return any(job.state not in FINISHED and any(t.id == target.id for t, *_ in job.items)
-                   for job in list(self.jobs.values()))
+        with self.lock:
+            return any(job.state not in FINISHED and any(t.id == target.id for t, *_ in job.items)
+                       for job in self.jobs.values())
 
     def close(self):
         running = None
@@ -337,9 +338,9 @@ class JobQueue:
         message = "Stopped"
         try:
             message = self._save_partial(job, folder)
-        except Exception as exc:
-            traceback.print_exc()
-            message = f"Stopped; partial video could not be assembled: {str(exc) or type(exc).__name__}"
+        except Exception:
+            logging.getLogger(__name__).exception("Could not save partial result for job %s", job.id)
+            message = "Stopped; the partial video could not be assembled."
         with self.lock:
             job.state, job.message, job.finished, job.finishing = "cancelled", message, time.time(), False
         self._tell(job)
@@ -354,9 +355,9 @@ class JobQueue:
             state, message = "error", "Something went wrong"
             try:
                 state, message = self._run(job, folder)
-            except Exception as exc:
-                traceback.print_exc()
-                message = str(exc) or type(exc).__name__
+            except Exception:
+                logging.getLogger(__name__).exception("Job %s failed", job.id)
+                message = "This job could not be completed. Try again."
             kept, preview = frame_counts(job, folder) if job.has_video else (0, 0)
             with self.lock:
                 if job.cancelled:
@@ -375,9 +376,9 @@ class JobQueue:
                 if state == "cancelled" and not job.shutting_down and job.kept:
                     try:
                         message = self._save_partial(job, folder)
-                    except Exception as exc:
-                        traceback.print_exc()
-                        message = f"Stopped; partial video could not be assembled: {str(exc) or type(exc).__name__}"
+                    except Exception:
+                        logging.getLogger(__name__).exception("Could not save partial result for job %s", job.id)
+                        message = "Stopped; the partial video could not be assembled."
                 else:
                     mark(folder, "Stopped" if message == "Stopped" else "Interrupted")
             else:
@@ -420,7 +421,7 @@ class JobQueue:
             if not job.face_sets:
                 load(job)
         except Exception:
-            traceback.print_exc()
+            logging.getLogger(__name__).exception("Could not resume job %s", job.id)
             with self.lock:
                 job.resuming = False
             return False
@@ -522,12 +523,16 @@ class JobQueue:
                     target.path, made, start, end, job.options.keep_audio, target.fps,
                     allowed_drop=dropped, draft=job.kind == "draft",
                 )
-                record_finalize(report)
                 if not report["verified"]:
-                    stage("finalize", "failed", detail="; ".join(report["errors"]))
-                    job.report.update(job.stages.report(job.total, time.time() - job.started, job.report["finalize"]))
                     first_error = report["errors"][0] if report["errors"] else "output did not pass verification"
-                    return "error", f"Verification failed: {first_error}"
+                    logging.getLogger(__name__).error("Result verification failed for %s: %s", target.name,
+                                                      "; ".join(report["errors"]) or first_error)
+                    report = {**report, "errors": ["The result did not pass its checks."]}
+                    record_finalize(report)
+                    stage("finalize", "failed", detail="The result did not pass its checks.")
+                    job.report.update(job.stages.report(job.total, time.time() - job.started, job.report["finalize"]))
+                    return "error", "The result did not pass its checks. Try this file again."
+                record_finalize(report)
                 result = save_result(
                     made, self.store.output, f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}", promote,
                 )
@@ -548,7 +553,7 @@ class JobQueue:
         warning_suffix = ("; verification warnings: " + "; ".join(finalize_report["warnings"])
                           if finalize_report and finalize_report.get("warnings") else "")
         if failed:
-            return "done", f"Finished, but {failed} frames were left unswapped because of GPU errors{warning_suffix}"
+            return "done", f"Finished, but {failed} frames were left unchanged after graphics card errors{warning_suffix}"
         if warning_suffix:
             return "done", "Finished" + warning_suffix
         return "done", "Finished"

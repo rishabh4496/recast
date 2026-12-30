@@ -177,8 +177,11 @@ class ApiTest(ApiCase):
 
     def test_failed_job_reports_why(self):
         self.engine.fail = "out of memory"
-        info = self.wait(self.start())
-        self.assertEqual((info["state"], info["message"]), ("error", "out of memory"))
+        with self.assertLogs("server.jobs", level="ERROR") as logged:
+            info = self.wait(self.start())
+        self.assertEqual((info["state"], info["message"]),
+                         ("error", "This job could not be completed. Try again."))
+        self.assertIn("out of memory", "\n".join(logged.output))
         self.assertEqual(self.client.get("/api/results").json(), [])
 
     def test_stop_running_and_waiting_jobs(self):
@@ -240,7 +243,8 @@ class ApiTest(ApiCase):
         self.assertEqual(([s["name"] for s in kept], self.client.get("/api/facesets").json()), (["Bea"], kept))
 
     def test_settings_and_presets_are_remembered(self):
-        folder = str(Path(self.dir.name, "elsewhere"))
+        folder = str(Path(self.dir.name).parent / (Path(self.dir.name).name + "-elsewhere"))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
         for bad in ({"threads": 99}, {"unknown": 1}, {"output_dir": "just a name"}):
             self.assertEqual(self.client.patch("/api/settings", json=bad).status_code, 422, bad)
         self.client.patch("/api/settings", json={"threads": 4, "output_dir": folder})
@@ -434,7 +438,7 @@ class ApiTest(ApiCase):
                 self.assertEqual(self.client.get("/api/status", headers=headers).status_code, 403)
         for headers in ({"origin": "http://localhost:5173"}, {"host": "8600.localhost", "origin": "https://8600.localhost"}):
             with self.subTest(headers):
-                self.assertEqual(self.client.get("/api/status", headers=headers).status_code, 200)
+                self.assertEqual(self.client.get("/api/status", headers=headers).status_code, 403)
         with self.assertRaises(Exception):
             with self.client.websocket_connect(LOCAL.replace("http", "ws") + "/api/events",
                                                headers={"origin": "https://evil.example"}) as socket:

@@ -9,20 +9,20 @@ module.exports = {
       }
     },
     {
-      method: "local.set",
-      params: {
-        url: "http://127.0.0.1:{{local.port}}"
-      }
-    },
-    {
       method: "shell.run",
       params: {
         venv: "app/env",
         message: "python -m server --port {{local.port}}",
         on: [{
-          event: "/Recast is running on http:\\/\\/127\\.0\\.0\\.1:\\d+/",
+          event: "/(http:\\/\\/[0-9.:]+)/",
           done: true
         }]
+      }
+    },
+    {
+      method: "local.set",
+      params: {
+        url: "{{input.event[1]}}"
       }
     },
     {

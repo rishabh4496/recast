@@ -6,11 +6,13 @@ server keeps running. The log is data/logs/faster-engine.log.
 import subprocess
 import sys
 import threading
+import os
 from pathlib import Path
 
 from .setup import TENSORRT_DIR, tensorrt_satisfied
 
 ROOT = Path(__file__).resolve().parent.parent
+NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 
 
 class Faster:
@@ -39,4 +41,4 @@ class Faster:
             log.parent.mkdir(parents=True, exist_ok=True)
             with open(log, "w", encoding="utf-8") as out:
                 self.process = subprocess.Popen([sys.executable, "-m", "server.setup", flag], cwd=self.root,
-                                                stdout=out, stderr=subprocess.STDOUT)
+                                                stdout=out, stderr=subprocess.STDOUT, **NO_WINDOW)

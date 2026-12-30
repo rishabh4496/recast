@@ -265,13 +265,13 @@ def _read_presets(path: Path):
     return presets, damaged
 
 
-def _read_settings(path: Path) -> dict:
-    data = _load(path)
-    if not isinstance(data, dict):
+def _read_settings(path: Path, data: Path | None = None) -> dict:
+    values_on_disk = _load(path)
+    if not isinstance(values_on_disk, dict):
         raise Broken("settings.json is not a settings object")
-    values = {key: value for key, value in data.items() if key in AppSettings.model_fields}
+    values = {key: value for key, value in values_on_disk.items() if key in AppSettings.model_fields}
     try:
-        AppSettings.model_validate(values)
+        AppSettings.model_validate(values, context={"data": data})
     except ValidationError as exc:
         raise Broken("the settings are not valid") from exc
     return values
@@ -341,7 +341,7 @@ def _settings_info(ctx, root: Path):
     if not path.is_file():
         return {"found": False, "state": None, "output_dir": "", "output_here": True, "damaged": []}
     try:
-        values = _read_settings(path)
+        values = _read_settings(path, ctx.data)
     except Broken as exc:
         return {"found": True, "state": None, "output_dir": "", "output_here": False, "damaged": [{"name": "settings.json", "why": exc.why}]}
     current = ctx.saved.settings.model_dump()
@@ -845,7 +845,7 @@ class Desk:
             out["skipped"].append("Settings")
             return
         try:
-            values = _read_settings(path)
+            values = _read_settings(path, self.ctx.data)
         except Broken as exc:
             out["damaged"].append({"name": "settings.json", "why": exc.why})
             return

@@ -21,6 +21,8 @@ import numpy as np
 IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
 VIDEOS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".gif"}
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
+SAFE_DEMUXERS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
+INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", SAFE_DEMUXERS]
 
 
 # The timeline, the picture and the preview each ask for single frames, often several at once. Uncapped, every one of
@@ -401,7 +403,7 @@ def _decode_near_keyframe_ffmpeg(path_str: str, pts_seconds: float, width: int, 
     try:
         result = subprocess.run(
             [
-                "ffmpeg", "-v", "error", "-threads", str(DECODE_THREADS),
+                "ffmpeg", "-v", "error", "-threads", str(DECODE_THREADS), *INPUT_OPTIONS,
                 "-ss", f"{pts_seconds:.9f}", "-i", path_str,
                 "-frames:v", "1",
                 "-vf", "scale=in_color_matrix=bt601:out_color_matrix=bt601",
@@ -562,10 +564,11 @@ def clean_name(name):
     """The bare file name, without anything Windows does not allow in one."""
     name = unicodedata.normalize("NFC", os.path.basename((name or "").replace("\\", "/")))
     stem, ext = os.path.splitext(name)
-    stem = re.sub(r'[<>:"/|?*\x00-\x1f]', "_", stem).strip(" .")[:120] or "file"
+    stem = re.sub(r'[<>:"/|?*\x00-\x1f]', "_", stem).strip(" .")[:120].rstrip(" .") or "file"
     if re.fullmatch(r"(?i)con|prn|aux|nul|com\d|lpt\d", stem):
         stem = f"_{stem}"
-    return stem, ext.lower()
+    ext = ext.lower()
+    return stem, ext if re.fullmatch(r"\.[a-z0-9]{1,12}", ext) else ""
 
 
 def jpeg(frame, width=None, quality=88):

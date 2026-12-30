@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .media import MediaError
+from .media import INPUT_OPTIONS, MediaError
 
 USE_NVENC = False
 THREADS = min(16, os.cpu_count() or 1)
@@ -47,7 +47,7 @@ def _probe(path):
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-show_entries", entries,
-             "-of", "json", str(path)], capture_output=True, check=True, timeout=30, **NO_WINDOW)
+             "-of", "json", *INPUT_OPTIONS, str(path)], capture_output=True, check=True, timeout=30, **NO_WINDOW)
         return json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -221,7 +221,7 @@ def _command(source, destination, filter_graph, audio_count, audio_mode):
                 _encoders = ""
         if "h264_nvenc" in _encoders:
             encoder = "h264_nvenc"
-    args = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", str(source),
+    args = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y", *INPUT_OPTIONS, "-i", str(source),
             "-map", "0:v:0", "-map", "0:a?", "-vf", filter_graph,
             "-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-c:v", encoder]
     if encoder == "libx264":

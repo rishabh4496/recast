@@ -38,3 +38,4 @@ app/saved_configs
 /ENVIRONMENT
 /.geminiignore
 .pinokio-temp
+.swarm/

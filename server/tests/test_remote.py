@@ -6,7 +6,8 @@ import socket
 import ssl
 import time
 import unittest
-from urllib.parse import urlsplit
+from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 import cv2
 import httpx
@@ -30,6 +31,9 @@ def websocket_connect(*args, **options):
 
 
 class PhoneCase(ApiCase):
+    def test_models_route_is_statically_allowed_for_phones(self):
+        self.assertIn(("GET", r"/api/models"), PHONE_PATHS)
+
     def setUp(self):
         super().setUp()
         self.phone = self.client.app.state.phone_access
@@ -89,12 +93,15 @@ class PhoneCase(ApiCase):
         self.assertEqual(local.status_code, 200)
         self.assertEqual(self.client.get("/api/phone/me").json()["local"], True)
         page = client.get(self.base + "/")
-        self.assertEqual(page.status_code, 200)
-        self.assertIn("frame-ancestors 'none'", page.headers["content-security-policy"])
-        self.assertIn("wss://127.0.0.1:" + str(self.phone.port), page.headers["content-security-policy"])
-        self.assertEqual(page.headers["x-content-type-options"], "nosniff")
-        self.assertEqual(page.headers["referrer-policy"], "no-referrer")
-        self.assertFalse(any(key.startswith("access-control-") for key in page.headers))
+        if (Path(__file__).resolve().parents[2] / "web" / "dist" / "index.html").is_file():
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("frame-ancestors 'none'", page.headers["content-security-policy"])
+            self.assertIn("wss://127.0.0.1:" + str(self.phone.port), page.headers["content-security-policy"])
+            self.assertEqual(page.headers["x-content-type-options"], "nosniff")
+            self.assertEqual(page.headers["referrer-policy"], "no-referrer")
+            self.assertFalse(any(key.startswith("access-control-") for key in page.headers))
+        else:
+            self.assertEqual(page.status_code, 404, "the frontend build is not present in this checkout")
         computer = self.client.get("/api/phone/me").json()["computer"]
         self.assertEqual(client.get(self.base + "/api/phone/me").json(), {
             "local": False, "device": None, "computer": computer})
@@ -160,7 +167,7 @@ class PhoneCase(ApiCase):
         self.phone._misses = {"192.168.1.66": self.phone._misses.popitem()[1]}      # it was somebody else
         self.assertEqual(attempt(pairing["code"]).status_code, 200, "a stranger must not end the pairing")
         client.cookies.clear()
-        self.assertEqual(attempt(pairing["code"]).status_code, 401)
+        self.assertEqual(attempt(pairing["code"]).status_code, 410)
 
     def test_removed_phone_is_told_so_and_can_pair_again(self):
         token, device = self.pair()
@@ -169,11 +176,55 @@ class PhoneCase(ApiCase):
         self.assertEqual(self.client.delete("/api/phone/devices/" + device["id"]).status_code, 200)
         for _ in range(15):     # it may ask as often as it likes, and always hears the same
             self.assertEqual(self.lan.get(self.base + "/api/status").status_code, 401)
-        self.assertEqual(self.lan.get(self.base + "/pair").status_code, 200)
+        page_status = self.lan.get(self.base + "/pair").status_code
+        expected_page_status = 200 if (Path(__file__).resolve().parents[2] / "web" / "dist" / "index.html").is_file() else 404
+        self.assertEqual(page_status, expected_page_status)
         self.assertIsNone(self.lan.get(self.base + "/api/phone/me").json()["device"])
         code = self.client.post("/api/phone/pairing", json={}).json()["code"]
         again = self.lan.post(self.base + "/api/phone/pair", json={"code": f" {code[:4].lower()}-{code[4:]}", "name": "Again"})
         self.assertEqual(again.status_code, 200, again.text)
+
+    def test_already_paired_phone_can_pair_again(self):
+        token, original = self.pair()
+        code = self.client.post("/api/phone/pairing", json={}).json()["code"]
+        again = self.lan.post(self.base + "/api/phone/pair", json={"code": code, "name": "Replacement"},
+                              headers=self.bearer(token))
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertEqual(again.json()["device"]["id"], original["id"])
+        self.assertEqual(len(self.phone.devices), 1)
+        self.assertEqual(self.lan.get(self.base + "/api/status", headers=self.bearer(token)).status_code, 401)
+
+    def test_expired_pairing_code_has_a_distinct_response(self):
+        client = self.enable()
+        pairing = self.client.post("/api/phone/pairing", json={}).json()
+        wrong = client.post(self.base + "/api/phone/pair", json={"code": "AAAAAAAA", "name": "Phone"})
+        self.assertEqual(wrong.status_code, 401)
+        self.phone._misses.clear()
+        self.phone.pairing["expires"] = time.time() - 1
+        expired = client.post(self.base + "/api/phone/pair", json={"code": pairing["code"], "name": "Phone"})
+        self.assertEqual(expired.status_code, 410)
+        self.assertEqual(expired.json()["detail"], "That pairing code has expired. Make a new code in Settings → Phone.")
+
+    def test_phone_settings_redact_output_paths_but_desktop_settings_keep_them(self):
+        output = str(self.client.app.state.context.data.parent / "custom-output")
+        self.assertEqual(self.client.patch("/api/settings", json={"output_dir": output}).status_code, 200)
+        local = self.client.get("/api/settings").json()
+        self.assertEqual(local["output_dir"], output)
+        token, _ = self.pair()
+        phone = self.lan.get(self.base + "/api/settings", headers=self.bearer(token)).json()
+        self.assertEqual(phone["output_dir"], "")
+        self.assertEqual(phone["output_folder"], "")
+
+    def test_percent_in_result_name_is_allowed_but_encoded_slashes_remain_blocked(self):
+        token, _ = self.pair()
+        name = "50% recast 20261230-010101.mp4"
+        path = self.client.app.state.context.saved.output / name
+        path.write_bytes(b"video")
+        response = self.lan.get(self.base + "/api/results/" + quote(name, safe=""), headers=self.bearer(token))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers.get("x-content-type-options"), "nosniff")
+        traversal = self.lan.get(self.base + "/api/results/a%2fb.mp4", headers=self.bearer(token))
+        self.assertEqual(traversal.status_code, 403)
 
     def test_names_with_capitals_spaces_and_other_letters_pass(self):
         token, _ = self.pair()
@@ -204,6 +255,7 @@ class PhoneCase(ApiCase):
         self.phone._misses = {f"192.168.1.{index}": [time.monotonic()] * 9 for index in range(34)}
         self.assertEqual(client.post(self.base + "/api/phone/pair", json={"code": "????????", "name": "Phone"}).status_code, 429)
         self.phone._misses = {f"192.168.1.{index}": [time.monotonic() - 61] * 9 for index in range(34)}
+        self.client.post("/api/phone/pairing", json={})
         self.assertEqual(client.post(self.base + "/api/phone/pair", json={"code": "????????", "name": "Phone"}).status_code, 401)
         self.phone.devices = [{"id": f"{index:032x}", "name": "Phone", "created": time.time(),
                                "last_seen": time.time(), "token_hash": f"{index:064x}"}

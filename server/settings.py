@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, ValidationInfo, field_validator
 
 from .options import SwapOptions
 
@@ -23,10 +23,23 @@ class AppSettings(BaseModel):
 
     @field_validator("output_dir")
     @classmethod
-    def full_path(cls, value):
+    def full_path(cls, value, info: ValidationInfo):
         value = value.strip().strip('"')
+        if value.startswith(("\\\\", "//")):
+            raise ValueError("Network folders cannot be used for results")
         if value and not Path(value).is_absolute():
             raise ValueError("Give the whole folder path, for example D:\\Videos\\Recast")
+        data = (info.context or {}).get("data")
+        if value and data:
+            root = Path(data).resolve()
+            output = Path(value).resolve()
+            try:
+                inside = output.relative_to(root)
+            except ValueError:
+                pass
+            else:
+                if inside.parts != ("output",):
+                    raise ValueError("Choose a folder outside Recast's data folder")
         return value
 
 
@@ -63,7 +76,7 @@ class Store:
             # a file of before: its 2 threads were the default then, and are not now
             if isinstance(found, dict) and "version" not in found and found.get("threads") == 2:
                 found = {**found, "threads": 3}
-            self.settings = AppSettings.model_validate(found)
+            self.settings = AppSettings.model_validate(found, context={"data": folder})
         except ValidationError:
             self.settings = AppSettings()
         self.presets = []
@@ -80,7 +93,7 @@ class Store:
 
     def change(self, patch: dict):
         with self.lock:
-            settings = AppSettings.model_validate({**self.settings.model_dump(), **patch})
+            settings = AppSettings.model_validate({**self.settings.model_dump(), **patch}, context={"data": self.folder})
             if settings.output_dir:
                 Path(settings.output_dir).mkdir(parents=True, exist_ok=True)
             write_json(self.folder / "settings.json", settings.model_dump())

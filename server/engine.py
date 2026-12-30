@@ -4,6 +4,7 @@ The engine keeps its settings and models in module globals, so everything here
 runs one at a time behind `Engine.lock`.
 """
 import io
+import logging
 import mimetypes
 import os
 import shutil
@@ -143,8 +144,9 @@ class Engine:
             with self.lock:
                 self._start()
             self.state, self.message = "ready", "Ready"
-        except Exception as exc:
-            self.state, self.message = "error", f"The engine could not start: {exc}"
+        except Exception:
+            logging.getLogger(__name__).exception("The engine could not start")
+            self.state, self.message = "error", "The engine could not start. Try again."
             raise
 
     def _start(self):
@@ -497,7 +499,8 @@ class Engine:
     def detect(self, frame):
         faces = self.faces.get_all_faces_any_orientation(frame)
         if faces is None:
-            raise EngineError("Face detection failed, see the server log")
+            logging.getLogger(__name__).error("Face detection returned no result")
+            raise EngineError("Face detection failed. Try again.")
         return faces
 
     def find_faces(self, frame):

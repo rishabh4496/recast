@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 TORCH_LINE = "torch==2.7.0 torchvision==0.22.0"
 TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
 INSIGHTFACE_WHEEL = "app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl"
@@ -277,8 +278,17 @@ def _requirement_satisfied(installed, specifiers):
             return False
         if operator == "<" and actual_key >= wanted_key:
             return False
-        if operator == "~=" and actual_key < wanted_key:
-            return False
+        if operator == "~=":
+            release = re.match(r"\d+(?:\.\d+)*", wanted)
+            if not release:
+                return False
+            parts = [int(part) for part in release.group().split(".")]
+            if len(parts) < 2 or actual_key < wanted_key:
+                return False
+            upper_parts = [parts[0] + 1] if len(parts) == 2 else [*parts[:-2], parts[-2] + 1]
+            upper = ".".join(map(str, upper_parts))
+            if actual_key >= _version_key(upper):
+                return False
     return True
 
 
@@ -323,6 +333,7 @@ def _execute(command, cwd, on_line=None):
             errors="replace",
             env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"},
             bufsize=1,
+            **NO_WINDOW,
         )
         try:
             lines = []

@@ -188,7 +188,7 @@ class ResumeTest(unittest.TestCase):
         job, _ = self.add_video()
         error = self.wait_job(self.client, job["id"])
         self.assertEqual((error["state"], error["message"], error["done"], error["kept"]),
-                         ("error", "stand-in failure", 3, 3))
+                         ("error", "This job could not be completed. Try again.", 3, 3))
         self.assertTrue(error["can_resume"])
         response = self.client.post(f"/api/jobs/{job['id']}/resume")
         self.assertEqual(response.status_code, 202, response.text)

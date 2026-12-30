@@ -503,12 +503,6 @@ def add_routes(ctx):
     ctx.on_start.append(models.start)
     ctx.on_stop.append(models.close)
 
-    # The phone gateway is an allowlist. A phone can read this catalogue, like options.
-    from . import remote
-    if not any(method == "GET" and pattern == r"/api/models" for method, pattern in remote.PHONE_PATHS):
-        remote.PHONE_PATHS += (("GET", r"/api/models"),)
-        remote.COMPILED_PHONE_PATHS += (("GET", re.compile(r"/api/models")),)
-
     @ctx.app.get("/api/models")
     def get_models():
         return models.info()

@@ -414,7 +414,7 @@ def _make_project(folder, project_id, name, state, sources, targets, created):
 def _save(ctx, temp, project_id, name, state, created):
     """Writes the project to a folder of its own and reads it back, before it takes the place of the old one."""
     try:
-        with ctx.keep:
+        with ctx.keep, ctx.table_lock:
             _make_project(temp, project_id, name, state, list(ctx.sources.values()), list(ctx.targets.values()), created)
     except OSError as error:
         raise HTTPException(507, "The project could not be written. Is there enough free space on the disk?") from error
@@ -552,7 +552,8 @@ def _copy_project_files(folder, info, staging, ctx):
 
 def _used(ctx, target):
     try:
-        return ctx.jobs.uses(target) or ctx.app.state.editor.uses(target)
+        return (getattr(ctx, "target_in_use", lambda _: False)(target) or
+                ctx.jobs.uses(target) or ctx.app.state.editor.uses(target))
     except (AttributeError, RuntimeError):
         return False
 
@@ -567,7 +568,7 @@ def _open(ctx, folder, info):
         for record in info["targets"]:
             rows.append((record, _read_target(folder, record, arrays, files[record["id"]])))
         upload_root = Path(ctx.data) / "uploads"
-        with ctx.keep, lock:
+        with ctx.keep, lock, ctx.table_lock:
             current = dict(ctx.targets)
             wanted = set(files)
             restored = []
@@ -592,6 +593,7 @@ def _open(ctx, folder, info):
             ctx.targets.update((target.id, target) for target in restored)
             for target_id, target in current.items():
                 if target_id not in wanted and not _used(ctx, target):
+                    target.close()
                     shutil.rmtree(target.path.parent, ignore_errors=True)
         return {"sources": [source.info() for source in source_rows], "targets": [target.info() for target in restored],
                 "state": info["state"], "name": info["name"], "id": info["id"]}
@@ -710,11 +712,12 @@ def add_routes(ctx):
 
     @ctx.app.post("/api/projects/new")
     def new_studio():
-        with ctx.keep, lock:
+        with ctx.keep, lock, ctx.table_lock:
             current = list(ctx.targets.values())
             ctx.sources.clear()
             ctx.targets.clear()
             for target in current:
                 if not _used(ctx, target):
+                    target.close()
                     shutil.rmtree(target.path.parent, ignore_errors=True)
         return {"sources": [], "targets": []}

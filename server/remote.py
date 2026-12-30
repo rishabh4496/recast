@@ -56,8 +56,8 @@ PHONE_PATHS = (
     ("POST", r"/api/results/[^/]+/problems/redo"),
     ("GET", r"/api/shared"), ("GET", r"/api/shared/[^/]+/(?:list|thumb|file)"),
     ("POST", r"/api/shared/[^/]+/open"),
-    ("GET", r"/api/events"), ("GET", r"/api/about"), ("GET", r"/api/settings"),
-    ("GET", r"/api/phone/me"), ("POST", r"/api/phone/unpair"),
+    ("GET", r"/api/events"), ("GET", r"/api/about"), ("GET", r"/api/settings"), ("GET", r"/api/models"),
+    ("GET", r"/api/phone/me"), ("POST", r"/api/phone/pair"), ("POST", r"/api/phone/unpair"),
 )
 PAGE_FILES = ("/", "/index.html", "/pair", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png",
               "/icon-maskable.png", "/recast.apk")
@@ -110,7 +110,7 @@ def _safe_path(scope):
     path = scope.get("path", "")
     raw = scope.get("raw_path", b"")
     # These characters can change path segmentation after a proxy/router decodes them.
-    if any(token in raw.lower() for token in (b"%2f", b"%5c", b"%2e", b"%25")):
+    if b"\x00" in raw or any(token in raw.lower() for token in (b"%2f", b"%5c", b"%2e", b"%00")):
         return None
     if "\\" in path or "//" in path or (path != "/" and path.endswith("/")):
         return None
@@ -141,8 +141,11 @@ def _origin_matches(headers):
 def _page_csp(host):
     from urllib.parse import urlsplit
     try:
+        if not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?", host):
+            return PAGE_CSP.format(wss="'none'")
         parsed = urlsplit("//" + host)
-        if not parsed.hostname or parsed.netloc.lower() != host.lower() or parsed.path or parsed.username:
+        port = parsed.port
+        if not parsed.hostname or parsed.netloc.lower() != host.lower() or parsed.path or parsed.username or port and port > 65535:
             return PAGE_CSP.format(wss="'none'")
         return PAGE_CSP.format(wss="wss://" + parsed.netloc)
     except ValueError:
@@ -251,8 +254,8 @@ class Gate:
         # page and pair again. A token has 256 random bits, so there is no need to limit the attempts.
         public_page = kind == "http" and method in ("GET", "HEAD") and (
             path in PAGE_FILES or path.startswith("/assets/"))
-        public_api = kind == "http" and not device and ((method == "POST" and path == "/api/phone/pair") or
-                                                        (method == "GET" and path == "/api/phone/me"))
+        public_api = kind == "http" and ((method == "POST" and path == "/api/phone/pair") or
+                                          (not device and method == "GET" and path == "/api/phone/me"))
         if not public_page and not public_api:
             if not device:
                 if kind == "websocket":
@@ -291,6 +294,9 @@ class Gate:
         async def guarded_send(message):
             if message.get("type") == "http.response.start":
                 outgoing = [(k, v) for k, v in message.get("headers", ()) if not k.lower().startswith(b"access-control-")]
+                if path.startswith("/api/"):
+                    outgoing = [(k, v) for k, v in outgoing if k.lower() != b"x-content-type-options"]
+                    outgoing.append((b"x-content-type-options", b"nosniff"))
                 if public_page:
                     wanted = {b"content-security-policy", b"x-content-type-options", b"referrer-policy"}
                     outgoing = [(k, v) for k, v in outgoing if k.lower() not in wanted]
@@ -695,25 +701,35 @@ class PhoneAccess:
         limited = self._too_many(address)
         if limited:
             raise HTTPException(429, "Too many pairing attempts. Try again shortly.", headers={"Retry-After": str(limited)})
+        paired = scope.get("recast.device")
+        existing = next((device for device in self.devices if isinstance(paired, dict) and
+                         device["id"] == paired.get("id")), None)
+        if not self.on or (len(self.devices) >= 20 and existing is None):
+            raise HTTPException(409, "Phone access is off or already has 20 phones")
         pairing = self.pairing
         entered = re.sub(r"[\s-]", "", code).upper()
         is_live = bool(pairing and time.time() <= pairing["expires"])
+        if not is_live:
+            self._misses.setdefault(address, []).append(time.monotonic())
+            raise HTTPException(410, "That pairing code has expired. Make a new code in Settings → Phone.")
         if len(entered) != 8 or not is_live:
             entered = "????????"
-        actual = pairing["code"] if is_live else "????????"
+        actual = pairing["code"]
         matches = hmac.compare_digest(entered.encode("ascii", "replace"), actual.encode("ascii"))
-        if not is_live or not matches:
+        if not matches:
             self._misses.setdefault(address, []).append(time.monotonic())
             raise HTTPException(401, "That pairing code is not valid")
-        if not self.on or len(self.devices) >= 20:
-            self.pairing = None
-            raise HTTPException(409, "Phone access is off or already has 20 phones")
         self.pairing = None
         token = secrets.token_urlsafe(32)
         now = time.time()
-        device = {"id": uuid.uuid4().hex, "name": self._clean_name(name), "created": now,
-                  "last_seen": now, "token_hash": hashlib.sha256(token.encode()).hexdigest()}
-        self.devices.append(device)
+        if existing is None:
+            device = {"id": uuid.uuid4().hex, "name": self._clean_name(name), "created": now,
+                      "last_seen": now, "token_hash": hashlib.sha256(token.encode()).hexdigest()}
+            self.devices.append(device)
+        else:
+            existing.update(name=self._clean_name(name), last_seen=now,
+                            token_hash=hashlib.sha256(token.encode()).hexdigest())
+            device = existing
         self._save()
         self._event()
         return token, {"id": device["id"], "name": device["name"]}
