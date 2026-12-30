@@ -45,7 +45,7 @@ class NativeSecurityInstrumentationTest {
                         pageFinished.get().countDown()
                     }
                 }
-                loadDataWithBaseURL("https://pc.local:8601/", "<html></html>", "text/html", "UTF-8", null)
+                loadDataWithBaseURL("https://pc.local:8601/", "<html></html>", "text/html", "UTF-8", "https://pc.local:8601/")
             }
         }
         assertTrue(pageFinished.get().await(5, TimeUnit.SECONDS))
@@ -70,7 +70,7 @@ class NativeSecurityInstrumentationTest {
             val secondLoad = CountDownLatch(1)
             pageFinished.set(secondLoad)
             instrumentation.runOnMainSync {
-                webView.loadDataWithBaseURL("https://attacker.example/", "<html></html>", "text/html", "UTF-8", null)
+                webView.loadDataWithBaseURL("https://attacker.example/", "<html></html>", "text/html", "UTF-8", "https://attacker.example/")
             }
             assertTrue(secondLoad.await(5, TimeUnit.SECONDS))
             instrumentation.runOnMainSync { trusted.set(bridge.isCurrentPageTrusted()) }
