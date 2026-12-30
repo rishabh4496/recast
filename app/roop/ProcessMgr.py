@@ -12,6 +12,7 @@ from roop.ProcessOptions import ProcessOptions
 
 from roop.colour import Video
 from roop.any_angle import TEMPLATE, anyone, move, profile_offset, scale_of, similarity, warp_shrinking
+from roop.expression_keep import preserve_blinks, preserve_open_mouth, preserve_relief
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.paint import match as match_paint
 from roop.parts import WARM_UP, Parts, fingerprint
@@ -1807,9 +1808,14 @@ class ProcessMgr():
             _mouth_data = self.create_mouth_mask(target_face, frame, mask_offsets)
 
         composite_started = time.perf_counter() if self._preview_stage_timings is not None else None
+        kps = target_face.get('kps') if isinstance(target_face, dict) else getattr(target_face, 'kps', None)
+        align = target_face.get('align') if isinstance(target_face, dict) else None
+        profile_dx = profile_offset(kps, align) if kps is not None else 0.0
+        auto_mouth = not self.options.restore_original_mouth and _imb <= 0.0
         result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, paint,
                                  target_face.get('visible', 1.0) if isinstance(target_face, dict) else 1.0,
-                                 target_face.get('steady') if isinstance(target_face, dict) else None)
+                                 target_face.get('steady') if isinstance(target_face, dict) else None,
+                                 kps=kps, profile_dx=profile_dx, auto_mouth=auto_mouth)
 
         # ── Inner-mouth (teeth / tongue) blend ───────────────────────────────
         # Blends the original target frame back into the inner-lip opening so
@@ -1844,7 +1850,8 @@ class ProcessMgr():
         return (align + [[0, 0, 8 + dx], [0, 0, 0]]) * (size / 128)
 
 
-    def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, paint=None, strength=1.0, link=None):
+    def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, paint=None, strength=1.0, link=None,
+                   kps=None, profile_dx=0.0, auto_mouth=False):
         """Blend the upright face back into `target_img` (changed in place).
         `paint` is what the user painted, see roop/paint.py.
         `strength` below 1 lets the original show through a face that turns away,
@@ -1878,8 +1885,10 @@ class ProcessMgr():
 
         # Keep to the outline of the face, or a turned face would get the swap
         # painted onto the background next to it.
-        if face_landmarks is not None:
-            lm_mask = self.create_landmark_mask(move(face_landmarks, to_face), (size, size), mask_offsets[4])
+        lm_crop = move(face_landmarks, to_face) if face_landmarks is not None else None
+        kps_crop = move(kps, to_face) if kps is not None else None
+        if lm_crop is not None:
+            lm_mask = self.create_landmark_mask(lm_crop, (size, size), mask_offsets[4])
             img_matte = np.minimum(img_matte, lm_mask)
         img_matte[:1, :] = img_matte[-1:, :] = img_matte[:, :1] = img_matte[:, -1:] = 0
         img_matte = self.blur_area(img_matte, mask_offsets[4]).astype(np.float32) / 255
@@ -1889,8 +1898,12 @@ class ProcessMgr():
         original = warp_shrinking(target_img, to_face, (size, size), cv2.BORDER_REPLICATE)
         fake_face = match_light(fake_face, original, img_matte, self.options.match_light)
         fake_face = self.match_edges(fake_face, original, img_matte)
+        fake_face = preserve_relief(fake_face, original, img_matte, lm_crop, kps_crop, profile_dx)
         if link is not None:
             fake_face = steady(fake_face, original, link)
+        fake_face = preserve_blinks(fake_face, original, img_matte, lm_crop, kps_crop, profile_dx)
+        if auto_mouth:
+            fake_face = preserve_open_mouth(fake_face, original, img_matte, lm_crop, kps_crop, profile_dx)
 
         # After the colours have met at the outline of the face, not at the paint.
         if paint is not None:
