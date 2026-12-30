@@ -54,6 +54,9 @@ def _exception(kind, msg):
         return ("warn", "The computer ran out of memory")
     if kind in ("KeyboardInterrupt", "SystemExit", "CancelledError", "GeneratorExit"):
         return None
+    if kind == "ConnectionResetError" and re.search(
+            r"\[WinError 10054\].*existing connection was forcibly closed by the remote host", msg, re.I):
+        return None
     missing = re.search(r"No module named '?([\w.]+)", msg)
     if kind in ("ModuleNotFoundError", "ImportError") and missing:
         return ("bad", f"A part of Recast is missing ({missing.group(1)}). Reinstalling Recast may fix it")
@@ -170,6 +173,8 @@ RULES = [
     (r"^Error: (.*)", _error_line),
     (r"^Recast is running on", _fixed("good", "Recast is running on this computer")),
     (r"^Recast is ready to use, running on (\w+)", _ready),
+    (r"^(?:ERROR:\s+)?Exception in callback _ProactorBasePipeTransport\._call_connection_lost\(None\)$", HIDE),
+    (r"^(?:ERROR:\s+)?ConnectionResetError: \[WinError 10054\] An existing connection was forcibly closed by the remote host$", HIDE),
     (r"^ERROR:\s+Exception in ASGI application", _fixed("bad", "Something went wrong while handling a request. The details are in the log")),
     (r"^ERROR:\s+(.*)", lambda m, s: ("bad", m[1])),
     (r"^INFO:\s+", lambda m, s: ("warn", "A request failed because of a problem on the server. The details are in the log") if re.search(r'" 5\d\d\b', s) else None),

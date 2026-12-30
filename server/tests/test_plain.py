@@ -160,6 +160,29 @@ class MessageTable(unittest.TestCase):
 
 
 class Tracebacks(unittest.TestCase):
+    def test_aborted_windows_connection_is_quiet_but_other_errors_are_visible(self):
+        aborted = "ConnectionResetError: [WinError 10054] An existing connection was forcibly closed by the remote host"
+        for line in (
+            "Exception in callback _ProactorBasePipeTransport._call_connection_lost(None)",
+            "ERROR:    Exception in callback _ProactorBasePipeTransport._call_connection_lost(None)",
+            aborted,
+            "ERROR:    " + aborted,
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(translate(line, is_error=True))
+
+        traceback = Translator()
+        traceback.line("Traceback (most recent call last):", is_error=True)
+        traceback.line('  File "asyncio\\proactor_events.py", line 123, in _call_connection_lost', is_error=True)
+        self.assertIsNone(traceback.line(aborted, is_error=True))
+
+        self.assertEqual(translate("ConnectionResetError: [WinError 10061] Connection refused", is_error=True),
+                         ("bad", "Something went wrong: [WinError 10061] Connection refused"))
+        self.assertEqual(translate("ERROR:    ConnectionResetError: [WinError 10061] Connection refused", is_error=True),
+                         ("bad", "ConnectionResetProblem: [WinError 10061] Connection refused"))
+        self.assertEqual(translate("Exception in callback request_handler()", is_error=True),
+                         ("warn", "Exception in callback request_handler()"))
+
     def test_only_the_last_line_is_shown(self):
         t = Translator()
         shown = [t.line(line, is_error=True) for line in TRACEBACK]
