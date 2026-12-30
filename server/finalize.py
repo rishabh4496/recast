@@ -99,6 +99,7 @@ def _probe(path, count_frames=False, timeout=60):
     return {
         "video": reduce(video),
         "audio": reduce(audio),
+        "audio_count": sum(stream.get("codec_type") == "audio" for stream in streams),
         "format_duration": _number(fmt.get("duration")),
     }
 
@@ -149,6 +150,7 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         "frame_count": False,
         "tail_decode": False,
         "audio_present": False,
+        "audio_tracks": False,
         "av_alignment": False,
         "colour_tags": False,
     }
@@ -264,16 +266,26 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
             actual_frames = output_video.get("frames")
         if actual_frames is not None:
             expected_frames = max(0, span_frames - drops)
-            checks["frame_count"] = abs(actual_frames - expected_frames) <= 1
+            checks["frame_count"] = actual_frames == expected_frames
             if not checks["frame_count"]:
-                fail(f"decoded frame count {actual_frames} does not match expected {expected_frames} +/- 1")
+                fail(f"decoded frame count {actual_frames} does not match expected {expected_frames}")
         else:
             fail("could not determine output frame count")
 
         expected_audio = bool(expect_audio and source_audio)
         checks["audio_present"] = not expected_audio or output_audio is not None
+        if not expect_audio:
+            expected_audio_tracks = 0
+        elif source is not None:
+            expected_audio_tracks = source.get("audio_count", int(source_audio is not None))
+        else:
+            expected_audio_tracks = None
+        actual_audio_tracks = (output or {}).get("audio_count", int(output_audio is not None))
+        checks["audio_tracks"] = (expected_audio_tracks is None or actual_audio_tracks == expected_audio_tracks)
         if expected_audio and output_audio is None:
             fail("source has audio and keep_audio is enabled, but output has no audio stream")
+        elif not checks["audio_tracks"]:
+            fail(f"output has {actual_audio_tracks} audio stream(s), expected {expected_audio_tracks}")
         elif expected_audio and output_audio is not None:
             # WebM and MKV keep one length for the whole file
             audio_duration = _duration(output_audio, output.get("format_duration"))

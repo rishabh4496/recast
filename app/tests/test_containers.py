@@ -147,6 +147,20 @@ class ContainersTest(unittest.TestCase):
                 self.assertEqual(read_numbers(output), expected)
                 self.assert_timing(output, FRAME_COUNT, FPS)
 
+    def test_trimmed_video_keeps_its_frames_in_every_codec(self):
+        first, end = 7, 35
+        expected = list(range(first, end))
+        pairs = [(container, codec) for container, codecs in CODECS.items() for codec in codecs]
+        for container, encoder in pairs:
+            with self.subTest(container=container, encoder=encoder):
+                output_dir = self.root / f"trim-{container}-{encoder}"
+                output_dir.mkdir()
+                output = output_dir / f"result.{container}"
+                with mock.patch("roop.parts.LENGTH", end - first + 1):
+                    self.run_job(output, encoder, start=first, end=end)
+                self.assertEqual(read_numbers(output), expected)
+                self.assert_timing(output, len(expected), FPS)
+
     def test_common_input_rates_keep_their_frame_times(self):
         raw = b"".join(numbered(number).tobytes() for number in range(FRAME_COUNT))
         for fps in (24000 / 1001, 50, 60000 / 1001):

@@ -79,6 +79,53 @@ class FinalizeTest(unittest.TestCase):
         self.assertFalse(report["verified"])
         self.assertFalse(report["checks"]["frame_count"])
 
+    def test_one_missing_frame_fails_for_a_short_clip(self):
+        source = self.folder / "three-frames.mp4"
+        output = self.folder / "two-frames.mp4"
+        self._ffmpeg("-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3", "-frames:v", "3",
+                     "-an", "-c:v", "mpeg4", "-q:v", "4", str(source))
+        self._ffmpeg("-i", str(source), "-frames:v", "2", "-an", "-c:v", "mpeg4", "-q:v", "4", str(output))
+
+        report = verify_output(source, output, 0, 3, False, 10)
+
+        self.assertFalse(report["verified"], report["errors"])
+        self.assertFalse(report["checks"]["frame_count"])
+
+    def test_one_to_five_frame_outputs_pass_with_exact_counts(self):
+        for count in range(1, 6):
+            with self.subTest(frames=count):
+                source = self.folder / f"short-source-{count}.mp4"
+                output = self.folder / f"short-output-{count}.mp4"
+                self._ffmpeg("-f", "lavfi", "-i", f"testsrc=size=64x48:rate=10:duration={count / 10}",
+                             "-frames:v", str(count), "-an", "-c:v", "mpeg4", "-q:v", "4", str(source))
+                shutil.copy2(source, output)
+
+                report = verify_output(source, output, 0, count, False, 10)
+
+                self.assertTrue(report["verified"], report["errors"])
+                self.assertTrue(report["checks"]["frame_count"])
+
+    def test_missing_secondary_audio_track_fails(self):
+        source = self.folder / "two-tracks.mp4"
+        output = self.folder / "one-track.mp4"
+        self._ffmpeg("-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=2",
+                     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
+                     "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=44100:duration=2",
+                     "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0", "-shortest",
+                     "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", str(source))
+        self._ffmpeg("-i", str(source), "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", str(output))
+
+        report = verify_output(source, output, 0, 20, True, 10)
+
+        self.assertFalse(report["verified"], report["errors"])
+        self.assertFalse(report["checks"]["audio_tracks"])
+
+    def test_audio_is_rejected_when_audio_was_not_requested(self):
+        report = self.verify(expect_audio=False)
+
+        self.assertFalse(report["verified"], report["errors"])
+        self.assertFalse(report["checks"]["audio_tracks"])
+
     def test_long_mkv_and_webm_without_frame_metadata_pass(self):
         for suffix, codec, extra in (
             ("mkv", "libx264", ("-preset", "ultrafast", "-crf", "35")),
