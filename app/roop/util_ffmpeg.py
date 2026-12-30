@@ -143,7 +143,12 @@ def restore_audio(silent_video: str, original_video: str, spans: list, final_vid
     # Not every container can hold every audio format, so convert it if copying fails.
     # Phones add tracks that nothing else can read. Then the first one has to do.
     convert = ('-c:v', 'copy', '-c:a', _sound_codec(final_video))
-    return any(mux(tracks, *codec) for tracks in ('1:a?', '1:a:0?') for codec in (('-c', 'copy'), convert))
+    copy = ('-c', 'copy')
+    if begin > 0:
+        # Copied sound starts at the picture keyframe before `begin`. MP4 hides
+        # that lead-in; MKV shows it, and the sound then runs seconds ahead.
+        copy += ('-bsf:a', r'noise=drop=lt(pts\,0)')
+    return any(mux(tracks, *codec) for tracks in ('1:a?', '1:a:0?') for codec in (copy, convert))
 
 
 def _restore_cut_audio(silent_video, original_video, spans, length, final_video) -> bool:
