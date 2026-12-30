@@ -11,9 +11,14 @@ The MIT License (MIT)
 Copyright (c) 2015 Zulko
 Copyright (c) 2023 Janvarev Vladislav
 """
+from __future__ import annotations
 
 import os
 import subprocess as sp
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .splice_merge import EncoderSettings
 
 PIPE = -1
 STDOUT = -2
@@ -109,12 +114,15 @@ class FFMPEG_VideoWriter:
 
     def __init__(self, filename, size, fps, codec="libx265", crf=14, audiofile=None,
                  preset="medium", bitrate=None,
-                 logfile=None, threads=None, ffmpeg_params=None):
+                 logfile=None, threads=None, ffmpeg_params=None,
+                 encoder_settings: EncoderSettings | None = None):
 
         if logfile is None:
             logfile = sp.PIPE
 
         self.filename = filename
+        if encoder_settings is not None:
+            codec = encoder_settings.codec
         self.codec = codec
         self.ext = self.filename.split(".")[-1]
         w = size[0] - 1 if size[0] % 2 != 0 else size[0]
@@ -148,6 +156,19 @@ class FFMPEG_VideoWriter:
             *quality_args(codec, crf, size)
             #'-preset', preset,
         ])
+        if encoder_settings is not None:
+            if encoder_settings.codec_family == "hevc":
+                if codec.endswith("_nvenc"):
+                    cmd.extend(['-forced-idr', '1', '-force_key_frames', 'expr:eq(n,0)'])
+                else:
+                    cmd.extend(['-x265-params', 'open-gop=0:repeat-headers=1'])
+            elif encoder_settings.codec_family == "h264":
+                if codec.endswith("_nvenc"):
+                    cmd.extend(['-forced-idr', '1', '-force_key_frames', 'expr:eq(n,0)'])
+                else:
+                    cmd.extend(['-x264-params', 'open-gop=0:repeat-headers=1'])
+            cmd.extend(['-g', '300', '-keyint_min', '1', '-sc_threshold', '0'])
+            cmd.extend(list(encoder_settings.extra_args or ()))
         if ffmpeg_params is not None:
             cmd.extend(ffmpeg_params)
         if bitrate is not None:
@@ -155,17 +176,47 @@ class FFMPEG_VideoWriter:
                 '-b', bitrate
             ])
 
-        # BT.709, the colours of HD video, and said so in the file. The sides must be even.
-        cmd.extend(['-vf', f'scale={w}:{h}:out_color_matrix=bt709:out_range=tv,'
-                    'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709'])
+        if encoder_settings is None:
+            # Preserve the legacy default path for callers that do not opt in.
+            cmd.extend(['-vf', f'scale={w}:{h}:out_color_matrix=bt709:out_range=tv,'
+                        'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709'])
+        else:
+            matrix = encoder_settings.color_space
+            matrix = {'smpte170m': 'bt601', 'bt470bg': 'bt601', 'unknown': None}.get(matrix, matrix)
+            color_range = {'pc': 'full', 'tv': 'limited', 'unknown': None}.get(encoder_settings.color_range,
+                                                                               encoder_settings.color_range)
+            filters = [f'scale={w}:{h}']
+            scale_options = []
+            if matrix:
+                scale_options.append(f'out_color_matrix={matrix}')
+            if color_range:
+                scale_options.append(f'out_range={color_range}')
+            if scale_options:
+                filters[0] += ':' + ':'.join(scale_options)
+            params = []
+            if color_range:
+                params.append(f'range={color_range}')
+            if encoder_settings.color_primaries:
+                params.append(f'color_primaries={encoder_settings.color_primaries}')
+            if encoder_settings.color_transfer:
+                params.append(f'color_trc={encoder_settings.color_transfer}')
+            if encoder_settings.color_space:
+                params.append(f'colorspace={encoder_settings.color_space}')
+            if params:
+                filters.append('setparams=' + ':'.join(params))
+            cmd.extend(['-vf', ','.join(filters)])
 
         if threads is not None:
             cmd.extend(["-threads", str(threads)])
 
-        cmd.extend([
-            '-pix_fmt', 'yuv420p',
-
-        ])
+        cmd.extend(['-pix_fmt', encoder_settings.pix_fmt if encoder_settings is not None else 'yuv420p'])
+        if encoder_settings is not None:
+            for option, value in (('-color_range', encoder_settings.color_range),
+                                  ('-colorspace', encoder_settings.color_space),
+                                  ('-color_trc', encoder_settings.color_transfer),
+                                  ('-color_primaries', encoder_settings.color_primaries)):
+                if value and value not in ('unknown', 'unspecified', 'reserved', 'gbr'):
+                    cmd.extend([option, value])
         cmd.extend([
             filename
         ])

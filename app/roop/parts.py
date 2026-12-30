@@ -11,6 +11,7 @@ they did, with the real times in `state.json`, and `join` puts those back.
 """
 import json
 import os
+import shutil
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -215,10 +216,18 @@ class Parts:
         if uneven:
             pieces = [(self._retime(run_ffmpeg, file, shown, fps), shown) for file, shown in pieces]
         # with the exact lengths: files round them, and hundreds of parts would put the sound out of step
-        names = [f"file '{file}'\nduration {shown.sum():.6f}\n" for file, shown in pieces]
+        names = []
+        root = self.folder.resolve()
+        for file, shown in pieces:
+            listed = (self.folder / file).resolve()
+            if listed != root and root not in listed.parents:
+                raise RuntimeError("a joined part is outside its job folder")
+            escaped = str(listed).replace("'", "'\\''")
+            names.append(f"file '{escaped}'\nduration {shown.sum():.6f}\n")
         listing = self.folder / "parts.txt"
         listing.write_text("".join(names), "utf-8")
-        if not run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(target)]):
+        if not run_ffmpeg(["-protocol_whitelist", "file,pipe", "-format_whitelist", "concat,nut,mov,matroska",
+                           "-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(target)], copy=True):
             raise RuntimeError(f"ffmpeg could not join the parts of {os.path.basename(target)}")
         # where a run of kept frames begins and where it ends
         turns = np.flatnonzero(np.diff(np.concatenate([[False], kept, [False]])))
@@ -230,8 +239,9 @@ class Parts:
         shown = np.rint(np.cumsum([0, *lengths[:-1]]) * TICKS).astype(int).tolist()
         # Frames are stored in another order than shown, so the time to decode the first ones is before 0.
         when = "'st(0,round({0}*TB*%s));if(lt(ld(0),0),ld(0)*%s,%s)/%s/TB'" % (fps, TICKS / fps, _choose(shown), TICKS)
-        if not run_ffmpeg(["-i", str(self.folder / file), "-c", "copy", "-video_track_timescale", str(TICKS), "-bsf:v",
-                           f"setts=pts={when.format('PTS')}:dts={when.format('DTS')}", str(self.folder / copy)]):
+        if not run_ffmpeg(["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,nut",
+                           "-i", str(self.folder / file), "-c", "copy", "-video_track_timescale", str(TICKS), "-bsf:v",
+                           f"setts=pts={when.format('PTS')}:dts={when.format('DTS')}", str(self.folder / copy)], copy=True):
             raise RuntimeError(f"ffmpeg could not set the times in {file}")
         return copy
 
@@ -241,4 +251,7 @@ class Parts:
         self._save()
         for path in self.folder.iterdir():
             if path.name != "state.json":
-                path.unlink(missing_ok=True)
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)

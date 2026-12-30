@@ -11,7 +11,7 @@ import numpy as np
 from . import engine    # noqa: F401  puts the folder of roop on the path
 from .media import INPUT_OPTIONS
 from roop.ffmpeg_writer import quality_args, usable
-from roop.frame_times import _frame_times, real_times
+from roop.frame_times import _frame_times, key_index, real_times
 from roop.parts import Parts
 from roop.util_ffmpeg import create_gif_from_video, restore_audio, run_ffmpeg
 
@@ -75,6 +75,63 @@ class Writer:
 
 
 def splice_result(old, replacements, output, codec="", quality=14):
+    """Merge stream-copy ranges and rendered replacement segments when boundaries align.
+
+    The older frame-by-frame merger remains the compatibility path for codecs
+    and sparse replacement layouts that cannot be represented by Stage 4's
+    segment plan.
+    """
+    from roop.splice_merge import encoder_settings, merge
+    from roop.splice_plan import build_plan
+
+    old, output = Path(old), Path(output)
+    kx = key_index(old)
+    if kx is not None and kx.count:
+        probe = _details(old)
+        capture = cv2.VideoCapture(str(old))
+        fps = capture.get(cv2.CAP_PROP_FPS) or 25
+        capture.release()
+        ranges, entries, before = [], [], 0
+        valid = True
+        for replacement in sorted(replacements, key=lambda one: one[0]):
+            first, end, video, *sparse = replacement
+            if not before <= first < end <= kx.count:
+                valid = False
+                break
+            before = end
+            positions = None if not sparse else tuple(sparse[0])
+            if positions is not None:
+                valid = False
+                break
+            ranges.append((int(first), int(end)))
+            entries.append((int(first), int(end), Path(video)))
+        if valid:
+            import numpy as np
+            mask = np.zeros(kx.count, dtype=bool)
+            for first, end in ranges:
+                mask[first:end] = True
+            plan = build_plan(mask, 0, kx.count, kx, fps, "copy", min_copy_s=0)
+            parts = {}
+            for segment in plan.encode_segments():
+                matched = next((path for first, end, path in entries
+                                if first == segment.first and end == segment.end), None)
+                if matched is None:
+                    valid = False
+                    break
+                parts[segment.first] = matched
+            if valid:
+                preferred = codec or ("hevc_nvenc" if probe.get("codec_name") == "hevc" else "h264_nvenc")
+                settings = encoder_settings(old, output, preferred, quality=quality)
+                try:
+                    merge(old, plan, parts, output, kx, settings, keep_audio=True, quality=quality,
+                          work_dir=output.parent)
+                    return
+                except (OSError, RuntimeError, ValueError):
+                    output.unlink(missing_ok=True)
+    return _legacy_splice_result(old, replacements, output, codec=codec, quality=quality)
+
+
+def _legacy_splice_result(old, replacements, output, codec="", quality=14):
     """Writes `output`: the video `old` with other pictures in some places. `replacements` is
     [(first frame, end, video with just these frames)] or, for sparse output,
     [(first frame, end, video, frame numbers represented by its frames)]. The whole video is
@@ -83,8 +140,15 @@ def splice_result(old, replacements, output, codec="", quality=14):
     found = _details(old)
     size = found["width"] // 2 * 2, found["height"] // 2 * 2
     capture = cv2.VideoCapture(str(old))
-    fps, frames = capture.get(cv2.CAP_PROP_FPS) or 25, int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = capture.get(cv2.CAP_PROP_FPS) or 25
     capture.release()
+    indexed = key_index(old)
+    if indexed is not None:
+        frames = indexed.count
+    else:
+        fallback = cv2.VideoCapture(str(old))
+        frames = int(fallback.get(cv2.CAP_PROP_FRAME_COUNT))
+        fallback.release()
     times = real_times(old, frames, fps)
     if times is not None:
         frames, times = len(times), times - times[0]

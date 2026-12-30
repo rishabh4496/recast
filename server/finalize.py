@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
-_SAFE_DEMUXERS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
+_SAFE_DEMUXERS = "mov,matroska,avi,nut,webm,concat,gif,webp_pipe,mp3,wav,aac,flac,ogg"
 _INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _SAFE_DEMUXERS]
 _UNSET = {"", "unknown", "unspecified", "reserved", "n/a", "na", "none"}
 _COLOR_FIELDS = ("color_range", "color_space", "color_transfer", "color_primaries")
@@ -132,7 +132,8 @@ def _tail_decode(path, full=False, timeout=120):
     return True, ""
 
 
-def verify_output(source_path, output_path, start, end, expect_audio, fps, allowed_drop=0, draft=False) -> FinalizeReport:
+def verify_output(source_path, output_path, start, end, expect_audio, fps, allowed_drop=0, draft=False,
+                  splice=None) -> FinalizeReport:
     """Probe and verify a finished render without raising for an invalid media file.
 
     ``start`` and ``end`` are source frame indices, with ``end`` exclusive.
@@ -155,10 +156,21 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         "audio_tracks": False,
         "av_alignment": False,
         "colour_tags": False,
+        "packet_count": splice is None,
+        "packet_pts": splice is None,
+        "copy_lossless": splice is None,
+        "seams": splice is None,
     }
+    if splice is not None:
+        try:
+            splice_summary = splice.to_json() if hasattr(splice, "to_json") else dict(splice)
+        except (TypeError, ValueError):
+            splice_summary = {"mode": str(getattr(splice, "mode", "unknown"))}
+    else:
+        splice_summary = None
     report = FinalizeReport(
         verified=False, errors=errors, warnings=warnings, checks=checks,
-        wall_s=0.0, output_bytes=0, sha256=None,
+        wall_s=0.0, output_bytes=0, sha256=None, splice=splice_summary,
     )
 
     def fail(message):
@@ -250,6 +262,8 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         # Matroska and WebM commonly omit nb_frames. Count their frames even
         # when the render is long; trusting absent metadata rejects a good file.
         needs_decoded_count = (
+            splice is None
+            and
             actual_duration is not None
             and (actual_duration <= _SHORT_COUNT_SECONDS or output_video.get("frames") is None)
         )
@@ -266,11 +280,20 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
                 fail(f"could not count decoded output frames: {exc}")
         else:
             actual_frames = output_video.get("frames")
+        if splice is not None:
+            try:
+                actual_frames = _count_packets(output_path)
+                expected_frames = max(0, span_frames - drops)
+                checks["packet_count"] = actual_frames == expected_frames
+                if not checks["packet_count"]:
+                    fail(f"output packet count {actual_frames} does not match expected {expected_frames}")
+            except Exception as exc:
+                fail(f"could not count output video packets: {exc}")
         if actual_frames is not None:
             expected_frames = max(0, span_frames - drops)
             # A file's header can overstate its frames by one, but in a clip of a
             # few frames a missing one is a real loss.
-            slack = 1 if expected_frames >= 30 else 0
+            slack = 0 if splice is not None else (1 if expected_frames >= 30 else 0)
             checks["frame_count"] = abs(actual_frames - expected_frames) <= slack
             if not checks["frame_count"]:
                 fail(f"decoded frame count {actual_frames} does not match expected {expected_frames}")
@@ -311,15 +334,16 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         changed = []
         if source_video:  # nothing to compare with otherwise
             for key in _COLOR_FIELDS:
-                # an untagged source says nothing, so tagging the result is no change
-                # the encoder converts to BT.709 on purpose
-                if source_video.get(key) and output_video.get(key) not in (source_video.get(key), "bt709", "tv"):
+                if splice is not None and splice_summary and splice_summary.get("mode") == "copy":
+                    if output_video.get(key) != source_video.get(key):
+                        changed.append(key)
+                elif source_video.get(key) and output_video.get(key) not in (source_video.get(key), "bt709", "tv"):
                     changed.append(key)
         checks["colour_tags"] = not changed
         if changed:
             warnings.append("colour tags differ from source: " + ", ".join(changed))
 
-    if output_video is not None:
+    if output_video is not None and splice is None:
         try:
             # For long MP4s, nb_frames can remain plausible when a middle packet
             # is corrupt. Decode the full render before publishing it.
@@ -331,12 +355,174 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
                 fail(f"{scope} did not decode cleanly" + (f": {detail}" if detail else ""))
         except Exception as exc:
             fail(f"final 2 seconds could not be decoded: {exc}")
-    else:
+    elif output_video is None:
         checks["tail_decode"] = False
+    else:
+        try:
+            ranges = [(int(a), int(b)) for a, b in (splice_summary or {}).get("encode_ranges") or ()]
+            checks["tail_decode"] = all(_decode_range(output_path, a - frame_start, b - frame_start)
+                                        for a, b in ranges)
+            if not checks["tail_decode"]:
+                fail("one or more encoded splice segments did not decode cleanly")
+        except Exception as exc:
+            checks["tail_decode"] = False
+            fail(f"could not decode encoded splice segments: {exc}")
+
+    if splice is not None and output_video is not None and source_video is not None:
+        try:
+            checks["packet_pts"] = _check_packet_pts(source_path, output_path, frame_start, frame_end)
+            if not checks["packet_pts"]:
+                fail("output packet PTS differ from the source by more than one tick or are not monotonic")
+        except Exception as exc:
+            fail(f"could not verify output packet PTS: {exc}")
+        try:
+            checks["copy_lossless"] = _check_copy_hashes(source_path, output_path, frame_start, splice_summary)
+            if not checks["copy_lossless"]:
+                fail("one or more copied video packets differ from the source")
+        except Exception as exc:
+            fail(f"could not verify copied video packets: {exc}")
+        try:
+            checks["seams"] = _check_seams(source_path, output_path, frame_start, frame_end, splice_summary)
+            if not checks["seams"]:
+                fail("a copied frame at a splice seam differs from the source")
+        except Exception as exc:
+            fail(f"could not verify splice seams: {exc}")
 
     report["verified"] = not errors
     report["wall_s"] = round(time.perf_counter() - began, 3)
     return report
+
+
+def _packet_rows(path):
+    command = ["ffprobe", "-v", "error", *_INPUT_OPTIONS, "-select_streams", "V:0", "-show_packets",
+               "-show_data_hash", "SHA256", "-show_entries", "stream=time_base:packet=pts,dts,flags,data_hash",
+               "-of", "json", str(path)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False, **NO_WINDOW)
+    if result.returncode:
+        raise ValueError((result.stderr or "ffprobe packet scan failed").strip())
+    data = json.loads(result.stdout or "{}")
+    streams = data.get("streams") or []
+    if not streams:
+        raise ValueError("ffprobe returned no video stream time base")
+    from fractions import Fraction
+    base = Fraction(str(streams[0].get("time_base", "0/1")))
+    rows = []
+    for packet in data.get("packets") or ():
+        if "D" in str(packet.get("flags") or ""):
+            continue
+        try:
+            pts = int(packet["pts"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        rows.append({"pts": pts, "dts": _integer(packet.get("dts")),
+                     "key": "K" in str(packet.get("flags") or ""),
+                     "hash": packet.get("data_hash")})
+    return base, rows
+
+
+def _count_packets(path):
+    result = subprocess.run(["ffprobe", "-v", "error", *_INPUT_OPTIONS, "-select_streams", "V:0",
+                             "-count_packets", "-show_entries", "stream=nb_read_packets",
+                             "-of", "default=nw=1:nk=1", str(path)], capture_output=True, text=True,
+                            timeout=180, check=False, **NO_WINDOW)
+    if result.returncode:
+        raise ValueError((result.stderr or "ffprobe packet count failed").strip())
+    return int(result.stdout.strip().splitlines()[0])
+
+
+def _check_packet_pts(source, output, start, end):
+    source_base, source_rows = _packet_rows(source)
+    output_base, output_rows = _packet_rows(output)
+    source_rows.sort(key=lambda row: row["pts"])
+    output_rows.sort(key=lambda row: row["pts"])
+    source_rows = source_rows[start:end]
+    if len(source_rows) != len(output_rows):
+        return False
+    if any(right["pts"] <= left["pts"] for left, right in zip(output_rows, output_rows[1:])):
+        return False
+    if not source_rows:
+        return not output_rows
+    source_origin, output_origin = source_rows[0]["pts"], output_rows[0]["pts"]
+    return max(abs((out["pts"] - output_origin) * output_base -
+                   (src["pts"] - source_origin) * source_base) / source_base for src, out in zip(source_rows, output_rows)) <= 1
+
+
+def _check_copy_hashes(source, output, start, splice):
+    if not splice or splice.get("mode") != "copy":
+        return True
+    _, source_rows = _packet_rows(source)
+    _, output_rows = _packet_rows(output)
+    source_rows.sort(key=lambda row: row["pts"])
+    output_rows.sort(key=lambda row: row["pts"])
+    ranges = splice.get("copy_ranges") or []
+    for first, end in ranges:
+        for source_index in range(int(first), int(end)):
+            source_row = source_rows[source_index]
+            # Parameter sets are intentionally added to copied random-access packets.
+            if source_row["key"]:
+                continue
+            output_index = source_index - start
+            if not 0 <= output_index < len(output_rows):
+                return False
+            if source_row.get("hash") != output_rows[output_index].get("hash"):
+                return False
+    return True
+
+
+def _framemd5(path, first, end):
+    first, end = max(0, int(first)), max(0, int(end))
+    if end <= first:
+        return []
+    selection = f"between(n\\,{first}\\,{end - 1})"
+    command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", *_INPUT_OPTIONS,
+               "-i", str(path), "-map", "0:v:0", "-an", "-vf", f"select='{selection}'",
+               "-vsync", "0", "-f", "framemd5", "-"]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False, **NO_WINDOW)
+    if result.returncode:
+        raise ValueError((result.stderr or "framemd5 decode failed").strip())
+    return [line.rsplit(",", 1)[-1].strip() for line in result.stdout.splitlines()
+            if line and not line.startswith("#")]
+
+
+def _check_seams(source, output, start, end, splice):
+    if not splice:
+        return True
+    seams = [int(value) for value in splice.get("seams") or ()]
+    copy_ranges = [(int(a), int(b)) for a, b in splice.get("copy_ranges") or ()]
+    encoded_hashes = {int(key): value for key, value in (splice.get("encoded_seam_hashes") or {}).items()}
+    for seam in seams:
+        first, last = max(start, seam - 2), min(end, seam + 2)
+        source_hashes = _framemd5(source, first, last)
+        output_hashes = _framemd5(output, first - start, last - start)
+        if len(source_hashes) != len(output_hashes):
+            return False
+        for source_index in range(first, last):
+            if any(copy_first <= source_index < copy_end for copy_first, copy_end in copy_ranges):
+                offset = source_index - first
+                if source_hashes[offset] != output_hashes[offset]:
+                    return False
+            else:
+                expected = encoded_hashes.get(source_index - start)
+                if expected is not None and expected != output_hashes[source_index - first]:
+                    return False
+    return True
+
+
+def _decode_range(path, first, end):
+    """Decode only a planned encode segment, seeking to its first packet."""
+    if end <= first:
+        return True
+    base, rows = _packet_rows(path)
+    rows.sort(key=lambda row: row["pts"])
+    if first < 0 or end > len(rows):
+        return False
+    start_time = rows[first]["pts"] * float(base)
+    command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror", *_INPUT_OPTIONS,
+               "-ss", f"{start_time:.9f}", "-i", str(path), "-map", "0:v:0", "-an",
+               "-frames:v", str(end - first), "-fps_mode", "passthrough", "-f", "null", "-"]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=180,
+                            check=False, **NO_WINDOW)
+    return result.returncode == 0
 
 
 def promote(tmp_path, final_path):

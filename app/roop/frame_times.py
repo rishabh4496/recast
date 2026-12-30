@@ -7,6 +7,7 @@ jump of OpenCV reckons with the even pace and lands on another frame.
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
+import json
 import math
 import os
 import subprocess
@@ -30,8 +31,78 @@ class KeyIndex:
 
 
 def key_index(path) -> KeyIndex | None:
-    """Cached :class:`KeyIndex` for *path*, preserving decode order for open-GOP detection."""
-    raise NotImplementedError("Implemented by WS-C")
+    """Return integer packet timing and safe keyframes for *path*.
+
+    ``ffprobe -show_packets`` reports packets in demux/decode order.  That
+    order is needed to spot leading pictures after an open-GOP random-access
+    packet.  The public arrays are then indexed in presentation order, which
+    keeps frame numbers compatible with the rest of the app.
+    """
+    path = str(path)
+    if path.lower().endswith((".gif", ".webp")):
+        return None
+    try:
+        changed = os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+    return _key_index(path, changed)
+
+
+@lru_cache(maxsize=64)
+def _key_index(path, _changed):
+    args = ["ffprobe", "-v", "error", *_INPUT_OPTIONS, "-select_streams", "V:0",
+            "-show_entries", "packet=pts,dts,flags:stream=time_base", "-of", "json", path]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=120,
+                                check=False, **NO_WINDOW)
+        if result.returncode:
+            return None
+        data = json.loads(result.stdout or "{}")
+        streams = data.get("streams") or []
+        if not streams:
+            return None
+        time_base = Fraction(str(streams[0].get("time_base", "0/1")))
+        if time_base <= 0:
+            return None
+        decode_pts, decode_keys = [], []
+        for packet in data.get("packets") or ():
+            flags = str(packet.get("flags") or "")
+            if "D" in flags:
+                continue
+            value = packet.get("pts")
+            if value in (None, "N/A"):
+                value = packet.get("dts")
+            try:
+                decode_pts.append(int(value))
+            except (TypeError, ValueError):
+                continue
+            decode_keys.append("K" in flags)
+    except (OSError, subprocess.SubprocessError, ValueError, ZeroDivisionError, TypeError):
+        return None
+    if not decode_pts:
+        return None
+
+    # A packet after an IDR/CRA in decode order that is presented before that
+    # key packet is a leading picture.  Such a point cannot begin a copied
+    # segment independently.
+    decode_safe = []
+    key_positions = [i for i, key in enumerate(decode_keys) if key]
+    for key_number, key_index_pos in enumerate(key_positions):
+        next_key = key_positions[key_number + 1] if key_number + 1 < len(key_positions) else len(decode_pts)
+        key_pts = decode_pts[key_index_pos]
+        if not any(decode_pts[i] < key_pts for i in range(key_index_pos + 1, next_key)):
+            decode_safe.append(key_index_pos)
+
+    pts_decode = np.asarray(decode_pts, dtype=np.int64)
+    order = np.argsort(pts_decode, kind="stable")
+    decode_to_display = np.empty(len(order), dtype=np.int64)
+    decode_to_display[order] = np.arange(len(order), dtype=np.int64)
+    display_pts = pts_decode[order].copy()
+    keys = np.asarray([decode_to_display[i] for i in key_positions], dtype=np.int64)
+    safe = np.asarray([decode_to_display[i] for i in decode_safe], dtype=np.int64)
+    for array in (display_pts, keys, safe):
+        array.flags.writeable = False
+    return KeyIndex(display_pts, time_base, keys, safe, len(display_pts))
 
 
 def _ffprobe(path, *what):
@@ -109,6 +180,9 @@ def packet_index(path):
         changed = os.stat(path).st_mtime_ns
     except OSError:
         return _empty_packet_index()
+    indexed = key_index(path)
+    if indexed is not None:
+        return indexed.pts.astype(np.float64) * float(indexed.time_base), indexed.keys
     return _packet_index(path, changed)
 
 
@@ -118,7 +192,8 @@ def real_times(path, frames, fps):
     path = str(path)
     if path.lower().endswith((".gif", ".webp")) or not fps:
         return None
-    times = _frame_times(path, os.stat(path).st_mtime_ns)
+    indexed = key_index(path)
+    times = (indexed.pts.astype(np.float64) * float(indexed.time_base)) if indexed is not None else _frame_times(path, os.stat(path).st_mtime_ns)
     if len(times) < 2:
         return None
     even = times[0] + np.arange(len(times)) / fps

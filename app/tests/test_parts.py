@@ -191,6 +191,17 @@ class PartsTest(unittest.TestCase):
         self.run_job()
         self.assertEqual(self.result(), list(range(FRAMES)))
 
+    def test_finish_removes_segment_directories_and_keeps_state(self):
+        parts = Parts(self.dir.name, "clip")
+        segment = parts.folder / "seg-00000030"
+        segment.mkdir(parents=True)
+        (segment / "0.mp4").write_bytes(b"segment")
+        parts.finish()
+        parts.closer.shutdown(wait=False)
+        self.assertFalse(segment.exists())
+        self.assertTrue((parts.folder / "state.json").is_file())
+        self.assertTrue(parts.done)
+
     def test_sound_of_another_length(self):
         """The picture must stay whole, and the sound must not go on after it."""
         self.run_job()

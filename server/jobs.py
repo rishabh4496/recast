@@ -1,5 +1,6 @@
 """A queue that swaps files one job at a time on a background thread."""
 import shutil
+import json
 import logging
 import threading
 import time
@@ -15,6 +16,46 @@ from .options import SwapOptions
 from .unfinished import _parts, frame_counts, is_done, load, mark, prepare, result_of
 
 FINISHED = {"done", "cancelled", "error"}
+
+
+def _v2_splice(folder, target, options):
+    """Load a persisted v2 plan and any available segment checkpoints."""
+    from roop.frame_times import key_index
+    from roop.parts import Parts
+    from roop.splice_merge import encoder_settings
+    from roop.splice_plan import Plan
+
+    root = Path(folder) / "parts" / target.path.stem
+    path = root / "plan.json"
+    try:
+        data = json.loads(path.read_text("utf-8"))
+        if int(data.get("version", 0)) != 2:
+            return None
+        plan = Plan.from_json(data)
+        kx = key_index(target.path)
+        if kx is None:
+            return None
+        encoder = encoder_settings(target.path, f"out.{options.video_format}", options.video_codec,
+                                   quality=options.video_quality, draft=False, apple_safe=options.apple_safe)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+    parts_by_start = {}
+    for segment in plan.encode_segments():
+        stem = f"{target.path.stem}/seg-{segment.first:08d}"
+        parts = Parts(folder, stem)
+        try:
+            if parts.frames <= 0:
+                continue
+            joined = Path(folder) / f"splice-seg-{segment.first:08d}.mp4"
+            parts.join(__import__("roop.util_ffmpeg", fromlist=["run_ffmpeg"]).run_ffmpeg,
+                       str(joined), target.fps or 25, segment.first)
+            parts_by_start[segment.first] = (joined, min(parts.frames, segment.length))
+        except (OSError, RuntimeError):
+            pass
+        finally:
+            parts.closer.shutdown(wait=False)
+    return {"root": root, "data": data, "plan": plan, "kx": kx,
+            "encoder": encoder, "parts": parts_by_start}
 
 
 @dataclass
@@ -240,6 +281,25 @@ class JobQueue:
         if not folder or not folder.is_dir() or not job.has_video:
             return None
         with job.preview_lock:
+            for target, start, end, _ in job.items:
+                if target.kind != "video":
+                    continue
+                splice = _v2_splice(folder, target, job.options)
+                if splice is None:
+                    continue
+                path = folder / f"preview-{version}.mp4"
+                if path.is_file() and path.stat().st_size:
+                    return path
+                from roop.splice_merge import merge_prefix
+                try:
+                    made = merge_prefix(target.path, splice["plan"],
+                                        {key: value[0] for key, value in splice["parts"].items()},
+                                        path, splice["kx"], splice["encoder"], work_dir=folder)
+                except (OSError, RuntimeError, ValueError):
+                    made = None
+                if made and Path(made).is_file() and Path(made).stat().st_size:
+                    return Path(made)
+                path.unlink(missing_ok=True)
             # The active target has chunk files. A completed earlier target may be used
             # while the next target is still before its first checkpoint.
             active = next(((target, start) for target, start, end, _ in job.items
@@ -288,6 +348,24 @@ class JobQueue:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         for target, start, end, _ in job.items:
             if target.kind != "video":
+                continue
+            splice = _v2_splice(folder, target, job.options)
+            if splice is not None:
+                output = folder / f"{job.id}-{target.id}-partial.{job.options.video_format}"
+                try:
+                    from roop.splice_merge import merge_partial
+                    report = merge_partial(target.path, splice["plan"],
+                                           {key: value for key, value in splice["parts"].items()},
+                                           output, splice["kx"], splice["encoder"],
+                                           keep_audio=job.options.keep_audio,
+                                           quality=job.options.video_quality, work_dir=folder)
+                    saved = save_result(output, self.store.output,
+                                        f"{clean_name(target.name)[0]} partial recast {stamp}.{job.options.video_format}")
+                    names.append(saved.name)
+                    job.partial_result = saved.name
+                    mark(folder, "Stopped", partial_result=job.partial_result)
+                finally:
+                    output.unlink(missing_ok=True)
                 continue
             with job.preview_lock:
                 parts = Parts(folder, target.path.stem)
@@ -519,9 +597,29 @@ class JobQueue:
                 dropped = 0
                 if job.options.no_face in {"skip", "skip_if_other_person"}:
                     dropped = sum(len(part.get("dropped", ())) for part in state.get("parts", []))
+                v2_splice = _v2_splice(folder, target, job.options)
+                splice_summary = None
+                if v2_splice is not None:
+                    plan = v2_splice["plan"]
+                    splice_summary = {
+                        "mode": plan.mode, "reason": plan.reason,
+                        "copied_frames": plan.copied_frames, "encoded_frames": plan.encoded_frames,
+                        "ai_frames": plan.ai_frames,
+                        "seams": [left.end for left, right in zip(plan.segments, plan.segments[1:])
+                                  if left.kind != right.kind],
+                        "copy_ranges": [[one.first, one.end] for one in plan.copy_segments()],
+                        "encode_ranges": [[one.first, one.end] for one in plan.encode_segments()],
+                    }
+                sidecar = Path(str(made) + ".splice.json")
+                if sidecar.is_file():
+                    try:
+                        splice_summary = json.loads(sidecar.read_text("utf-8"))
+                    except (OSError, ValueError, TypeError):
+                        pass
                 report = verify_output(
                     target.path, made, start, end, job.options.keep_audio, target.fps,
                     allowed_drop=dropped, draft=job.kind == "draft",
+                    splice=splice_summary,
                 )
                 if not report["verified"]:
                     first_error = report["errors"][0] if report["errors"] else "output did not pass verification"

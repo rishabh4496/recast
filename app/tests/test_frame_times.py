@@ -188,6 +188,16 @@ class UnevenTest(unittest.TestCase):
         with mock.patch.object(ft, "_ffprobe", return_value=listing):
             self.assertEqual(ft._frame_times("clip.mkv", 0).tolist(), [0, 0.034, 0.066])
 
+    def test_key_index_keeps_display_order_and_is_cached(self):
+        indexed = ft.key_index(self.clip)
+        self.assertIsNotNone(indexed)
+        self.assertEqual(indexed.count, FRAMES)
+        self.assertTrue(np.all(np.diff(indexed.pts) >= 0))
+        self.assertIs(indexed, ft.key_index(self.clip))
+        times, keys = ft.packet_index(self.clip)
+        self.assertEqual(len(times), FRAMES)
+        np.testing.assert_array_equal(keys, indexed.keys)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,8 +9,11 @@ from typing import List
 _SAFE_DEMUXERS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
 _INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _SAFE_DEMUXERS]
 
-def run_ffmpeg(args: List[str]) -> bool:
-    commands = ['ffmpeg', '-hide_banner', '-hwaccel', 'auto', '-y', '-loglevel', roop.globals.log_level]
+def run_ffmpeg(args: List[str], copy: bool = False) -> bool:
+    commands = ['ffmpeg', '-hide_banner']
+    if not copy:
+        commands.extend(['-hwaccel', 'auto'])
+    commands.extend(['-y', '-loglevel', roop.globals.log_level])
     commands.extend(args)
     print("Running ffmpeg")
     try:
@@ -141,8 +144,9 @@ def restore_audio(silent_video: str, original_video: str, spans: list, final_vid
     begin, end = spans[0]
 
     def mux(tracks, *codec):
+        pure_copy = "copy" in codec and "-c:a" not in codec
         return run_ffmpeg([*_INPUT_OPTIONS, '-i', silent_video, *_INPUT_OPTIONS, '-ss', f'{begin:.6f}', '-to', f'{end:.6f}', '-i', original_video,
-                           '-map', '0:v:0', '-map', tracks, *codec, *length, final_video])
+                           '-map', '0:v:0', '-map', tracks, *codec, *length, final_video], copy=pure_copy)
     # Not every container can hold every audio format, so convert it if copying fails.
     # Phones add tracks that nothing else can read. Then the first one has to do.
     convert = ('-c:v', 'copy', '-c:a', _sound_codec(final_video))

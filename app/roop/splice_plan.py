@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import subprocess
 from typing import Literal
+
+import numpy as np
 
 
 SpliceMode = Literal["copy", "transcode", "legacy"]
@@ -121,13 +127,158 @@ def compatibility(source_path, output_path, codec: str, *, draft: bool = False,
                   splice_mode: str = "auto", no_face_action: int = 0,
                   skip_faceless: bool = True, apple_safe: bool = False) -> tuple[SpliceMode, str]:
     """Inspect *source_path* and render options to decide copy / transcode / legacy mode."""
-    raise NotImplementedError("Implemented by WS-C")
+    def legacy(reason):
+        return "legacy", reason
+
+    if splice_mode == "off":
+        return legacy("Smart-Splice is disabled")
+    if not skip_faceless:
+        return legacy("faceless-frame skipping is disabled")
+    if no_face_action not in ("keep", "retry_rotated", 0, 1):
+        return legacy("the no-face action can change or remove frames")
+    suffix = Path(str(output_path)).suffix.lower()
+    if suffix in (".gif", ".webp") or str(source_path).lower().endswith((".gif", ".webp")):
+        return legacy("animated images use the legacy renderer")
+    if draft:
+        return "transcode", "draft output changes frame dimensions"
+    if splice_mode == "transcode":
+        return "transcode", "transcode requested"
+
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+             "-format_whitelist", "mov,matroska,avi,nut,webm", "-select_streams", "V:0",
+             "-show_entries", "stream=codec_name,width,height,pix_fmt,field_order,sample_aspect_ratio,profile:stream_side_data=rotation:stream_tags=rotate",
+             "-of", "json", str(source_path)], capture_output=True, text=True,
+            timeout=60, check=False, creationflags=0x08000000 if os.name == "nt" else 0)
+        streams = (json.loads(result.stdout or "{}").get("streams") or []) if result.returncode == 0 else []
+        stream = streams[0] if streams else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        stream = None
+    if not stream:
+        return "transcode", "source stream properties could not be read"
+
+    family = stream.get("codec_name")
+    if family not in {"h264", "hevc"}:
+        return "transcode", f"{family or 'unknown'} is not a supported copy codec"
+    width, height = stream.get("width"), stream.get("height")
+    if not width or not height or int(width) % 2 or int(height) % 2:
+        return "transcode", "copy requires even frame dimensions"
+    pix_fmt = str(stream.get("pix_fmt") or "")
+    if pix_fmt not in {"yuv420p", "yuvj420p"}:
+        return "transcode", f"{pix_fmt or 'unknown pixel format'} is not an 8-bit 4:2:0 format"
+    if stream.get("field_order") != "progressive":
+        return "transcode", "video field order is not confirmed progressive"
+    sar = str(stream.get("sample_aspect_ratio") or "1:1")
+    if sar not in {"1:1", "0:1", "N/A", "unknown"}:
+        return "transcode", "non-square sample aspect ratio cannot be copied safely"
+    rotation = next((side.get("rotation") for side in stream.get("side_data_list") or () if side.get("rotation") is not None),
+                    (stream.get("tags") or {}).get("rotate", 0))
+    try:
+        turned = abs(float(rotation or 0)) % 360 > 0.01
+    except (TypeError, ValueError):
+        turned = True
+    if turned:
+        return "transcode", "display-matrix rotation requires upright re-encoding"
+
+    from .frame_times import key_index
+    kx = key_index(source_path)
+    if kx is None or not len(kx.safe):
+        return "transcode", "source has no safe random-access keyframe"
+    preferred_family = ("hevc" if "265" in codec or "hevc" in codec else
+                        "h264" if "264" in codec else "vp9" if "vp9" in codec else family)
+    if preferred_family != family:
+        return "transcode", "encoder codec family differs from the source"
+    if apple_safe:
+        return "transcode", "Apple-safe output requires one uniform parameter set"
+    return "copy", "source codec and stream properties support keyframe-aligned copy"
 
 
 def build_plan(mask, frame_start: int, frame_end: int, kx, fps: float, mode: SpliceMode,
                reason: str = "", min_copy_s: float = 2.0) -> Plan:
     """Build a contiguous, keyframe-aligned Smart-Splice :class:`Plan`."""
-    raise NotImplementedError("Implemented by WS-C")
+    from .prescan import ranges_of
+
+    frame_start, frame_end = int(frame_start), int(frame_end)
+    if frame_start < 0 or frame_end < frame_start or frame_end > int(kx.count):
+        raise ValueError("frame range is outside the indexed source")
+    total = frame_end - frame_start
+    arr = np.asarray(mask, dtype=bool).reshape(-1)
+    safe = np.asarray(kx.safe, dtype=np.int64)
+    safe = safe[(safe >= frame_start) & (safe <= frame_end)]
+    ai = [(frame_start + a, min(frame_end, frame_start + b)) for a, b in ranges_of(arr[:total])]
+    if len(arr) < total:
+        ai.append((frame_start + len(arr), frame_end))
+    ai = [(a, b) for a, b in ai if a < b]
+
+    def down(point):
+        index = np.searchsorted(safe, point, side="right") - 1
+        return int(safe[index]) if index >= 0 else frame_start
+
+    def up(point):
+        index = np.searchsorted(safe, point, side="left")
+        return int(safe[index]) if index < len(safe) else frame_end
+
+    if mode in {"legacy", "transcode"}:
+        windows = [(frame_start, frame_end)] if total else []
+    else:
+        windows = [(max(frame_start, down(a)), min(frame_end, up(b))) for a, b in ai]
+        if total and frame_start not in safe:
+            windows.append((frame_start, min(frame_end, up(frame_start))))
+        if total and frame_end != int(kx.count) and frame_end not in safe:
+            windows.append((max(frame_start, down(frame_end)), frame_end))
+        windows = [(a, b) for a, b in windows if a < b]
+        windows.sort()
+        minimum_gap = max(0, round(float(min_copy_s) * float(fps or 0)))
+        merged = []
+        for first, end in windows:
+            if merged and first - merged[-1][1] < minimum_gap:
+                merged[-1][1] = max(merged[-1][1], end)
+            elif merged and first <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([first, end])
+        windows = [(a, b) for a, b in merged]
+
+    segments = []
+    at = frame_start
+    for first, end in windows:
+        if first > at:
+            segments.append(Segment("copy", at, first))
+        active = tuple((max(first, a), min(end, b)) for a, b in ai if max(first, a) < min(end, b))
+        segments.append(Segment("encode", first, end, active))
+        at = end
+    if at < frame_end:
+        segments.append(Segment("copy", at, frame_end))
+
+    result = Plan(frame_start, frame_end, mode, reason, tuple(segments))
+    _assert_plan(result, kx, ai)
+    return result
+
+
+def _assert_plan(plan, kx, ai):
+    """Keep planner guarantees close to construction; failures are programming bugs."""
+    at = plan.frame_start
+    covered_ai = []
+    for segment in plan.segments:
+        assert segment.first == at, "segments must be contiguous and ordered"
+        assert segment.first < segment.end, "segments must have positive length"
+        if segment.kind == "copy":
+            assert segment.first in set(map(int, kx.safe)), "copy must start at a safe keyframe"
+            assert segment.end in set(map(int, kx.safe)) or segment.end == kx.count, "copy must end at a safe keyframe or EOF"
+        else:
+            covered_ai.extend(segment.ai)
+        at = segment.end
+    assert at == plan.frame_end
+    assert sum(segment.length for segment in plan.segments) == plan.frame_end - plan.frame_start
+    for first, end in ai:
+        cursor = first
+        for segment in plan.encode_segments():
+            if segment.first <= cursor < segment.end:
+                cursor = min(end, segment.end)
+                if cursor == end:
+                    break
+        assert cursor == end, "every AI frame must be inside an encode segment"
 
 
 class PlanBuilder:
@@ -142,9 +293,28 @@ class PlanBuilder:
         self.mode = mode
         self.reason = reason
         self.min_copy_s = min_copy_s
+        self._prefix = np.zeros(0, dtype=bool)
+        self._emitted_until = int(frame_start)
+        safe = np.asarray(kx.safe, dtype=np.int64)
+        points = np.concatenate(([frame_start], safe[(safe > frame_start) & (safe < frame_end)], [frame_end]))
+        self._max_gop = int(np.diff(points).max()) if len(points) > 1 else max(0, frame_end - frame_start)
 
     def feed(self, mask_prefix, decided_until: int) -> list[Segment]:
-        raise NotImplementedError("Implemented by WS-C")
+        prefix = np.asarray(mask_prefix, dtype=bool).reshape(-1)
+        if len(prefix) < len(self._prefix):
+            raise ValueError("mask_prefix cannot shrink")
+        self._prefix = prefix.copy()
+        cutoff = min(self.frame_end, int(decided_until) - max(0, round(self.min_copy_s * self.fps)) - self._max_gop)
+        if cutoff <= self._emitted_until:
+            return []
+        plan = build_plan(self._prefix, self.frame_start, self.frame_end, self.kx,
+                          self.fps, self.mode, self.reason, self.min_copy_s)
+        emitted = [segment for segment in plan.segments
+                   if segment.first >= self._emitted_until and segment.end <= cutoff]
+        if emitted:
+            self._emitted_until = emitted[-1].end
+        return emitted
 
     def finish(self, full_mask) -> Plan:
-        raise NotImplementedError("Implemented by WS-C")
+        return build_plan(full_mask, self.frame_start, self.frame_end, self.kx,
+                          self.fps, self.mode, self.reason, self.min_copy_s)

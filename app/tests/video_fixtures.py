@@ -114,14 +114,16 @@ def make_rotated(dest: Path, *, frames: int = 60, fps: int = 30, size: str = "32
                  angle: int = 90) -> Path:
     """H.264 MP4 with display-matrix rotation metadata."""
     duration = frames / fps
+    base = dest.with_name(dest.stem + ".unrotated.mp4")
     _run([
         "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={fps}:duration={duration:.6f}",
         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
         "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
-        "-display_rotation:v:0", str(angle),
         "-frames:v", str(frames),
-        str(dest),
+        str(base),
     ])
+    _run(["-display_rotation", str(angle), "-i", str(base), "-map", "0:v:0", "-c:v", "copy", str(dest)])
+    base.unlink(missing_ok=True)
     return dest
 
 
@@ -184,3 +186,8 @@ def make_webm(dest: Path, *, frames: int = 60, fps: int = 30, size: str = "320x2
 def make_single_keyframe(dest: Path, *, frames: int = 90, fps: int = 30, size: str = "320x240") -> Path:
     """H.264 clip containing only a single keyframe at frame 0."""
     return make_cfr_h264(dest, frames=frames, fps=fps, size=size, gop=frames + 10, bframes=0, audio=False)
+
+
+def make_keyframe_only(dest: Path, *, frames: int = 90, fps: int = 30, size: str = "320x240") -> Path:
+    """H.264 clip where every displayed frame is a closed-GOP keyframe."""
+    return make_cfr_h264(dest, frames=frames, fps=fps, size=size, gop=1, bframes=0, audio=False)

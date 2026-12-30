@@ -48,7 +48,7 @@ class Stages:
     def report(self, frames, seconds, finalize=None):
         with self.lock:
             skipped = sum(scan["total"] - scan["active"] for scan in self.scans)
-            return {
+            report = {
                 "active_ranges": sum(scan["ranges"] for scan in self.scans),
                 "active_frames": max(0, frames - skipped), "total_frames": frames,
                 "skipped_frames_pct": round(100 * skipped / frames, 1) if frames else 0.0,
@@ -57,3 +57,6 @@ class Stages:
                 "verified": bool(finalize and finalize.get("verified")),
                 "warnings": list(finalize.get("warnings", ())) if finalize else [],
             }
+            if finalize and finalize.get("splice") is not None:
+                report["splice"] = finalize["splice"]
+            return report

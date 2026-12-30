@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app"))
 
 from roop.util_ffmpeg import restore_audio  # noqa: E402
+from tests.video_fixtures import make_dual_audio  # noqa: E402
 
 
 def ffmpeg(*args):
@@ -40,6 +41,21 @@ class TrimSoundTest(unittest.TestCase):
                     self.assertTrue(restore_audio(str(silent), str(original), [(8, 14)], str(made)))
                     at = starts(made)
                     self.assertAlmostEqual(at["video"], at["audio"], delta=0.1)
+
+    def test_dual_audio_tracks_and_start_offset_survive_restore(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = make_dual_audio(folder / "dual.mp4", frames=60, audio_delay_s=0.05)
+            silent = folder / "silent.mp4"
+            final = folder / "restored.mp4"
+            ffmpeg("-i", source, "-map", "0:v:0", "-c:v", "copy", "-an", silent)
+            self.assertTrue(restore_audio(str(silent), str(source), [(0, 2)], str(final)))
+            probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time",
+                                    "-of", "json", str(final)], check=True, capture_output=True, text=True)
+            streams = json.loads(probe.stdout)["streams"]
+            self.assertEqual(sum(one["codec_type"] == "audio" for one in streams), 2)
+            starts_by_type = [float(one["start_time"]) for one in streams]
+            self.assertLessEqual(max(starts_by_type) - min(starts_by_type), 0.1)
 
 
 if __name__ == "__main__":

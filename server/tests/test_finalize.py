@@ -79,6 +79,24 @@ class FinalizeTest(unittest.TestCase):
         self.assertFalse(report["verified"])
         self.assertFalse(report["checks"]["frame_count"])
 
+    def test_spliced_verification_requires_exact_packet_count_and_checks_pts(self):
+        report = verify_output(
+            self.source, self.output, 0, 20, True, 10,
+            splice={"mode": "copy", "reason": "test", "copy_ranges": [[0, 20]],
+                    "encode_ranges": [], "seams": []},
+        )
+        self.assertTrue(report["verified"], report["errors"])
+        self.assertTrue(report["checks"]["packet_count"])
+        self.assertTrue(report["checks"]["packet_pts"])
+        self.assertTrue(report["checks"]["copy_lossless"])
+        self.assertEqual(report["splice"]["mode"], "copy")
+
+        short = self.folder / "spliced-short.mp4"
+        self._ffmpeg("-i", str(self.source), "-frames:v", "19", "-c", "copy", "-an", str(short))
+        failed = verify_output(self.source, short, 0, 20, False, 10,
+                               splice={"mode": "transcode", "copy_ranges": [], "seams": []})
+        self.assertFalse(failed["checks"]["packet_count"])
+
     def test_one_missing_frame_fails_for_a_short_clip(self):
         source = self.folder / "three-frames.mp4"
         output = self.folder / "two-frames.mp4"

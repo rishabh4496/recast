@@ -64,6 +64,8 @@ class SwapOptions(BaseModel):
     resolution: Literal[128, 256, 512] = 256
     swap_steps: Annotated[int, Field(ge=1, le=5)] = 1
     skip_faceless: bool = True      # scans a video first and writes stretches without a face as they are
+    splice_mode: Literal["auto", "copy", "transcode", "off"] = "auto"
+    apple_safe: bool = False
 
     # masking
     mask: Literal["none", "xseg_zero", "xseg", "clip"] = "xseg_zero"
