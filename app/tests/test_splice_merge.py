@@ -208,6 +208,15 @@ class SpliceMergeTest(unittest.TestCase):
         verified = verify_output(source, output, 0, 90, False, 30, splice=report.to_json())
         self.assertTrue(verified["verified"], verified["errors"])
 
+    def test_compact_expr_avoids_windows_cli_limit_on_100k_cfr_segments(self):
+        from roop.splice_merge import _compact_expr
+        pts = [243200 + i * 512 for i in range(100_000)]
+        expr = _compact_expr(pts)
+        self.assertEqual(expr, "243200+N*512")
+        self.assertLess(len(expr), 32)
+        vfr = [0, 500, 1200, 1700]
+        self.assertIn("if(lt(N", _compact_expr(vfr))
+
 
 if __name__ == "__main__":
     unittest.main()

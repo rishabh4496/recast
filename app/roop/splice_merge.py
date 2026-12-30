@@ -378,7 +378,7 @@ def _make_encode_piece(source, segment, source_part, destination, kx, encoder, q
             input_args = ["-ss", f"{start:.9f}", "-i", str(source)]
         else:
             input_args = ["-i", str(source_part)]
-        pts_expression = _lookup_expr([int(kx.pts[number]) for number in range(segment.first, segment.end)])
+        pts_expression = _compact_expr([int(kx.pts[number]) for number in range(segment.first, segment.end)])
         filters = [f"settb=expr={kx.time_base.numerator}/{kx.time_base.denominator}", f"setpts={pts_expression}"]
         matrix = {"smpte170m": "bt601", "bt470bg": "bt601"}.get(encoder.color_space, encoder.color_space)
         color_range = {"pc": "full", "tv": "limited"}.get(encoder.color_range, encoder.color_range)
@@ -400,8 +400,10 @@ def _make_encode_piece(source, segment, source_part, destination, kx, encoder, q
                 setparams.append(f"{key}={value}")
         if setparams:
             filters.insert(1, "setparams=" + ":".join(setparams))
+        filter_script = Path(destination).with_suffix(".vf.txt")
+        filter_script.write_text(",".join(filters), "utf-8")
         args = [*input_args, "-map", "0:v:0", "-frames:v", str(segment.length), "-an",
-                "-vf", ",".join(filters), "-fps_mode", "passthrough",
+                "-filter_script:v", str(filter_script), "-fps_mode", "passthrough",
                 "-enc_time_base", f"{kx.time_base.numerator}/{kx.time_base.denominator}",
                 "-c:v", encoder.codec, *quality_args(encoder.codec, quality, (encoder.width, encoder.height)),
                 "-pix_fmt", encoder.pix_fmt, "-bf", "0", "-flags", "+cgop", "-g", "300", "-keyint_min", "1", "-sc_threshold", "0"]
@@ -418,6 +420,9 @@ def _make_encode_piece(source, segment, source_part, destination, kx, encoder, q
         args += ["-force_key_frames", "expr:eq(n,0)", "-f", "nut", str(destination)]
     else:
         setts = _retime_filter(source_part, segment, source, kx)
+        if setts and len(setts) > 16000:
+            _retime_chunked(source, segment, source_part, destination, kx, encoder)
+            return
         args = ["-copyts", "-i", str(source_part), "-map", "0:v:0", "-an", "-c:v", "copy"]
         bsf = _segment_filter(encoder)
         if setts:
@@ -426,6 +431,47 @@ def _make_encode_piece(source, segment, source_part, destination, kx, encoder, q
             args += ["-bsf:v", bsf]
         args += ["-f", "nut", str(destination)]
     _ffmpeg(args, copy=not native)
+
+
+def _retime_chunked(source, segment, source_part, destination, kx, encoder):
+    """Retime a long non-linear VFR encoded part in <=200-frame closed-GOP chunks to stay below Windows CLI limits."""
+    part_kx = key_index(source_part)
+    if part_kx is None or part_kx.count != segment.length:
+        raise RuntimeError("chunked VFR retime requires a matching encoded part index")
+    safe = [int(k) for k in part_kx.safe if 0 < int(k) < segment.length]
+    cuts, last = [], 0
+    for k in safe:
+        if k - last >= 180:
+            cuts.append(k)
+            last = k
+    if not cuts:
+        raise RuntimeError("encoded VFR segment has no interior safe keyframes for chunked retiming")
+    folder = Path(destination).parent / (Path(destination).stem + "-vfr")
+    folder.mkdir(parents=True, exist_ok=True)
+    pattern = folder / "chunk-%05d.nut"
+    _ffmpeg(["-i", str(source_part), "-map", "0:v:0", "-an", "-c:v", "copy",
+             "-f", "segment", "-segment_format", "nut", "-segment_frames", ",".join(map(str, cuts)),
+             "-reset_timestamps", "0", str(pattern)], copy=True)
+    edges = [0, *cuts, segment.length]
+    timed_pieces, durations = [], []
+    bsf_tail = _segment_filter(encoder)
+    for idx, (a, b) in enumerate(zip(edges, edges[1:])):
+        chunk = folder / f"chunk-{idx:05d}.nut"
+        sub_seg = type(segment)("encode", segment.first + a, segment.first + b, ())
+        sub_setts = _retime_filter(chunk, sub_seg, source, kx)
+        out_chunk = folder / f"timed-{idx:05d}.nut"
+        bsf = (sub_setts + ("," + bsf_tail if bsf_tail else "")) if sub_setts else bsf_tail
+        cmd = ["-copyts", "-i", str(chunk), "-map", "0:v:0", "-an", "-c:v", "copy"]
+        if bsf:
+            cmd += ["-bsf:v", bsf]
+        cmd += ["-f", "nut", str(out_chunk)]
+        _ffmpeg(cmd, copy=True)
+        timed_pieces.append(out_chunk)
+        durations.append(_segment_duration(kx, sub_seg.first, sub_seg.end))
+    listing = folder / "concat.txt"
+    _concat_listing(timed_pieces, durations, listing, folder)
+    _ffmpeg(["-protocol_whitelist", "file,pipe", "-format_whitelist", "concat,nut,mov,matroska",
+             "-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(destination)], copy=True)
 
 
 def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, quality, transcode=False,
@@ -710,6 +756,18 @@ def _lookup_expr(values, first=0):
     return f"if(lt(N\\,{first + half})\\,{_lookup_expr(values[:half], first)}\\,{_lookup_expr(values[half:], first + half)})"
 
 
+def _compact_expr(values):
+    """Use a constant-length linear formula for CFR segments (avoiding Windows's 32 KiB CLI limit)."""
+    if len(values) == 1:
+        return str(values[0])
+    step = values[1] - values[0]
+    if all(values[i] == values[0] + i * step for i in range(len(values))):
+        if step == 0:
+            return str(values[0])
+        return f"{values[0]}+N*{step}" if step > 0 else f"{values[0]}-N*{-step}"
+    return _lookup_expr(values)
+
+
 def _retime_filter(part_path, segment, source_path, kx):
     part_base, part_rows = _packet_timing(part_path)
     source_base, source_rows = _packet_timing(source_path)
@@ -742,7 +800,7 @@ def _retime_filter(part_path, segment, source_path, kx):
             source_pts[0] - (max_lead - index) * first_step if index < max_lead else source_pts[index - max_lead]
             for index in range(segment.length)
         ]
-    pts_expr = _lookup_expr(pts_for_decode)
-    dts_expr = _lookup_expr(dts_for_decode)
+    pts_expr = _compact_expr(pts_for_decode)
+    dts_expr = _compact_expr(dts_for_decode)
     return (f"setts=pts={pts_expr}:dts={dts_expr}:time_base={source_base.numerator}/{source_base.denominator}:"
             "prescale=1")
