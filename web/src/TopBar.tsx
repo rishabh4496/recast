@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "./api/client";
 import type { Commit } from "./api/types";
 import { effects } from "./effects/effects";
@@ -6,17 +6,17 @@ import { LAYOUT_PRESETS } from "./layout/sizes";
 import { useStore, type Page } from "./store";
 import { themes } from "./theme/themes";
 import { EffectCards, ThemeCards } from "./ui/Cards";
-import { Menu } from "./ui/Menu";
+import { Icon, type IconName } from "./ui/Icons";
 import { Toggle } from "./ui/ui";
 import { ProjectMenu } from "./projects/ProjectMenu";
 import { commitTime } from "./settings/format";
 
-const PAGES: { id: Page; emoji: string; label: string }[] = [
-  { id: "studio", emoji: "🎬", label: "Studio" },
-  { id: "editor", emoji: "✂️", label: "Editor" },
-  { id: "batch", emoji: "🧺", label: "Batch" },
-  { id: "facesets", emoji: "🗂️", label: "Face sets" },
-  { id: "settings", emoji: "⚙️", label: "Settings" },
+const PAGES: { id: Page; icon: IconName; label: string }[] = [
+  { id: "studio", icon: "studio", label: "Studio" },
+  { id: "editor", icon: "editor", label: "Editor" },
+  { id: "batch", icon: "batch", label: "Batch" },
+  { id: "facesets", icon: "facesets", label: "Face sets" },
+  { id: "settings", icon: "settings", label: "Settings" },
 ];
 
 export function TopBar() {
@@ -32,8 +32,8 @@ export function TopBar() {
       <GpuMeter />
       <LayoutMenu />
       <LiteToggle />
-      <Menu emoji={effect.emoji} label={effect.name} hint="Choose the animation" wide>{() => <EffectCards />}</Menu>
-      <Menu emoji={theme.emoji} label={theme.name} hint="Choose the theme" wide>{() => <ThemeCards />}</Menu>
+      <IconMenu icon="effect" group="Animation" label={effect.name} hint="Choose the animation" wide>{() => <EffectCards />}</IconMenu>
+      <IconMenu icon="theme" group="Theme" label={theme.name} hint="Choose the theme" wide>{() => <ThemeCards />}</IconMenu>
     </header>
   );
 }
@@ -48,7 +48,7 @@ function LiteToggle() {
       title={calm ? "Lite mode is on: animations and the 3D background are off. Click to turn them back on." : "Lite mode: turn animations and the 3D background off"}
       onClick={() => setCalm(!calm)}
     >
-      <span className="btn-emoji" aria-hidden>🧘</span>
+      <Icon name="lite" />
       <span>Lite mode</span>
     </button>
   );
@@ -79,7 +79,7 @@ function Pages() {
     <nav className="pages" aria-label="Pages">
       {PAGES.map((item) => (
         <button key={item.id} type="button" aria-current={item.id === page ? "page" : undefined} onClick={() => setPage(item.id)}>
-          <span aria-hidden>{item.emoji}</span><span>{item.label}</span>
+          <Icon name={item.icon} size={18} /><span>{item.label}</span>
           {item.id === "batch" && busy > 0 && <b aria-label={`${busy} in the queue`}>{busy}</b>}
           {item.id === "editor" && editing > 0 && <b aria-label={`${editing} being made`}>{editing}</b>}
         </button>
@@ -91,7 +91,7 @@ function Pages() {
 function LayoutMenu() {
   const layout = useStore((s) => s.layout), setLayout = useStore((s) => s.setLayout);
   return (
-    <Menu emoji="📐" label="Layout" hint="Arrange the panels">
+    <IconMenu icon="layout" group="Layout" label="Layout" hint="Arrange the panels">
       {(close) => (
         <>
           <div className="cards cards-2" role="group" aria-label="Arrangements">
@@ -109,7 +109,40 @@ function LayoutMenu() {
           </div>
         </>
       )}
-    </Menu>
+    </IconMenu>
+  );
+}
+
+/**
+ * A top bar button that opens a panel. Closes on Escape, on a click elsewhere, or when `children` calls `close`.
+ * Like the shared Menu, but with a line icon, and a name for screen readers when the narrow bar hides the word.
+ */
+function IconMenu({ icon, group, label, hint, wide, children }: {
+  icon: IconName; group: string; label: string; hint: string; wide?: boolean; children: (close: () => void) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null), button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: Event) => {
+      if (event instanceof KeyboardEvent) {
+        if (event.key !== "Escape") return;
+        button.current?.focus();
+      } else if (root.current?.contains(event.target as Node)) return;
+      setOpen(false);
+    };
+    addEventListener("pointerdown", close);
+    addEventListener("keydown", close);
+    return () => { removeEventListener("pointerdown", close); removeEventListener("keydown", close); };
+  }, [open]);
+  return (
+    <div className="menu" ref={root}>
+      <button ref={button} type="button" className="btn btn-soft menu-button" aria-expanded={open} aria-haspopup="true"
+        aria-label={group === label ? label : `${group}: ${label}`} title={hint} onClick={() => setOpen(!open)}>
+        <Icon name={icon} /><span className="menu-label">{label}</span>
+      </button>
+      {open && <div className={`menu-panel${wide ? " menu-wide" : ""}`}>{children(() => { setOpen(false); button.current?.focus(); })}</div>}
+    </div>
   );
 }
 

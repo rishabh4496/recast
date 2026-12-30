@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from "re
 import { api, ApiError } from "../api/client";
 import type { Me } from "../api/types";
 import { useStore } from "../store";
+import { Icon, type IconName } from "../ui/Icons";
 import { Button } from "../ui/ui";
 import { Countdown } from "../batch/Countdown";
 import { bridge, reportDisconnected, reportWorking } from "./bridge";
 import { FilesTab } from "./FilesTab";
 import { PairScreen, takePairHash, type PairSeed } from "./PairScreen";
 import { PhoneLiteToggle } from "./PhoneLiteToggle";
+import { UNAUTHORIZED_EVENT } from "./upload";
 import "./phone.css";
 import { QueueTab } from "./QueueTab";
 import { ResultsTab } from "./ResultsTab";
@@ -16,12 +18,12 @@ import { SwapTab } from "./SwapTab";
 
 type TabId = "swap" | "files" | "queue" | "results" | "settings";
 
-const TABS: { id: TabId; emoji: string; label: string }[] = [
-  { id: "swap", emoji: "🎬", label: "Swap" },
-  { id: "files", emoji: "📁", label: "Files" },
-  { id: "queue", emoji: "🧺", label: "Queue" },
-  { id: "results", emoji: "✨", label: "Results" },
-  { id: "settings", emoji: "⚙️", label: "Settings" },
+const TABS: { id: TabId; icon: IconName; label: string }[] = [
+  { id: "swap", icon: "swap", label: "Swap" },
+  { id: "files", icon: "files", label: "Files" },
+  { id: "queue", icon: "queue", label: "Queue" },
+  { id: "results", icon: "results", label: "Results" },
+  { id: "settings", icon: "settings", label: "Settings" },
 ];
 
 type AuthState =
@@ -108,8 +110,14 @@ export function PhoneApp() {
   }, [auth.kind]);
 
   // Any later 401 sends the phone back to the pairing screen without touching client.ts.
+  // Uploads go through XMLHttpRequest, not fetch, so upload.ts tells the window about its own 401.
   useEffect(() => {
     if (auth.kind !== "ready") return;
+    const unpaired = () => {
+      setSeed({ code: "", fp: "" });
+      setAuth({ kind: "pair" });
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, unpaired);
     const originalFetch = window.fetch.bind(window);
     window.fetch = async (input, init) => {
       const response = await originalFetch(input, init);
@@ -123,6 +131,7 @@ export function PhoneApp() {
       return response;
     };
     return () => {
+      window.removeEventListener(UNAUTHORIZED_EVENT, unpaired);
       window.fetch = originalFetch;
     };
   }, [auth.kind]);
@@ -269,11 +278,11 @@ export function PhoneApp() {
                   type="button"
                   className={`ph-tab${active ? " is-active" : ""}`}
                   aria-current={active ? "page" : undefined}
-                  aria-label={item.label}
+                  aria-label={badge > 0 ? `${item.label}, ${badge > 99 ? "99+" : badge}` : item.label}
                   onClick={() => goTab(item.id)}
                 >
                   <span className="ph-tab-icon" aria-hidden>
-                    {item.emoji}
+                    <Icon name={item.icon} size={24} />
                     {badge > 0 && (
                       <b className={`ph-tab-badge${item.id === "queue" ? " is-hot" : ""}`}>
                         {badge > 99 ? "99+" : badge}

@@ -342,7 +342,8 @@
   font: 600 12px/1.25 var(--font-body);
   text-align: left;
 }
-.ctl-badge-ready { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+/* The text is the green pulled towards the ink, so it reads at 4.5:1 or better on the pale light themes too. */
+.ctl-badge-ready { color: color-mix(in srgb, var(--ok) 78%, var(--ink)); background: color-mix(in srgb, var(--ok) 14%, transparent); }
 .ctl-badge-ready::before {
   content: "";
   flex: none;

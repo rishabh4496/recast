@@ -155,8 +155,10 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   );
 }
 
-function isPartial(name: string) {
-  return name.toLowerCase().includes(" partial recast ");
+/** The same shape as the server's RESULT_NAME for partial output: "<name> partial recast 20260102-030405.mp4", with an optional " (2)". */
+const PARTIAL_NAME = /^.+ partial recast \d{8}-\d{6}( \(\d+\))?\.\w+$/;
+export function isPartial(name: string) {
+  return PARTIAL_NAME.test(name);
 }
 
 function ResultViewer({

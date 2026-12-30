@@ -1,3 +1,5 @@
+import { Icon } from "../ui/Icons";
+
 export function PhoneLiteToggle({ enabled, onChange }: {
   enabled: boolean;
   onChange: (enabled: boolean) => void;
@@ -12,7 +14,7 @@ export function PhoneLiteToggle({ enabled, onChange }: {
         : "Lite mode. Turn animations off."}
       onClick={() => onChange(!enabled)}
     >
-      <span className="ph-lite-toggle-icon" aria-hidden>ðŸ§˜</span>
+      <Icon name="lite" size={18} className="ph-lite-toggle-icon" />
       <span>Lite mode</span>
     </button>
   );

@@ -311,7 +311,7 @@ function JobPreview({ job }: { job: Job }) {
   );
 }
 
-function NightCard({ night, onChange }: {
+export function NightCard({ night, onChange }: {
   night: Night | null;
   onChange: (patch: Parameters<ReturnType<typeof useStore.getState>["changeNight"]>[0]) => Promise<void>;
 }) {
@@ -348,15 +348,19 @@ function NightCard({ night, onChange }: {
 
       <div className="ph-time-grid">
         <div className="ph-time-field">
-          <label htmlFor="ph-stop-at">Pause at{!night.stop_at && " · off"}</label>
+          <label htmlFor="ph-stop-at">Pause at</label>
           <div className="ph-time-row">
-            <input
-              id="ph-stop-at"
-              type="time"
-              className="ph-input"
-              value={epochToClockInput(night.stop_at)}
-              onChange={(e) => void onChange({ stop_at: clockInputToEpoch(e.target.value) })}
-            />
+            <div className="ph-time-wrap" data-empty={night.stop_at ? undefined : ""}>
+              <input
+                id="ph-stop-at"
+                type="time"
+                className="ph-input"
+                aria-label="Pause the queue at (time of day)"
+                value={epochToClockInput(night.stop_at)}
+                onChange={(e) => void onChange({ stop_at: clockInputToEpoch(e.target.value) })}
+              />
+              <span className="ph-time-off" aria-hidden>Off</span>
+            </div>
             {night.stop_at && (
               <button type="button" className="ph-sq-btn" aria-label="Clear pause time" onClick={() => void onChange({ stop_at: null })}>
                 ✕
@@ -377,15 +381,19 @@ function NightCard({ night, onChange }: {
         </div>
 
         <div className="ph-time-field">
-          <label htmlFor="ph-start-at">Start again at{!night.start_at && " · off"}</label>
+          <label htmlFor="ph-start-at">Start again at</label>
           <div className="ph-time-row">
-            <input
-              id="ph-start-at"
-              type="time"
-              className="ph-input"
-              value={epochToClockInput(night.start_at)}
-              onChange={(e) => void onChange({ start_at: clockInputToEpoch(e.target.value) })}
-            />
+            <div className="ph-time-wrap" data-empty={night.start_at ? undefined : ""}>
+              <input
+                id="ph-start-at"
+                type="time"
+                className="ph-input"
+                aria-label="Start the queue again at (time of day)"
+                value={epochToClockInput(night.start_at)}
+                onChange={(e) => void onChange({ start_at: clockInputToEpoch(e.target.value) })}
+              />
+              <span className="ph-time-off" aria-hidden>Off</span>
+            </div>
             {night.start_at && (
               <button type="button" className="ph-sq-btn" aria-label="Clear start time" onClick={() => void onChange({ start_at: null })}>
                 ✕

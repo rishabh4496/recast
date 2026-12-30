@@ -8,11 +8,27 @@ button { font-family: inherit; }
 .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 [data-calm] *, [data-calm] *::before, [data-calm] *::after { animation-duration: 0.01ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
 
+/* Lite mode draws nothing behind the glass: the blur is off everywhere, so the GPU has no backdrop work to do.
+   Floating surfaces that sit over other content get an opaque ground of their own to stay readable without it. */
+:root[data-calm] { --blur: 0px; }
+:root[data-calm] *, :root[data-calm] *::before, :root[data-calm] *::after { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+:root[data-calm] :is(.menu-panel, .toast, .splitter-fold) { background: linear-gradient(var(--panel), var(--panel)), var(--bg); }
+
+/* Whoever asks their system for less motion gets it, in Lite mode or not. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
+  .card:hover { transform: none; }
+  :root :is(.engine-starting, .engine-busy) i { animation: none; }
+}
+
 .scene { position: fixed; inset: 0; z-index: 0; pointer-events: none; }
 /* The top bar, the side panels and the pages follow the text size; the stage and the timeline measure in real pixels. */
 .shell { position: relative; z-index: 1; height: 100%; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
 .topbar, .zone-left, .zone-right, .page { zoom: var(--text, 1); }
 .topbar { display: flex; align-items: center; gap: 10px; padding: 0 4px; position: relative; z-index: 20; }
+/* A soft scrim of the panel colour behind the whole bar, so the engine status and the GPU meter stay sharp over the moving 3D scene. */
+.topbar::before { content: ""; position: absolute; z-index: -1; inset: -12px -12px -8px; pointer-events: none; background: linear-gradient(180deg, var(--panel) 0%, var(--panel) 60%, transparent 100%); -webkit-backdrop-filter: blur(calc(var(--blur) * 0.5)); backdrop-filter: blur(calc(var(--blur) * 0.5)); }
+.ico { flex: none; display: block; }
 .page { flex: 1; min-height: 0; display: flex; flex-direction: column; container: page / inline-size; perspective: 1500px; }
 .page > .panel { flex: 1; }
 
@@ -40,20 +56,14 @@ button { font-family: inherit; }
 .splitter-upright[data-folded] .splitter-fold { top: calc(50% - 40px); height: 80px; }
 [data-resizing] * { user-select: none !important; } [data-resizing="x"] * { cursor: col-resize !important; } [data-resizing="y"] * { cursor: row-resize !important; }
 
-/* The side panels are angled like a cockpit, and turn to face you when you use them. */
-@media (min-width: 1001px) and (hover: hover) {
-  .zone-left, .zone-right { transition: transform 0.7s var(--ease); }
-  .zone-left { transform-origin: 0 50%; transform: rotateY(9deg); }
-  .zone-right { transform-origin: 100% 50%; transform: rotateY(-8deg); }
-  .zone-timeline { transform-origin: 50% 100%; transform: rotateX(8deg); transition: transform 0.7s var(--ease); }
-  :is(.zone-left, .zone-right, .zone-timeline):is(:hover, :focus-within), :is([data-calm], [data-resizing]) :is(.zone-left, .zone-right, .zone-timeline) { transform: none; }
-}
+/* The side panels and the timeline sit flat. They used to be tilted a few degrees like a cockpit, which skewed their small
+   labels; the depth now comes from the 3D scene behind them and from the cards that rise on hover. */
 
 .brand { font: 700 21px/1 var(--font-display); letter-spacing: -0.02em; display: flex; align-items: center; gap: 9px; margin-right: 6px; }
 .brand span { font-size: 26px; }
 .build { display: flex; flex-direction: column; justify-content: center; max-width: 210px; font-size: 12px; line-height: 1.3; }
 .build > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.build small { font-size: 11px; opacity: .7; }
+.build small { font-size: 12px; color: var(--ink-2); }
 .engine { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
 .engine i { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); }
 .engine-starting i, .engine-busy i { background: var(--hot); animation: beat 1.1s ease-in-out infinite; }
@@ -74,7 +84,7 @@ button { font-family: inherit; }
 .pages button { position: relative; display: flex; align-items: center; gap: 7px; min-height: 34px; padding: 0 13px; border: 0; border-radius: var(--radius-s); background: none; color: var(--ink-2); font: 650 13px/1 var(--font-body); white-space: nowrap; cursor: pointer; transition: background 0.2s, color 0.2s, transform 0.35s var(--spring); }
 .pages button:hover { color: var(--ink); background: var(--raise); } .pages button:active { transform: scale(0.95); }
 .pages button[aria-current] { background: var(--accent); color: var(--accent-ink); }
-.pages button > span:first-child { font-size: 16px; }
+.pages button > .ico { width: 18px; height: 18px; }
 .pages b { min-width: 18px; padding: 3px 5px; border-radius: 9px; background: var(--hot); color: var(--hot-ink); font: 700 12px/1 var(--font-mono); }
 
 .menu { position: relative; }

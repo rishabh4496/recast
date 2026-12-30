@@ -1,5 +1,8 @@
 import { ApiError } from "../api/client";
 
+/** Sent on the window when an upload is refused because this phone is not paired (any more). */
+export const UNAUTHORIZED_EVENT = "recast-unauthorized";
+
 export type UploadTask<T> = {
   promise: Promise<T>;
   abort: () => void;
@@ -42,6 +45,7 @@ export function uploadWithProgress<T>(
         resolve(parsed as T);
         return;
       }
+      if (xhr.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
       const detail = parsed && typeof parsed === "object" && "detail" in parsed ? (parsed as { detail: unknown }).detail : null;
       const message = typeof detail === "string"
         ? detail

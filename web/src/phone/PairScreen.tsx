@@ -28,25 +28,19 @@ function cleanCode(value: string): string {
   return value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
 }
 
-function pairErrorMessage(error: unknown): string {
+/** Words for the person, by what the computer answered. The raw message of the server is never shown. */
+export function pairErrorMessage(error: unknown): string {
+  const fallback = "Pairing didn't work. Make a new code in Settings → Phone on your computer and try again.";
   if (!(error instanceof ApiError)) return "Could not connect. Check the code and try again.";
-  const raw = error.message.toLowerCase();
-  if (error.status === 0) return "Cannot reach your computer. Make sure both are on the same Wi-Fi and Recast is running.";
-  if (error.status === 429 || raw.includes("too many") || raw.includes("rate")) {
-    return "Too many tries. Wait a minute, then try again.";
+  switch (error.status) {
+    case 0: return "Cannot reach your computer. Make sure both are on the same Wi-Fi and Recast is running.";
+    case 429: return "Too many tries. Wait a minute, then try again.";
+    case 410: return "That code has expired. Make a new code in Settings → Phone.";
+    case 409: return "Phone access is off or already at its 20-phone limit.";
+    case 400: case 401: case 403: case 404:
+      return "That code isn't valid. It may have expired. Check the 8 characters on your computer, or make a new code in Settings → Phone.";
+    default: return fallback;
   }
-  if (error.status === 410 || raw.includes("expired")) {
-    return "That code has expired. Ask your computer for a new QR code or pairing code.";
-  }
-  if (error.status === 409 || raw.includes("already used") || raw.includes("used")) {
-    return "That code was already used. Make a new one on your computer.";
-  }
-  if (error.status === 400 || error.status === 401 || error.status === 403 || error.status === 404) {
-    if (raw.includes("wrong") || raw.includes("invalid") || raw.includes("not found") || raw.includes("code")) {
-      return "That code doesn't match. Check the 8 characters shown on your computer.";
-    }
-  }
-  return error.message || "Pairing didn't work. Make a new code on your computer and try again.";
 }
 
 export function PairScreen({ seed, computer, onPaired }: {
