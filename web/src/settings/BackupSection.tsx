@@ -26,8 +26,10 @@ const EXISTING: { value: Existing; label: string; emoji: string; hint: string }[
 const keyOf = (part: BackupPart, id: string) => `${part}:${id}`;
 const countText = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 const readLast = () => {
-  const value = Number(localStorage.getItem(LAST_KEY));
-  return value > 0 ? value : null;
+  try {
+    const value = Number(localStorage.getItem(LAST_KEY));
+    return value > 0 ? value : null;
+  } catch { return null; }
 };
 const download = (id: string) => {
   const link = document.createElement("a");
@@ -109,8 +111,9 @@ export function BackupSection() {
       setJob(backup);
       if (backup.state === "ready" && downloaded.current !== backup.id) {
         downloaded.current = backup.id;
-        localStorage.setItem(LAST_KEY, String(Date.now()));
-        setLastMade(Date.now());
+        const made = Date.now();
+        try { localStorage.setItem(LAST_KEY, String(made)); } catch { /* private windows may deny storage */ }
+        setLastMade(made);
         download(backup.id);
         toast("Your backup is ready and downloads now 💾", "success");
         void loadSummary();

@@ -20,6 +20,170 @@ globalThis.document = {
 };
 
 const { useStore } = await import("../src/store.ts");
+const { api, ApiError, listen } = await import("../src/api/client.ts");
+const { expressionArrowIndex } = await import("../src/controls/Expression.tsx");
+
+test("preview leaves missing swap timing unknown", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(new Blob(["frame"]));
+  try {
+    const preview = await api.preview({}, "target", 0, new AbortController().signal);
+    assert.equal(preview.seconds, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("HTTP 422 errors use a readable fallback instead of raw validation details", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ detail: [{ msg: "value_error: password=secret" }] }), { status: 422 });
+  try {
+    await assert.rejects(api.status(), (error) => error instanceof ApiError && error.message === "Please check your input and try again.");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("HTTP 500 errors use a readable fallback instead of raw server details", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ detail: "RuntimeError: secret path" }), { status: 500 });
+  try {
+    await assert.rejects(api.status(), (error) => error instanceof ApiError && error.message === "Recast hit a problem while handling that request. Try again.");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("event listener ignores malformed JSON and stops reconnecting after authorization closes", () => {
+  const OriginalWebSocket = globalThis.WebSocket;
+  const originalSetTimeout = window.setTimeout;
+  let socket;
+  let scheduled = 0;
+  let unauthorized = 0;
+  const connections = [];
+  globalThis.WebSocket = class {
+    constructor() { socket = this; }
+    close() { this.onclose?.({ code: 1000 }); }
+  };
+  window.setTimeout = () => { scheduled += 1; return 1; };
+  try {
+    const stop = listen(() => assert.fail("malformed data must not emit an event"), (connected) => connections.push(connected), () => { unauthorized += 1; });
+    assert.doesNotThrow(() => socket.onmessage({ data: "{" }));
+    socket.onclose({ code: 1008 });
+    assert.equal(unauthorized, 1);
+    assert.deepEqual(connections, [false]);
+    assert.equal(scheduled, 0);
+    stop();
+  } finally {
+    globalThis.WebSocket = OriginalWebSocket;
+    window.setTimeout = originalSetTimeout;
+  }
+});
+
+test("expression arrow navigation stays within a partial final row", () => {
+  const length = 11;
+  assert.equal(expressionArrowIndex(9, "ArrowDown", length, 5), 10);
+  assert.equal(expressionArrowIndex(10, "ArrowUp", length, 5), 5);
+  assert.equal(expressionArrowIndex(10, "ArrowLeft", length, 5), 10);
+  assert.equal(expressionArrowIndex(10, "ArrowRight", length, 5), 10);
+  for (let index = 0; index < length; index += 1) {
+    for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]) {
+      const next = expressionArrowIndex(index, key, length, 5);
+      assert.ok(next >= 0 && next < length, `${key} from item ${index} must stay in the choices`);
+    }
+  }
+});
+
+test("a cancelled preview clears loading without becoming a persistent error", async () => {
+  const originalPreview = api.preview;
+  useStore.setState({
+    engine: { state: "ready", message: "Ready", provider: "test" },
+    shared: { options: { mode: "all" }, sourceId: "source" },
+    sources: [{ id: "source" }],
+    targets: [{ id: "target", name: "clip.mp4", kind: "video", width: 64, height: 48, frames: 2, fps: 30, duration: 2 / 30 }],
+    targetId: "target", frame: 0, jobs: [], livePreview: true, scrubbing: false,
+    preview: { url: null, key: null, loading: false, error: null, seconds: null, timings: null },
+  });
+  api.preview = async () => { throw new ApiError("Preview cancelled", 499); };
+  try {
+    await useStore.getState().refreshPreview();
+    assert.equal(useStore.getState().preview.loading, false);
+    assert.equal(useStore.getState().preview.error, null);
+  } finally {
+    api.preview = originalPreview;
+  }
+});
+
+test("scrubbing aborts an active preview and keeps new requests paused until it ends", async () => {
+  const originalPreview = api.preview;
+  let signal;
+  let starts = 0;
+  useStore.setState({
+    engine: { state: "ready", message: "Ready", provider: "test" },
+    shared: { options: { mode: "all" }, sourceId: "source" }, sources: [{ id: "source" }],
+    targets: [{ id: "target", name: "clip.mp4", kind: "video", width: 64, height: 48, frames: 2, fps: 30, duration: 2 / 30 }],
+    targetId: "target", frame: 0, jobs: [], livePreview: true, scrubbing: false,
+    preview: { url: null, key: null, loading: false, error: null, seconds: null, timings: null },
+  });
+  api.preview = (_selection, _id, _frame, requestSignal) => {
+    starts += 1;
+    signal = requestSignal;
+    return new Promise((_resolve, reject) => requestSignal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }));
+  };
+  try {
+    const pending = useStore.getState().refreshPreview();
+    useStore.getState().setScrubbing(true);
+    await pending;
+    await useStore.getState().refreshPreview();
+    assert.equal(signal.aborted, true);
+    assert.equal(starts, 1);
+    assert.equal(useStore.getState().preview.loading, false);
+  } finally {
+    api.preview = originalPreview;
+    useStore.getState().setLivePreview(false);
+    useStore.getState().setScrubbing(false);
+  }
+});
+
+test("face detection merges current assignments and does not change another target's options", async () => {
+  const originalFindFaces = api.findFaces;
+  let finish;
+  useStore.setState({
+    targetId: "first", frame: 3, findingFaces: false,
+    shared: { options: { mode: "all" }, sourceId: null }, setups: {},
+    people: { first: [{ id: "kept", person: "A", box: [0, 0, 1, 1], score: 1, thumb: "", to_face: [0, 0, 0, 0, 0, 0] }] },
+    assignments: {}, peopleFrame: {}, toasts: [],
+  });
+  api.findFaces = () => new Promise((resolve) => { finish = resolve; });
+  try {
+    const pending = useStore.getState().findFaces();
+    useStore.setState({ targetId: "second", assignments: { kept: "source" } });
+    finish([{ id: "found", person: "B", box: [0, 0, 1, 1], score: 1, thumb: "", to_face: [0, 0, 0, 0, 0, 0] }]);
+    await pending;
+    assert.deepEqual(useStore.getState().people.first.map((face) => face.id), ["kept", "found"]);
+    assert.equal(useStore.getState().peopleFrame.first, 3);
+    assert.equal(useStore.getState().shared.options.mode, "all");
+    assert.equal(useStore.getState().toasts.length, 0);
+  } finally {
+    api.findFaces = originalFindFaces;
+  }
+});
+
+test("backup settings render when browser storage is denied", async () => {
+  const originalStorage = globalThis.localStorage;
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { BackupSection } = await import("../src/settings/BackupSection.tsx");
+  globalThis.localStorage = {
+    getItem() { throw new DOMException("Denied", "SecurityError"); },
+    setItem() { throw new DOMException("Denied", "SecurityError"); },
+  };
+  try {
+    assert.doesNotThrow(() => renderToStaticMarkup(createElement(BackupSection)));
+  } finally {
+    globalThis.localStorage = originalStorage;
+  }
+});
 
 test("starting video playback aborts a running frame preview", async () => {
   useStore.setState({

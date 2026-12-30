@@ -116,7 +116,7 @@ export type Job = {
   can_cancel: boolean; // false after the result handoff starts
   preview_frames: number; // checkpointed video frames available in the live preview
   partial_result: string | null; // full-length video with the processed frames and untouched remainder
-  stages?: JobStage[]; // 4-stage render pipeline telemetry; absent for older jobs or images
+  stages?: JobStage[] | null; // 4-stage render pipeline telemetry; absent for older jobs or images
   stage?: StageId | null;
   report?: JobReport | null;
 };
@@ -156,6 +156,9 @@ export type ServerSettings = {
   faster_note: string; // "on", "off", or why the faster engine is not used
   faster_can_remove: boolean; // startup is settled and the engine cannot create TensorRT sessions
 };
+export type SettingsPatch = Partial<Omit<ServerSettings,
+  "output_folder" | "faster_installed" | "faster_busy" | "faster_note" | "faster_can_remove"
+>>;
 type Size = { count: number; bytes: number };
 export type Storage = { results: Size; uploads: Size; facesets: Size; models: Size; free: number };
 
@@ -257,7 +260,7 @@ export type SharedFile = { name: string; kind: "folder" | "image" | "video" | "f
 export type SharedList = { folder: string; path: string; entries: SharedFile[]; total: number; offset: number };
 
 export type ServerEvent =
-  | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue; edits: EditJob[]; night?: Night; problems?: ProblemScan[] }
+  | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue; edits: EditJob[]; night?: Night; problems?: ProblemScan[]; backup?: BackupJob | null }
   | { type: "night"; night: Night }
   | { type: "problems"; scan: ProblemScan }
   | { type: "problems_removed"; result: string }

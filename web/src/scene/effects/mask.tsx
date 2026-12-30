@@ -75,14 +75,6 @@ export default function MaskEffect({ env, fade, version }: EffectProps) {
     const opacities = e.look.additive ? [1, 0.5, 0.5] : [0.95, 0.65, 0.6];
     const pixels = gl.getPixelRatio() * node.scale.x * 0.55;
     materials.forEach((material, i) => {
-      material.uniforms.uAccent.value.copy(e.accent);
-      material.uniforms.uHot.value.copy(e.hot);
-      material.uniforms.uScatter.value = e.look.scatter;
-      material.uniforms.uSize.value = e.look.pointSize * (0.8 + Math.min(e.userStrength, 1.8) * 0.2);
-      if (material.blending !== e.blending) {
-        material.blending = e.blending;
-        material.needsUpdate = true;
-      }
       material.uniforms.uTime.value = e.time;
       material.uniforms.uMorph.value = morph;
       material.uniforms.uForm.value = state.form;

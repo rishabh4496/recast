@@ -299,9 +299,6 @@ export default function WavesEffect({ env, fade, version }: EffectProps) {
     const strength = strengthAlpha(e.strength, additive);
     const run = e.running ? 1 : 0;
 
-    applyThemeUniforms(resources.pointMat, e);
-    applyThemeUniforms(resources.lineMat, e);
-
     const pU = resources.pointMat.uniforms;
     pU.uTime.value = e.time;
     pU.uRun.value = run;

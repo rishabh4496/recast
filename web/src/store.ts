@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
-  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, PreviewTimings, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, Source, Stroke, SwapOptions, Target, TargetFace,
+  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, PreviewTimings, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, SettingsPatch, Source, Stroke, SwapOptions, Target, TargetFace,
 } from "./api/types";
 import { usefulPaint } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
@@ -64,7 +64,7 @@ type State = {
   presets: Preset[]; facesets: Faceset[] | null; settings: ServerSettings | null;
   queue: Queue; page: Page; prefs: Prefs; layout: LayoutSizes;
   comparing: boolean;
-  livePreview: boolean; preview: Preview;
+  livePreview: boolean; scrubbing: boolean; preview: Preview;
   edits: EditJob[]; // files made by the editor
   night: Night | null;
   problems: Record<string, ProblemScan>; // result name -> what is wrong with it
@@ -78,7 +78,7 @@ type State = {
 type Actions = {
   init(): () => void;
   saveProject(name?: string): Promise<void>;
-  saveProjectAs(name: string): Promise<void>;
+  saveProjectAs(name: string): Promise<boolean>;
   openProject(id: string): Promise<void>;
   renameProject(name: string): Promise<void>;
   deleteProject(id: string): Promise<void>;
@@ -107,6 +107,7 @@ type Actions = {
   selectTarget(id: string): void;
   setFrame(frame: number, immediate?: boolean): void; // clamped to the target
   setPlaying(playing: boolean): void;
+  setScrubbing(scrubbing: boolean): void;
   setTrim(id: string, trim: Trim): void; // clamped, at least one frame long
   findFaces(): Promise<void>; // in the current frame; also switches to mode "selected"
   setPaintMode(on: boolean): void;
@@ -158,7 +159,7 @@ type Actions = {
   /** Run a change to the face sets, then update the list. Returns null after telling the user about an error. */
   changeFacesets<T>(change: () => Promise<T>): Promise<T | null>;
   useFaceset(id: string): Promise<void>;
-  changeSettings(patch: Partial<Omit<ServerSettings, "output_folder">>): Promise<void>;
+  changeSettings(patch: SettingsPatch): Promise<void>;
   setModelsState(modelsState: ModelsState): void;
   refreshCatalogue(): Promise<void>;
   view(result: string | null): void;
@@ -486,7 +487,7 @@ export const useStore = create<State & Actions>()((set, get) => {
   /** Ask for a fresh preview once things have been quiet for a moment, or immediately when `delay <= 0`. */
   const touch = (delay = 280) => {
     clearTimeout(previewTimer);
-    if (!get().livePreview || get().playing || get().comparing) return;
+    if (!get().livePreview || get().playing || get().comparing || get().scrubbing) return;
     if (delay <= 0) void get().refreshPreview();
     else previewTimer = window.setTimeout(() => void get().refreshPreview(), delay);
   };
@@ -718,16 +719,20 @@ export const useStore = create<State & Actions>()((set, get) => {
   };
   let saving: Promise<void> = Promise.resolve();
   // One after the other: the last click saves the last state.
-  const persistProject = (asNew: boolean, name?: string) => (saving = saving.then(() => persistNow(asNew, name)));
+  const persistProject = (asNew: boolean, name?: string): Promise<boolean> => {
+    const result = saving.then(() => persistNow(asNew, name));
+    saving = result.then(() => undefined);
+    return result;
+  };
   const persistNow = async (asNew: boolean, name?: string) => {
     const current = get(), projectName = name?.trim() || current.projectName;
     if (!projectName.trim()) {
       get().toast("Give the project a name first", "info");
-      return;
+      return false;
     }
     if (asNew && !name?.trim()) {
       get().toast("Type a name for the new project", "info");
-      return;
+      return false;
     }
     try {
       const captured = projectMark(current);
@@ -741,7 +746,8 @@ export const useStore = create<State & Actions>()((set, get) => {
       set({ projectId: saved.id, projectName: saved.name, projectDirty: dirty });
       set({ projects: await api.projects() });
       get().toast("Project saved \u{1F4BE}", "success");
-    } catch (error) { fail(error); }
+      return true;
+    } catch (error) { fail(error); return false; }
   };
 
   return {
@@ -752,7 +758,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     paint: {}, paintPast: {}, paintFuture: {}, paintMode: false, brush: { kind: "original", size: 0.08, visible: true }, paintFaces: null, paintPeople: {}, paintPerson: null,
     options: null, shared: null, setups: {}, skipped: {},
     presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
-    prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, preview: NO_PREVIEW,
+    prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, scrubbing: false, preview: NO_PREVIEW,
     night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, uploading: null, findingFaces: false,
     themeId: themes.some((t) => t.id === savedTheme) ? savedTheme : themes[0].id,
     calm: saved("calm", matchMedia("(prefers-reduced-motion: reduce)").matches),
@@ -865,7 +871,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       };
     },
 
-    saveProject: (name) => persistProject(false, name),
+    saveProject: async (name) => { await persistProject(false, name); },
     saveProjectAs: (name) => persistProject(true, name),
     async openProject(id) {
       try {
@@ -1053,6 +1059,12 @@ export const useStore = create<State & Actions>()((set, get) => {
       set({ playing: next, viewing: playing ? null : get().viewing });
       if (!playing) touch();
     },
+    setScrubbing(scrubbing) {
+      if (scrubbing === get().scrubbing) return;
+      if (scrubbing) stalePreview();
+      set({ scrubbing });
+      if (!scrubbing) touch(0);
+    },
     setTrim(id, [start, end]) {
       const frames = get().targets.find((target) => target.id === id)?.frames ?? 1;
       const low = clamp(Math.round(start), 0, frames - 1);
@@ -1060,18 +1072,21 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
 
     async findFaces() {
-      const { targetId, frame, assignments, people } = get();
+      const { targetId, frame } = get();
       if (!targetId) return;
       set({ findingFaces: true });
       try {
         const found = await api.findFaces(targetId, frame);
-        const kept = (people[targetId] ?? []).filter((face) => assignments[face.id]);
+        const current = get();
+        const kept = (current.people[targetId] ?? []).filter((face) => current.assignments[face.id]);
         set({
-          people: { ...get().people, [targetId]: [...kept, ...found] },
-          peopleFrame: { ...get().peopleFrame, [targetId]: frame },
+          people: { ...current.people, [targetId]: [...kept, ...found] },
+          peopleFrame: { ...current.peopleFrame, [targetId]: frame },
         });
-        if (found.length) get().setOption("mode", "selected");
-        else get().toast("No faces in this frame. Try another one 👀");
+        if (get().targetId === targetId) {
+          if (found.length) get().setOption("mode", "selected");
+          else get().toast("No faces in this frame. Try another one 👀");
+        }
       } catch (error) { fail(error); } finally { set({ findingFaces: false }); }
     },
     assign(faceId, sourceId) {
@@ -1095,7 +1110,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       const { engine, targetId, frame, jobs } = get();
       const selection = currentSelection(get());
       if (engine.state !== "ready" || !targetId || !selection) return dropPreview();
-      if (jobs.some((job) => job.state === "running")) return;
+      if (get().scrubbing || jobs.some((job) => job.state === "running")) return;
       previewRequest?.abort();
       const request = (previewRequest = new AbortController());
       set({ preview: { ...get().preview, loading: true, error: null, seconds: null, timings: null } });
@@ -1103,10 +1118,14 @@ export const useStore = create<State & Actions>()((set, get) => {
         const { blob, seconds, timings } = await api.preview(selection, targetId, frame, request.signal, usefulPaint(get().paint[targetId]));
         if (request !== previewRequest || request.signal.aborted) return;
         const old = get().preview.url;
-        set({ preview: { url: URL.createObjectURL(blob), key: `${targetId}:${frame}`, loading: false, error: null, seconds, timings } });
+        set({ preview: { url: URL.createObjectURL(blob), key: `${targetId}:${frame}`, loading: false, error: null, seconds: seconds ?? null, timings } });
         if (old) window.setTimeout(() => URL.revokeObjectURL(old), 1000); // it may still be fading out
       } catch (error) {
         if (request !== previewRequest || request.signal.aborted) return;
+        if (error instanceof ApiError && error.status === 499) {
+          set({ preview: { ...get().preview, loading: false, error: null, seconds: null, timings: null } });
+          return;
+        }
         set({ preview: { ...get().preview, loading: false, error: error instanceof ApiError ? error.message : String(error), seconds: null, timings: null } });
       }
     },

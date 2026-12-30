@@ -5,6 +5,7 @@ import { frameAt, timeOf as frameTime } from "../api/timing";
 import { Layer } from "./Layer";
 import { locate, startOf, timeOf, totalSeconds, type Clip, type Size } from "./model";
 import { targetMap, useEditor, useTargets } from "./store";
+import { useStore } from "../store";
 
 type Slot = 0 | 1;
 type Shown = { slot: Slot; clips: [Clip | null, Clip | null] };
@@ -31,7 +32,7 @@ export function Player({ output, visible, onLive }: { output: Size; visible: boo
 
 function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAudioElement, setShown: (shown: Shown) => void, onLive: (live: boolean) => void) {
   const state = useEditor.getState, clips: Shown["clips"] = [null, null];
-  let slot: Slot = 0, index = 0, run = 0, writing = false; // `run` changes with every new start, which ends the old one
+  let slot: Slot = 0, index = 0, run = 0, writing = false, musicFailure = false; // `run` changes with every new start, which ends the old one
   const show = () => setShown({ slot, clips: [...clips] });
   const timing = () => state().clips.map((clip) => [clip.key, clip.start, clip.end, clip.speed].join()).join(";");
   const write = (time: number) => {
@@ -43,15 +44,19 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
 
   const playMusic = () => {
     const { time, out: { music: chosen } } = state();
-    if (!chosen) return music.pause();
+    if (!chosen) { musicFailure = false; return music.pause(); }
     const { sound, loop } = chosen;
-    if (music.dataset.id !== sound.id) { music.src = soundUrl(sound.id); music.dataset.id = sound.id; }
+    if (music.dataset.id !== sound.id) { music.src = soundUrl(sound.id); music.dataset.id = sound.id; musicFailure = false; }
     music.loop = loop;
     loudness(music, chosen.volume);
     if (!loop && time >= sound.duration) return music.pause();
     const wanted = loop ? time % sound.duration : time;
     if (Math.abs(music.currentTime - wanted) > 0.25 && Math.abs(music.currentTime - wanted) < sound.duration - 0.25) music.currentTime = wanted;
-    if (music.paused) music.play().catch(() => {});
+    if (music.paused) music.play().then(() => { musicFailure = false; }, (error: DOMException) => {
+      if (error.name === "AbortError" || music.dataset.id !== sound.id || musicFailure) return;
+      musicFailure = true;
+      useStore.getState().toast("The soundtrack could not be played. Check the sound file and try again.", "error");
+    });
   };
   const sound = () => {
     for (const which of [0, 1] as Slot[]) loudness(videos[which], which === slot && state().out.keepSound ? (clips[which]?.volume ?? 0) : 0);

@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import type { Target } from "../api/types";
 import { useStore, useTarget, type Trim } from "../store";
 import { Filmstrip } from "./Filmstrip";
@@ -161,11 +161,13 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
   const setPlaying = useStore((s) => s.setPlaying);
   const setFrame = useStore((s) => s.setFrame);
   const setTrim = useStore((s) => s.setTrim);
+  const setScrubbing = useStore((s) => s.setScrubbing);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const trackAreaRef = useRef<HTMLDivElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
-  const bubbleRef = useRef<HTMLDivElement>(null);
+  const bubbleRef = useRef<ScrubBubbleHandle>(null);
+  const geometryRef = useRef<{ corners: TimelinePoint[] | null; left: number; width: number; height: number }>({ corners: null, left: 0, width: 0, height: 0 });
 
   const [viewportWidth, setViewportWidth] = useState(1200);
   const [view, setView] = useState<TimelineView>(() => makeFullView(target.frames, target.fps, 1200));
@@ -174,12 +176,6 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
 
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [snappedEdge, setSnappedEdge] = useState<"start" | "end" | null>(null);
-  const [bubbleState, setBubbleState] = useState<{ visible: boolean; frame: number; scrubbing: boolean }>({
-    visible: false,
-    frame: 0,
-    scrubbing: false,
-  });
-
   const draggingRef = useRef<"none" | "scrub" | "start" | "end">("none");
   const activePointerIdRef = useRef<number | null>(null);
   const trimPointerRef = useRef<{ edge: "start" | "end"; pointerId: number; startX: number; moved: boolean } | null>(null);
@@ -208,6 +204,38 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     ro.observe(node);
     return () => ro.disconnect();
   }, [target.frames, fps]);
+
+  // Cache projected timeline geometry outside pointer handlers, which run after layout.
+  const measureGeometry = useCallback(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const corners = (["tl", "tr", "br", "bl"] as const).map((corner) => {
+      const marker = stage.querySelector<HTMLElement>(`[data-tl-corner="${corner}"]`);
+      if (!marker) return null;
+      const rect = marker.getBoundingClientRect();
+      return { x: rect.left, y: rect.top };
+    });
+    const rect = stage.getBoundingClientRect();
+    geometryRef.current = {
+      corners: corners.every((point): point is TimelinePoint => point !== null) ? corners : null,
+      left: rect.left, width: rect.width, height: stage.clientHeight,
+    };
+  }, []);
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    measureGeometry();
+    const observer = new ResizeObserver(measureGeometry);
+    observer.observe(stage);
+    window.addEventListener("resize", measureGeometry);
+    window.addEventListener("scroll", measureGeometry, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measureGeometry);
+      window.removeEventListener("scroll", measureGeometry, true);
+    };
+  }, [measureGeometry]);
+  useEffect(() => () => setScrubbing(false), [setScrubbing]);
 
   // Reset view if target frame count changes externally.
   useEffect(() => {
@@ -343,38 +371,18 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
 
   // Move floating bubble directly via ref to stay butter-smooth.
   const placeBubble = useCallback((x: number, frame: number, visible: boolean, scrubbing: boolean) => {
-    const el = bubbleRef.current;
-    if (el) {
-      const half = 72;
-      const clampedX = clamp(x, half, Math.max(half, viewRef.current.width - half));
-      el.style.transform = `translate3d(${clampedX.toFixed(1)}px, 0, 0) translateX(-50%)`;
-    }
-    setBubbleState((prev) => {
-      if (prev.visible === visible && prev.frame === frame && prev.scrubbing === scrubbing) {
-        return prev;
-      }
-      return { visible, frame, scrubbing };
-    });
+    bubbleRef.current?.place(x, frame, visible, scrubbing, viewRef.current.width);
   }, []);
 
   const localX = (clientX: number, clientY: number) => {
-    const stage = stageRef.current;
-    if (!stage) return 0;
+    const { corners, left, width, height } = geometryRef.current;
     const layoutWidth = viewRef.current.width;
-    const corners = (["tl", "tr", "br", "bl"] as const).map((corner) => {
-      const marker = stage.querySelector<HTMLElement>(`[data-tl-corner="${corner}"]`);
-      if (!marker) return null;
-      const rect = marker.getBoundingClientRect();
-      return { x: rect.left, y: rect.top };
-    });
-    if (corners.every((point): point is TimelinePoint => point !== null)) {
-      const x = projectedLocalX(corners, clientX, clientY, layoutWidth, stage.clientHeight);
+    if (corners) {
+      const x = projectedLocalX(corners, clientX, clientY, layoutWidth, height);
       if (x !== null) return clamp(x, 0, layoutWidth);
     }
-
-    const rect = stage.getBoundingClientRect();
-    if (rect.width <= 0) return 0;
-    return clamp((clientX - rect.left) * (layoutWidth / rect.width), 0, layoutWidth);
+    if (width <= 0) return 0;
+    return clamp((clientX - left) * (layoutWidth / width), 0, layoutWidth);
   };
 
   // Pointer scrubbing on ruler / strip overlay.
@@ -386,6 +394,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     event.currentTarget.setPointerCapture(event.pointerId);
     activePointerIdRef.current = event.pointerId;
     draggingRef.current = "scrub";
+    setScrubbing(true);
     if (useStore.getState().playing) setPlaying(false);
     const x = localX(event.clientX, event.clientY);
     const f = xToFrameIndex(viewRef.current, x);
@@ -411,6 +420,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     if (draggingRef.current !== "scrub" || activePointerIdRef.current !== event.pointerId) return;
     draggingRef.current = "none";
     activePointerIdRef.current = null;
+    setScrubbing(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -420,9 +430,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
   };
 
   const leaveTrack = () => {
-    if (draggingRef.current === "none") {
-      setBubbleState((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-    }
+    if (draggingRef.current === "none") bubbleRef.current?.setVisible(false);
   };
 
   // Trim handle pointer drag with magnetic snap to playhead.
@@ -496,16 +504,17 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    setBubbleState((prev) => ({ ...prev, visible: false, scrubbing: false }));
+    bubbleRef.current?.hide();
   };
 
   const handleLostPointerCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (activePointerIdRef.current !== event.pointerId) return;
     activePointerIdRef.current = null;
     draggingRef.current = "none";
+    setScrubbing(false);
     trimPointerRef.current = null;
     setSnappedEdge(null);
-    setBubbleState((prev) => ({ ...prev, visible: false, scrubbing: false }));
+    bubbleRef.current?.hide();
   };
 
   const onTrimKeyDown = (edge: "start" | "end") => (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -560,7 +569,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
       trimPointerRef.current = null;
       draggingRef.current = "none";
       setSnappedEdge(null);
-      setBubbleState((prev) => ({ ...prev, visible: false, scrubbing: false }));
+      bubbleRef.current?.hide();
     }
   }, [startVisible, endVisible]);
 
@@ -763,9 +772,6 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
             ref={bubbleRef}
             targetId={target.id}
             fps={fps}
-            visible={bubbleState.visible}
-            frame={bubbleState.frame}
-            scrubbing={bubbleState.scrubbing}
           />
         </div>
 
@@ -803,18 +809,32 @@ function useRested<T>(value: T, ms: number): T {
   return rested;
 }
 
-const ScrubBubble = forwardRef<HTMLDivElement, {
-  targetId: string;
-  fps: number;
-  visible: boolean;
-  frame: number;
-  scrubbing: boolean;
-}>(function ScrubBubble({ targetId, fps, visible, frame, scrubbing }, ref) {
+type BubbleState = { visible: boolean; frame: number; scrubbing: boolean };
+type ScrubBubbleHandle = {
+  place(x: number, frame: number, visible: boolean, scrubbing: boolean, width: number): void;
+  setVisible(visible: boolean): void;
+  hide(): void;
+};
+
+const ScrubBubble = forwardRef<ScrubBubbleHandle, { targetId: string; fps: number }>(function ScrubBubble({ targetId, fps }, ref) {
+  const element = useRef<HTMLDivElement>(null);
+  const [bubble, setBubble] = useState<BubbleState>({ visible: false, frame: 0, scrubbing: false });
+  useImperativeHandle(ref, () => ({
+    place(x, frame, visible, scrubbing, width) {
+      const half = 72;
+      const clampedX = clamp(x, half, Math.max(half, width - half));
+      if (element.current) element.current.style.transform = `translate3d(${clampedX.toFixed(1)}px, 0, 0) translateX(-50%)`;
+      setBubble((prev) => prev.visible === visible && prev.frame === frame && prev.scrubbing === scrubbing
+        ? prev : { visible, frame, scrubbing });
+    },
+    setVisible(visible) { setBubble((prev) => prev.visible === visible ? prev : { ...prev, visible }); },
+    hide() { setBubble((prev) => prev.visible || prev.scrubbing ? { ...prev, visible: false, scrubbing: false } : prev); },
+  }), []);
   // The time follows the pointer at once; the picture is asked for when the pointer rests, not for every frame passed.
-  const rested = useRested(frame, 80);
-  const { url, loading } = useThumb(visible ? targetId : null, visible ? rested : null, { width: 160, priority: scrubbing ? -100 : -10 });
+  const rested = useRested(bubble.frame, 80);
+  const { url, loading } = useThumb(bubble.visible ? targetId : null, bubble.visible ? rested : null, { width: 160, priority: bubble.scrubbing ? -100 : -10 });
   return (
-    <div ref={ref} className={`tl-bubble${visible ? " is-open" : ""}${scrubbing ? " is-scrub" : ""}`} aria-hidden="true">
+    <div ref={element} className={`tl-bubble${bubble.visible ? " is-open" : ""}${bubble.scrubbing ? " is-scrub" : ""}`} aria-hidden="true">
       <div className="tl-bubble-frame">
         {url ? (
           <img src={url} alt="" draggable={false} />
@@ -823,8 +843,8 @@ const ScrubBubble = forwardRef<HTMLDivElement, {
         )}
       </div>
       <div className="tl-bubble-meta mono">
-        <strong>{formatTime(frame, fps, "tenths")}</strong>
-        <span>f{frame}</span>
+        <strong>{formatTime(bubble.frame, fps, "tenths")}</strong>
+        <span>f{bubble.frame}</span>
       </div>
     </div>
   );

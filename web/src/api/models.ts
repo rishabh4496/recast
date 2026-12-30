@@ -1,4 +1,4 @@
-import { ApiError } from "./client";
+import { ApiError, readableApiError } from "./client";
 import type { ModelKind, ModelsState } from "./types";
 
 async function requestModels(url: string, method: "GET" | "POST" | "DELETE"): Promise<ModelsState> {
@@ -11,8 +11,7 @@ async function requestModels(url: string, method: "GET" | "POST" | "DELETE"): Pr
   }
   if (response.ok) return response.json() as Promise<ModelsState>;
   const detail = await response.json().then((body) => body?.detail, () => null);
-  const message = typeof detail === "string" ? detail : Array.isArray(detail) ? detail[0]?.msg : null;
-  throw new ApiError(message ?? `Something went wrong (${response.status})`, response.status);
+  throw new ApiError(readableApiError(response.status, detail), response.status);
 }
 
 const modelUrl = (kind: ModelKind, id: string) =>

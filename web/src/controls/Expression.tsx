@@ -5,6 +5,26 @@ import { Slider } from "../ui/ui";
 
 const COLUMNS = 5;
 
+export function expressionArrowIndex(index: number, key: string, length: number, columns: number): number {
+  if (length <= 0 || columns <= 0) return -1;
+  const current = Math.min(length - 1, Math.max(0, index));
+  const row = Math.floor(current / columns), column = current % columns;
+  const rows = Math.ceil(length / columns);
+  if (key === "ArrowLeft") {
+    const start = row * columns;
+    return current === start ? Math.min(start + columns, length) - 1 : current - 1;
+  }
+  if (key === "ArrowRight") {
+    const end = Math.min((row + 1) * columns, length) - 1;
+    return current === end ? row * columns : current + 1;
+  }
+  if (key === "ArrowUp" || key === "ArrowDown") {
+    const nextRow = (row + (key === "ArrowDown" ? 1 : rows - 1)) % rows;
+    return Math.min(nextRow * columns + column, Math.min((nextRow + 1) * columns, length) - 1);
+  }
+  return current;
+}
+
 type Choice = { id: SwapOptions["expression"]; emoji: string; label: string };
 
 const CHOICES: Choice[] = [
@@ -37,24 +57,14 @@ export function Expression({ options }: { options: SwapOptions }) {
   };
 
   const selectedIndex = Math.max(0, CHOICES.findIndex((choice) => choice.id === options.expression));
-  const rows = CHOICES.length / COLUMNS;
-
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const row = Math.floor(index / COLUMNS);
-    const column = index % COLUMNS;
     let next: number;
     switch (event.key) {
       case "ArrowLeft":
-        next = row * COLUMNS + ((column + COLUMNS - 1) % COLUMNS);
-        break;
       case "ArrowRight":
-        next = row * COLUMNS + ((column + 1) % COLUMNS);
-        break;
       case "ArrowUp":
-        next = ((row + rows - 1) % rows) * COLUMNS + column;
-        break;
       case "ArrowDown":
-        next = ((row + 1) % rows) * COLUMNS + column;
+        next = expressionArrowIndex(index, event.key, CHOICES.length, COLUMNS);
         break;
       case "Home":
         next = 0;

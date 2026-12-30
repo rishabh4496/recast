@@ -69,7 +69,7 @@ function Editor({ target, viewport, stage }: { target: Target; viewport: Viewpor
   const [split, setSplit] = useState(50);
   const [peek, setPeek] = useState(false);
   const [loupe, setLoupe] = useState(false);
-  const still = useStill(target);
+  const still = useStill(target, viewport);
   const livePreview = useStore((s) => s.livePreview), setLivePreview = useStore((s) => s.setLivePreview);
   const paintMode = useStore((s) => s.paintMode), setPaintMode = useStore((s) => s.setPaintMode);
   const setComparing = useStore((s) => s.setComparing);

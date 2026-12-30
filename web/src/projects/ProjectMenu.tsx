@@ -80,7 +80,14 @@ export function ProjectMenu() {
             </header>
 
             <div className="project-menu-tools">
-              <form className="project-name-form" onSubmit={(event) => { event.preventDefault(); void saveAs(saveName); setSaveName(""); saveField.current?.focus(); }}>
+              <form className="project-name-form" onSubmit={(event) => {
+                event.preventDefault();
+                const submitted = saveName;
+                void saveAs(submitted).then((saved) => {
+                  if (saved) setSaveName((current) => current === submitted ? "" : current);
+                  saveField.current?.focus();
+                });
+              }}>
                 <label htmlFor="project-save-name">Save as</label>
                 <input id="project-save-name" ref={saveField} value={saveName} maxLength={120} placeholder="Name this project" onChange={(event) => setSaveName(event.target.value)} />
                 <Button type="submit" emoji={"\u2795"} disabled={!saveName.trim()}>Save a copy</Button>

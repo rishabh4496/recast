@@ -14,28 +14,69 @@ const isCrisp = (viewport: Viewport) => viewport.view.zoom >= 3;
 /** Width of the picture area: two pictures and a gap when they are side by side. */
 export const planeWidth = (target: Target, mode: Mode) => (mode === "side" ? target.width * 2.03 : target.width);
 
-/** The original frame, once decoded. Loads one at a time and always continues with the newest wish, so scrubbing stays live. */
-export function useStill(target: Target | null): Still | null {
+/** The original frame, once decoded. Each new frame aborts the previous request so scrubbing stays live. */
+export function useStill(target: Target | null, viewport: Viewport): Still | null {
   const frame = useStore((s) => (s.playing ? -1 : s.frame));
+  const width = useView(viewport, (view) => target ? Math.min(target.width, Math.ceil((view.box.width > 1 ? view.box.width : target.width) / view.view.zoom)) : 1);
   const [still, setStill] = useState<Still | null>(null);
-  const wish = useRef<Still | null>(null), busy = useRef(false);
+  const current = useRef<Still | null>(null);
+  const failedKey = useRef<string | null>(null);
   useEffect(() => {
-    if (!target || frame < 0) return;
-    wish.current = { url: frameUrl(target.id, frame), key: keyOf(target.id, frame) };
+    const key = target && frame >= 0 ? keyOf(target.id, frame) : null;
+    if (!target || key === null) {
+      if (current.current) URL.revokeObjectURL(current.current.url);
+      current.current = null;
+      setStill(null);
+      return;
+    }
+    if (current.current?.key !== key) {
+      if (current.current) URL.revokeObjectURL(current.current.url);
+      current.current = null;
+      setStill(null);
+    }
+    const controller = new AbortController();
+    let pendingUrl: string | null = null;
     const load = async () => {
-      const wanted = wish.current;
-      if (busy.current || !wanted) return;
-      busy.current = true;
-      const image = new Image();
-      image.src = wanted.url;
-      const loaded = await image.decode().then(() => true, () => false);
-      busy.current = false;
-      if (loaded) setStill(wanted);
-      if (wish.current !== wanted) void load();
+      try {
+        const response = await fetch(frameUrl(target.id, frame, width), { signal: controller.signal });
+        if (!response.ok) throw new Error(`Frame request failed (${response.status})`);
+        pendingUrl = URL.createObjectURL(await response.blob());
+        const image = new Image();
+        image.src = pendingUrl;
+        await image.decode();
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(pendingUrl);
+          pendingUrl = null;
+          return;
+        }
+        const next = { url: pendingUrl, key };
+        if (current.current && current.current.url !== next.url) URL.revokeObjectURL(current.current.url);
+        current.current = next;
+        setStill(next);
+        pendingUrl = null;
+      } catch (error) {
+        if (pendingUrl) URL.revokeObjectURL(pendingUrl);
+        if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) return;
+        if (current.current?.key !== key) {
+          if (current.current) URL.revokeObjectURL(current.current.url);
+          current.current = null;
+          setStill(null);
+        }
+        if (failedKey.current !== key) {
+          failedKey.current = key;
+          useStore.getState().toast("Could not load this frame. Try another frame.", "error");
+        }
+      }
     };
     void load();
-  }, [target, frame]);
-  return still?.key.startsWith(`${target?.id}:`) ? still : null;
+    return () => { controller.abort(); if (pendingUrl) URL.revokeObjectURL(pendingUrl); };
+  }, [target?.id, target?.width, frame, width]);
+  useEffect(() => () => {
+    if (current.current) URL.revokeObjectURL(current.current.url);
+    current.current = null;
+  }, []);
+  const key = target && frame >= 0 ? keyOf(target.id, frame) : null;
+  return key !== null && still?.key === key ? still : null;
 }
 
 export function Picture({ target, still, mode, split, onSplit, peek, viewport }: {
@@ -76,7 +117,9 @@ function Swap({ targetId, hidden, clip }: { targetId: string; hidden: boolean; c
   const preview = useStore((s) => s.preview);
   const current = useStore((s) => !s.playing && s.preview.key === keyOf(targetId, s.frame));
   const [shown, setShown] = useState<{ top: string | null; under: string | null; key: string | null }>({ top: null, under: null, key: null });
-  if (preview.url !== shown.top) setShown({ top: preview.url, under: preview.key === shown.key ? shown.top : null, key: preview.key });
+  useEffect(() => {
+    setShown((old) => preview.url === old.top ? old : { top: preview.url, under: preview.key === old.key ? old.top : null, key: preview.key });
+  }, [preview.url, preview.key]);
   if (!current || !shown.top) return null;
   return (
     <div className={`stage-swap${preview.loading ? " is-old" : ""}`} style={{ clipPath: clip, opacity: hidden ? 0 : undefined } as CSSProperties}>

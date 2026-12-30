@@ -2,7 +2,7 @@ import type {
   FacesetCheck, FacesetImport, Me, Night, Pairing, PhoneAccess, ProblemScan, SharedFolder, SharedList,
   About, Catalogue, EditJob, EditPart, EditRequest, Faceset, Job, JobRequest, Preset, PreviewTimings, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage, SwapOptions,
   Paint, ProjectRecord, ProjectSummary, OpenedProject, Sound, Target, TargetFace,
-  BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary,
+  BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary, SettingsPatch,
 } from "./types";
 
 const PREVIEW_CLIENT_ID =
@@ -16,6 +16,13 @@ export class ApiError extends Error {
   }
 }
 
+export function readableApiError(status: number, detail: unknown): string {
+  if (status === 422) return "Please check your input and try again.";
+  if (status >= 500) return "Recast hit a problem while handling that request. Try again.";
+  const message = typeof detail === "string" ? detail : Array.isArray(detail) ? detail[0]?.msg : null;
+  return typeof message === "string" ? message : `Something went wrong (${status})`;
+}
+
 async function request(url: string, init?: RequestInit) {
   let response: Response;
   try {
@@ -25,9 +32,8 @@ async function request(url: string, init?: RequestInit) {
     throw new ApiError("Recast's engine is not answering. Is it still running?", 0);
   }
   if (response.ok) return response;
-  const detail = await response.json().then((body) => body.detail, () => null);
-  const message = typeof detail === "string" ? detail : Array.isArray(detail) ? detail[0]?.msg : null;
-  throw new ApiError(message ?? `Something went wrong (${response.status})`, response.status);
+  const detail = await response.json().then((body) => body?.detail, () => null);
+  throw new ApiError(readableApiError(response.status, detail), response.status);
 }
 
 const get = <T>(url: string) => request(url).then((r) => r.json() as Promise<T>);
@@ -87,7 +93,8 @@ export const api = {
         }
       } catch { /* older servers may omit or return an invalid timing header */ }
     }
-    return { blob: await response.blob(), seconds: Number(response.headers.get("X-Swap-Seconds")), timings };
+    const rawSeconds = response.headers.get("X-Swap-Seconds");
+    return { blob: await response.blob(), seconds: rawSeconds === null ? undefined : Number(rawSeconds), timings };
   },
   jobs: () => get<Job[]>("/api/jobs"),
   /** All of the jobs are added, or none. */
@@ -196,7 +203,7 @@ export const api = {
   changePreset: ({ id, ...preset }: Preset) => send<Preset>("PUT", `/api/presets/${id}`, preset),
   deletePreset: (id: string) => send<void>("DELETE", `/api/presets/${id}`),
   settings: () => get<ServerSettings>("/api/settings"),
-  changeSettings: (patch: Partial<Omit<ServerSettings, "output_folder">>) => send<ServerSettings>("PATCH", "/api/settings", patch),
+  changeSettings: (patch: SettingsPatch) => send<ServerSettings>("PATCH", "/api/settings", patch),
   installFaster: () => send<ServerSettings>("POST", "/api/faster/install"),
   removeFaster: () => send<ServerSettings>("POST", "/api/faster/remove"),
   storage: () => get<Storage>("/api/storage"),
@@ -241,15 +248,20 @@ export const sharedFileUrl = (id: string, path: string, download = false) =>
   `/api/shared/${id}/file?${new URLSearchParams({ path, ...(download ? { download: "true" } : {}) })}`;
 
 /** Live events, reconnecting for as long as the page is open. */
-export function listen(onEvent: (event: ServerEvent) => void, onConnection: (connected: boolean) => void) {
+export function listen(onEvent: (event: ServerEvent) => void, onConnection: (connected: boolean) => void, onUnauthorized?: () => void) {
   let socket: WebSocket, timer = 0, closed = false;
   const connect = () => {
     socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/events`);
     socket.onopen = () => onConnection(true);
-    socket.onmessage = (message) => onEvent(JSON.parse(message.data));
-    socket.onclose = () => {
+    socket.onmessage = (message) => {
+      let event: ServerEvent;
+      try { event = JSON.parse(message.data) as ServerEvent; } catch { return; }
+      onEvent(event);
+    };
+    socket.onclose = (event) => {
       if (closed) return;
       onConnection(false);
+      if (event.code === 1008) { onUnauthorized?.(); return; }
       timer = window.setTimeout(connect, 1500);
     };
   };

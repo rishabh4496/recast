@@ -60,7 +60,7 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
   const effectSpeed = useStore((s) => s.prefs.effectSpeed);
   const effectStrength = useStore((s) => s.prefs.effectStrength);
   const hasMedia = useStore((s) => s.targetId !== null || s.viewing !== null);
-  const waiting = useStore((s) => s.preview.loading || s.findingFaces || s.uploading !== null);
+  const waiting = useStore((s) => s.preview.loading || s.scrubbing || s.findingFaces || s.uploading !== null);
   const job = useRunningJob();
   const { size, viewport, gl, invalidate } = useThree();
 
@@ -227,6 +227,7 @@ function SlowFrames({ rate }: { rate: number }) {
 
 export function Scene({ stage }: { stage: RefObject<HTMLElement | null> }) {
   const calm = useStore((s) => s.calm);
+  const previewBusy = useStore((s) => s.preview.loading || s.scrubbing);
   const busy = useRunningJob() !== null; // leave the graphics card to the engine
   const working = useStore((s) => s.targetId !== null || s.viewing !== null) || busy;
   const [hidden, setHidden] = useState(document.hidden);
@@ -252,7 +253,7 @@ export function Scene({ stage }: { stage: RefObject<HTMLElement | null> }) {
         gl={{ antialias: false, powerPreference: "low-power" }}
       >
         <SceneHost stage={stage} />
-        {!calm && !hidden && <SlowFrames rate={working ? 20 : 30} />}
+        {!calm && !hidden && !previewBusy && !busy && <SlowFrames rate={working ? 20 : 30} />}
       </Canvas>
     </div>
   );

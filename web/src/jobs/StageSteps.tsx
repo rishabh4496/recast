@@ -26,7 +26,7 @@ export function StageSteps({
   current,
   className,
 }: {
-  stages?: JobStage[];
+  stages?: JobStage[] | null;
   current?: StageId | null;
   className?: string;
 }) {

@@ -19,7 +19,7 @@ export function EngineSection() {
     : engine.state === "ready" ? (settings?.engine === "tensorrt"
       ? settings.faster_note === "on"
         ? "TensorRT RTX is active on the NVIDIA CUDA GPU."
-        : `TensorRT RTX is not active; swaps use CUDA. ${settings.faster_note}`
+        : `TensorRT RTX is not active; swaps use CUDA. ${settings.faster_note === "off" ? "Restart Recast to apply it." : "The faster engine could not start. Check Recast's engine log for details."}`
       : engine.provider ? `Swaps run on ${engine.provider}.` : "Ready for swaps.")
     : engine.message || "Loading the models.";
 
@@ -37,11 +37,15 @@ export function EngineSection() {
   };
 
   const [notice, setNotice] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
   const installed = settings?.faster_installed ?? false;
   const busy = settings?.faster_busy ?? false;
   useEffect(() => {
-    if (!busy) return;
-    const timer = setInterval(() => { void api.settings().then((s) => useStore.setState({ settings: s })).catch(() => undefined); }, 2000);
+    if (!busy) { setPollError(null); return; }
+    const timer = setInterval(() => {
+      void api.settings().then((s) => { useStore.setState({ settings: s }); setPollError(null); })
+        .catch(() => setPollError("Could not check the faster engine yet. Trying again."));
+    }, 2000);
     return () => clearInterval(timer);
   }, [busy]);
   const chooseEngine = (choice: "cuda" | "tensorrt") => {
@@ -75,7 +79,7 @@ export function EngineSection() {
           <div className="set-card set-stack">
             <Threads draft={draft} setDraft={setDraft} commit={commit} current={settings.threads} />
             <p className="set-hint">
-              How many frames are swapped side by side. 2 is normal. More can be faster, but each one needs its own share of graphics memory.
+              How many frames are swapped side by side. {NORMAL_THREADS} is normal. More can be faster, but each one needs its own share of graphics memory.
             </p>
             <div>
               <Button look="ghost" emoji="↩️" disabled={draft === NORMAL_THREADS && settings.threads === NORMAL_THREADS}
@@ -112,7 +116,10 @@ export function EngineSection() {
               </>
             )}
             {busy ? (
-              <p className="set-hint" role="status">Working on the faster engine. This can take a few minutes.</p>
+              <>
+                <p className="set-hint" role="status">Working on the faster engine. This can take a few minutes.</p>
+                {pollError && <p className="set-hint" role="alert">{pollError}</p>}
+              </>
             ) : installed ? (
               <div>
                 <Button look="ghost" emoji="🗑️" disabled={!settings.faster_can_remove} onClick={() => void changeFaster("remove")}>Remove faster engine</Button>
@@ -140,7 +147,7 @@ function engineLine(s: ServerSettings, installed: boolean) {
   if (!installed) return "Install the faster engine first. Until then Recast uses CUDA.";
   if (running) return "Swaps use the faster engine.";
   if (s.faster_note === "off") return "Applies after Recast restarts.";
-  return `Recast uses CUDA. Reason: ${s.faster_note}`;
+  return "The faster engine could not start. Recast uses CUDA. Check Recast's engine log for details.";
 }
 
 function EngineFact({ tone, label, line }: { tone: "ok" | "hot" | "bad"; label: string; line: string }) {
