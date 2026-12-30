@@ -115,13 +115,12 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def _tail_decode(path):
-    command = [
-        "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror",
-        "-sseof", "-2", "-i", str(path), "-map", "0:v:0", "-an", "-fps_mode", "passthrough",
-        "-f", "null", "-",
-    ]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False, **NO_WINDOW)
+def _tail_decode(path, full=False, timeout=120):
+    command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror"]
+    if not full:
+        command += ["-sseof", "-2"]
+    command += ["-i", str(path), "-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-f", "null", "-"]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False, **NO_WINDOW)
     # the null output complains about uneven frame times, which says nothing about the file
     detail = "\n".join(line for line in (result.stderr or "").splitlines()
                        if "non monotonically increasing dts" not in line).strip()
@@ -244,7 +243,13 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         else:
             fail("could not determine output duration and expected frame rate")
 
-        if actual_duration is not None and actual_duration <= _SHORT_COUNT_SECONDS:
+        # Matroska and WebM commonly omit nb_frames. Count their frames even
+        # when the render is long; trusting absent metadata rejects a good file.
+        needs_decoded_count = (
+            actual_duration is not None
+            and (actual_duration <= _SHORT_COUNT_SECONDS or output_video.get("frames") is None)
+        )
+        if needs_decoded_count:
             try:
                 counted = _probe(output_path, count_frames=True)
                 counted_video = counted.get("video")
@@ -296,9 +301,14 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
 
     if output_video is not None:
         try:
-            checks["tail_decode"], detail = _tail_decode(output_path)
+            # For long MP4s, nb_frames can remain plausible when a middle packet
+            # is corrupt. Decode the full render before publishing it.
+            full_decode = actual_duration is not None and actual_duration > _SHORT_COUNT_SECONDS
+            decode_timeout = max(120, actual_duration * 4 + 60) if full_decode else 120
+            checks["tail_decode"], detail = _tail_decode(output_path, full=full_decode, timeout=decode_timeout)
             if not checks["tail_decode"]:
-                fail("final 2 seconds did not decode cleanly" + (f": {detail}" if detail else ""))
+                scope = "output video" if full_decode else "final 2 seconds"
+                fail(f"{scope} did not decode cleanly" + (f": {detail}" if detail else ""))
         except Exception as exc:
             fail(f"final 2 seconds could not be decoded: {exc}")
     else:

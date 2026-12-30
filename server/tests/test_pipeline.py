@@ -135,6 +135,12 @@ class HandOverTest(unittest.TestCase):
         thread.join(5)
         self.assertEqual(got, [True])
 
+    def test_resume_warmup_frames_before_scan_are_never_skipped(self):
+        gate = Gate()
+        self.assertFalse(gate.skipped(-1))  # empty mask while the scan is still running
+        gate.decided(np.array([False, True, False]))
+        self.assertFalse(gate.skipped(-32))
+
 
 class StagesTest(unittest.TestCase):
     def test_report(self):

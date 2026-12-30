@@ -164,6 +164,11 @@ class Gate:
     def skipped(self, position):
         """Whether nobody is in this frame. Waits until Stage 1 knows; a frame
         it never decides is swapped."""
+        # Resume starts tracking a few checkpointed frames before mask_start to
+        # warm the tracker back up. Those frames predate the scan and must not
+        # index the mask from its end (or raise while the mask is still empty).
+        if position < 0:
+            return False
         with self.changed:
             while position >= len(self.mask) and not self.done and roop.globals.processing:
                 self.changed.wait(0.2)
