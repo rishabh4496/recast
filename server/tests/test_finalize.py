@@ -79,6 +79,42 @@ class FinalizeTest(unittest.TestCase):
         self.assertFalse(report["verified"])
         self.assertFalse(report["checks"]["frame_count"])
 
+    def test_long_mkv_and_webm_without_frame_metadata_pass(self):
+        for suffix, codec, extra in (
+            ("mkv", "libx264", ("-preset", "ultrafast", "-crf", "35")),
+            ("webm", "libvpx-vp9", ("-deadline", "realtime", "-cpu-used", "8", "-b:v", "0", "-crf", "45")),
+        ):
+            with self.subTest(container=suffix):
+                source = self.folder / f"long-source.{suffix}"
+                output = self.folder / f"long-output.{suffix}"
+                self._ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x48:rate=1:duration=121", "-an",
+                             "-c:v", codec, *extra, str(source))
+                shutil.copy2(source, output)
+                report = verify_output(source, output, 0, 121, False, 1)
+                self.assertTrue(report["verified"], report["errors"])
+                self.assertTrue(report["checks"]["frame_count"])
+
+    def test_corrupt_middle_of_long_mp4_fails_before_publish(self):
+        long_video = self.folder / "long.mp4"
+        corrupt = self.folder / "corrupt-long.mp4"
+        self._ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x48:rate=1:duration=121", "-an",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "35", "-g", "1",
+                     "-keyint_min", "1", "-sc_threshold", "0", str(long_video))
+        packets = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
+             "-show_entries", "packet=pos,size", "-of", "json", str(long_video)],
+            check=True, capture_output=True, text=True, timeout=30, **NO_WINDOW,
+        )
+        packet = json.loads(packets.stdout)["packets"][60]
+        contents = bytearray(long_video.read_bytes())
+        offset, size = int(packet["pos"]), int(packet["size"])
+        for position in range(offset + size // 3, min(offset + size // 3 + 64, offset + size)):
+            contents[position] ^= 0xFF
+        corrupt.write_bytes(contents)
+        report = verify_output(long_video, corrupt, 0, 121, False, 1)
+        self.assertFalse(report["verified"])
+        self.assertFalse(report["checks"]["tail_decode"])
+
     def test_draft_dimensions_use_the_small_render_size(self):
         source = self.folder / "large.mp4"
         draft = self.folder / "draft.mp4"
