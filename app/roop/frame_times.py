@@ -4,10 +4,12 @@ Phones and screen recorders do not take pictures at an even pace, so frame 300
 of a video with 30 frames per second may come at 11 seconds instead of 10. A
 jump of OpenCV reckons with the even pace and lands on another frame.
 """
+from dataclasses import dataclass
+from fractions import Fraction
+from functools import lru_cache
 import math
 import os
 import subprocess
-from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -15,6 +17,21 @@ import numpy as np
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 _SAFE_DEMUXERS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
 _INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _SAFE_DEMUXERS]
+
+
+@dataclass(frozen=True)
+class KeyIndex:
+    """Packet-level video timing and clean random-access keyframe index."""
+    pts: np.ndarray        # int64, display order, in time_base ticks
+    time_base: Fraction    # stream time_base (e.g. Fraction(1, 90000))
+    keys: np.ndarray       # display indices of packets with flag K
+    safe: np.ndarray       # subset of keys that are closed-GOP safe cut points
+    count: int             # decodable frames (D-flagged packets excluded)
+
+
+def key_index(path) -> KeyIndex | None:
+    """Cached :class:`KeyIndex` for *path*, preserving decode order for open-GOP detection."""
+    raise NotImplementedError("Implemented by WS-C")
 
 
 def _ffprobe(path, *what):

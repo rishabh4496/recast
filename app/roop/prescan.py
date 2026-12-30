@@ -7,9 +7,35 @@ where the shots begin, so that what was seen in one shot says nothing about the
 next one. A frame is left out only when the samples on both sides of it, in its
 own shot, found nobody. When in doubt a frame stays in.
 """
+from dataclasses import dataclass, field
 import numpy as np
 
 from roop import shots
+from roop.splice_plan import decode_rle, encode_rle
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    """Persisted Stage 1 prescan output for Smart-Splice planning and resume."""
+    mask: np.ndarray
+    cuts: list[int] = field(default_factory=list)
+    seen: dict[int, bool] = field(default_factory=dict)
+
+    def to_json(self) -> dict:
+        return {
+            "length": int(len(self.mask)),
+            "mask_rle": encode_rle(self.mask),
+            "cuts": [int(c) for c in self.cuts],
+            "seen": [[int(k), bool(v)] for k, v in sorted(self.seen.items())],
+        }
+
+    @classmethod
+    def from_json(cls, data: dict) -> "ScanResult":
+        length = int(data.get("length") or 0)
+        mask = decode_rle(data.get("mask_rle") or (), length)
+        cuts = [int(c) for c in (data.get("cuts") or ())]
+        seen = {int(k): bool(v) for k, v in (data.get("seen") or ())}
+        return cls(mask=mask, cuts=cuts, seen=seen)
 
 STRIDE_SECONDS = 0.25   # samples are this far apart,
 STRIDE_MAX = 8          # but never more frames than this
@@ -86,3 +112,11 @@ def scan(frames, has_face, total, fps, stopped=lambda: False, progress=None, cut
     if progress:
         progress(count, count)
     return mask, cuts.starts()
+
+
+def scan_video(path, frame_start: int, frame_end: int, fps: float, has_face,
+               *, long_side: int = 960, hw: str = "auto",
+               stopped=lambda: False, progress=None, cuts=None,
+               decided=None) -> ScanResult | None:
+    """Fast Stage 1 scan directly from *path* returning a :class:`ScanResult`."""
+    raise NotImplementedError("Implemented by WS-A")
