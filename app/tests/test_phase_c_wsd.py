@@ -22,23 +22,20 @@ from roop.trt import TensorRTSession
 
 
 class PhaseCWSd(unittest.TestCase):
-    def test_transnet_uses_fp32_and_needs_no_dynamic_profile(self):
+    def test_transnet_skips_incompatible_tensorrt_and_uses_plain_cuda(self):
         self.assertEqual(faster._input_shapes("transnetv2.onnx"), {})
         import tempfile
         import roop.globals
 
-        class Native:
-            pass
-
+        plain = object()
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, ".recast-setup-tensorrt.json").write_text("{}", encoding="utf-8")
             with mock.patch.object(roop.globals, "tensorrt_wanted", True), \
                     mock.patch.dict(os.environ, {"RECAST_TRT_PACKAGE_DIR": folder}), \
-                    mock.patch("roop.trt.TensorRTSession", return_value=Native()) as create:
-                session = faster.session("transnetv2.onnx", ["CUDAExecutionProvider"], lambda: None, folder)
-        self.assertIsInstance(session, faster._Fallback)
-        self.assertEqual(create.call_args.kwargs["precision"], "FP32")
-        self.assertEqual(create.call_args.kwargs["input_shapes"], {})
+                    mock.patch("roop.trt.TensorRTSession") as create:
+                session = faster.session("transnetv2.onnx", ["CUDAExecutionProvider"], lambda: plain, folder)
+        self.assertIs(session, plain)
+        create.assert_not_called()
 
     def test_fallback_runs_pooled_session_concurrently(self):
         barrier = threading.Barrier(2)

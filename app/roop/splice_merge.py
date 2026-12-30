@@ -164,7 +164,7 @@ def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output
     if kx is None:
         raise RuntimeError("source packet timing is unavailable")
     report = SpliceReport(plan.mode, plan.reason, plan.copied_frames, plan.encoded_frames, plan.ai_frames,
-                          seams=[one.end for left, one in zip(plan.segments, plan.segments[1:])
+                          seams=[left.end for left, one in zip(plan.segments, plan.segments[1:])
                                  if left.kind != one.kind], sample_entry=encoder.sample_entry_tag,
                           copy_ranges=[(s.first, s.end) for s in plan.copy_segments()],
                           encode_ranges=[(s.first, s.end) for s in plan.encode_segments()])
@@ -404,7 +404,7 @@ def _make_encode_piece(source, segment, source_part, destination, kx, encoder, q
                 "-vf", ",".join(filters), "-fps_mode", "passthrough",
                 "-enc_time_base", f"{kx.time_base.numerator}/{kx.time_base.denominator}",
                 "-c:v", encoder.codec, *quality_args(encoder.codec, quality, (encoder.width, encoder.height)),
-                "-pix_fmt", encoder.pix_fmt, "-flags", "+cgop", "-g", "300", "-keyint_min", "1", "-sc_threshold", "0"]
+                "-pix_fmt", encoder.pix_fmt, "-bf", "0", "-flags", "+cgop", "-g", "300", "-keyint_min", "1", "-sc_threshold", "0"]
         args += _color_args({"color_range": encoder.color_range, "color_space": encoder.color_space,
                              "color_transfer": encoder.color_transfer, "color_primaries": encoder.color_primaries})
         if encoder.codec_family == "hevc" and not encoder.codec.endswith("_nvenc"):
@@ -725,18 +725,24 @@ def _retime_filter(part_path, segment, source_path, kx):
     if len(source_segment) != segment.length:
         raise RuntimeError(f"source timing has {len(source_segment)} packets for segment length {segment.length}")
     # setts receives packets in decode order. Map each encoded packet's PTS to
-    # presentation rank, then assign the exact source PTS and monotonic source
-    # DTS values in their respective orders.
+    # presentation rank, and compute strictly monotonic DTS values that always
+    # satisfy dts <= pts even when the encoded part has B-frame reordering that
+    # the source lacked (otherwise MP4 muxers clamp pts up to dts).
     part_order = np.argsort(np.asarray([row["pts"] for row in part_rows], dtype=np.int64), kind="stable")
     packet_to_display = np.empty(len(part_order), dtype=np.int64)
     packet_to_display[part_order] = np.arange(len(part_order), dtype=np.int64)
     source_pts = [row["pts"] for row in source_segment]
-    source_dts_decode = [row["dts"] for row in source_rows
-                         if first_pts <= row["pts"] and (segment.end >= kx.count or row["pts"] < int(kx.pts[segment.end]))]
-    if len(source_dts_decode) != segment.length:
-        source_dts_decode = [row["dts"] for row in source_segment]
     pts_for_decode = [source_pts[int(packet_to_display[index])] for index in range(segment.length)]
+    max_lead = max(0, max(index - int(packet_to_display[index]) for index in range(segment.length)))
+    if max_lead == 0:
+        dts_for_decode = list(pts_for_decode)
+    else:
+        first_step = max(1, source_pts[1] - source_pts[0]) if segment.length > 1 else 1
+        dts_for_decode = [
+            source_pts[0] - (max_lead - index) * first_step if index < max_lead else source_pts[index - max_lead]
+            for index in range(segment.length)
+        ]
     pts_expr = _lookup_expr(pts_for_decode)
-    dts_expr = _lookup_expr(source_dts_decode)
+    dts_expr = _lookup_expr(dts_for_decode)
     return (f"setts=pts={pts_expr}:dts={dts_expr}:time_base={source_base.numerator}/{source_base.denominator}:"
             "prescale=1")

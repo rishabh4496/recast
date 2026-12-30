@@ -20,6 +20,10 @@ def session(model_path, providers, make_plain, folder):
         return make_plain()
     if not any(_name(p) == "CUDAExecutionProvider" for p in providers):
         return make_plain()
+    model_name = os.path.basename(model_path).lower()
+    if model_name.startswith("transnetv2"):
+        # TransNetV2 uses opset-17 ScatterElements(reduction="add"), which TensorRT-RTX 1.8 does not parse.
+        return make_plain()
     package_dir = os.environ.get("RECAST_TRT_PACKAGE_DIR", folder)
     runtime_module = os.environ.get("RECAST_TRT_RUNTIME_MODULE", "tensorrt_rtx")
     if not os.path.isfile(os.path.join(package_dir, ".recast-setup-tensorrt.json")):
@@ -28,8 +32,7 @@ def session(model_path, providers, make_plain, folder):
     saved = list(sys.path)
     try:
         from roop.trt import TensorRTSession  # Luna's native session; imported only here
-        model_name = os.path.basename(model_path).lower()
-        precision = ("FP32" if model_name.startswith(("inswapper_128", "transnetv2"))
+        precision = ("FP32" if model_name.startswith("inswapper_128")
                      else getattr(roop.globals, "tensorrt_precision", "MIXED"))
         fast = TensorRTSession(model_path, precision=precision, package_dir=package_dir,
                                cache_dir=os.path.join(package_dir, "cache"), runtime_module=runtime_module,

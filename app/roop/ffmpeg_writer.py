@@ -157,17 +157,19 @@ class FFMPEG_VideoWriter:
             #'-preset', preset,
         ])
         if encoder_settings is not None:
+            repeat = 1 if encoder_settings.in_band_ps else 0
             if encoder_settings.codec_family == "hevc":
                 if codec.endswith("_nvenc"):
                     cmd.extend(['-forced-idr', '1', '-force_key_frames', 'expr:eq(n,0)'])
                 else:
-                    cmd.extend(['-x265-params', 'open-gop=0:repeat-headers=1'])
+                    cmd.extend(['-x265-params', f'open-gop=0:repeat-headers={repeat}'])
             elif encoder_settings.codec_family == "h264":
                 if codec.endswith("_nvenc"):
                     cmd.extend(['-forced-idr', '1', '-force_key_frames', 'expr:eq(n,0)'])
                 else:
-                    cmd.extend(['-x264-params', 'open-gop=0:repeat-headers=1'])
-            cmd.extend(['-g', '300', '-keyint_min', '1', '-sc_threshold', '0'])
+                    cmd.extend(['-x264-params', f'open-gop=0:repeat-headers={repeat}'])
+            # Closed-GOP without B-frames keeps DTS == PTS at Smart-Splice seams.
+            cmd.extend(['-bf', '0', '-g', '300', '-keyint_min', '1', '-sc_threshold', '0'])
             cmd.extend(list(encoder_settings.extra_args or ()))
         if ffmpeg_params is not None:
             cmd.extend(ffmpeg_params)

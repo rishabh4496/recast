@@ -37,21 +37,18 @@ def _video_info(path):
 def _run(engine, source, face_path, output_root, mode, codec, quality):
     from server.options import SwapOptions
 
-    fps, count, first = _video_info(source)
+    fps, count, _first = _video_info(source)
     face_image = cv2.imread(str(face_path))
     if face_image is None:
         raise RuntimeError(f"Could not read source face image {face_path}")
-    detected_sources = engine.sources_from_pictures([face_image])
+    detected_sources = engine.source_from_pictures([face_image])
     if not detected_sources:
         raise RuntimeError(f"No usable face was found in {face_path}")
     face_sets = [one[0] for one in detected_sources]
-    target_faces = engine.detect(first)
-    if not target_faces:
-        raise RuntimeError(f"No target face was found in the first frame of {source}")
 
-    options = SwapOptions(enhancer="none", mask="none", skip_faceless=True,
-                          no_face="keep", video_codec=codec, video_quality=quality)
-    engine.g.splice_mode = mode
+    options = SwapOptions(mode="all", enhancer="none", mask="none", skip_faceless=True,
+                          no_face="keep", video_codec=codec, video_quality=quality,
+                          splice_mode=mode)
     stage_times, started = {}, {}
 
     def on_stage(stage, state, progress=None, detail="", stats=None):
@@ -66,7 +63,7 @@ def _run(engine, source, face_path, output_root, mode, codec, quality):
     output_dir.mkdir(parents=True, exist_ok=True)
     begin = time.perf_counter()
     engine.run([(str(source), 0, count, fps, ())], str(output_dir), options,
-               face_sets, target_faces, lambda *_: None)
+               face_sets, [], lambda *_: None)
     elapsed = time.perf_counter() - begin
     manager = engine.core.process_mgr
     report = getattr(manager, "last_splice_report", None) or getattr(engine.g, "last_splice_report", None)
