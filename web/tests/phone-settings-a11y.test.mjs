@@ -89,8 +89,8 @@ test("overnight time fields show Off when empty and have readable names", () => 
   };
   const html = renderToStaticMarkup(createElement(NightCard, { night, onChange: async () => {} }));
 
-  assert.match(html, /aria-label="Pause the queue at \(time of day\)"/);
-  assert.match(html, /aria-label="Start the queue again at \(time of day\)"/);
+  assert.match(html, /aria-label="Pause at \(time of day\)"/);
+  assert.match(html, /aria-label="Start again at \(time of day\)"/);
   assert.equal((html.match(/class="ph-time-off"[^>]*>Off</g) ?? []).length, 2);
   assert.match(html, /<label for="ph-stop-at">Pause at<\/label>/);
   assert.doesNotMatch(html, /aria-label="ph-(stop|start)-at"/);

@@ -12,7 +12,7 @@ button { font-family: inherit; }
    Floating surfaces that sit over other content get an opaque ground of their own to stay readable without it. */
 :root[data-calm] { --blur: 0px; }
 :root[data-calm] *, :root[data-calm] *::before, :root[data-calm] *::after { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-:root[data-calm] :is(.menu-panel, .toast, .splitter-fold) { background: linear-gradient(var(--panel), var(--panel)), var(--bg); }
+:root[data-calm] :is(.menu-panel, .toast, .splitter-fold:not(:hover)) { background: linear-gradient(var(--panel), var(--panel)), var(--bg); }
 
 /* Whoever asks their system for less motion gets it, in Lite mode or not. */
 @media (prefers-reduced-motion: reduce) {

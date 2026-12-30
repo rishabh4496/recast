@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { api } from "./api/client";
 import type { Commit } from "./api/types";
 import { effects } from "./effects/effects";
@@ -7,6 +7,7 @@ import { useStore, type Page } from "./store";
 import { themes } from "./theme/themes";
 import { EffectCards, ThemeCards } from "./ui/Cards";
 import { Icon, type IconName } from "./ui/Icons";
+import { Menu } from "./ui/Menu";
 import { Toggle } from "./ui/ui";
 import { ProjectMenu } from "./projects/ProjectMenu";
 import { commitTime } from "./settings/format";
@@ -32,8 +33,8 @@ export function TopBar() {
       <GpuMeter />
       <LayoutMenu />
       <LiteToggle />
-      <IconMenu icon="effect" group="Animation" label={effect.name} hint="Choose the animation" wide>{() => <EffectCards />}</IconMenu>
-      <IconMenu icon="theme" group="Theme" label={theme.name} hint="Choose the theme" wide>{() => <ThemeCards />}</IconMenu>
+      <Menu icon="effect" group="Animation" label={effect.name} hint="Choose the animation" wide>{() => <EffectCards />}</Menu>
+      <Menu icon="theme" group="Theme" label={theme.name} hint="Choose the theme" wide>{() => <ThemeCards />}</Menu>
     </header>
   );
 }
@@ -91,7 +92,7 @@ function Pages() {
 function LayoutMenu() {
   const layout = useStore((s) => s.layout), setLayout = useStore((s) => s.setLayout);
   return (
-    <IconMenu icon="layout" group="Layout" label="Layout" hint="Arrange the panels">
+    <Menu icon="layout" group="Layout" label="Layout" hint="Arrange the panels">
       {(close) => (
         <>
           <div className="cards cards-2" role="group" aria-label="Arrangements">
@@ -109,40 +110,7 @@ function LayoutMenu() {
           </div>
         </>
       )}
-    </IconMenu>
-  );
-}
-
-/**
- * A top bar button that opens a panel. Closes on Escape, on a click elsewhere, or when `children` calls `close`.
- * Like the shared Menu, but with a line icon, and a name for screen readers when the narrow bar hides the word.
- */
-function IconMenu({ icon, group, label, hint, wide, children }: {
-  icon: IconName; group: string; label: string; hint: string; wide?: boolean; children: (close: () => void) => ReactNode;
-}) {
-  const [open, setOpen] = useState(false);
-  const root = useRef<HTMLDivElement>(null), button = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (event: Event) => {
-      if (event instanceof KeyboardEvent) {
-        if (event.key !== "Escape") return;
-        button.current?.focus();
-      } else if (root.current?.contains(event.target as Node)) return;
-      setOpen(false);
-    };
-    addEventListener("pointerdown", close);
-    addEventListener("keydown", close);
-    return () => { removeEventListener("pointerdown", close); removeEventListener("keydown", close); };
-  }, [open]);
-  return (
-    <div className="menu" ref={root}>
-      <button ref={button} type="button" className="btn btn-soft menu-button" aria-expanded={open} aria-haspopup="true"
-        aria-label={group === label ? label : `${group}: ${label}`} title={hint} onClick={() => setOpen(!open)}>
-        <Icon name={icon} /><span className="menu-label">{label}</span>
-      </button>
-      {open && <div className={`menu-panel${wide ? " menu-wide" : ""}`}>{children(() => { setOpen(false); button.current?.focus(); })}</div>}
-    </div>
+    </Menu>
   );
 }
 

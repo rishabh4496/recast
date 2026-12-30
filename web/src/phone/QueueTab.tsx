@@ -355,7 +355,7 @@ export function NightCard({ night, onChange }: {
                 id="ph-stop-at"
                 type="time"
                 className="ph-input"
-                aria-label="Pause the queue at (time of day)"
+                aria-label="Pause at (time of day)"
                 value={epochToClockInput(night.stop_at)}
                 onChange={(e) => void onChange({ stop_at: clockInputToEpoch(e.target.value) })}
               />
@@ -388,7 +388,7 @@ export function NightCard({ night, onChange }: {
                 id="ph-start-at"
                 type="time"
                 className="ph-input"
-                aria-label="Start the queue again at (time of day)"
+                aria-label="Start again at (time of day)"
                 value={epochToClockInput(night.start_at)}
                 onChange={(e) => void onChange({ start_at: clockInputToEpoch(e.target.value) })}
               />

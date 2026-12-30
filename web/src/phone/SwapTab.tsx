@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from "react";
-import { api, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl } from "../api/client";
+import { api, ApiError, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl } from "../api/client";
 import { frameStart } from "../api/timing";
 import type { Catalogue, Faceset, Source, SwapOptions, Target, TargetFace } from "../api/types";
 import { CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
@@ -106,6 +106,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
         toast(list.length === 1 ? `Face ready: ${list[0].name}` : `Added ${list.length} faces`, "success");
       }
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) return;
       if (!(error instanceof DOMException && error.name === "AbortError")) {
         toast(error instanceof Error ? error.message : "Upload failed", "error");
       }

@@ -29,10 +29,10 @@ Components only use variables, never raw colours. Each theme sets, on `[data-the
 
 ## Accessibility floors
 
-- **Contrast ≥ 4.5:1** for text and for text on chips/badges, in every theme, on every ground (page background at its darkest stop, `--panel`, `--raise`, `--raise-2`). The seven light themes (Solar, Glacier, Candy, Sakura, Mint, Desert, Paper) were re-tuned for this (`--ink-2`, `--ink-3`, `--ok`, `--accent`, `--hot`, `--bad`); `.ctl-badge-ready` mixes `--ok` towards `--ink` to stay above the floor.
+- **Contrast ≥ 4.5:1** for body/secondary text and chips/badges across `--panel`, `--raise`, and `--raise-2` surfaces in every theme. The seven light themes (Solar, Glacier, Candy, Sakura, Mint, Desert, Paper) were re-tuned for this (`--ink-2`, `--ink-3`, `--ok`, `--accent`, `--hot`, `--bad`); `.ctl-badge-ready` mixes `--ok` towards `--ink` to stay above the floor.
 - **Touch targets** on the phone: interactive controls ≥ 44px, primary actions (swap, connect, confirm) ≥ 48px, ≥ 8px between neighbouring buttons or chips. Small round buttons draw a smaller circle inside a 44px tap area.
 - **Text**: nothing under 12px in the phone UI, including tab labels, badges, captions and fingerprints. Tab labels stay visible (the *Show tab labels* setting).
-- **Names**: icon-only or narrow-bar buttons carry an `aria-label` next to `title`. Decorative icons are `aria-hidden`. Empty time fields show "Off" and are named "Pause the queue at" / "Start the queue again at".
+- **Names**: icon-only or narrow-bar buttons carry an `aria-label` next to `title`. Decorative icons are `aria-hidden`. Empty time fields show "Off" and are named "Pause at (time of day)" / "Start again at (time of day)".
 - Focus rings use `--accent`; state is never colour-only (`aria-pressed`, `aria-current`).
 
 ## Iconography
