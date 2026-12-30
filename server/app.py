@@ -1370,8 +1370,11 @@ def create_app(engine=None, data_dir=None):
         saved.delete_preset(key)
 
     def settings_info():
+        faster_wanted = bool(getattr(getattr(engine, "g", None), "tensorrt_wanted", False))
+        faster_can_remove = engine.state != "starting" and engine.faster != "on" and not faster_wanted
         return {**saved.settings.model_dump(), "output_folder": str(saved.output), "faster_installed": installer.installed(),
-                "faster_busy": installer.busy(), "faster_note": engine.faster}
+                "faster_busy": installer.busy(), "faster_note": engine.faster,
+                "faster_can_remove": faster_can_remove}
 
     @app.get("/api/settings")
     def get_settings():
@@ -1400,8 +1403,10 @@ def create_app(engine=None, data_dir=None):
 
     @app.post("/api/faster/remove")
     def remove_faster():
-        if engine.faster == "on":
-            raise HTTPException(409, "Restart Recast before removing the faster engine")
+        if engine.state == "starting":
+            raise HTTPException(409, "Wait for the engine to finish starting before removing the faster engine")
+        if engine.faster == "on" or getattr(getattr(engine, "g", None), "tensorrt_wanted", False):
+            raise HTTPException(409, "Choose CUDA and restart Recast before removing the faster engine")
         try:
             installer.remove()
         except RuntimeError as exc:

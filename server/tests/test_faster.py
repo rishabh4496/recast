@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -211,6 +212,23 @@ class FasterRoutesTest(ApiCase):
         self.assertEqual(self.client.patch("/api/settings", json={"engine": "metal"}).status_code, 422)
         self.assertEqual(self.engine.engine_choice, "tensorrt")
 
+    def test_engine_settings_survive_restart_and_are_applied(self):
+        wanted = {"threads": 6, "keep_models": False, "engine": "tensorrt", "precision": "fp16"}
+        self.assertEqual(self.client.patch("/api/settings", json=wanted).status_code, 200)
+        from server.tests.test_api import FakeEngine, LOCAL
+        from server.app import create_app
+        from fastapi.testclient import TestClient
+        self.client.__exit__(None, None, None)
+        engine = FakeEngine()
+        self.client = TestClient(create_app(engine, self.dir.name), base_url=LOCAL)
+        self.client.__enter__()
+        while engine.state == "starting":
+            time.sleep(0.01)
+        self.assertEqual((engine.threads, engine.keep_models, engine.engine_choice, engine.precision),
+                         (6, False, "tensorrt", "fp16"))
+        settings = self.client.get("/api/settings").json()
+        self.assertEqual({key: settings[key] for key in wanted}, wanted)
+
     def test_install_and_remove_go_through_the_installer(self):
         with mock.patch.object(Faster, "install") as install, mock.patch.object(Faster, "remove") as remove:
             self.assertEqual(self.client.post("/api/faster/install").status_code, 200)
@@ -230,6 +248,27 @@ class FasterRoutesTest(ApiCase):
             self.assertEqual(self.client.post("/api/faster/install").status_code, 409)
             self.assertEqual(self.client.post("/api/faster/remove").status_code, 409)
         install.assert_not_called()
+        remove.assert_not_called()
+
+    def test_removal_is_blocked_when_live_engine_can_still_create_tensorrt_sessions(self):
+        self.engine.g.tensorrt_wanted = True
+        self.engine.faster = "not installed"
+        with mock.patch.object(Faster, "installed", return_value=True), mock.patch.object(Faster, "remove") as remove:
+            settings = self.client.get("/api/settings").json()
+            self.assertFalse(settings["faster_can_remove"])
+            response = self.client.post("/api/faster/remove")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("Choose CUDA and restart", response.json()["detail"])
+        remove.assert_not_called()
+
+    def test_removal_is_blocked_while_the_engine_is_starting(self):
+        self.engine.state = "starting"
+        with mock.patch.object(Faster, "remove") as remove:
+            settings = self.client.get("/api/settings").json()
+            self.assertFalse(settings["faster_can_remove"])
+            response = self.client.post("/api/faster/remove")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("finish starting", response.json()["detail"])
         remove.assert_not_called()
 
 

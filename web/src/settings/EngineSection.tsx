@@ -115,8 +115,11 @@ export function EngineSection() {
               <p className="set-hint" role="status">Working on the faster engine. This can take a few minutes.</p>
             ) : installed ? (
               <div>
-                <Button look="ghost" emoji="🗑️" disabled={settings.faster_note === "on"} onClick={() => void changeFaster("remove")}>Remove faster engine</Button>
-                {settings.faster_note === "on" && <p className="set-hint">Restart Recast before removing it.</p>}
+                <Button look="ghost" emoji="🗑️" disabled={!settings.faster_can_remove} onClick={() => void changeFaster("remove")}>Remove faster engine</Button>
+                {!settings.faster_can_remove && <p className="set-hint">
+                  {engine.state === "starting" ? "Wait for the engine to finish starting before removing it."
+                    : "Choose CUDA and restart Recast before removing the faster engine."}
+                </p>}
               </div>
             ) : (
               <div>

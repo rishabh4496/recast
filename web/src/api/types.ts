@@ -153,6 +153,7 @@ export type ServerSettings = {
   faster_installed: boolean; // the faster engine files are in place
   faster_busy: boolean; // installing or removing right now
   faster_note: string; // "on", "off", or why the faster engine is not used
+  faster_can_remove: boolean; // startup is settled and the engine cannot create TensorRT sessions
 };
 type Size = { count: number; bytes: number };
 export type Storage = { results: Size; uploads: Size; facesets: Size; models: Size; free: number };
