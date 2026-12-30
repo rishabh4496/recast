@@ -84,6 +84,7 @@ class MainActivity : AppCompatActivity() {
     private var pageDark: Boolean? = null   // what the page says about its theme
     private var mainFrameSslFailed = false
     private var mainFrameLoadFailed = false
+    private var renderCrashCount = 0
     private val io = Executors.newSingleThreadExecutor()
 
     private val notificationPermission = registerForActivityResult(
@@ -325,6 +326,7 @@ class MainActivity : AppCompatActivity() {
                 loadingBar.visibility = View.GONE
                 sendInsets()
                 if (!mainFrameLoadFailed && !mainFrameSslFailed) {
+                    renderCrashCount = 0
                     hideErrorOverlay()
                     checkForAppUpdatesOnLaunch()
                 }
@@ -445,7 +447,8 @@ class MainActivity : AppCompatActivity() {
         cm.setCookie(config.origin.baseUrl, SessionCookie.value(config.token)) { accepted ->
             cm.flush()
             runOnUiThread {
-                if (accepted && !isFinishing && !isDestroyed) onReady()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (accepted) onReady() else showUnreachableOverlay(config.origin.displayHost)
             }
         }
     }
@@ -814,24 +817,30 @@ class MainActivity : AppCompatActivity() {
             store.savePendingUpdateApk(null)
             return
         }
-        try {
-            val updater = GitHubUpdater(this)
-            val downloaded = updater.inspectApk(file)
-            val installed = updater.installedMetadata()
-            if (downloaded.versionCode <= installed.versionCode || !GitHubUpdatePolicy.signerMatches(downloaded, installed)) {
-                throw IllegalStateException(getString(R.string.update_cached_invalid))
+        io.execute {
+            val valid = try {
+                val updater = GitHubUpdater(this)
+                val downloaded = updater.inspectApk(file)
+                val installed = updater.installedMetadata()
+                downloaded.versionCode > installed.versionCode && GitHubUpdatePolicy.signerMatches(downloaded, installed)
+            } catch (_: Exception) {
+                false
             }
-        } catch (_: Exception) {
-            file.delete()
-            pendingUpdateInstall = null
-            store.savePendingUpdateApk(null)
-            Toast.makeText(this, R.string.update_cached_invalid, Toast.LENGTH_LONG).show()
-            return
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
-            pendingUpdateInstall = null
-            store.savePendingUpdateApk(null)
-            launchPackageInstaller(file)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (!valid) {
+                    file.delete()
+                    pendingUpdateInstall = null
+                    store.savePendingUpdateApk(null)
+                    Toast.makeText(this, R.string.update_cached_invalid, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
+                    pendingUpdateInstall = null
+                    store.savePendingUpdateApk(null)
+                    launchPackageInstaller(file)
+                }
+            }
         }
     }
 
@@ -949,6 +958,11 @@ class MainActivity : AppCompatActivity() {
             layoutParams ?: FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         configureWebView()
+        renderCrashCount++
+        if (renderCrashCount > 2) {
+            connection?.let { showUnreachableOverlay(it.origin.displayHost) }
+            return
+        }
         hideErrorOverlay()
         loadStartPage()
     }

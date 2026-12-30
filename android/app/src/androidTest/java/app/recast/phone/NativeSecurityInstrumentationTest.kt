@@ -3,6 +3,7 @@ package app.recast.phone
 import android.content.ClipData
 import android.content.Intent
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertFalse
@@ -12,6 +13,10 @@ import org.junit.runner.RunWith
 import java.io.ByteArrayInputStream
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(AndroidJUnit4::class)
 class NativeSecurityInstrumentationTest {
@@ -32,11 +37,18 @@ class NativeSecurityInstrumentationTest {
         val context = instrumentation.targetContext
         val origin = Origin("pc.local", 8601)
         var view: WebView? = null
+        val pageFinished = AtomicReference(CountDownLatch(1))
         instrumentation.runOnMainSync {
             view = WebView(context).apply {
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView, url: String?) {
+                        pageFinished.get().countDown()
+                    }
+                }
                 loadDataWithBaseURL("https://pc.local:8601/", "<html></html>", "text/html", "UTF-8", null)
             }
         }
+        assertTrue(pageFinished.get().await(5, TimeUnit.SECONDS))
         val webView = requireNotNull(view)
         val config = ConnectionConfig(origin, "0".repeat(64), "token", "device", "Phone")
         val bridge = RecastJsBridge(
@@ -51,11 +63,18 @@ class NativeSecurityInstrumentationTest {
         )
 
         try {
-            assertTrue(bridge.isCurrentPageTrusted())
+            val trusted = AtomicBoolean(false)
+            instrumentation.runOnMainSync { trusted.set(bridge.isCurrentPageTrusted()) }
+            assertTrue(trusted.get())
+
+            val secondLoad = CountDownLatch(1)
+            pageFinished.set(secondLoad)
             instrumentation.runOnMainSync {
                 webView.loadDataWithBaseURL("https://attacker.example/", "<html></html>", "text/html", "UTF-8", null)
             }
-            assertFalse(bridge.isCurrentPageTrusted())
+            assertTrue(secondLoad.await(5, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync { trusted.set(bridge.isCurrentPageTrusted()) }
+            assertFalse(trusted.get())
         } finally {
             bridge.shutdown()
             instrumentation.runOnMainSync { webView.destroy() }

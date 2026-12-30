@@ -152,8 +152,11 @@ class ConnectActivity : AppCompatActivity() {
             }
         }
 
-        intent.getStringExtra(EXTRA_MESSAGE)?.takeIf { it.isNotBlank() }?.let { showError(it) }
-        if (savedInstanceState != null) restoreScreenState(savedInstanceState)
+        if (savedInstanceState == null) {
+            intent.getStringExtra(EXTRA_MESSAGE)?.takeIf { it.isNotBlank() }?.let { showError(it) }
+        } else {
+            restoreScreenState(savedInstanceState)
+        }
         refreshPendingBanner()
     }
 
@@ -195,6 +198,8 @@ class ConnectActivity : AppCompatActivity() {
         }
         if (state.getBoolean(STATE_ERROR_VISIBLE)) {
             showError(state.getString(STATE_ERROR_TEXT).orEmpty())
+        } else {
+            hideError()
         }
     }
 
@@ -228,9 +233,10 @@ class ConnectActivity : AppCompatActivity() {
             showError(getString(R.string.err_invalid_address))
             return
         }
-        val code = Pinning.normalizeCode(codeInput.text?.toString())
+        val rawCode = codeInput.text?.toString().orEmpty()
+        val code = Pinning.normalizeCode(rawCode)
         if (code == null) {
-            showError(getString(R.string.err_missing_code))
+            showError(getString(if (rawCode.isBlank()) R.string.err_missing_code else R.string.err_bad_code_format))
             return
         }
 

@@ -195,15 +195,15 @@ class ShareReceiverActivity : AppCompatActivity() {
             var copiedCount = 0
             val existingNames = store.getPendingSharedFiles().map { it.name }.toMutableSet()
             val requestPrefix = "share_${requestId}_"
-            var availableSlots = (MAX_SAVED - existingNames.count { !it.startsWith(requestPrefix) }).coerceAtLeast(0)
-            for (uri in uris.take(availableSlots)) {
+            val availableSlots = (MAX_SAVED - existingNames.count { !it.startsWith(requestPrefix) }).coerceAtLeast(0)
+            uris.take(availableSlots).forEachIndexed { index, uri ->
                 try {
                     val originalName = queryDisplayName(uri) ?: "shared_${System.currentTimeMillis()}"
                     val safeName = Pinning.sanitizeFileName(originalName, "shared_${System.currentTimeMillis()}")
-                    val savedName = "$requestPrefix$safeName"
+                    val savedName = "${requestPrefix}${index}_$safeName"
                     if (savedName in existingNames) {
                         copiedCount++
-                        continue
+                        return@forEachIndexed
                     }
                     contentResolver.openInputStream(uri)?.use { input ->
                         PendingShareFiles.copyAtomically(dir, savedName) { output ->
@@ -218,7 +218,6 @@ class ShareReceiverActivity : AppCompatActivity() {
                     }?.let {
                         copiedCount++
                         existingNames.add(savedName)
-                        availableSlots--
                     }
                 } catch (_: Exception) {
                     // Atomic copies remove temporary files on ordinary failures. A process-killed

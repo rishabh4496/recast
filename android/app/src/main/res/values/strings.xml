@@ -35,6 +35,7 @@
     <string name="err_invalid_qr">That QR code is not a Recast pairing code.</string>
     <string name="err_invalid_address">Enter a valid HTTPS address, like 192.168.1.5:8601.</string>
     <string name="err_missing_code">Enter the pairing code shown on your computer.</string>
+    <string name="err_bad_code_format">Enter the 8-character pairing code shown on your computer.</string>
     <string name="err_unreachable">Could not reach your computer. Check your Wi-Fi, Recast, and Windows Firewall on port 8601.</string>
     <string name="err_pin_mismatch">This computer\'s security key does not match the one you paired with. It may be a different computer or a new certificate.</string>
     <string name="err_pair_failed">Could not connect: %1$s</string>

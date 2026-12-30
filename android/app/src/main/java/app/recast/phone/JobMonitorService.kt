@@ -21,7 +21,7 @@ class JobMonitorService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val running = AtomicBoolean(false)
-    private val trackedActiveIds = HashSet<String>()
+    private val trackedActiveIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var consecutiveErrors = 0
     private lateinit var store: SecureStore
 
@@ -217,6 +217,7 @@ class JobMonitorService : Service() {
 
     private fun stopCleanly() {
         running.set(false)
+        trackedActiveIds.clear()
         mainHandler.removeCallbacksAndMessages(null)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

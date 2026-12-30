@@ -15,6 +15,10 @@ internal object PendingShareFiles {
         if (!directory.exists() && !directory.mkdirs()) {
             throw IOException("Could not create pending share directory")
         }
+        val canonicalDir = directory.canonicalFile
+        if (File(directory, fileName).canonicalFile.parentFile != canonicalDir) {
+            throw IOException("Shared file destination is outside the pending directory")
+        }
         val temporary = File.createTempFile(TEMP_PREFIX, TEMP_SUFFIX, directory)
         try {
             FileOutputStream(temporary).use { output ->
@@ -23,7 +27,7 @@ internal object PendingShareFiles {
                 output.fd.sync()
             }
             val destination = uniqueFile(directory, fileName)
-            if (destination.canonicalFile.parentFile != directory.canonicalFile) {
+            if (destination.canonicalFile.parentFile != canonicalDir) {
                 throw IOException("Shared file destination is outside the pending directory")
             }
             if (!temporary.renameTo(destination)) throw IOException("Could not save shared file")

@@ -72,19 +72,29 @@ class UploadService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        val gate = runGates[startId]
-        val requestId = requestIds[startId]
-        if (gate?.claimTerminal() == true) {
-            val message = getString(R.string.notif_upload_timeout_body)
-            UploadTimeoutReport.send(
-                message = message,
-                notifyFailure = ::notifyFailure,
-                emitDone = { success, error -> requestId?.let { emitDone(it, success, error) } }
-            )
+        val message = getString(R.string.notif_upload_timeout_body)
+        var notified = false
+        for ((id, gate) in runGates.entries.toList()) {
+            val requestId = requestIds.remove(id)
+            runGates.remove(id)
+            if (gate.claimTerminal()) {
+                UploadTimeoutReport.send(
+                    message = message,
+                    notifyFailure = { text ->
+                        if (!notified) {
+                            notified = true
+                            notifyFailure(text)
+                        }
+                    },
+                    emitDone = { success, error -> requestId?.let { emitDone(it, success, error) } }
+                )
+            }
         }
-        runGates.remove(startId)
-        requestIds.remove(startId)
-        finishService(startId)
+        pendingStartIds.clear()
+        pendingFileStartIds.clear()
+        pendingFilesActive.set(false)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -263,8 +273,9 @@ class UploadService : Service() {
 
     private fun finishService(startId: Int) {
         pendingStartIds.remove(startId)
-        pendingFileStartIds.remove(startId)
-        if (pendingFileStartIds.isEmpty()) pendingFilesActive.set(false)
+        if (pendingFileStartIds.remove(startId) && pendingFileStartIds.isEmpty()) {
+            pendingFilesActive.set(false)
+        }
         if (pendingStartIds.isEmpty()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
