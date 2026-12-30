@@ -16,6 +16,7 @@ const PAGES: { id: Page; icon: IconName; label: string }[] = [
   { id: "studio", icon: "studio", label: "Studio" },
   { id: "editor", icon: "editor", label: "Editor" },
   { id: "batch", icon: "batch", label: "Batch" },
+  { id: "convert", icon: "convert", label: "Convert" },
   { id: "facesets", icon: "facesets", label: "Face sets" },
   { id: "settings", icon: "settings", label: "Settings" },
 ];
@@ -76,6 +77,7 @@ function Pages() {
   const page = useStore((s) => s.page), setPage = useStore((s) => s.setPage);
   const busy = useStore((s) => s.queue.order.length + (s.jobs.some((job) => job.state === "running") ? 1 : 0));
   const editing = useStore((s) => s.edits.filter((edit) => edit.state === "running" || edit.state === "queued").length);
+  const converting = useStore((s) => s.converts.filter((job) => job.state === "running" || job.state === "queued").length);
   return (
     <nav className="pages" aria-label="Pages">
       {PAGES.map((item) => (
@@ -83,6 +85,7 @@ function Pages() {
           <Icon name={item.icon} size={18} /><span>{item.label}</span>
           {item.id === "batch" && busy > 0 && <b aria-label={`${busy} in the queue`}>{busy}</b>}
           {item.id === "editor" && editing > 0 && <b aria-label={`${editing} being made`}>{editing}</b>}
+          {item.id === "convert" && converting > 0 && <b aria-label={`${converting} conversions active`}>{converting}</b>}
         </button>
       ))}
     </nav>

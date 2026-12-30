@@ -4,6 +4,7 @@ import type { Result } from "../api/types";
 import { useEditor } from "../editor/store";
 import { ProblemFinder } from "../problems/ProblemFinder";
 import { useStore } from "../store";
+import { Icon } from "../ui/Icons";
 import { Button, IconButton } from "../ui/ui";
 import { MiniMap, ZoomBar } from "./ViewTools";
 import type { Viewport } from "./viewport";
@@ -88,6 +89,8 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
             onClick={() => void again(() => useStore.getState().swapResult(result.name))} />
           {result.kind === "video" && <Button look={problemsOpen ? "soft" : "ghost"} emoji="🔎" aria-pressed={problemsOpen}
             onClick={() => setProblemsOpen((open) => !open)}>Find problems</Button>}
+          {result.kind === "video" && <Button look="ghost" className="stage-compress" title="Shrink this video in Convert"
+            onClick={() => useStore.getState().openInConverter("result", result.name)}><Icon name="convert" size={17} />Compress</Button>}
           {asking ? (
             <>
               <Button look="soft" className="stage-danger" onClick={() => void remove(result.name)}>Delete for good</Button>

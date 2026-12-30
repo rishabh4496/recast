@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
  * They are decoration: the button next to them always carries the words.
  */
 export type IconName =
-  | "studio" | "editor" | "batch" | "facesets" | "settings"
+  | "studio" | "editor" | "batch" | "convert" | "facesets" | "settings"
   | "lite" | "layout" | "effect" | "theme"
   | "swap" | "files" | "queue" | "results";
 
@@ -14,6 +14,7 @@ const PATHS: Record<IconName, ReactNode> = {
   studio: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" /></>,
   editor: <><circle cx="6" cy="6.5" r="2.5" /><circle cx="6" cy="17.5" r="2.5" /><path d="M8 8l12 9M8 16l12-9" /></>,
   batch: <><path d="M12 3 3 8l9 5 9-5z" /><path d="M3 12.5l9 5 9-5M3 17l9 5 9-5" /></>,
+  convert: <><path d="M4 7h10a3 3 0 0 1 3 3v1" /><path d="m14 8 3 3 3-3" /><path d="M20 17H10a3 3 0 0 1-3-3v-1" /><path d="m10 16-3-3-3 3" /></>,
   facesets: <><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /><circle cx="12" cy="12.5" r="2" /><path d="M8 18c.5-2 2-3 4-3s3.5 1 4 3" /></>,
   settings: <><path d="M4 7h9M17 7h3M4 17h2M10 17h10" /><circle cx="15" cy="7" r="2" /><circle cx="8" cy="17" r="2" /></>,
   lite: <><path d="M20 4C10 4 5 9 5 16a3 3 0 0 0 3 3c7 0 12-5 12-15z" /><path d="M5 20l8-8" /></>,

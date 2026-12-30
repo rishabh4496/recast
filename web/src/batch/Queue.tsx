@@ -3,6 +3,7 @@ import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job } from "../api/types";
 import { useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
+import { isVideoFileName } from "../convert/helpers";
 import { StageReportSummary, StageSteps } from "../jobs/StageSteps";
 import { Overnight } from "./Overnight";
 
@@ -247,9 +248,13 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             <Button look="ghost" emoji="🧹" onClick={() => void forgetJob(job.id)}>Clear</Button>
           </>}
           {job.state === "done" && job.results.map((result, index) => (
-            <Button key={result} look="soft" emoji="🎬" onClick={() => { view(result); setPage("studio"); }}>
-              Open result{job.results.length > 1 ? ` ${index + 1}` : ""} in studio
-            </Button>
+            <span key={result} className="bat-result-actions" style={{ display: "contents" }}>
+              <Button look="soft" emoji="🎬" onClick={() => { view(result); setPage("studio"); }}>
+                Open result{job.results.length > 1 ? ` ${index + 1}` : ""} in studio
+              </Button>
+              {(job.items.some((item) => item.kind === "video") || isVideoFileName(result)) &&
+                <Button look="ghost" onClick={() => useStore.getState().openInConverter("result", result)}>Compress</Button>}
+            </span>
           ))}
         </div>
         {job.items.some((item) => item.kind === "video") && job.preview_frames > 0 && (

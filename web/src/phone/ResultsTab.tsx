@@ -6,6 +6,7 @@ import { useStore } from "../store";
 import { Button } from "../ui/ui";
 import { canShareFiles, saveFile, shareFile } from "./bridge";
 import { ConfirmSheet } from "./ConfirmSheet";
+import { ConvertSheet } from "./ConvertSheet";
 import { timeAgo } from "./format";
 import { useBackClose } from "./history";
 
@@ -15,6 +16,8 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
 }) {
   const results = useStore((s) => s.results);
   const jobs = useStore((s) => s.jobs);
+  const converts = useStore((s) => s.converts);
+  const cancelConvert = useStore((s) => s.cancelConvert);
   const swapResult = useStore((s) => s.swapResult);
   const deleteResult = useStore((s) => s.deleteResult);
   const fullJob = useStore((s) => s.fullJob);
@@ -25,9 +28,12 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   const [confirmDelete, setConfirmDelete] = useState<Result | null>(null);
   const [swappingFurther, setSwappingFurther] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [compressing, setCompressing] = useState<Result | null>(null);
 
   const openIndex = openName ? sorted.findIndex((r) => r.name === openName) : -1;
   const active = openIndex >= 0 ? sorted[openIndex] : null;
+  const activeConverts = converts.filter((job) => job.state === "queued" || job.state === "running").sort((a, b) => b.created - a.created);
+  const recentConvert = converts.filter((job) => job.state === "done").sort((a, b) => b.created - a.created)[0] ?? null;
 
   const refreshResults = useCallback(async () => {
     setRefreshing(true);
@@ -57,6 +63,21 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
 
   return (
     <div className="ph-tab-content ph-results">
+      {activeConverts.length > 0 && <section className="ph-convert-strip" aria-label="Video conversions in progress">
+        {activeConverts.map((job) => {
+          const percent = Math.round(Math.max(0, Math.min(1, job.progress)) * 100);
+          const stage = job.state === "queued" ? "Waiting to start" : job.stage === "analyzing" ? "Finding best quality…"
+            : job.stage === "encoding" ? "Compressing video…" : job.stage === "verifying" ? "Checking quality…" : "Compressing video…";
+          return <div className="ph-convert-progress" key={job.id}>
+            <div className="ph-convert-progress-top"><strong>{job.name}</strong><span>{stage} · {percent}%</span>
+              <button type="button" className="ph-convert-cancel" onClick={() => void cancelConvert(job.id)}>Cancel</button></div>
+            <div className="ph-convert-track" role="progressbar" aria-label={`${job.name} conversion progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+              <span style={{ width: `${percent}%` }} />
+            </div>
+          </div>;
+        })}
+      </section>}
+      {recentConvert && <p className="ph-convert-done" role="status"><strong>Compressed:</strong> {recentConvert.name} · {formatBytes(recentConvert.input_bytes)} → {recentConvert.output_bytes === null ? "Size unavailable" : formatBytes(recentConvert.output_bytes)}</p>}
       <section className="ph-card ph-results-shell">
         <header className="ph-card-head">
           <h2><span aria-hidden>✨</span> Results{sorted.length > 0 ? ` (${sorted.length})` : ""}</h2>
@@ -132,6 +153,7 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
             }
           }}
           onDelete={() => setConfirmDelete(active)}
+          onCompress={() => setCompressing(active)}
         />
       )}
 
@@ -151,6 +173,8 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
         }}
         onClose={() => setConfirmDelete(null)}
       />
+      <ConvertSheet open={Boolean(compressing)} onClose={() => setCompressing(null)} sourceKind="result"
+        sourceId={compressing?.name ?? ""} name={compressing?.name ?? "Video"} size={compressing?.size} />
     </div>
   );
 }
@@ -163,7 +187,7 @@ export function isPartial(name: string) {
 
 function ResultViewer({
   result, index, total, draftJob, swappingFurther,
-  onClose, onPrev, onNext, onSave, onShare, onSwapFurther, onFullQuality, onDelete,
+  onClose, onPrev, onNext, onSave, onShare, onSwapFurther, onFullQuality, onDelete, onCompress,
 }: {
   result: Result;
   index: number;
@@ -178,6 +202,7 @@ function ResultViewer({
   onSwapFurther: () => Promise<void>;
   onFullQuality: (jobId: string) => Promise<void>;
   onDelete: () => void;
+  onCompress: () => void;
 }) {
   useBackClose(true, onClose);
   const swipeStart = useRef<{ x: number; y: number } | null>(null);
@@ -255,6 +280,9 @@ function ResultViewer({
           </Button>
         )}
         <div className="ph-viewer-bar">
+          {result.kind === "video" && <button type="button" className="ph-act-btn" aria-label="Compress this video" onClick={onCompress}>
+            <span aria-hidden>⇣</span><span>Compress</span>
+          </button>}
           <button type="button" className="ph-act-btn" onClick={onSave}>
             <span aria-hidden>⬇️</span>
             <span>Save</span>

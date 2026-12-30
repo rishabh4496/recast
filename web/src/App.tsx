@@ -3,6 +3,7 @@ import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, type CSS
 import { Batch } from "./batch/Batch";
 import { Countdown } from "./batch/Countdown";
 import { Compare } from "./compare/Compare";
+import { Convert } from "./convert/Convert";
 import { Editor } from "./editor/Editor";
 import { Facesets } from "./facesets/Facesets";
 import { Studio } from "./layout/Studio";
@@ -49,7 +50,7 @@ export function App() {
         {page === "studio" ? <Studio stage={stage} /> : (
           <motion.main key={page} className="page" ref={stage} initial={{ opacity: 0, y: 26, rotateX: -5 }} animate={{ opacity: 1, y: 0, rotateX: 0 }}
             transition={{ duration: 0.4, ease: [0.2, 0.9, 0.25, 1] }}>
-            {page === "editor" ? <Editor /> : page === "batch" ? <Batch /> : page === "facesets" ? <Facesets /> : <Settings />}
+            {page === "editor" ? <Editor /> : page === "batch" ? <Batch /> : page === "convert" ? <Convert /> : page === "facesets" ? <Facesets /> : <Settings />}
           </motion.main>
         )}
       </div>

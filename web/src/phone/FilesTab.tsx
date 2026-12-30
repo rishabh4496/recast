@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, sharedFileUrl, sharedThumbUrl } from "../api/client";
-import type { SharedFile, SharedFolder } from "../api/types";
+import type { SharedFile, SharedFolder, Target } from "../api/types";
 import { formatBytes } from "../settings/format";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
@@ -8,6 +8,7 @@ import { saveFile } from "./bridge";
 import { timeAgo } from "./format";
 import { pushBackStep } from "./history";
 import { Sheet } from "./Sheet";
+import { ConvertSheet } from "./ConvertSheet";
 
 type Location = { folder: SharedFolder; path: string };
 
@@ -41,7 +42,8 @@ export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void
   const [listError, setListError] = useState<string | null>(null);
 
   const [viewing, setViewing] = useState<{ folder: SharedFolder; path: string; entry: SharedFile } | null>(null);
-  const [openingAs, setOpeningAs] = useState<"target" | "source" | null>(null);
+  const [openingAs, setOpeningAs] = useState<"target" | "source" | "convert" | null>(null);
+  const [compressing, setCompressing] = useState<{ target: Target; size: number } | null>(null);
 
   // Track pushed history steps so navigating via UI cleans them up accurately.
   const backSteps = useRef<(() => void)[]>([]);
@@ -156,6 +158,20 @@ export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void
     } finally {
       setOpeningAs(null);
     }
+  };
+
+  const handleCompress = async () => {
+    if (!viewing || viewing.entry.kind !== "video") return;
+    setOpeningAs("convert");
+    try {
+      const res = await api.openShared(viewing.folder.id, viewing.path, "target");
+      if (!res.target) throw new Error("Could not open that video.");
+      acceptTargets([res.target]);
+      setCompressing({ target: res.target, size: viewing.entry.size });
+      setViewing(null);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "Could not open that video", "error");
+    } finally { setOpeningAs(null); }
   };
 
   const crumbs = loc ? splitCrumbs(loc.path) : [];
@@ -352,6 +368,9 @@ export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void
               {formatBytes(viewing.entry.size)} · {timeAgo(viewing.entry.modified)}
             </p>
             <div className="ph-viewer-actions">
+              {viewing.entry.kind === "video" && <Button look="soft" disabled={openingAs !== null} onClick={() => void handleCompress()}>
+                {openingAs === "convert" ? "Opening…" : "Compress"}
+              </Button>}
               {viewing.entry.kind !== "faceset" && (
                 <Button
                   look="solid"
@@ -384,6 +403,8 @@ export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void
           </div>
         )}
       </Sheet>
+      <ConvertSheet open={Boolean(compressing)} onClose={() => setCompressing(null)} sourceKind="target"
+        sourceId={compressing?.target.id ?? ""} name={compressing?.target.name ?? "Video"} size={compressing?.size} />
     </div>
   );
 }

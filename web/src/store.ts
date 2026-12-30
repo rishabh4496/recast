@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
-  Catalogue, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, PreviewTimings, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, SettingsPatch, Source, Stroke, SwapOptions, Target, TargetFace,
+  Catalogue, ConvertJob, ConvertRequest, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, PreviewTimings, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, SettingsPatch, Source, Stroke, SwapOptions, Target, TargetFace,
 } from "./api/types";
 import { usefulPaint } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
@@ -10,6 +10,8 @@ import { LAYOUT, type LayoutSizes } from "./layout/sizes";
 import { themes, type ThemeId } from "./theme/themes";
 import { onPhone } from "./phone/onPhone";
 import { acceptHdrEvent } from "./hdr/store";
+import { formatBytes } from "./settings/format";
+import { formatConvertRatio } from "./convert/helpers";
 
 export type Toast = { id: number; kind: "info" | "success" | "error"; text: string };
 export type Preview = {
@@ -18,7 +20,7 @@ export type Preview = {
   loading: boolean; error: string | null; seconds: number | null; timings: PreviewTimings | null;
 };
 export type Trim = [start: number, end: number]; // frames from 0, `end` exclusive
-export type Page = "studio" | "editor" | "batch" | "facesets" | "settings";
+export type Page = "studio" | "editor" | "batch" | "convert" | "facesets" | "settings";
 /** Everything about how one clip is swapped, apart from its trim. */
 export type Setup = { options: SwapOptions; sourceId: string | null };
 /** Choices about the app itself, kept in this browser. */
@@ -70,6 +72,7 @@ type State = {
   problems: Record<string, ProblemScan>; // result name -> what is wrong with it
   phonesChanged: number; // counts up when something about the phones is new
   jobs: Job[]; results: Result[]; viewing: string | null; // result shown on the stage instead of the target
+  converts: ConvertJob[]; convertSource: { kind: "target" | "result"; id: string } | null;
   uploading: "sources" | "targets" | null; findingFaces: boolean;
   themeId: ThemeId; calm: boolean; // calm: little or no motion
   toasts: Toast[];
@@ -103,6 +106,11 @@ type Actions = {
   /** The same, and show it in the Studio. */
   swapResult(name: string): Promise<void>;
   updateEdit(edit: EditJob): void;
+  updateConvert(job: ConvertJob): void;
+  openInConverter(kind: "target" | "result", id: string): void;
+  startConvert(req: ConvertRequest): Promise<ConvertJob | null>;
+  cancelConvert(id: string): Promise<void>;
+  forgetConvert(id: string): Promise<void>;
   removeTarget(id: string): Promise<void>;
   selectTarget(id: string): void;
   setFrame(frame: number, immediate?: boolean): void; // clamped to the target
@@ -760,7 +768,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     options: null, shared: null, setups: {}, skipped: {},
     presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
     prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, scrubbing: false, preview: NO_PREVIEW,
-    night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, uploading: null, findingFaces: false,
+    night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, converts: [], convertSource: null, uploading: null, findingFaces: false,
     themeId: themes.some((t) => t.id === savedTheme) ? savedTheme : themes[0].id,
     calm: saved("calm", matchMedia("(prefers-reduced-motion: reduce)").matches),
     toasts: [],
@@ -816,6 +824,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       const stopListening = listen(
         (event) => {
           if (event.type === "converting") return acceptHdrEvent(event);
+          if (event.type === "convert_job") return get().updateConvert(event.job);
           if (event.type === "job") return updateJob(event.job);
           if (event.type === "edit") return get().updateEdit(event.edit);
           if (event.type === "queue") return set({ queue: event.queue });
@@ -846,6 +855,7 @@ export const useStore = create<State & Actions>()((set, get) => {
           jobStoreSyncedAt = performance.now();
           set({
             engine: event.engine, jobs: event.jobs, queue: event.queue, edits: event.edits, night: event.night ?? null,
+            converts: event.converts ?? [],
             phonesChanged: get().phonesChanged + 1,
             problems: Object.fromEntries((event.problems ?? []).map((scan) => [scan.result, scan])),
           });
@@ -1028,6 +1038,39 @@ export const useStore = create<State & Actions>()((set, get) => {
         announce(`${edit.name} is ready 🎉`, get().prefs);
         api.results().then((results) => set({ results })).catch(fail);
       } else if (edit.state === "error") get().toast(edit.message, "error");
+    },
+    updateConvert(job) {
+      const before = get().converts.find((other) => other.id === job.id);
+      if (before && ["done", "error", "cancelled"].includes(before.state) && !["done", "error", "cancelled"].includes(job.state)) return;
+      set({ converts: [job, ...get().converts.filter((other) => other.id !== job.id)] });
+      if (job.state === "done" && before?.state !== "done") {
+        const after = job.output_bytes;
+        const ratio = after && after > 0 ? ` (${formatConvertRatio(job.input_bytes, after)})` : "";
+        const sizes = after === null ? "" : ` — ${formatBytes(job.input_bytes)} → ${formatBytes(after)}${ratio}`;
+        get().toast(`${job.name} compressed${sizes}`, "success");
+        api.results().then((results) => set({ results })).catch(fail);
+      } else if (job.state === "error" && before?.state !== "error") {
+        get().toast(job.message || `${job.name} could not be compressed`, "error");
+      }
+    },
+    openInConverter(kind, id) {
+      set({ convertSource: { kind, id }, page: "convert", playing: false });
+    },
+    async startConvert(req) {
+      try {
+        const job = await api.startConvert(req);
+        get().updateConvert(job);
+        return job;
+      } catch (error) { fail(error); return null; }
+    },
+    async cancelConvert(id) {
+      try { get().updateConvert(await api.cancelConvert(id)); } catch (error) { fail(error); }
+    },
+    async forgetConvert(id) {
+      try {
+        await api.deleteConvert(id);
+        set({ converts: get().converts.filter((job) => job.id !== id) });
+      } catch (error) { fail(error); }
     },
     async removeTarget(id) {
       try {

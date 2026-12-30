@@ -1,0 +1,323 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, fileUrl, frameUrl, resultFrameUrl, resultUrl } from "../api/client";
+import type { ConvertCapabilities, ConvertEstimate, ConvertGoal, ConvertJob, ConvertPreset } from "../api/types";
+import { formatBytes } from "../settings/format";
+import { useStore } from "../store";
+import { Icon } from "../ui/Icons";
+import { Button, Panel, Toggle } from "../ui/ui";
+import { formatConvertRatio, makeConvertRequest, type ConvertSourceRef } from "./helpers";
+import "./convert.css";
+
+type SourceRef = ConvertSourceRef;
+
+const PRESETS: { value: ConvertPreset; title: string; detail: string }[] = [
+  { value: "everywhere", title: "Plays everywhere", detail: "Best for TVs, phones, tablets, and projectors. High quality 10-bit video." },
+  { value: "smallest", title: "Smallest file", detail: "Maximum savings for modern phones, TVs, and browsers." },
+  { value: "older", title: "Older screens", detail: "Guaranteed playback on older USB projectors and legacy TVs." },
+];
+
+const GOALS: { value: ConvertGoal; title: string; detail: string }[] = [
+  { value: "auto", title: "Auto quality", detail: "Targets visually lossless quality" },
+  { value: "target_size", title: "Target size", detail: "Aim for a file size you choose" },
+  { value: "max_quality", title: "Max quality", detail: "Extra detail for big projectors" },
+];
+
+export function Convert() {
+  const results = useStore((state) => state.results);
+  const targets = useStore((state) => state.targets);
+  const converts = useStore((state) => state.converts);
+  const convertSource = useStore((state) => state.convertSource);
+  const uploadTargets = useStore((state) => state.uploadTargets);
+  const startConvert = useStore((state) => state.startConvert);
+  const cancelConvert = useStore((state) => state.cancelConvert);
+  const forgetConvert = useStore((state) => state.forgetConvert);
+  const view = useStore((state) => state.view);
+  const setPage = useStore((state) => state.setPage);
+  const [selected, setSelected] = useState<SourceRef | null>(null);
+  const [listTab, setListTab] = useState<"results" | "targets">("results");
+  const [preset, setPreset] = useState<ConvertPreset>("everywhere");
+  const [goal, setGoal] = useState<ConvertGoal>("auto");
+  const [targetMb, setTargetMb] = useState("200");
+  const [maxShrink, setMaxShrink] = useState(false);
+  const [smoothGradients, setSmoothGradients] = useState(false);
+  const [estimate, setEstimate] = useState<ConvertEstimate | null>(null);
+  const [estimateError, setEstimateError] = useState<string | null>(null);
+  const [estimateLoading, setEstimateLoading] = useState(false);
+  const [capabilities, setCapabilities] = useState<ConvertCapabilities | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [targetSizes, setTargetSizes] = useState<Record<string, number | null>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const videoResults = useMemo(() => [...results].filter((item) => item.kind === "video").sort((a, b) => b.created - a.created), [results]);
+  const videoTargets = useMemo(() => targets.filter((item) => item.kind === "video").slice().reverse(), [targets]);
+  const selectedResult = selected?.kind === "result" ? videoResults.find((item) => item.name === selected.id) ?? null : null;
+  const selectedTarget = selected?.kind === "target" ? videoTargets.find((item) => item.id === selected.id) ?? null : null;
+  const selectedName = selectedResult?.name ?? selectedTarget?.name ?? "";
+
+  useEffect(() => {
+    const exists = (source: SourceRef) => source.kind === "result"
+      ? videoResults.some((item) => item.name === source.id)
+      : videoTargets.some((item) => item.id === source.id);
+    setSelected((current) => {
+      if (current && exists(current)) return current;
+      if (convertSource && exists(convertSource)) return convertSource;
+      const newestResult = videoResults[0];
+      if (newestResult) return { kind: "result", id: newestResult.name };
+      const newestTarget = videoTargets[0];
+      return newestTarget ? { kind: "target", id: newestTarget.id } : null;
+    });
+  }, [convertSource, videoResults, videoTargets]);
+
+  useEffect(() => {
+    api.convertCapabilities().then(setCapabilities).catch(() => setCapabilities(null));
+  }, []);
+
+  useEffect(() => {
+    let current = true;
+    for (const target of videoTargets) {
+      if (Object.hasOwn(targetSizes, target.id)) continue;
+      fetch(fileUrl(target.id), { method: "HEAD" }).then((response) => {
+        const size = Number(response.headers.get("content-length"));
+        if (current) setTargetSizes((before) => ({ ...before, [target.id]: Number.isFinite(size) && size > 0 ? size : null }));
+      }).catch(() => {
+        if (current) setTargetSizes((before) => ({ ...before, [target.id]: null }));
+      });
+    }
+    return () => { current = false; };
+  }, [videoTargets, targetSizes]);
+
+  const request = useMemo(() => selected ? makeConvertRequest(selected, preset, goal, targetMb, maxShrink, smoothGradients) : null,
+    [selected, preset, goal, targetMb, maxShrink, smoothGradients]);
+  useEffect(() => {
+    if (!request) {
+      setEstimate(null);
+      setEstimateError(null);
+      return;
+    }
+    let current = true;
+    setEstimateLoading(true);
+    setEstimateError(null);
+    const timer = window.setTimeout(() => {
+      api.convertEstimate(request).then((value) => {
+        if (current) setEstimate(value);
+      }).catch((error) => {
+        if (current) {
+          setEstimate(null);
+          setEstimateError(error instanceof Error ? error.message : "Could not estimate this conversion.");
+        }
+      }).finally(() => { if (current) setEstimateLoading(false); });
+    }, 300);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, [request]);
+
+  const addFiles = async (files: FileList | File[]) => {
+    const added = await uploadTargets(Array.from(files));
+    const firstVideo = added.find((item) => item.kind === "video");
+    if (firstVideo) {
+      setListTab("targets");
+      setSelected({ kind: "target", id: firstVideo.id });
+    }
+  };
+  const activeHardware = capabilities && (capabilities.nvenc_av1 || capabilities.nvenc_hevc || capabilities.nvenc_h264);
+  const runningJobs = converts.filter((job) => job.state === "queued" || job.state === "running").sort((a, b) => b.created - a.created);
+  const history = converts.slice().sort((a, b) => b.created - a.created);
+
+  const submit = async () => {
+    if (!request || submitting) return;
+    setSubmitting(true);
+    try { await startConvert(request); } finally { setSubmitting(false); }
+  };
+
+  return (
+    <Panel className="cvt-panel">
+      <div className="cvt-scroll">
+        <header className="cvt-header">
+          <div className="cvt-title-block">
+            <Icon name="convert" size={24} />
+            <div>
+              <h1>Convert</h1>
+              <p>Shrink large videos for phones, tablets, TVs, and projectors without losing sharpness.</p>
+            </div>
+          </div>
+          {activeHardware && <span className="cvt-hardware">{capabilities.gpu_name ? `${capabilities.gpu_name} hardware encoder ready` : "Hardware encoder ready"}</span>}
+        </header>
+
+        <div className="cvt-columns">
+          <div className="cvt-left">
+            <section className="cvt-section cvt-picker" aria-labelledby="cvt-pick-heading">
+              <div className="cvt-section-head">
+                <div><h2 id="cvt-pick-heading">Choose a video</h2><p>Pick a finished video or add one from this PC.</p></div>
+              </div>
+              <div className={`cvt-drop${dragging ? " is-over" : ""}`} data-over={dragging}
+                onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
+                onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
+                onDrop={(event) => { event.preventDefault(); setDragging(false); void addFiles(event.dataTransfer.files); }}>
+                <span aria-hidden>＋</span>
+                <div><strong>Add a video from this PC</strong><small>Choose a video file to upload it to Recast.</small></div>
+                <Button look="soft" onClick={() => inputRef.current?.click()}>Choose video</Button>
+                <input ref={inputRef} className="cvt-file-input" type="file" accept="video/*,.mp4,.m4v,.mkv,.mov,.webm,.avi" multiple
+                  aria-label="Choose video files to upload" onChange={(event) => { if (event.target.files?.length) void addFiles(event.target.files); event.currentTarget.value = ""; }} />
+              </div>
+              <div className="cvt-list-tabs" role="tablist" aria-label="Video sources">
+                <button type="button" role="tab" aria-selected={listTab === "results"} onClick={() => setListTab("results")}>Finished results</button>
+                <button type="button" role="tab" aria-selected={listTab === "targets"} onClick={() => setListTab("targets")}>Uploaded videos</button>
+              </div>
+              <div className="cvt-video-list" role="list" aria-label={listTab === "results" ? "Finished video results" : "Uploaded videos"}>
+                {listTab === "results" ? videoResults.map((result) => (
+                  <VideoRow key={`result-${result.name}`} kind="result" name={result.name} size={result.size}
+                    image={resultFrameUrl(result.name, 0, 180)} selected={selected?.kind === "result" && selected.id === result.name}
+                    onSelect={() => setSelected({ kind: "result", id: result.name })} />
+                )) : videoTargets.map((target) => (
+                  <VideoRow key={`target-${target.id}`} kind="target" name={target.name} size={targetSizes[target.id]}
+                    image={frameUrl(target.id, 0, 180)} selected={selected?.kind === "target" && selected.id === target.id}
+                    onSelect={() => setSelected({ kind: "target", id: target.id })} />
+                ))}
+                {(listTab === "results" ? videoResults.length : videoTargets.length) === 0 && (
+                  <p className="cvt-empty">{listTab === "results" ? "No finished videos yet." : "No uploaded videos yet."}</p>
+                )}
+              </div>
+            </section>
+
+            <section className="cvt-section cvt-queue" aria-labelledby="cvt-queue-heading">
+              <div className="cvt-section-head"><div><h2 id="cvt-queue-heading">Conversion queue</h2><p>Running work stays here while you use Recast.</p></div></div>
+              {history.length ? (
+                <div className="cvt-job-list">
+                  {history.map((job) => <ConvertJobRow key={job.id} job={job} onCancel={() => void cancelConvert(job.id)} onForget={() => void forgetConvert(job.id)}
+                    onOpen={() => { if (job.result) { view(job.result); setPage("studio"); } }} />)}
+                </div>
+              ) : <p className="cvt-empty">Your conversions will appear here.</p>}
+              {runningJobs.length > 0 && <p className="cvt-queue-note">{runningJobs.length} conversion{runningJobs.length === 1 ? " is" : "s are"} active.</p>}
+            </section>
+          </div>
+
+          <aside className="cvt-right">
+            <section className="cvt-section cvt-settings" aria-labelledby="cvt-settings-heading">
+              <div className="cvt-section-head"><div><h2 id="cvt-settings-heading">Conversion settings</h2><p>Choose where the video will play and how small it should be.</p></div></div>
+              <fieldset className="cvt-control-group">
+                <legend>Where will you watch it?</legend>
+                <div className="cvt-preset-list" role="radiogroup" aria-label="Playback preset">
+                  {PRESETS.map((item) => (
+                    <button key={item.value} type="button" className="cvt-preset" role="radio" aria-checked={preset === item.value}
+                      onClick={() => setPreset(item.value)}>
+                      <span className="cvt-radio-dot" aria-hidden />
+                      <span><strong>{item.title}</strong><small>{item.detail}</small></span>
+                    </button>
+                  ))}
+                </div>
+                {preset === "smallest" && <Toggle label="Extra-small mode" hint="Slower, saves about 20% more." checked={maxShrink} onChange={setMaxShrink} />}
+              </fieldset>
+
+              <fieldset className="cvt-control-group">
+                <legend>Quality goal</legend>
+                <div className="cvt-goal-list" role="radiogroup" aria-label="Quality goal">
+                  {GOALS.map((item) => (
+                    <button key={item.value} type="button" role="radio" aria-checked={goal === item.value} onClick={() => setGoal(item.value)}>
+                      <strong>{item.title}</strong><small>{item.detail}</small>
+                    </button>
+                  ))}
+                </div>
+                {goal === "target_size" && <TargetSize value={targetMb} onChange={setTargetMb} />}
+              </fieldset>
+
+              <Toggle label="Clean dark gradients" hint="Gently smooths shadow banding on dark walls and skies." checked={smoothGradients} onChange={setSmoothGradients} />
+
+              <EstimateSummary estimate={estimate} loading={estimateLoading} error={estimateError} />
+              <Button look="solid" className="cvt-start" disabled={!selected || submitting} onClick={() => void submit()}>
+                {submitting ? "Starting…" : "Compress video"}
+              </Button>
+            </section>
+            {selectedName && <p className="cvt-selected-note">Selected: <strong>{selectedName}</strong></p>}
+          </aside>
+        </div>
+      </div>
+    </Panel>
+  );
+}
+
+function VideoRow({ kind, name, size, image, selected, onSelect }: {
+  kind: SourceRef["kind"]; name: string; size: number | null | undefined; image: string; selected: boolean; onSelect(): void;
+}) {
+  return (
+    <button type="button" className="cvt-video-row" role="listitem" aria-pressed={selected} onClick={onSelect}>
+      <img src={image} alt="" loading="lazy" />
+      <span className="cvt-video-copy"><strong title={name}>{name}</strong><small>{size && size > 0 ? formatBytes(size)
+        : kind === "target" && size === undefined ? "Checking size…" : "Size unavailable"}</small></span>
+      <span className="cvt-selected-mark" aria-hidden>{selected ? "Selected" : ""}</span>
+    </button>
+  );
+}
+
+function TargetSize({ value, onChange }: { value: string; onChange(value: string): void }) {
+  return (
+    <div className="cvt-target-size">
+      <label htmlFor="cvt-target-mb">Target file size</label>
+      <div className="cvt-target-input"><input id="cvt-target-mb" type="number" inputMode="numeric" min={1} max={100000} value={value}
+        onChange={(event) => onChange(event.target.value)} /><span>MB</span></div>
+      <div className="cvt-size-chips" aria-label="Common target sizes">
+        {[100, 200, 350, 500].map((size) => <button key={size} type="button" aria-pressed={Number(value) === size} onClick={() => onChange(String(size))}>{size} MB</button>)}
+      </div>
+    </div>
+  );
+}
+
+function EstimateSummary({ estimate, loading, error }: { estimate: ConvertEstimate | null; loading: boolean; error: string | null }) {
+  return (
+    <section className="cvt-estimate" aria-labelledby="cvt-estimate-heading">
+      <div className="cvt-estimate-head"><h3 id="cvt-estimate-heading">Live estimate</h3>{loading && <span>Updating…</span>}</div>
+      {estimate ? (
+        <>
+          <div className="cvt-estimate-sizes"><span><small>Original size</small><strong>{formatBytes(estimate.input_bytes)}</strong></span><span aria-hidden>→</span>
+            <span><small>Estimated output</small><strong>~{formatBytes(estimate.estimated_bytes)}</strong></span>
+          </div>
+          <p className="cvt-estimate-ratio">~{formatConvertRatio(estimate.input_bytes, estimate.estimated_bytes)}</p>
+          <p className="cvt-estimate-details">{estimate.width} × {estimate.height} · {duration(estimate.duration)} · {estimate.encoder_label}</p>
+          {estimate.warning && <p className="cvt-warning" role="status">{estimate.warning}</p>}
+        </>
+      ) : error ? <p className="cvt-estimate-placeholder" role="status">{error} You can still start the conversion.</p>
+        : <p className="cvt-estimate-placeholder">Choose a video to see its estimated size and playback details.</p>}
+    </section>
+  );
+}
+
+function ConvertJobRow({ job, onCancel, onForget, onOpen }: {
+  job: ConvertJob; onCancel(): void; onForget(): void; onOpen(): void;
+}) {
+  const active = job.state === "queued" || job.state === "running";
+  const outputBytes = job.output_bytes;
+  const ratio = outputBytes !== null && outputBytes > 0 ? formatConvertRatio(job.input_bytes, outputBytes) : null;
+  const stage = job.state === "queued" ? "Waiting to start"
+    : job.stage === "analyzing" ? "Finding best quality…"
+      : job.stage === "encoding" ? "Compressing video…"
+        : job.stage === "verifying" ? "Checking quality…"
+          : job.state === "done" ? "Finished" : job.message;
+  const progress = Math.round(Math.max(0, Math.min(1, job.progress)) * 100);
+  return (
+    <article className="cvt-job" data-state={job.state}>
+      <div className="cvt-job-top"><strong title={job.name}>{job.name}</strong><span>{stage}</span></div>
+      {active ? <>
+        <div className="cvt-progress" role="progressbar" aria-label={`${job.name} conversion progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
+          <span style={{ width: `${progress}%` }} />
+        </div>
+        <div className="cvt-job-actions"><small>{progress}%{job.message ? ` · ${job.message}` : ""}</small><Button look="ghost" onClick={onCancel}>Cancel</Button></div>
+      </> : job.state === "done" ? <>
+        <div className="cvt-job-sizes"><strong>{formatBytes(job.input_bytes)}</strong><span aria-hidden>→</span><strong>{outputBytes === null ? "Size unavailable" : formatBytes(outputBytes)}</strong>
+          {ratio && <b>{ratio}</b>}{job.vmaf !== null && <b className="cvt-quality">Quality {job.vmaf.toFixed(1)}</b>}</div>
+        <p className="cvt-job-meta">{job.encoder ?? "Video encoder"}{job.warning ? ` · ${job.warning}` : ""}</p>
+        <div className="cvt-job-actions">
+          {job.result && <><Button look="soft" onClick={onOpen}>Open in studio</Button><a className="btn btn-ghost" href={resultUrl(job.result, true)} download={job.result}>Download</a></>}
+          <Button look="ghost" onClick={onForget}>Clear</Button>
+        </div>
+      </> : <>
+        <p className={`cvt-job-meta${job.state === "error" ? " is-error" : ""}`}>{job.message || (job.state === "cancelled" ? "Stopped" : "Conversion did not finish.")}</p>
+        <div className="cvt-job-actions"><Button look="ghost" onClick={onForget}>Clear</Button></div>
+      </>}
+    </article>
+  );
+}
+
+function duration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "Duration unavailable";
+  const total = Math.round(seconds);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}

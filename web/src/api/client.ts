@@ -3,6 +3,7 @@ import type {
   About, Catalogue, EditJob, EditPart, EditRequest, Faceset, Job, JobRequest, Preset, PreviewTimings, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage, SwapOptions,
   Paint, ProjectRecord, ProjectSummary, OpenedProject, Sound, Target, TargetFace,
   BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary, SettingsPatch,
+  ConvertCapabilities, ConvertEstimate, ConvertJob, ConvertRequest,
 } from "./types";
 
 const PREVIEW_CLIENT_ID =
@@ -115,6 +116,13 @@ export const api = {
   deleteResults: () => send<void>("DELETE", "/api/results"),
   /** Puts a result among the photos and videos. */
   useResult: (name: string) => send<Target>("POST", `/api/results/${encodeURIComponent(name)}/use`),
+
+  convertCapabilities: () => get<ConvertCapabilities>("/api/convert/capabilities"),
+  convertEstimate: (body: ConvertRequest) => send<ConvertEstimate>("POST", "/api/convert/estimate", body),
+  convertJobs: () => get<ConvertJob[]>("/api/convert/jobs"),
+  startConvert: (body: ConvertRequest) => send<ConvertJob>("POST", "/api/convert/jobs", body),
+  cancelConvert: (id: string) => send<ConvertJob>("POST", `/api/convert/jobs/${encodeURIComponent(id)}/cancel`),
+  deleteConvert: (id: string) => send<void>("DELETE", `/api/convert/jobs/${encodeURIComponent(id)}`),
 
   startEdit: (edit: EditRequest) => send<EditJob>("POST", "/api/edits", edit),
   cancelEdit: (id: string) => send<EditJob>("POST", `/api/edits/${id}/cancel`),

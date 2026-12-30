@@ -199,6 +199,66 @@ export type EditRequest = {
 export type EditJob = { id: string; name: string; state: JobState; message: string; progress: number; result: string | null; created: number };
 export type Sound = { id: string; name: string; duration: number };
 
+export type ConvertPreset = "everywhere" | "smallest" | "older";
+export type ConvertGoal = "auto" | "max_quality" | "target_size";
+export type ConvertCapabilities = {
+  nvenc_av1: boolean;
+  nvenc_hevc: boolean;
+  nvenc_h264: boolean;
+  svtav1: boolean;
+  x265: boolean;
+  x264: boolean;
+  vmaf: boolean;
+  gpu_name: string | null;
+};
+export type ConvertRequest = {
+  source_kind: "target" | "result";
+  source_id: string;
+  preset: ConvertPreset;
+  goal: ConvertGoal;
+  target_mb?: number | null;
+  max_shrink?: boolean;
+  smooth_gradients?: boolean;
+};
+export type ConvertEstimate = {
+  input_bytes: number;
+  duration: number;
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+  is_hdr: boolean;
+  has_audio: boolean;
+  encoder_label: string;
+  estimated_bytes: number;
+  estimated_ratio: number;
+  warning: string | null;
+};
+export type ConvertJob = {
+  id: string;
+  name: string;
+  source_kind: "target" | "result";
+  source_id: string;
+  preset: ConvertPreset;
+  goal: ConvertGoal;
+  target_mb: number | null;
+  max_shrink: boolean;
+  smooth_gradients: boolean;
+  state: JobState;
+  stage: "waiting" | "analyzing" | "encoding" | "verifying" | "done";
+  message: string;
+  progress: number;
+  input_bytes: number;
+  output_bytes: number | null;
+  vmaf: number | null;
+  encoder: string | null;
+  chosen_cq: number | null;
+  warning: string | null;
+  result: string | null;
+  created: number;
+  elapsed: number;
+};
+
 /** How good one picture of a face set is. Angles are in degrees, the other numbers 0 to 1. */
 export type PictureCheck = {
   id: string; grade: "good" | "ok" | "poor";
@@ -260,7 +320,7 @@ export type SharedFile = { name: string; kind: "folder" | "image" | "video" | "f
 export type SharedList = { folder: string; path: string; entries: SharedFile[]; total: number; offset: number };
 
 export type ServerEvent =
-  | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue; edits: EditJob[]; night?: Night; problems?: ProblemScan[]; backup?: BackupJob | null }
+  | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue; edits: EditJob[]; night?: Night; problems?: ProblemScan[]; backup?: BackupJob | null; converts?: ConvertJob[] }
   | { type: "night"; night: Night }
   | { type: "problems"; scan: ProblemScan }
   | { type: "problems_removed"; result: string }
@@ -272,4 +332,5 @@ export type ServerEvent =
   | { type: "models"; models: ModelsState }
   | { type: "job"; job: Job }
   | { type: "backup"; backup: BackupJob }
+  | { type: "convert_job"; job: ConvertJob }
   | { type: "converting"; id: string; name: string; progress: number; status: "running" | "done" | "unavailable"; message?: string };
