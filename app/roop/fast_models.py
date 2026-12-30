@@ -184,6 +184,19 @@ def _hyperswap_zero_batch(model):
     return model
 
 
+def _has_dynamic_conv_weights(graph):
+    """True when any Conv/ConvTranspose weight input is computed at runtime (e.g. StyleGAN modulation)."""
+    constants = {item.name for item in graph.initializer}
+    for node in graph.node:
+        if node.op_type == 'Constant' and node.output:
+            constants.add(node.output[0])
+    for node in graph.node:
+        if node.op_type in ('Conv', 'ConvTranspose') and len(node.input) > 1 and node.input[1]:
+            if node.input[1] not in constants:
+                return True
+    return False
+
+
 def _gpen_batch(model):
     """Make the lean GPEN graph's batch axis symbolic, including shape tensors."""
     import onnx
@@ -192,6 +205,8 @@ def _gpen_batch(model):
     import copy
 
     original = model
+    if _has_dynamic_conv_weights(model.graph):
+        return original
     model = copy.deepcopy(model)
     graph = model.graph
     data_input = next((value for value in graph.input if value.name == 'face'), None)

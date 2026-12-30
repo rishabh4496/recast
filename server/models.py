@@ -126,9 +126,9 @@ class Models:
             return _relative(file).replace(os.sep, "/") in entries
 
         fast = [(name, size, mtime) for name, (size, mtime) in entries.items() if name.startswith("fast/")]
+        fast_module = sys.modules.get("roop.fast_models")
         fast_version = None
         if fast:
-            fast_module = sys.modules.get("roop.fast_models")
             if fast_module is None:
                 from roop import fast_models as fast_module
             fast_version = fast_module._VERSION
@@ -139,7 +139,6 @@ class Models:
         active = {os.path.normcase(os.path.abspath(path)) for path in downloads.active_downloads()}
         held_locks = set(held_locks)
         blend_building = blend._LOCK.locked() and blend._LOCK not in held_locks
-        fast_module = sys.modules.get("roop.fast_models")
         fast_lock = fast_module._BUILD_LOCK if fast_module else None
         fast_building = bool(fast_lock and fast_lock.locked() and fast_lock not in held_locks)
         leftovers = []

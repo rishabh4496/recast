@@ -63,11 +63,11 @@ def _input_shapes(model_path):
             "source": _profile((1, 512), (4, 512), (16, 512)),
         }
     if ".v" in name and name.startswith("gpen-bfr-256"):
-        return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (4, 256, 256, 3))}
+        return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (1, 256, 256, 3))}
     if ".v" in name and name.startswith("gpen-bfr-1024"):
-        return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (4, 1024, 1024, 3))}
+        return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (1, 1024, 1024, 3))}
     if ".v" in name and name.startswith("gpen-bfr-512"):
-        return {"face": _profile((1, 64, 64, 3), (1, 512, 512, 3), (4, 512, 512, 3))}
+        return {"face": _profile((1, 64, 64, 3), (1, 512, 512, 3), (1, 512, 512, 3))}
     if name.startswith(("hyperswap_1a_256", "alphaface_256")):
         return {
             "target": _profile((1, 3, 256, 256), (1, 3, 256, 256), (16, 3, 256, 256)),
@@ -77,11 +77,6 @@ def _input_shapes(model_path):
         return {"input": _profile((1, 3, 512, 512), (1, 3, 512, 512), (1, 3, 512, 512))}
     if name.startswith("restoreformer_plus_plus"):
         return {"input": _profile((1, 3, 512, 512), (1, 3, 512, 512), (1, 3, 512, 512))}
-    if name.startswith("hyperswap_zero_256") and ".v" in name:
-        return {
-            "source": _profile((1, 512), (4, 512), (4, 512)),
-            "target": _profile((1, 3, 256, 256), (4, 3, 256, 256), (4, 3, 256, 256)),
-        }
     if name.startswith("hyperswap_zero_256"):
         return {
             "source": _profile((1, 512), (1, 512), (1, 512)),
@@ -126,43 +121,87 @@ class _Fallback:
             if self.supports_concurrent_runs:
                 try:
                     return fast.run(output_names, input_feed)
+                except ValueError:
+                    raise
                 except Exception as exc:
-                    plain = self._fallback(fast, exc, "run")
-                    return plain.run(output_names, input_feed)
+                    with self.lock:
+                        plain = self._fallback(fast, exc, "run")
+                        return plain.run(output_names, input_feed)
             with self.lock:
                 if self.fast is not None:
                     try:
                         return self.fast.run(output_names, input_feed)
+                    except ValueError:
+                        raise
                     except Exception as exc:
                         plain = self._fallback(self.fast, exc, "run")
                 else:
                     plain = self.plain or self._fallback(None, "", "run")
                 return plain.run(output_names, input_feed)
-        plain = self._fallback(None, "", "run")
-        return plain.run(output_names, input_feed)
+        with self.lock:
+            plain = self._fallback(None, "", "run")
+            return plain.run(output_names, input_feed)
+
+    def run_torch(self, output_names, inputs):
+        fast = self.fast
+        if fast is None or not callable(getattr(fast, "run_torch", None)):
+            raise RuntimeError("TensorRT torch path is unavailable")
+        if self.supports_concurrent_runs:
+            try:
+                return fast.run_torch(output_names, inputs)
+            except ValueError:
+                raise
+            except Exception as exc:
+                self._fallback(fast, exc, "torch run")
+                raise
+        with self.lock:
+            fast = self.fast
+            if fast is None or not callable(getattr(fast, "run_torch", None)):
+                raise RuntimeError("TensorRT torch path is unavailable")
+            try:
+                return fast.run_torch(output_names, inputs)
+            except ValueError:
+                raise
+            except Exception as exc:
+                self._fallback(fast, exc, "torch run")
+                raise
 
     def run_with_iobinding(self, binding, run_options=None):
         fast = self.fast
         if fast is not None and self.supports_concurrent_runs:
             try:
                 return fast.run_with_iobinding(binding, run_options)
+            except ValueError:
+                raise
             except Exception as exc:
-                plain = self._fallback(fast, exc, "bound run")
-        elif fast is not None:
-            with self.lock:
-                if self.fast is not None:
-                    try:
-                        return self.fast.run_with_iobinding(binding, run_options)
-                    except Exception as exc:
-                        plain = self._fallback(self.fast, exc, "bound run")
-                else:
-                    plain = self.plain or self._fallback(None, "", "bound run")
-        else:
-            plain = self._fallback(None, "", "bound run")
+                with self.lock:
+                    plain = self._fallback(fast, exc, "bound run")
+                    return self._run_plain_bound(plain, binding, run_options)
+        with self.lock:
+            if self.fast is not None:
+                try:
+                    return self.fast.run_with_iobinding(binding, run_options)
+                except ValueError:
+                    raise
+                except Exception as exc:
+                    plain = self._fallback(self.fast, exc, "bound run")
+            else:
+                plain = self.plain or self._fallback(None, "", "bound run")
+            return self._run_plain_bound(plain, binding, run_options)
+
+    @staticmethod
+    def _run_plain_bound(plain, binding, run_options):
         if hasattr(binding, "inputs") and hasattr(binding, "outputs"):
             binding.outputs = plain.run(binding.output_names or None, binding.inputs)
             return None
         return plain.run_with_iobinding(binding, run_options)
+
+    def close(self):
+        with self.lock:
+            fast, self.fast = self.fast, None
+            self.supports_concurrent_runs = False
+        if fast is not None and callable(getattr(fast, "close", None)):
+            fast.close()
 
     def _active(self):
         with self.lock:

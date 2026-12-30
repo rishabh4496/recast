@@ -567,21 +567,22 @@ class TensorRTSession:
                 if not self._context.set_tensor_address(info.name, tensor.data_ptr()):
                     raise RuntimeError(f"Could not bind output {info.name}")
                 outputs[info.name] = tensor
-            # Keep the tensors associated with this worker until its next
-            # checkout. Each context therefore owns a distinct in-flight
-            # input/output buffer set, and returned outputs retain their own
-            # references for callers that keep them on CUDA.
+            # Keep tensors pinned only while the stream is in flight; release
+            # references immediately after synchronize so idle workers don't hold VRAM.
             self._buffer_set = {"inputs": dict(inputs), "outputs": outputs}
-            caller_stream = torch.cuda.current_stream(device)
-            stream = self._stream
-            stream.wait_stream(caller_stream)
-            with torch.cuda.stream(stream):
-                if not self._context.execute_async_v3(stream.cuda_stream):
-                    raise RuntimeError("TensorRT enqueue failed")
-                for tensor in [*inputs.values(), *outputs.values()]:
-                    tensor.record_stream(stream)
-            stream.synchronize()
-            return [outputs[name] for name in wanted]
+            try:
+                caller_stream = torch.cuda.current_stream(device)
+                stream = self._stream
+                stream.wait_stream(caller_stream)
+                with torch.cuda.stream(stream):
+                    if not self._context.execute_async_v3(stream.cuda_stream):
+                        raise RuntimeError("TensorRT enqueue failed")
+                    for tensor in [*inputs.values(), *outputs.values()]:
+                        tensor.record_stream(stream)
+                stream.synchronize()
+                return [outputs[name] for name in wanted]
+            finally:
+                self._buffer_set = {}
 
     def save_runtime_cache(self):
         """Persist TensorRT-RTX's JIT cache after a completed inference."""

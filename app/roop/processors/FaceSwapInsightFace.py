@@ -114,7 +114,6 @@ class FaceSwapInsightFace():
         except Exception:
             # If this backend or device cannot use the torch path, preserve the
             # same per-step round-and-clamp behaviour through the normal API.
-            self.session = session
             result = np.asarray(tiles, dtype=np.float32)
             for _ in range(steps):
                 result = np.rint(self.Run(source_face, target_face, result) * 255.0).clip(0, 255) / 255.0
@@ -123,4 +122,6 @@ class FaceSwapInsightFace():
 
 
     def Release(self):
-        self.session = None
+        session, self.session = self.session, None
+        if session is not None and callable(getattr(session, 'close', None)):
+            session.close()

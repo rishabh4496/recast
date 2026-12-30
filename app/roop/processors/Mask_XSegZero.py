@@ -69,4 +69,7 @@ class Mask_XSegZero():
 
 
     def Release(self):
-        self.sessions = []
+        sessions, self.sessions = self.sessions, []
+        for session in sessions:
+            if callable(getattr(session, 'close', None)):
+                session.close()

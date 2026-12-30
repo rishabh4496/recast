@@ -111,7 +111,10 @@ class Enhance_GPEN():
 
 
     def Release(self):
-        self.sessions = {}
+        sessions, self.sessions = self.sessions, {}
+        for session in sessions.values():
+            if callable(getattr(session, 'close', None)):
+                session.close()
 
 
 def resized(picture, size):

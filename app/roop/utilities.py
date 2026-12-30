@@ -186,28 +186,63 @@ class LockedSession:
             return self._session.run_with_iobinding(*args, **kwargs)
 
 
+def _max_batch_for(session, arrays):
+    """Best-effort upper batch bound from static input shapes and TRT profiles."""
+    limit = None
+    try:
+        inputs = session.get_inputs()
+    except Exception:
+        inputs = ()
+    for info in inputs or ():
+        name = getattr(info, 'name', None)
+        if name not in arrays or not arrays[name].ndim:
+            continue
+        shape = getattr(info, 'shape', None)
+        if shape and isinstance(shape[0], int) and shape[0] > 0:
+            limit = shape[0] if limit is None else min(limit, shape[0])
+    target = getattr(session, 'fast', None) or session
+    profiles = getattr(target, '_profiles', None)
+    if isinstance(profiles, dict):
+        for name, profile in profiles.items():
+            if name not in arrays or not arrays[name].ndim:
+                continue
+            hi = (profile or {}).get('max')
+            if hi and isinstance(hi[0], int) and hi[0] > 0:
+                limit = hi[0] if limit is None else min(limit, hi[0])
+    return limit
+
+
+def _slice_feed(arrays, batch, start, end):
+    chunk = {}
+    for name, value in arrays.items():
+        if value.ndim and value.shape[0] == batch:
+            chunk[name] = value[start:end]
+        else:
+            chunk[name] = value
+    return chunk
+
+
 def run_batch(session, output_names, input_feed):
-    """Run a batch, retrying one item at a time when a backend rejects it."""
+    """Run a batch, chunking to the session's supported batch limit and retrying batch 1 on failure."""
     import numpy as np
 
+    arrays = {name: np.asarray(value) for name, value in input_feed.items()}
+    batch = next((value.shape[0] for value in arrays.values() if value.ndim), 1)
+    max_batch = _max_batch_for(session, arrays) if batch > 1 else None
+    if max_batch is not None and batch > max_batch:
+        outputs = [
+            session.run(output_names, _slice_feed(arrays, batch, start, min(start + max_batch, batch)))
+            for start in range(0, batch, max_batch)
+        ]
+        return [np.concatenate([part[index] for part in outputs], axis=0)
+                for index in range(len(outputs[0]))]
     try:
         return session.run(output_names, input_feed)
     except Exception:
-        arrays = {name: np.asarray(value) for name, value in input_feed.items()}
-        batch = next((value.shape[0] for value in arrays.values() if value.ndim), 1)
         if batch <= 1:
             raise
-        outputs = []
-        for index in range(batch):
-            item = {}
-            for name, value in arrays.items():
-                if value.ndim and value.shape[0] == batch:
-                    item[name] = value[index:index + 1]
-                elif value.ndim and value.shape[0] == 1:
-                    item[name] = value
-                else:
-                    item[name] = value
-            outputs.append(session.run(output_names, item))
+        outputs = [session.run(output_names, _slice_feed(arrays, batch, index, index + 1))
+                   for index in range(batch)]
         return [np.concatenate([part[index] for part in outputs], axis=0)
                 for index in range(len(outputs[0]))]
 

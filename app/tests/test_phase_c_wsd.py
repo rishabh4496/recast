@@ -213,15 +213,91 @@ class PhaseCWSd(unittest.TestCase):
 
     def test_batch_profiles_cover_hyperswap_xseg_and_rewritten_gpen(self):
         zero = faster._input_shapes("hyperswap_zero_256.v4-123-456.onnx")
-        self.assertEqual(zero["target"]["min"][0], 1)
-        self.assertEqual(zero["target"]["opt"][0], 4)
-        self.assertEqual(zero["target"]["max"][0], 4)
+        self.assertEqual((zero["target"]["min"][0], zero["target"]["opt"][0], zero["target"]["max"][0]), (1, 1, 1))
         for name in ("xseg.v4-123-456.onnx", "xseg_2.v4-123-456.onnx"):
             profile = faster._input_shapes(name)
             self.assertEqual(next(iter(profile.values()))["max"][0], 4)
         for size in (256, 512, 1024):
             profile = faster._input_shapes(f"GPEN-BFR-{size}.v4-123-456.onnx")["face"]
-            self.assertEqual((profile["min"][0], profile["opt"][0], profile["max"][0]), (1, 1, 4))
+            self.assertEqual((profile["min"][0], profile["opt"][0], profile["max"][0]), (1, 1, 1))
+
+    def test_gpen_batch_rejects_dynamic_conv_weights(self):
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+
+        face = helper.make_tensor_value_info("face", TensorProto.FLOAT, [1, 2, 4, 4])
+        out = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 2, 4, 4])
+        base_w = numpy_helper.from_array(np.ones((2, 2, 1, 1), dtype=np.float32), "base_w")
+        scale = numpy_helper.from_array(np.ones((1, 2, 1, 1), dtype=np.float32), "scale")
+        model = helper.make_model(helper.make_graph(
+            [
+                helper.make_node("Mul", ["base_w", "scale"], ["mod_w"]),
+                helper.make_node("Conv", ["face", "mod_w"], ["out"]),
+            ],
+            "modulated", [face], [out], [base_w, scale],
+        ), opset_imports=[helper.make_opsetid("", 17)])
+        kept = fast_models._gpen_batch(model)
+        self.assertEqual(kept.graph.input[0].type.tensor_type.shape.dim[0].dim_value, 1)
+        onnx.checker.check_model(kept)
+
+    def test_run_batch_chunks_by_profile_without_killing_tensorrt(self):
+        from roop.utilities import run_batch
+
+        class Fast:
+            supports_concurrent_runs = True
+            _profiles = {"x": {"min": (1, 2), "opt": (1, 2), "max": (2, 2)}}
+
+            def __init__(self):
+                self.batches = []
+
+            def get_inputs(self):
+                return [SimpleNamespace(name="x", shape=[None, 2])]
+
+            def run(self, names, feed):
+                n = feed["x"].shape[0]
+                self.batches.append(n)
+                if n > 2:
+                    raise ValueError("outside profile")
+                return [feed["x"] * 2]
+
+        fast = Fast()
+        session = faster._Fallback(fast, lambda: self.fail("must not fall back on chunked batch"))
+        data = np.arange(10, dtype=np.float32).reshape(5, 2)
+        out = run_batch(session, None, {"x": data})[0]
+        np.testing.assert_array_equal(out, data * 2)
+        self.assertEqual(fast.batches, [2, 2, 1])
+        self.assertIs(session.fast, fast)
+
+    def test_fallback_run_torch_transitions_and_serializes_plain_runs(self):
+        class BrokenTorch:
+            supports_concurrent_runs = True
+
+            def run_torch(self, *_):
+                raise RuntimeError("cuda failure")
+
+        active = 0
+        peak = 0
+        guard = threading.Lock()
+
+        class SerialPlain:
+            def run(self, names, feed):
+                nonlocal active, peak
+                with guard:
+                    active += 1
+                    peak = max(peak, active)
+                time.sleep(0.02)
+                with guard:
+                    active -= 1
+                return [feed["x"]]
+
+        session = faster._Fallback(BrokenTorch(), SerialPlain)
+        with self.assertRaises(RuntimeError):
+            session.run_torch(None, {})
+        self.assertIsNone(session.fast)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            res = list(pool.map(lambda v: session.run(None, {"x": v}), (1, 2, 3)))
+        self.assertEqual(res, [[1], [2], [3]])
+        self.assertEqual(peak, 1)
 
     def test_swap_batch_matches_single_runs_and_retries_batch_one(self):
         class Input:
