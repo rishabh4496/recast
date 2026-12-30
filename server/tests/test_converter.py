@@ -13,6 +13,7 @@ from server.converter import (
     _target_bitrate,
     build_encoder_args,
     detect_capabilities,
+    estimate,
     probe_video,
     select_encoder,
 )
@@ -88,6 +89,61 @@ class ConverterRecipesTest(unittest.TestCase):
         self.assertIn("av01", svt)
         self.assertIn("yuv420p10le", x265)
         self.assertIn("hvc1", x265)
+
+        av1_spec = select_encoder("smallest", self.caps)
+        av1_args = build_encoder_args(av1_spec, self.info, 31, preset="smallest")
+        self.assertEqual(av1_spec.profile, "")
+        self.assertNotIn("-profile:v", av1_args)
+
+    def test_svtav1_target_size_uses_private_rate_control_parameter(self):
+        args = build_encoder_args(select_encoder("smallest", {**self.caps, "nvenc_av1": False}),
+                                  self.info, 28, video_bps=750_000, audio_bps=128_000)
+        self.assertNotIn("-rc", args)
+        self.assertEqual(args[args.index("-svtav1-params") + 1], "tune=0:rc=1")
+        self.assertEqual(args[args.index("-b:v") + 1], "750000")
+
+    def test_convert_schemas_match_typescript_keys_and_types(self):
+        request = ConvertRequest(source_kind="target", source_id="target-id", target_mb=8.0)
+        job = ConvertJob(request, Path("clip.mp4"), "clip", "target-id", 1200)
+        job_info = job.info()
+        job_types = {
+            "id": str, "name": str, "source_kind": str, "source_id": str,
+            "preset": str, "goal": str, "target_mb": (int, float),
+            "max_shrink": bool, "smooth_gradients": bool, "state": str,
+            "stage": str, "message": str, "progress": (int, float),
+            "input_bytes": int, "output_bytes": (type(None), int), "vmaf": (type(None), float),
+            "encoder": (type(None), str), "chosen_cq": (type(None), int),
+            "warning": (type(None), str), "result": (type(None), str),
+            "created": (int, float), "elapsed": (int, float),
+        }
+        self.assertEqual(set(job_info), set(job_types))
+        for key, expected in job_types.items():
+            if isinstance(expected, type):
+                self.assertIs(type(job_info[key]), expected)
+            else:
+                self.assertIsInstance(job_info[key], expected)
+        self.assertIsNone(job_info["output_bytes"])
+        self.assertEqual(job_info["stage"], "waiting")
+
+        info = {**self.info, "duration": 3.0, "size_bytes": 1200, "width": 321, "height": 241,
+                "fps": 30.0, "codec": "h264", "is_hdr": False}
+        estimate_info = estimate(info, request, self.caps)
+        estimate_types = {
+            "input_bytes": int, "duration": (int, float), "width": int, "height": int,
+            "fps": (int, float), "codec": str, "is_hdr": bool, "has_audio": bool,
+            "encoder_label": str, "estimated_bytes": int, "estimated_ratio": (int, float),
+            "warning": (type(None), str),
+        }
+        self.assertEqual(set(estimate_info), set(estimate_types))
+        for key, expected in estimate_types.items():
+            self.assertIsInstance(estimate_info[key], expected)
+
+        capability_types = {"nvenc_av1": bool, "nvenc_hevc": bool, "nvenc_h264": bool,
+                            "svtav1": bool, "x265": bool, "x264": bool, "vmaf": bool,
+                            "gpu_name": (type(None), str)}
+        self.assertEqual(set(self.caps), set(capability_types))
+        for key, expected in capability_types.items():
+            self.assertIsInstance(self.caps[key], expected)
 
     def test_hdr_is_preserved_except_for_older_screens(self):
         hdr = {**self.info, "is_hdr": True, "color_primaries": "bt2020",
@@ -192,6 +248,13 @@ class ConverterApiTest(ApiCase):
                 job = self.wait_convert(self.start_convert(target, **options)["id"])
                 self.assertEqual(job["state"], "done", job)
                 self.assertGreater(job["output_bytes"], 0)
+                self.assertEqual(job["stage"], "done")
+                self.assertIsInstance(job["elapsed"], (int, float))
+                self.assertIsInstance(job["encoder"], str)
+                if options["goal"] == "target_size":
+                    self.assertIsNone(job["chosen_cq"])
+                else:
+                    self.assertIsInstance(job["chosen_cq"], int)
                 self.assertTrue(job["result"].endswith(".mp4"))
                 self.assertIsNotNone(job["vmaf"])
                 saved = self.client.get("/api/results/" + job["result"])
@@ -215,17 +278,17 @@ class ConverterApiTest(ApiCase):
         original_run = converter._run
         failed = threading.Event()
 
-        def reject_nvenc(job, args, cwd=None):
+        def reject_nvenc(job, args, cwd=None, **kwargs):
             if "hevc_nvenc" in args:
                 failed.set()
                 raise RuntimeError("mock NVENC failure")
-            return original_run(job, args, cwd)
+            return original_run(job, args, cwd, **kwargs)
 
         with patch.object(converter, "_run", side_effect=reject_nvenc):
             job = self.wait_convert(self.start_convert(target, preset="everywhere", goal="target_size", target_mb=1)["id"])
         self.assertTrue(failed.is_set())
         self.assertEqual(job["state"], "done", job)
-        self.assertEqual(job["encoder_label"], "HEVC 10-bit (CPU)")
+        self.assertEqual(job["encoder"], "HEVC 10-bit (CPU)")
         self.assertGreater(job["output_bytes"], 0)
 
     def test_cancel_cleans_per_job_temp_directory(self):
@@ -234,13 +297,13 @@ class ConverterApiTest(ApiCase):
         entered, release = threading.Event(), threading.Event()
         original_run = converter._run
 
-        def paused(job, args, cwd=None):
+        def paused(job, args, cwd=None, **kwargs):
             entered.set()
             release.wait(10)
             if job.cancelled:
                 from server.converter import Stopped
                 raise Stopped
-            return original_run(job, args, cwd)
+            return original_run(job, args, cwd, **kwargs)
 
         with patch.object(converter, "_run", side_effect=paused):
             accepted = self.start_convert(target, goal="target_size", target_mb=1)

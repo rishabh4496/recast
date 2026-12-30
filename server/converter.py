@@ -21,7 +21,7 @@ from . import media
 from .media import INPUT_OPTIONS, clean_name, save_result
 
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
-MADE = re.compile(r" (recast|edited|compressed) \d{8}-\d{6}( \(\d+\))?$")
+MADE = re.compile(r" (recast|draft|edited|partial recast|compressed) \d{8}-\d{6}( \(\d+\))?$")
 VIDEO_ENTRIES = (
     "format=duration,size,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
     "nb_frames,pix_fmt,color_space,color_primaries,color_transfer,color_range,bit_rate:"
@@ -112,7 +112,7 @@ def probe_video(path: Path) -> dict:
     return {
         "width": int(video.get("width") or 0), "height": int(video.get("height") or 0),
         "fps": fps, "duration": max(0.0, duration), "frames": max(0, frames), "size_bytes": size_bytes,
-        "bitrate_bps": max(0, bitrate), "codec": video.get("codec_name"), "pix_fmt": video.get("pix_fmt"),
+        "bitrate_bps": max(0, bitrate), "codec": video.get("codec_name") or "unknown", "pix_fmt": video.get("pix_fmt"),
         "color_space": video.get("color_space"), "color_primaries": color_primaries,
         "color_transfer": color_transfer, "color_range": video.get("color_range"),
         "is_hdr": color_transfer in ("smpte2084", "arib-std-b67") or color_primaries == "bt2020",
@@ -175,7 +175,7 @@ SPECS = {
     "hevc_nvenc": EncoderSpec("hevc_nvenc", "hevc_nvenc", "HEVC 10-bit (NVENC)", "p010le", 18, 36, 27, "hvc1", "main10"),
     "x265": EncoderSpec("x265", "libx265", "HEVC 10-bit (CPU)", "yuv420p10le", 18, 32, 23, "hvc1", "main10"),
     "svtav1": EncoderSpec("svtav1", "libsvtav1", "AV1 10-bit (Max shrink)", "yuv420p10le", 20, 42, 28, "av01", ""),
-    "av1_nvenc": EncoderSpec("av1_nvenc", "av1_nvenc", "AV1 10-bit (NVENC)", "p010le", 22, 44, 31, "av01", "main"),
+    "av1_nvenc": EncoderSpec("av1_nvenc", "av1_nvenc", "AV1 10-bit (NVENC)", "p010le", 22, 44, 31, "av01", ""),
     "h264_nvenc": EncoderSpec("h264_nvenc", "h264_nvenc", "H.264 8-bit (NVENC)", "yuv420p", 16, 34, 22, "avc1", "high"),
     "x264": EncoderSpec("x264", "libx264", "H.264 8-bit (CPU)", "yuv420p", 16, 30, 21, "avc1", "high"),
 }
@@ -242,9 +242,10 @@ def build_encoder_args(spec: EncoderSpec, info: dict, q: int | None = None, *, v
         args += ["-rc-lookahead", "32", "-spatial-aq", "1", "-aq-strength", "8", "-bf", "3",
                  "-b_ref_mode", "middle"]
     elif spec.key == "svtav1":
-        args += ["-preset", "6", "-svtav1-params", "tune=0"]
+        params = "tune=0" if video_bps is None else "tune=0:rc=1"
+        args += ["-preset", "6", "-svtav1-params", params]
         args += (["-crf", str(q if q is not None else spec.default_q)] if video_bps is None
-                 else ["-rc", "1", "-b:v", str(video_bps)])
+                 else ["-b:v", str(video_bps)])
     elif spec.key == "x265":
         args += ["-preset", "slow", "-x265-params", "aq-mode=3:aq-strength=1.0:psy-rd=2.0:psy-rdoq=1.0"]
         args += (["-crf", str(q if q is not None else spec.default_q)] if video_bps is None
@@ -327,27 +328,40 @@ class ConvertJob:
     input_bytes: int
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     state: str = "queued"
+    stage: str = "waiting"
     message: str = "Waiting"
     progress: float = 0.0
     result: str | None = None
-    output_bytes: int = 0
+    output_bytes: int | None = None
     vmaf: float | None = None
     encoder_label: str | None = None
+    chosen_cq: int | None = None
+    warning: str | None = None
     created: float = field(default_factory=time.time)
+    finished: float | None = None
     cancelled: bool = False
 
     def info(self):
-        return {"id": self.id, "source_kind": self.request.source_kind, "source_id": self.request.source_id,
-                "name": self.source_name, "preset": self.request.preset, "goal": self.request.goal,
-                "state": self.state, "message": self.message, "progress": round(self.progress, 4),
-                "result": self.result, "input_bytes": self.input_bytes, "output_bytes": self.output_bytes,
-                "vmaf": self.vmaf, "encoder_label": self.encoder_label, "created": self.created}
+        return {
+            "id": self.id, "name": self.source_name,
+            "source_kind": self.request.source_kind, "source_id": self.request.source_id,
+            "preset": self.request.preset, "goal": self.request.goal,
+            "target_mb": self.request.target_mb, "max_shrink": self.request.max_shrink,
+            "smooth_gradients": self.request.smooth_gradients,
+            "state": self.state, "stage": self.stage, "message": self.message,
+            "progress": round(self.progress, 4), "input_bytes": self.input_bytes,
+            "output_bytes": self.output_bytes, "vmaf": self.vmaf,
+            "encoder": self.encoder_label, "chosen_cq": self.chosen_cq,
+            "warning": self.warning, "result": self.result, "created": self.created,
+            "elapsed": round(max(0.0, (self.finished or time.time()) - self.created), 2),
+        }
 
 
 class Converter:
     def __init__(self, ctx):
         self.ctx = ctx
         self.temp = Path(ctx.data) / "convert"
+        shutil.rmtree(self.temp, ignore_errors=True)
         self.temp.mkdir(parents=True, exist_ok=True)
         self.caps = detect_capabilities(ctx.engine)
         self.jobs: dict[str, ConvertJob] = {}
@@ -381,21 +395,30 @@ class Converter:
         return path, path.name, None
 
     def add(self, req: ConvertRequest):
-        source, name, target_id = self.resolve(req)
-        if source.suffix.lower() not in media.VIDEOS:
-            raise HTTPException(422, "Only videos can be compressed")
-        stem, _ = clean_name(name)
-        stem = MADE.sub("", stem)
-        try:
-            size = source.stat().st_size
-        except OSError as exc:
-            raise HTTPException(404, "This video is no longer available") from exc
-        job = ConvertJob(req, source, stem, target_id, size)
-        with self.lock:
-            self.jobs[job.id] = job
-            self._prune_locked()
-            self.publish(job)
-            self.waiting.put(job)
+        with self.ctx.keep:
+            source, name, target_id = self.resolve(req)
+            if source.suffix.lower() not in media.VIDEOS:
+                raise HTTPException(422, "Only videos can be compressed")
+            stem, _ = clean_name(name)
+            stem = MADE.sub("", stem)
+            try:
+                size = source.stat().st_size
+            except OSError as exc:
+                raise HTTPException(404, "This video is no longer available") from exc
+            try:
+                info = probe_video(source)
+            except RuntimeError as exc:
+                if not source.exists():
+                    raise HTTPException(404, "This file does not exist any more") from exc
+                raise HTTPException(422, "Only videos can be compressed") from exc
+            estimate_info = estimate(info, req, self.caps)
+            job = ConvertJob(req, source, stem, target_id, size,
+                             encoder_label=estimate_info["encoder_label"], warning=estimate_info["warning"])
+            with self.lock:
+                self.jobs[job.id] = job
+                self._prune_locked()
+                self.publish(job)
+                self.waiting.put(job)
         return job.info()
 
     def _prune_locked(self):
@@ -413,6 +436,7 @@ class Converter:
                 job.cancelled = True
                 if job.state == "queued":
                     job.state, job.message = "cancelled", "Stopped"
+                    job.finished = time.time()
                 elif self.process is not None and self.process_job == job.id:
                     try:
                         self.process.kill()
@@ -437,6 +461,7 @@ class Converter:
                     job.cancelled = True
                     if job.state == "queued":
                         job.state, job.message = "cancelled", "Stopped"
+                        job.finished = time.time()
                     elif self.process is not None:
                         try:
                             self.process.kill()
@@ -446,7 +471,9 @@ class Converter:
         if self.thread.is_alive():
             self.thread.join(30)
 
-    def _run(self, job, args, cwd=None):
+    def _run(self, job, args, cwd=None, progress=False):
+        if progress:
+            args = [*args[:-1], "-progress", "pipe:1", "-nostats", args[-1]]
         with self.lock:
             if job.cancelled:
                 raise Stopped
@@ -455,7 +482,49 @@ class Converter:
                                         stderr=subprocess.PIPE, cwd=cwd, **NO_WINDOW)
             self.process, self.process_job = process, job.id
         try:
-            stdout, stderr = process.communicate()
+            if progress:
+                stderr_chunks = []
+
+                def drain_stderr():
+                    while chunk := process.stderr.read(4096):
+                        stderr_chunks.append(chunk)
+
+                reader = threading.Thread(target=drain_stderr, name="convert-stderr", daemon=True)
+                reader.start()
+                values = {}
+                last_publish = 0.0
+                for raw_line in iter(process.stdout.readline, b""):
+                    key, separator, value = raw_line.decode(errors="replace").strip().partition("=")
+                    if not separator:
+                        continue
+                    values[key] = value
+                    current = None
+                    try:
+                        if values.get("out_time_us") not in (None, "N/A"):
+                            current = int(values["out_time_us"]) / 1_000_000
+                        elif values.get("frame") not in (None, "N/A"):
+                            current = int(values["frame"])
+                    except (TypeError, ValueError):
+                        current = None
+                    if current is not None:
+                        now = time.monotonic()
+                        if now - last_publish >= 0.25:
+                            duration = max(1.0, float(getattr(job, "_duration", 0) or 0))
+                            if values.get("out_time_us") not in (None, "N/A"):
+                                fraction = current / duration
+                            else:
+                                fraction = current / max(1, getattr(job, "_total_frames", 0))
+                            value = min(0.94, 0.25 + max(0.0, min(1.0, fraction)) * 0.69)
+                            with self.lock:
+                                if not job.cancelled:
+                                    job.progress = max(job.progress, value)
+                                    self.publish(job)
+                            last_publish = now
+                process.wait()
+                reader.join()
+                stdout, stderr = b"", b"".join(stderr_chunks)
+            else:
+                stdout, stderr = process.communicate()
             if job.cancelled:
                 raise Stopped
             if process.returncode:
@@ -495,13 +564,17 @@ class Converter:
                                        preset=job.request.preset) + [str(output)]
         return args
 
-    def _encode_with_fallback(self, job, source, output, info, spec, q=None, video_bps=None, audio_bps=None, *, sample=False):
+    def _encode_with_fallback(self, job, source, output, info, spec, q=None, video_bps=None, audio_bps=None,
+                              *, sample=False, progress=False):
         attempted = set()
         while True:
             attempted.add(spec.key)
             try:
+                if progress:
+                    job._duration = info.get("duration", 0)
+                    job._total_frames = info.get("frames", 0)
                 self._run(job, self._encode_args(job, source, output, info, spec, q, video_bps, audio_bps,
-                                                 sample=sample))
+                                                 sample=sample), progress=progress)
                 return spec
             except Stopped:
                 raise
@@ -514,11 +587,14 @@ class Converter:
                 job.encoder_label = fallback.label
                 self.publish(job)
 
-    def _samples(self, job, info, folder):
+    def _samples(self, job, info, folder, max_samples=None):
         duration = info["duration"]
         if duration <= 0:
             return []
-        if duration <= 15.0:
+        if max_samples is not None:
+            length = min(3.0, duration)
+            starts = [max(0.0, (duration - length) / 2)]
+        elif duration <= 15.0:
             length = min(4.0, duration)
             starts = [0.0 if duration <= 4.0 else min(duration * 0.25, max(0.0, duration - length))]
         else:
@@ -554,18 +630,30 @@ class Converter:
             raise RuntimeError("FFmpeg did not return a VMAF score") from exc
         return score, chosen
 
-    def _tune(self, job, info, spec, folder, samples=None):
+    def _tune(self, job, info, spec, folder, samples=None, _progress=None):
         target = 97.0 if job.request.goal == "max_quality" else 95.0
         if samples is None:
             samples = self._samples(job, info, folder)
         if not samples:
             return spec.default_q, None, spec
+        if _progress is None:
+            _progress = {"completed": 0, "total": max(1, len(samples) * 4)}
+
+        def score_sample(sample, chosen_q, index, current_spec):
+            score, chosen = self._score(job, sample, info, current_spec, chosen_q, folder, index)
+            _progress["completed"] += 1
+            value = 0.05 + 0.20 * min(1.0, _progress["completed"] / _progress["total"])
+            with self.lock:
+                job.progress = max(job.progress, value)
+            self.publish(job)
+            return score, chosen
+
         # Check the best-quality endpoint first. If it misses the target, no higher q can meet it.
         q, vmaf_sum, chosen = spec.low_q, 0.0, spec
         for index, sample in enumerate(samples):
-            score, chosen = self._score(job, sample, info, chosen, q, folder, index)
+            score, chosen = score_sample(sample, q, index, chosen)
             if chosen.key != spec.key:
-                return self._tune(job, info, chosen, folder, samples)
+                return self._tune(job, info, chosen, folder, samples, _progress)
             vmaf_sum += score
         low_score = vmaf_sum / len(samples)
         best_q, best_score = q, low_score
@@ -578,9 +666,9 @@ class Converter:
                 q = (low + high) // 2
                 score_sum, chosen = 0.0, spec
                 for index, sample in enumerate(samples):
-                    score, chosen = self._score(job, sample, info, chosen, q, folder, index)
+                    score, chosen = score_sample(sample, q, index, chosen)
                     if chosen.key != spec.key:
-                        return self._tune(job, info, chosen, folder, samples)
+                        return self._tune(job, info, chosen, folder, samples, _progress)
                     score_sum += score
                 score = score_sum / len(samples)
                 spec = chosen
@@ -600,7 +688,7 @@ class Converter:
             raise RuntimeError("This file has no readable video stream")
         spec = select_encoder(job.request.preset, self.caps, job.request.max_shrink)
         job.encoder_label = spec.label
-        job.message, job.progress = "Preparing", 0.05
+        job.stage, job.message, job.progress = "analyzing", "Preparing", 0.05
         self.publish(job)
         video_bps = audio_bps = None
         vmaf = None
@@ -608,35 +696,26 @@ class Converter:
         if job.request.goal == "target_size":
             video_bps, audio_bps = _target_bitrate(job.request, info)
         elif self.caps["vmaf"]:
-            try:
-                q, vmaf, spec = self._tune(job, info, spec, folder)
-                job.encoder_label = spec.label
-            except Exception:
-                if job.cancelled:
-                    raise Stopped
-                fallback = _fallback_spec(spec, job.request.preset, self.caps)
-                if fallback is None:
-                    raise
-                # An NVENC failure during sampling switches the whole search to its CPU counterpart.
-                spec = fallback
-                job.encoder_label = spec.label
-                job.message = "Tuning CPU encoder"
-                self.publish(job)
-                q, vmaf, spec = self._tune(job, info, spec, folder)
+            q, vmaf, spec = self._tune(job, info, spec, folder)
+            job.encoder_label = spec.label
+        job.chosen_cq = None if job.request.goal == "target_size" else q
+        with self.lock:
+            job.progress = max(job.progress, 0.25)
         result = folder / "result.mp4"
-        job.message, job.progress = "Encoding", 0.75
+        with self.lock:
+            job.stage, job.message, job.progress = "encoding", "Encoding", max(job.progress, 0.25)
         self.publish(job)
-        try:
-            spec = self._encode_with_fallback(job, job.source, result, info, spec, q, video_bps, audio_bps)
-        except Exception:
-            if job.cancelled:
-                raise Stopped
-            raise
+        spec = self._encode_with_fallback(job, job.source, result, info, spec, q, video_bps, audio_bps,
+                                          progress=True)
+        with self.lock:
+            job.stage, job.progress = "verifying", 0.95
+        self.publish(job)
         if self.caps["vmaf"] and job.request.goal == "target_size":
-            samples = self._samples(job, info, folder)
+            samples = self._samples(job, info, folder, max_samples=1)
             if samples:
-                score, spec = self._score(job, samples[0], info, spec, q, folder, 9, video_bps=video_bps)
-                vmaf = score
+                length = min(3.0, info["duration"])
+                start = max(0.0, (info["duration"] - length) / 2)
+                vmaf = self._score_result(job, result, samples[0], info, folder, 9, start)
         self._check(job)
         verified = probe_video(result)
         output_bytes = result.stat().st_size
@@ -644,24 +723,52 @@ class Converter:
             raise RuntimeError("The converted video did not pass verification")
         return result, output_bytes, vmaf
 
+    def _score_result(self, job, result, ref, info, folder, index, start):
+        """Score the final encoded output segment without re-encoding or changing its encoder."""
+        fps = _fraction(str(info["fps"])).limit_denominator(1001) if info["fps"] else Fraction(30, 1)
+        fps_expr = str(fps.numerator) if fps.denominator == 1 else f"{fps.numerator}/{fps.denominator}"
+        graph = (f"[0:v]settb=expr=1/({fps_expr}),setpts=N,format=yuv420p10le[dist];"
+                 f"[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,settb=expr=1/({fps_expr}),setpts=N,"
+                 f"format=yuv420p10le[ref];[dist][ref]libvmaf=log_fmt=json:log_path=vmaf-{index}.json:n_threads=4")
+        self._run(job, [*INPUT_OPTIONS, "-ss", f"{start:.6f}", "-i", str(result),
+                        *INPUT_OPTIONS, "-i", str(ref), "-filter_complex", graph,
+                        "-an", "-f", "null", "-"], cwd=folder)
+        try:
+            data = json.loads((folder / f"vmaf-{index}.json").read_text("utf-8"))
+            return float(data["pooled_metrics"]["vmaf"]["mean"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError("FFmpeg did not return a VMAF score") from exc
+
     def _work(self):
         while (job := self.waiting.get()) is not None:
             with self.lock:
                 if job.cancelled:
                     continue
-                job.state, job.message = "running", "Preparing"
+                job.state, job.stage, job.message = "running", "analyzing", "Preparing"
             self.publish(job)
             folder = self.temp / job.id
             status, message = "error", "Conversion failed"
             try:
                 folder.mkdir(parents=True, exist_ok=False)
                 result, output_bytes, vmaf = self._make(job, folder)
-                self._check(job)
                 stamp = time.strftime("%Y%m%d-%H%M%S")
-                job.result = save_result(result, self.ctx.saved.output,
-                                         f"{job.source_name} compressed {stamp}.mp4").name
-                job.output_bytes, job.vmaf = output_bytes, vmaf
-                status, message, job.progress = "done", "Finished", 1.0
+                saved = save_result(result, self.ctx.saved.output,
+                                    f"{job.source_name} compressed {stamp}.mp4")
+                with self.lock:
+                    if job.cancelled:
+                        saved.unlink(missing_ok=True)
+                        raise Stopped
+                    job.result = saved.name
+                    job.output_bytes = output_bytes
+                    job.vmaf = vmaf
+                    job.progress = 1.0
+                    job.state = "done"
+                    job.stage = "done"
+                    job.finished = time.time()
+                    job.message = "Finished"
+                    self._prune_locked()
+                status, message = "done", "Finished"
+                self.publish(job)
             except Stopped:
                 status, message = "cancelled", "Stopped"
             except Exception as exc:
@@ -670,10 +777,12 @@ class Converter:
                 message = str(exc) or type(exc).__name__
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
-            with self.lock:
-                job.state, job.message = status, message
-                self._prune_locked()
-            self.publish(job)
+            if status != "done":
+                with self.lock:
+                    job.state, job.message = status, message
+                    job.finished = time.time()
+                    self._prune_locked()
+                self.publish(job)
 
 
 def add_routes(ctx):
@@ -687,6 +796,8 @@ def add_routes(ctx):
         try:
             return probe_video(source)
         except RuntimeError as exc:
+            if not source.exists():
+                raise HTTPException(404, "This file does not exist any more") from exc
             raise HTTPException(422, "Only videos can be compressed") from exc
 
     @ctx.app.get("/api/convert/capabilities")
