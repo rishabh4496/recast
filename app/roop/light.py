@@ -51,7 +51,10 @@ def match_light(face, original, matte, amount):
     spread = _broad(known) + known.mean((0, 1)) * 0.05      # where no skin is near, that of the whole face decides
     gain = np.clip(spread[:, :, :3] / (spread[:, :, 3:] + 1e-6), -MOST, MOST) * np.float32(amount)
     gain = cv2.resize(cv2.exp(gain), size, interpolation=cv2.INTER_LINEAR)
-    lit = cv2.subtract(cv2.multiply(cv2.add(face.astype(np.float32), (DARK, DARK, DARK, 0)), gain), (DARK, DARK, DARK, 0))
+    # One working picture for all three steps: these squares are up to 1024 pixels.
+    lit = cv2.add(face, (DARK, DARK, DARK, 0), dtype=cv2.CV_32F)
+    cv2.multiply(lit, gain, dst=lit)
+    cv2.subtract(lit, (DARK, DARK, DARK, 0), dst=lit)
 
     tint = old - old.mean(2, keepdims=True)
     plain = _without_colour(tint, inside) * amount
@@ -61,4 +64,4 @@ def match_light(face, original, matte, amount):
         tone = cv2.resize(cv2.exp(tone[:, :, :3] / (tone[:, :, 3:] + 1e-6)), size, interpolation=cv2.INTER_LINEAR)
         grey = cv2.merge([cv2.cvtColor(cv2.max(lit, 0), cv2.COLOR_BGR2GRAY)] * 3)
         lit = cv2.addWeighted(cv2.multiply(grey, tone), plain, lit, 1 - plain, 0)
-    return np.clip(lit, 0, 255).astype(np.uint8)
+    return cv2.convertScaleAbs(cv2.max(lit, 0, dst=lit))

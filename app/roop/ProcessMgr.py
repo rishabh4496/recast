@@ -1495,11 +1495,8 @@ class ProcessMgr():
         matte = warp_shrinking(img_matte * np.float32(strength), back, (x1 - x0, y1 - y0))
         face = warp_shrinking(fake_face, back, (x1 - x0, y1 - y0), cv2.BORDER_REPLICATE)
 
-        under = region.astype(np.float32)
-        change = cv2.multiply(cv2.subtract(face.astype(np.float32), under), cv2.merge([matte] * 3))
-        blended = cv2.convertScaleAbs(cv2.add(under, change))
-
-        target_img[y0:y1, x0:x1] = blended
+        matte = np.asarray(matte, np.float32)
+        target_img[y0:y1, x0:x1] = cv2.blendLinear(face, region, matte, 1 - matte)
         return target_img
 
 
@@ -1521,7 +1518,7 @@ class ProcessMgr():
         spread = sum(cv2.GaussianBlur(known, (0, 0), sigma, borderType=cv2.BORDER_CONSTANT) / sigma ** 0.5
                      for sigma in (1.5, 4, 10, 25))
         shift = cv2.resize(spread[:, :, :3] / (spread[:, :, 3:] + 1e-6), face.shape[1::-1], interpolation=cv2.INTER_LINEAR)
-        return np.clip(face + shift, 0, 255).astype(np.uint8)
+        return cv2.add(face, shift, dtype=cv2.CV_8U)
 
 
     @staticmethod
@@ -1536,16 +1533,25 @@ class ProcessMgr():
         img_matte = cv2.GaussianBlur(img_matte, (3, 3), 0)
         if face_mask_blend <= 0:
             return img_matte
-        mask_h_inds, mask_w_inds = np.where(img_matte > 127)
-        if len(mask_h_inds) == 0 or len(mask_w_inds) == 0:
+        _, _, mask_w, mask_h = cv2.boundingRect(cv2.threshold(img_matte, 127, 255, cv2.THRESH_BINARY)[1])
+        if not mask_w:
             return img_matte
-        mask_h = np.max(mask_h_inds) - np.min(mask_h_inds)
-        mask_w = np.max(mask_w_inds) - np.min(mask_w_inds)
+        mask_w, mask_h = mask_w - 1, mask_h - 1
         mask_size = int(np.sqrt(mask_h * mask_w))
         # blend_px controls ONLY edge softness — no erosion, mask coverage unchanged
         blend_px = max(1, int(mask_size * face_mask_blend / 200))
         blur_size = blend_px * 2 + 1
-        return cv2.GaussianBlur(img_matte, (blur_size, blur_size), 0)
+        shrink = min(4, blend_px // 6)
+        if shrink < 2:
+            return cv2.GaussianBlur(img_matte, (blur_size, blur_size), 0)
+        # A wide blur leaves nothing fine: the same is made from a small copy,
+        # in a fraction of the time. The sigma is what OpenCV takes for this size.
+        sigma = (0.3 * (blend_px - 1) + 0.8) / shrink
+        side = 2 * round(blend_px / shrink) + 1
+        small = cv2.resize(img_matte, None, fx=1 / shrink, fy=1 / shrink, interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small.astype(np.float32), (side, side), sigma)
+        smooth = cv2.resize(small, img_matte.shape[::-1], interpolation=cv2.INTER_LINEAR)
+        return cv2.convertScaleAbs(smooth)
 
 
     def create_landmark_mask(self, landmarks_2d, frame_shape, blend_amount):
@@ -1591,9 +1597,9 @@ class ProcessMgr():
         if blend_amount > 0:
             face_w    = max(1, right_x - left_x)
             expand_px = max(1, int(np.sqrt(face_h * face_w) * blend_amount / 400))
-            kernel    = cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE, (expand_px * 2 + 1, expand_px * 2 + 1))
-            mask = cv2.dilate(mask, kernel, iterations=1)
+            # A thick outline with round corners widens the shape as a round
+            # dilation does, without visiting every pixel of the square.
+            cv2.polylines(mask, [hull], True, 255, expand_px * 2 + 1)
 
         return mask
 
