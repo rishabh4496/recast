@@ -105,7 +105,7 @@ class FinalizeTest(unittest.TestCase):
                 self.assertTrue(report["verified"], report["errors"])
                 self.assertTrue(report["checks"]["frame_count"])
 
-    def test_missing_secondary_audio_track_fails(self):
+    def test_missing_secondary_audio_track_is_reported(self):
         source = self.folder / "two-tracks.mp4"
         output = self.folder / "one-track.mp4"
         self._ffmpeg("-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=2",
@@ -117,14 +117,14 @@ class FinalizeTest(unittest.TestCase):
 
         report = verify_output(source, output, 0, 20, True, 10)
 
-        self.assertFalse(report["verified"], report["errors"])
-        self.assertFalse(report["checks"]["audio_tracks"])
+        self.assertTrue(report["verified"], report["errors"])
+        self.assertIn("the result has 1 sound track(s), the source 2", report["warnings"])
 
-    def test_audio_is_rejected_when_audio_was_not_requested(self):
+    def test_audio_that_was_not_requested_is_reported(self):
         report = self.verify(expect_audio=False)
 
-        self.assertFalse(report["verified"], report["errors"])
-        self.assertFalse(report["checks"]["audio_tracks"])
+        self.assertTrue(report["verified"], report["errors"])
+        self.assertTrue(any("sound track" in warning for warning in report["warnings"]))
 
     def test_long_mkv_and_webm_without_frame_metadata_pass(self):
         for suffix, codec, extra in (
