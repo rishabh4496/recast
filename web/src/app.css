@@ -79,7 +79,7 @@ button { font-family: inherit; }
 
 .menu { position: relative; }
 .lite-toggle { flex: none; }
-.menu-panel { position: absolute; right: 0; top: calc(100% + 10px); width: min(360px, calc(100vw - 24px)); max-height: calc(100vh / var(--text, 1) - 90px); overflow-y: auto; padding: 10px; perspective: 700px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); backdrop-filter: blur(28px); }
+.menu-panel { position: absolute; right: 0; top: calc(100% + 10px); width: min(360px, calc(100vw - 24px)); max-height: calc(100vh / var(--text, 1) - 154px); overflow-y: auto; padding: 10px; perspective: 700px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); backdrop-filter: blur(28px); }
 .menu-wide { width: min(640px, calc(100vw - 24px)); }
 .menu-note { color: var(--ink-2); font-size: 12px; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
@@ -114,7 +114,7 @@ button { font-family: inherit; }
   .splitter { display: none; } .zone-left, .zone-right { gap: 12px; }
   .zone-right > .ctl-panel { min-height: 520px; } .jobs-box { max-height: none; }
 }
-.shell:not([data-room~="1280"]) {
+.shell:not([data-room~="2000"]) {
   .topbar { flex-wrap: wrap; gap: 6px; } .brand { margin-right: auto; } .topbar .menu > .btn, .topbar .lite-toggle { padding: 0 11px; }
   .pages { order: 9; width: 100%; } .pages button { flex: 1; justify-content: center; }
   .menu { position: static; } .menu-panel { left: 0; right: 0; width: auto; }

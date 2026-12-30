@@ -2,7 +2,7 @@
 .edit { flex: 1; min-height: 0; display: grid; gap: 12px; grid-template: "bin stage tools" minmax(0, 1fr) "strip strip strip" auto / minmax(190px, 240px) minmax(0, 1fr) minmax(270px, 330px); }
 .edit-bin { grid-area: bin; } .edit-stage { grid-area: stage; } .edit-tools { grid-area: tools; } .edit-strip { grid-area: strip; min-width: 0; }
 @container page (max-width: 1050px) {
-  .edit { flex: none; grid-template: "stage stage" minmax(300px, 56vh) "strip strip" auto "bin tools" auto / minmax(0, 2fr) minmax(0, 3fr); }
+  .edit { flex: 1; min-height: 0; grid-template: "stage stage" minmax(200px, 1fr) "strip strip" auto "bin tools" minmax(110px, 1fr) / minmax(0, 2fr) minmax(0, 3fr); }
 }
 @container page (max-width: 620px) {
   .edit { grid-template: "stage" minmax(260px, 50vh) "strip" auto "tools" auto "bin" auto / minmax(0, 1fr); }
