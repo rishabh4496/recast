@@ -403,6 +403,9 @@ def batch_process(files:list[ProcessEntry]) -> None:
                             os.replace(video_file_name, destination)
                     else:
                         shutil.move(video_file_name, destination)
+                    temp_splice = video_file_name + ".splice.json"
+                    if os.path.isfile(temp_splice) and destination and os.path.isfile(destination):
+                        os.replace(temp_splice, destination + ".splice.json")
 
                 if os.path.isfile(destination):
                     Parts(roop.globals.output_path, pathlib.Path(v.filename).stem).finish()
