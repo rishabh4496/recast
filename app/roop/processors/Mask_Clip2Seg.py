@@ -40,8 +40,9 @@ class Mask_Clip2Seg():
     def Run(self, img1, keywords:str) -> Frame:
         if img1 is None:
             return None
-        if keywords is None or not keywords.strip():
-            return np.ones(img1.shape[:2], dtype=np.float32)
+        prompts = [token.strip() for token in (keywords or "").split(",") if token.strip()]
+        if not prompts:
+            return np.zeros(img1.shape[:2], dtype=np.float32)
 
         orig_h, orig_w = img1.shape[:2]
         mask_blur = 5
@@ -68,7 +69,6 @@ class Mask_Clip2Seg():
         ])
         img = transform(cv2.cvtColor(img1, cv2.COLOR_BGR2RGB)).unsqueeze(0)
 
-        prompts = keywords.split(',')
         with THREAD_LOCK_CLIP:
             with torch.no_grad():
                 preds = self.model_clip(img.repeat(len(prompts), 1, 1, 1), prompts)[0]

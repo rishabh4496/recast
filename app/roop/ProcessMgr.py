@@ -41,6 +41,8 @@ RENDER_DECODE_THREADS = 4  # bounded FFmpeg readers leave CPU for face workers a
 
 
 def _gpu_turn():
+    if getattr(getattr(roop.globals, 'CFG', None), 'force_cpu', False):
+        return nullcontext()
     names = [p[0] if isinstance(p, tuple) else p for p in roop.globals.execution_providers]
     return _gpu_lock if 'TensorrtExecutionProvider' in names else nullcontext()
 
@@ -49,11 +51,16 @@ def _with_posed_embedding(source_face, posed_face):
     """Copy the posed face's available embeddings onto the original face data."""
     import copy
 
-    result = copy.copy(source_face)
+    result = type(source_face)(dict(source_face)) if isinstance(source_face, dict) else copy.copy(source_face)
     for name in ('embedding', 'normed_embedding'):
+        if name == 'normed_embedding' and isinstance(getattr(type(result), name, None), property):
+            continue
         value = getattr(posed_face, name, None)
         if value is not None:
-            setattr(result, name, value)
+            if isinstance(result, dict):
+                result[name] = value
+            else:
+                setattr(result, name, value)
     return result
 
 
@@ -914,7 +921,8 @@ class ProcessMgr():
                     with _gpu_turn():
                         found = anyone(get_face_analyser(), picture, threshold, turned or len(turns) > 1)
                         if found is None:       # doubtful hits: measure them as the swap would
-                            found = bool(get_all_faces_auto(picture, lenient=True, skip=skip | {'recognition'}))
+                            faces = get_all_faces_auto(picture, lenient=True, skip=skip | {'recognition'})
+                            found = True if faces is None else bool(faces)
                         return found
                 except Exception as exc:
                     print(f'[ProcessMgr] The search failed: {exc!r}')

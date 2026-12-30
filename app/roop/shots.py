@@ -22,6 +22,7 @@ WINDOW, STEP, EDGE = 100, 50, 25
 LIKELY = 0.5
 
 _session = None
+_session_force_cpu = None
 
 
 def small(frame):
@@ -32,7 +33,11 @@ def small(frame):
 
 
 def _model():
-    global _session
+    global _session, _session_force_cpu
+    import roop.globals
+    force_cpu = bool(getattr(getattr(roop.globals, 'CFG', None), 'force_cpu', False))
+    if _session is not None and _session_force_cpu != force_cpu:
+        _session = None
     if _session is None:
         import onnxruntime
         folder = resolve_relative_path('../models')
@@ -42,14 +47,17 @@ def _model():
         with open(path, 'rb') as file:
             if hashlib.sha256(file.read()).hexdigest() != SHA256:
                 raise RuntimeError(f'{path} is damaged, delete it to download it again')
-        wanted = [p for p in ('CUDAExecutionProvider', 'CPUExecutionProvider') if p in onnxruntime.get_available_providers()]
+        available = onnxruntime.get_available_providers()
+        wanted = ['CPUExecutionProvider'] if force_cpu else [p for p in ('CUDAExecutionProvider', 'CPUExecutionProvider') if p in available]
         _session = onnxruntime.InferenceSession(path, providers=wanted)
+        _session_force_cpu = force_cpu
     return _session
 
 
 def release():
-    global _session
+    global _session, _session_force_cpu
     _session = None
+    _session_force_cpu = None
 
 
 class Cuts:

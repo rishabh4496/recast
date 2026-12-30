@@ -43,10 +43,17 @@ class Clip2SegFixes(unittest.TestCase):
         load.assert_not_called()
 
     def test_empty_prompt_returns_a_single_channel_neutral_mask(self):
-        frame = np.zeros((13, 19, 3), np.uint8)
-        mask = clip_module.Mask_Clip2Seg().Run(frame, "")
-        self.assertEqual(mask.shape, frame.shape[:2])
-        self.assertTrue(np.all(mask == 1))
+        frame = np.full((13, 19, 3), 20, np.uint8)
+        swapped = np.full((13, 19, 3), 200, np.uint8)
+        processor = clip_module.Mask_Clip2Seg()
+        for prompt in ("", "   ", " , , "):
+            mask = processor.Run(frame, prompt)
+            self.assertEqual(mask.shape, frame.shape[:2])
+            self.assertTrue(np.all(mask == 0))
+            manager = pm.ProcessMgr(None)
+            manager.options = SimpleNamespace(masking_text=prompt)
+            blended = manager.process_mask(processor, frame, swapped)
+            np.testing.assert_array_equal(blended, swapped)
 
 
 class TensorRTProfiles(unittest.TestCase):
@@ -59,13 +66,14 @@ class TensorRTProfiles(unittest.TestCase):
 
     def test_all_dynamic_models_have_profiles_for_the_shapes_the_processors_use(self):
         cases = {
-            "GPEN-BFR-512.onnx": {"face": (1, 512, 512, 3)},
+            "GPEN-BFR-512.v4-test.onnx": {"face": (1, 512, 512, 3)},
             "hyperswap_1a_256.onnx": {"target": (1, 3, 256, 256), "source": (1, 512)},
             "alphaface_256.onnx": {"target": (1, 3, 256, 256), "source": (1, 512)},
             "GFPGANv1.4.onnx": {"input": (1, 3, 512, 512)},
-            "CodeFormerv0.1.onnx": {"input": (1, 3, 512, 512), "weight": (1,)},
             "restoreformer_plus_plus.onnx": {"input": (1, 3, 512, 512)},
         }
+        self.assertEqual(faster._input_shapes("CodeFormerv0.1.onnx"), {})
+        self.assertEqual(faster._input_shapes("GPEN-BFR-512.onnx"), {})
         for model, shapes in cases.items():
             with self.subTest(model=model):
                 profiles = faster._input_shapes(model)
@@ -325,12 +333,15 @@ class DetectorErrors(unittest.TestCase):
 
 class PosedAlphaFaceEmbedding(unittest.TestCase):
     def test_posed_embedding_updates_the_raw_alpha_face_embedding(self):
-        source = SimpleNamespace(embedding=np.array([1.0, 0.0]), normed_embedding=np.array([1.0, 0.0]))
-        posed = SimpleNamespace(embedding=np.array([0.0, 3.0]), normed_embedding=np.array([0.0, 1.0]))
+        from insightface.app.common import Face
+
+        source = Face(embedding=np.array([1.0, 0.0], dtype=np.float32))
+        posed = Face(embedding=np.array([0.0, 3.0], dtype=np.float32))
         result = pm._with_posed_embedding(source, posed)
         processor = swap_module.FaceSwapInsightFace()
         processor.name = "alphaface"
         np.testing.assert_array_equal(processor._latent(result), [[0.0, 3.0]])
+        np.testing.assert_allclose(result.normed_embedding, [0.0, 1.0])
         np.testing.assert_array_equal(source.embedding, [1.0, 0.0])
 
 

@@ -51,7 +51,7 @@ def get_video_frame(video_path: str, frame_number: int = 0) -> Optional[Frame]:
                 return _awebp_frames[idx]
             return None
 
-        if video_path != current_video_path:
+        if current_capture is None or video_path != current_video_path:
             release_video()
             current_capture = Video(video_path)
             if not current_capture.isOpened():
@@ -72,13 +72,15 @@ def get_video_frame(video_path: str, frame_number: int = 0) -> Optional[Frame]:
 
 
 def release_video():
-    global current_capture
+    global current_capture, current_video_path, current_frame_total
 
     # Caller must hold _capture_lock when called from get_video_frame;
     # direct callers (shutdown, etc.) should also acquire it.
     if current_capture is not None:
         current_capture.release()
         current_capture = None
+    current_video_path = None
+    current_frame_total = 0
 
 
 def get_video_frame_total(video_path: str) -> int:

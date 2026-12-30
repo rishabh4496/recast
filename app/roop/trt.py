@@ -283,11 +283,11 @@ class TensorRTSession:
             # activations as FP16 while keeping style normalization in FP32.
             self.precision_method = "existing typed GPEN graph: FP16 convolutions, FP32 style normalization"
             return self.model_path, None
-        if (self.precision == "MIXED"
-                and self.model_path.name.lower().startswith("hyperswap_zero_256")):
-            # The blended model already contains explicit FP16 parameters and
+        if (self.precision in {"MIXED", "FP16"}
+                and self.model_path.name.lower().startswith(("hyperswap_zero_256", "hyperswap_1a_256"))):
+            # These HyperSwap models already contain explicit FP16 parameters and
             # casts; retain those typed regions instead of converting twice.
-            self.precision_method = "existing typed HyperSwap Zero graph"
+            self.precision_method = "existing typed HyperSwap graph"
             return self.model_path, None
         if (self.precision == "MIXED"
                 and self.model_path.stem.lower().startswith("scrfd_34g_gnkps")):
