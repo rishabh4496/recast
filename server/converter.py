@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import threading
+import tempfile
 import time
 import traceback
 import uuid
@@ -361,6 +362,9 @@ class Converter:
     def __init__(self, ctx):
         self.ctx = ctx
         self.temp = Path(ctx.data) / "convert"
+        self._temp_fallback = os.name == "nt" and len(str(self.temp)) > 160
+        if self._temp_fallback:
+            self.temp = Path(tempfile.gettempdir()) / f"recast-cvt-{uuid.uuid4().hex[:6]}"
         shutil.rmtree(self.temp, ignore_errors=True)
         self.temp.mkdir(parents=True, exist_ok=True)
         self.caps = detect_capabilities(ctx.engine)
@@ -470,6 +474,8 @@ class Converter:
             self.waiting.put(None)
         if self.thread.is_alive():
             self.thread.join(30)
+        if self._temp_fallback:
+            shutil.rmtree(self.temp, ignore_errors=True)
 
     def _run(self, job, args, cwd=None, progress=False):
         if progress:
@@ -617,14 +623,15 @@ class Converter:
         chosen = self._encode_with_fallback(job, ref, candidate, info, spec, q, video_bps, sample=True)
         fps = _fraction(str(info["fps"])).limit_denominator(1001) if info["fps"] else Fraction(30, 1)
         fps_expr = str(fps.numerator) if fps.denominator == 1 else f"{fps.numerator}/{fps.denominator}"
+        smooth_ref = "hqdn3d=1.2:1.2:3:3,gradfun=1.2:8," if job.request.smooth_gradients else ""
         graph = (f"[0:v]settb=expr=1/({fps_expr}),setpts=N,format=yuv420p10le[dist];"
-                 f"[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,settb=expr=1/({fps_expr}),setpts=N,"
-                 "format=yuv420p10le[ref];[dist][ref]libvmaf=log_fmt=json:log_path=vmaf-"
-                 f"{index}.json:n_threads=4")
+                 f"[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,{smooth_ref}settb=expr=1/({fps_expr}),setpts=N,"
+                 f"format=yuv420p10le[ref];[dist][ref]libvmaf=log_fmt=json:log_path=v{index}.json"
+                 ":n_threads=4:shortest=1")
         self._run(job, [*INPUT_OPTIONS, "-i", str(candidate), *INPUT_OPTIONS, "-i", str(ref),
                         "-filter_complex", graph, "-an", "-f", "null", "-"], cwd=folder)
         try:
-            data = json.loads((folder / f"vmaf-{index}.json").read_text("utf-8"))
+            data = json.loads((folder / f"v{index}.json").read_text("utf-8"))
             score = float(data["pooled_metrics"]["vmaf"]["mean"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise RuntimeError("FFmpeg did not return a VMAF score") from exc
@@ -637,7 +644,7 @@ class Converter:
         if not samples:
             return spec.default_q, None, spec
         if _progress is None:
-            _progress = {"completed": 0, "total": max(1, len(samples) * 4)}
+            _progress = {"completed": 0, "total": max(1, len(samples) * 5)}
 
         def score_sample(sample, chosen_q, index, current_spec):
             score, chosen = self._score(job, sample, info, current_spec, chosen_q, folder, index)
@@ -660,7 +667,7 @@ class Converter:
         spec = chosen
         if low_score >= target:
             low, high = best_q + 1, spec.high_q
-            for iteration in range(3):
+            for iteration in range(4):
                 if low > high:
                     break
                 q = (low + high) // 2
@@ -715,7 +722,7 @@ class Converter:
             if samples:
                 length = min(3.0, info["duration"])
                 start = max(0.0, (info["duration"] - length) / 2)
-                vmaf = self._score_result(job, result, samples[0], info, folder, 9, start)
+                vmaf = self._score_result(job, result, samples[0], info, folder, 9, start, length)
         self._check(job)
         verified = probe_video(result)
         output_bytes = result.stat().st_size
@@ -723,18 +730,18 @@ class Converter:
             raise RuntimeError("The converted video did not pass verification")
         return result, output_bytes, vmaf
 
-    def _score_result(self, job, result, ref, info, folder, index, start):
+    def _score_result(self, job, result, ref, info, folder, index, start, length):
         """Score the final encoded output segment without re-encoding or changing its encoder."""
         fps = _fraction(str(info["fps"])).limit_denominator(1001) if info["fps"] else Fraction(30, 1)
         fps_expr = str(fps.numerator) if fps.denominator == 1 else f"{fps.numerator}/{fps.denominator}"
         graph = (f"[0:v]settb=expr=1/({fps_expr}),setpts=N,format=yuv420p10le[dist];"
                  f"[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,settb=expr=1/({fps_expr}),setpts=N,"
-                 f"format=yuv420p10le[ref];[dist][ref]libvmaf=log_fmt=json:log_path=vmaf-{index}.json:n_threads=4")
-        self._run(job, [*INPUT_OPTIONS, "-ss", f"{start:.6f}", "-i", str(result),
+                 f"format=yuv420p10le[ref];[dist][ref]libvmaf=log_fmt=json:log_path=v{index}.json:n_threads=4:shortest=1")
+        self._run(job, [*INPUT_OPTIONS, "-ss", f"{start:.6f}", "-t", f"{length:.6f}", "-i", str(result),
                         *INPUT_OPTIONS, "-i", str(ref), "-filter_complex", graph,
                         "-an", "-f", "null", "-"], cwd=folder)
         try:
-            data = json.loads((folder / f"vmaf-{index}.json").read_text("utf-8"))
+            data = json.loads((folder / f"v{index}.json").read_text("utf-8"))
             return float(data["pooled_metrics"]["vmaf"]["mean"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise RuntimeError("FFmpeg did not return a VMAF score") from exc
@@ -746,7 +753,9 @@ class Converter:
                     continue
                 job.state, job.stage, job.message = "running", "analyzing", "Preparing"
             self.publish(job)
-            folder = self.temp / job.id
+            folder = self.temp / job.id[:8]
+            if folder.exists():
+                folder = self.temp / job.id[:12]
             status, message = "error", "Conversion failed"
             try:
                 folder.mkdir(parents=True, exist_ok=False)

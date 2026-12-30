@@ -1,5 +1,8 @@
 """Backend video conversion routes, encoder recipes and worker cleanup."""
+import json
+import os
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -8,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from server.converter import (
+    Converter,
     ConvertJob,
     ConvertRequest,
     _target_bitrate,
@@ -166,6 +170,69 @@ class ConverterRecipesTest(unittest.TestCase):
                                   {"width": 320, "height": 240, "fps": 30, "has_audio": True,
                                    "is_hdr": False}, 23, video_bps=video_bps, audio_bps=audio_bps)
         self.assertEqual(args[args.index("-b:a") + 1], "128000")
+
+    def test_score_result_limits_result_duration_and_uses_shortest_vmaf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            converter = Converter.__new__(Converter)
+            job = ConvertJob(ConvertRequest(source_kind="result", source_id="clip.mp4"),
+                             Path("clip.mp4"), "clip", None, 1)
+            calls = []
+
+            def fake_run(current_job, args, cwd=None, **kwargs):
+                calls.append((args, cwd))
+                (folder / "v9.json").write_text(
+                    json.dumps({"pooled_metrics": {"vmaf": {"mean": 88.5}}}), encoding="utf-8")
+
+            converter._run = fake_run
+            score = converter._score_result(job, folder / "result.mp4", folder / "reference.mkv",
+                                            {"fps": 30.0}, folder, 9, 1.25, 2.5)
+
+        self.assertEqual(score, 88.5)
+        args, _ = calls[0]
+        result_index = args.index(str(folder / "result.mp4"))
+        self.assertEqual(args[result_index - 5:result_index],
+                         ["-ss", "1.250000", "-t", "2.500000", "-i"])
+        graph = args[args.index("-filter_complex") + 1]
+        self.assertIn(":n_threads=4:shortest=1", graph)
+
+    def test_score_smooths_reference_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            spec = select_encoder("smallest", self.caps)
+            graphs = {}
+            for smooth in (False, True):
+                job = ConvertJob(ConvertRequest(source_kind="result", source_id="clip.mp4",
+                                                smooth_gradients=smooth),
+                                 Path("clip.mp4"), "clip", None, 1)
+                converter = Converter.__new__(Converter)
+
+                def fake_run(current_job, args, cwd=None, **kwargs):
+                    (folder / "v2.json").write_text(
+                        json.dumps({"pooled_metrics": {"vmaf": {"mean": 95.0}}}), encoding="utf-8")
+                    graphs[smooth] = args[args.index("-filter_complex") + 1]
+
+                converter._run = fake_run
+                with patch.object(converter, "_encode_with_fallback", return_value=spec):
+                    converter._score(job, folder / "reference.mkv", self.info, spec, 28, folder, 2)
+
+        smoothing = "hqdn3d=1.2:1.2:3:3,gradfun=1.2:8"
+        self.assertNotIn(smoothing, graphs[False])
+        self.assertIn("[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2," + smoothing, graphs[True])
+
+    @unittest.skipUnless(os.name == "nt", "Windows temp path behavior")
+    def test_deep_windows_data_uses_short_temp_and_close_removes_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            deep_data = str(Path(directory) / ("d" * 190))
+            self.assertGreater(len(str(Path(deep_data) / "convert")), 180)
+            ctx = SimpleNamespace(data=deep_data, engine=None)
+            with patch("server.converter.detect_capabilities", return_value={"vmaf": False}):
+                converter = Converter(ctx)
+            temp_path = converter.temp
+            self.assertLess(len(str(temp_path)), 160)
+            self.assertTrue(temp_path.exists())
+            converter.close()
+            self.assertFalse(temp_path.exists())
 
 
 class ConverterApiTest(ApiCase):
