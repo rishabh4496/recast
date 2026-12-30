@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 ROOT = Path(__file__).resolve().parent.parent
 
 
