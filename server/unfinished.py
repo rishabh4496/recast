@@ -103,7 +103,9 @@ def result_of(target, folder):
 def _parts(target, folder):
     try:
         state = json.loads((folder / "parts" / target.path.stem / "state.json").read_text("utf-8"))
-        return state if isinstance(state["frames"], int) else {"frames": 0}
+        if isinstance(state["frames"], int) and state["frames"] >= 0:
+            return state
+        return {"frames": 0}
     except (OSError, ValueError, KeyError, TypeError):
         return {"frames": 0}
 
@@ -122,9 +124,18 @@ def frame_counts(job, folder):
         state = _parts(target, folder)
         count = min(state["frames"], end - start)
         kept += count
-        retained = sum(max(0, part.get("frames", 0) - len(part.get("dropped", ())))
-                       for part in state.get("parts", []))
-        preview += min(count, retained)
+        try:
+            plan = json.loads((folder / "parts" / target.path.stem / "plan.json").read_text("utf-8"))
+        except (OSError, ValueError, TypeError):
+            plan = {}
+        if state.get("version") == 2 or plan.get("version") == 2:
+            # v2's top-level frame count is a contiguous prefix across copy and
+            # encoded segments. Every frame in that prefix is previewable.
+            preview += count
+        else:
+            retained = sum(max(0, part.get("frames", 0) - len(part.get("dropped", ())))
+                           for part in (state.get("parts") or []) if isinstance(part, dict))
+            preview += min(count, retained)
     return kept, preview
 
 

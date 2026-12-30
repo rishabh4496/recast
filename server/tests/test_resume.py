@@ -19,6 +19,7 @@ from server import jobs
 from server.app import create_app
 from server.engine import EngineError
 from server.tests.test_api import FakeEngine, LOCAL, PICTURE
+from server.unfinished import frame_counts
 
 
 def video_bytes():
@@ -195,6 +196,26 @@ class ResumeTest(unittest.TestCase):
         done = self.wait_job(self.client, job["id"])
         self.assertEqual(done["state"], "done")
         self.assertEqual(self.engine.starts[-1][1], 3)
+
+    def test_frame_counts_support_v1_parts_and_v2_segment_prefix(self):
+        folder = Path(self.temp.name, "coverage")
+        parts = folder / "parts" / "clip"
+        parts.mkdir(parents=True)
+        target = SimpleNamespace(path=Path("clip.mp4"), kind="video")
+        job = SimpleNamespace(items=[(target, 0, 10, [])])
+
+        (parts / "state.json").write_text(json.dumps({
+            "frames": 5,
+            "parts": [{"frames": 3, "dropped": [1]}, {"frames": 2, "dropped": []}],
+            "done": False,
+        }), encoding="utf-8")
+        self.assertEqual(frame_counts(job, folder), (5, 4))
+
+        (parts / "state.json").write_text(json.dumps({
+            "frames": 7, "parts": [], "done": False, "version": 2,
+        }), encoding="utf-8")
+        (parts / "plan.json").write_text(json.dumps({"version": 2, "segments": []}), encoding="utf-8")
+        self.assertEqual(frame_counts(job, folder), (7, 7))
 
     def test_stop_during_scan_prepass_and_swap_is_available(self):
         for stage in ("scan", "prepass", "swap"):

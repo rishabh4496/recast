@@ -63,12 +63,12 @@ def fix_of(path):
 class Video:
     """cv2.VideoCapture whose pictures have the right colours."""
 
-    def __init__(self, path, threads=0):
-        """`threads` caps the decoder; 0 leaves the thread count to FFmpeg."""
+    def __init__(self, path, threads=0, colour=True):
+        """`threads` caps the decoder; `colour=False` leaves decoded pixels untouched."""
         self._video = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, threads]) if threads else None
         if self._video is None or not self._video.isOpened():
             self._video = cv2.VideoCapture(str(path))
-        self._fix = fix_of(path)
+        self._fix = fix_of(path) if colour else None
 
     def __getattr__(self, name):
         return getattr(self._video, name)

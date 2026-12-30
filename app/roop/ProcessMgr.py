@@ -1,4 +1,8 @@
 import os
+import hashlib
+import inspect
+import json
+import shutil
 import time
 import cv2 
 import numpy as np
@@ -11,6 +15,7 @@ from roop.any_angle import TEMPLATE, anyone, move, scale_of, similarity, warp_sh
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.paint import match as match_paint
 from roop.parts import WARM_UP, Parts, fingerprint
+from roop import frame_times, prescan, splice_merge, splice_plan
 from roop.prescan import ranges_of, scan
 from roop.shots import Cuts, release as release_shots
 from roop.frame_times import go_to
@@ -214,8 +219,16 @@ class Ahead:
         with self.changed:
             while self.made - self.taken >= self.room and roop.globals.processing:
                 self.changed.wait(0.2)
-            self.records[self.made] = record
+            if self.made >= self.taken:
+                self.records[self.made] = record
             self.made += 1
+            self.changed.notify_all()
+
+    def discard(self, index):
+        """Advance past a faceless frame without waiting for its Stage 2 record."""
+        with self.changed:
+            self.records.pop(index, None)
+            self.taken = max(self.taken, index + 1)
             self.changed.notify_all()
 
     def finish(self):
@@ -298,6 +311,11 @@ class ProcessMgr():
         self._preview_stage_timings = None
         self._preview_cancelled = None
         self._preview_timing_lock = Lock()
+        self.last_splice_report = None
+        self._active_plan = None
+        self._progress_offset = 0
+        self._segment_state_root = None
+        self.stage_decode_counts = {"scan": 0, "prepass": 0, "swap": 0}
 
         if progress is not None:
             self.progress_gradio = progress
@@ -500,10 +518,18 @@ class ProcessMgr():
                 update()
 
 
-    def _read_frames(self, source_video, frame_start, frame_end, out, times, counted_from=None):
+    def _read_frames(self, source_video, frame_start, frame_end, out, times, counted_from=None, colour=True, stage=None):
         """Decode into the queue `out`, ending with None, and note in `times` when each frame is shown."""
         try:
-            for frame, time in self._frames(source_video, frame_start, frame_end, counted_from):
+            key_index = getattr(self, "_active_key_index", None)
+            iterator = (self._frames(source_video, frame_start, frame_end, counted_from)
+                        if colour and key_index is None else
+                        self._frames(source_video, frame_start, frame_end, counted_from,
+                                     colour=colour, key_index=key_index))
+            for frame, time in iterator:
+                if stage in self.stage_decode_counts:
+                    with self.lock:
+                        self.stage_decode_counts[stage] += 1
                 times.append(time)
                 while roop.globals.processing:
                     try:
@@ -519,16 +545,17 @@ class ProcessMgr():
 
 
     @classmethod
-    def _frames(cls, source_video, frame_start, frame_end, counted_from=None):
+    def _frames(cls, source_video, frame_start, frame_end, counted_from=None, colour=True, key_index=None):
         """Each frame with its time in seconds, at half its size for a draft."""
-        for frame, time in cls._full_frames(source_video, frame_start, frame_end, counted_from):
+        for frame, time in cls._full_frames(source_video, frame_start, frame_end, counted_from,
+                                            colour=colour, key_index=key_index):
             if roop.globals.draft:
                 frame = cv2.resize(frame, draft_size(frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_AREA)
             yield frame, time
 
 
     @staticmethod
-    def _full_frames(source_video, frame_start, frame_end, counted_from=None):
+    def _full_frames(source_video, frame_start, frame_end, counted_from=None, colour=True, key_index=None):
         """Each frame with its time in seconds. `counted_from`: get to `frame_start` by reading every frame since this one, not by a jump."""
         if source_video.lower().endswith('.webp'):  # animated, OpenCV cannot decode it
             import roop.capturer as capturer
@@ -538,7 +565,8 @@ class ProcessMgr():
             for frame in frames[frame_start:frame_end if frame_end > frame_start else None]:
                 yield frame, None
             return
-        cap = Video(source_video, RENDER_DECODE_THREADS)
+        cap = (Video(source_video, RENDER_DECODE_THREADS) if colour else
+               Video(source_video, RENDER_DECODE_THREADS, colour=False))
         try:
             length = 1 / (cap.get(cv2.CAP_PROP_FPS) or 25)
             time, timed = None, not source_video.lower().endswith('.gif')    # a new GIF gets an even pace
@@ -551,6 +579,23 @@ class ProcessMgr():
                 ret, frame = cap.read()
                 if not ret:
                     return
+                if number == frame_start and key_index is not None and number < key_index.count:
+                    expected = float(key_index.pts[number] * key_index.time_base)
+                    shown = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+                    tolerance = 0.5 / (cap.get(cv2.CAP_PROP_FPS) or 25)
+                    if abs(shown - expected) > tolerance:
+                        # OpenCV can land on the next GOP. Retry from the closest
+                        # indexed safe random-access point and advance sequentially.
+                        safe = [int(index) for index in key_index.safe if int(index) <= number]
+                        anchor = safe[-1] if safe else 0
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, anchor)
+                        for _ in range(anchor, number + 1):
+                            ret, frame = cap.read()
+                            if not ret:
+                                return
+                        shown = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+                        if abs(shown - expected) > tolerance:
+                            raise RuntimeError(f"Video seek did not reach frame {number}: {shown:.6f}s vs {expected:.6f}s")
                 if timed:       # phones and screen recorders do not take pictures at an even pace
                     shown = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
                     if time is None:
@@ -612,6 +657,16 @@ class ProcessMgr():
             if self.worker_error is None and roop.globals.processing:
                 try:
                     parts.add(source, frame, result[1], self.num_failed_frames - failed, time)
+                    if (self._active_plan is not None and self._segment_state_root is not None
+                            and getattr(parts, "count", 1) == 0 and getattr(parts, "closing", None)):
+                        # Parts checkpoints asynchronously at LENGTH boundaries.
+                        # Wait for the just-closed part before publishing its
+                        # contiguous prefix in the top-level compatibility state.
+                        parts.closing[-1].result()
+                        total = self._active_plan.frame_end - self._active_plan.frame_start
+                        self._write_segment_state(
+                            self._segment_state_root,
+                            min(total, self._progress_offset + parts.frames))
                 except Exception as exc:
                     self._fail(exc)
             progress()
@@ -627,7 +682,7 @@ class ProcessMgr():
         them. `emit([(track, face)], tracks alive)` is called once per frame, in
         order. `first` is the number of the first frame in the whole file."""
         turned = getattr(roop.globals, 'autorotate_faces', False)
-        searches, number = deque(), 0
+        searches, number = deque(), max(0, first - self.mask_start)
         frame = ()      # until the first one arrives
         serial = _gpu_turn() is _gpu_lock
 
@@ -660,13 +715,14 @@ class ProcessMgr():
                 tracker = Tracker((lambda picture, points: measure_face(picture, points, RESEARCH, skip)) if turned else None,
                                   getattr(roop.globals, 'det_score_threshold', 0.5),
                                   side_by_side=map if serial else followers.map)
+                tracker.skip(max(0, first - self.mask_start))
                 while True:
                     frame = frames.get()
                     if frame is None or not roop.globals.processing:
                         if frame is None:
                             break
                         continue
-                    if self._skipped(first + number):
+                    if self._skipped(self.mask_start + number):
                         while searches and roop.globals.processing:     # finish those held back
                             take()
                         hand_over(end=True)
@@ -713,7 +769,9 @@ class ProcessMgr():
             if ahead.made % 10 == 0:
                 self._stage('prepass', 'running', min(1, ahead.made / total))
 
-        reader = Thread(target=self._read_frames, args=(source_video, begin, frame_end, frames, deque(), counted_from))
+        reader = Thread(target=self._read_frames,
+                        args=(source_video, begin, frame_end, frames, deque(), counted_from),
+                        kwargs={"colour": False, "stage": "prepass"})
         try:
             reader.start()
             self._follow(frames, emit, begin)
@@ -759,19 +817,21 @@ class ProcessMgr():
                         continue
                     if handed >= new:
                         self.met_before = []
+                    if self._skipped(handed):
+                        handed += 1
+                        self.last_links = {}
+                        if records is not None:
+                            records.discard(handed - first - 1)
+                        done = Future()
+                        done.set_result((frame, frame))
+                        results.put((done, []))
+                        continue
                     record = records.get(handed - first)
                     if record is None:
                         if roop.globals.processing:
                             raise RuntimeError('The video gave more frames than when it was first read')
                         continue
                     tracked, alive = record
-                    if self._skipped(handed):
-                        handed += 1
-                        self.last_links = {}
-                        done = Future()
-                        done.set_result((frame, frame))     # written as it is, without the GPU
-                        results.put((done, []))
-                        continue
                     chosen = self._choose_tracked(tracked, SimpleNamespace(tracks=alive))
                     if paints:
                         self._paint_tracked(tracked, paints, handed)
@@ -789,9 +849,255 @@ class ProcessMgr():
         self._face_pool = None
 
 
+    @staticmethod
+    def _atomic_json(path, data):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".new")
+        temporary.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        os.replace(temporary, path)
+
+
+    def _splice_plan(self, source_video, target_video, frame_start, frame_end, fps, kx):
+        """Return a persisted or newly built plan; stub interfaces cleanly select legacy mode."""
+        if (kx is None or kx.count <= 0 or not self._may_skip_faceless()
+                or roop.globals.no_face_action not in (eNoFaceAction.USE_ORIGINAL_FRAME, eNoFaceAction.RETRY_ROTATED)
+                or source_video.lower().endswith((".gif", ".webp"))):
+            return None
+        mode_setting = getattr(self.options, "splice_mode", getattr(roop.globals, "splice_mode", "auto"))
+        try:
+            mode, reason = splice_plan.compatibility(
+                source_video, target_video, roop.globals.video_encoder,
+                draft=bool(roop.globals.draft), splice_mode=mode_setting,
+                no_face_action=roop.globals.no_face_action,
+                skip_faceless=bool(getattr(roop.globals, "skip_faceless", False)))
+        except NotImplementedError:
+            return None
+        if mode not in ("copy", "transcode"):
+            return None
+
+        root = Path(os.path.dirname(target_video)) / "parts" / Path(source_video).stem
+        plan_path = root / "plan.json"
+        try:
+            stat = os.stat(source_video)
+            source_info = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+        except OSError:
+            return None
+
+        try:
+            encoder = splice_merge.encoder_settings(
+                source_video, target_video, roop.globals.video_encoder,
+                quality=roop.globals.video_quality, draft=bool(roop.globals.draft))
+        except NotImplementedError:
+            encoder = None
+
+        resume_mask, resume_cuts = np.zeros(0, dtype=bool), []
+        saved_valid = False
+        try:
+            saved = json.loads(plan_path.read_text("utf-8"))
+            valid = (saved.get("version") == 2 and saved.get("source") == source_info
+                     and saved.get("frame_start") == frame_start and saved.get("frame_end") == frame_end
+                     and saved.get("mode") == mode)
+            if valid:
+                decided = min(frame_end - frame_start, max(0, int(saved.get("decided_until", 0))))
+                saved_valid = (decided >= frame_end - frame_start
+                               or (decided > 0 and saved.get("mask_rle") is not None))
+                plan_data = saved.get("plan") or saved
+                if decided >= frame_end - frame_start:
+                    plan = splice_plan.Plan.from_json(plan_data)
+                    if encoder is None and saved.get("encoder"):
+                        encoder = splice_merge.EncoderSettings.from_json(saved["encoder"])
+                    if encoder is not None:
+                        self._stage("scan", "skipped", detail="Reused the saved segment plan")
+                        return plan, encoder
+                elif decided and saved.get("mask_rle") is not None:
+                    resume_mask = splice_plan.decode_rle(saved["mask_rle"], decided)
+                    resume_cuts = list(saved.get("cuts") or ())
+        except (OSError, ValueError, TypeError, KeyError):
+            saved_valid = False
+            resume_mask, resume_cuts = np.zeros(0, dtype=bool), []
+
+        if not saved_valid:
+            # Segment checkpoints belong to the exact source and plan recorded
+            # in plan.json. A changed source or range must start cleanly.
+            for child in root.glob("seg-*"):
+                shutil.rmtree(child, ignore_errors=True)
+            if (root / "state.json").exists():
+                self._write_segment_state(root, 0)
+
+        if encoder is None:
+            return None
+        self._stage("scan", "running", 0)
+        scan_result = None
+        scan_start = frame_start + len(resume_mask)
+        try:
+            scan_result = prescan.scan_video(
+                source_video, scan_start, frame_end, fps, self._face_probe(),
+                stopped=lambda: not roop.globals.processing,
+                progress=lambda done, total: self._stage("scan", "running", done / max(total, 1)),
+                cuts=Cuts(turn=_gpu_turn))
+        except NotImplementedError:
+            scan_result = None
+        if scan_result is None:
+            found = prescan.scan(
+                (frame for frame, _ in self._frames(source_video, scan_start, frame_end, colour=False)),
+                self._face_probe(), frame_end - scan_start, fps,
+                stopped=lambda: not roop.globals.processing, cuts=Cuts(turn=_gpu_turn))
+            if found is None:
+                return None
+            mask, cuts = found
+            scan_result = prescan.ScanResult(np.asarray(mask, dtype=bool), list(cuts), {})
+        tail_mask = np.asarray(scan_result.mask, dtype=bool)
+        mask = np.concatenate((resume_mask, tail_mask))
+        # scan_video owns its path decoder; a complete mask gives the stable
+        # count exposed by the benchmark for this stage.
+        self.stage_decode_counts["scan"] = len(tail_mask)
+        cuts = resume_cuts + [len(resume_mask) + int(cut) for cut in scan_result.cuts]
+        if not roop.globals.processing:
+            return None
+        try:
+            plan = splice_plan.build_plan(mask, frame_start, frame_end, kx, fps, mode, reason=reason)
+        except NotImplementedError:
+            return None
+        if encoder is None:
+            return None
+        safe_bytes = np.asarray(kx.safe, dtype=np.int64).tobytes()
+        record = {
+            "version": 2,
+            "source": source_info,
+            "frame_start": frame_start,
+            "frame_end": frame_end,
+            "mode": mode,
+            "reason": reason,
+            "decided_until": len(mask),
+            "mask_rle": splice_plan.encode_rle(mask),
+            "cuts": [int(cut) for cut in cuts],
+            "safe_keys_digest": hashlib.sha256(safe_bytes).hexdigest(),
+            "encoder": encoder.to_json(),
+            "plan": plan.to_json(),
+        }
+        self._atomic_json(plan_path, record)
+        self._stage("scan", "done", 1, f"Built {len(plan.encode_segments())} encode segment(s)")
+        return plan, encoder
+
+
+    def _segment_writer(self, path, size, fps, encoder):
+        kwargs = {"codec": getattr(encoder, "codec", roop.globals.video_encoder),
+                  "crf": roop.globals.video_quality, "audiofile": None}
+        parameters = inspect.signature(FFMPEG_VideoWriter).parameters.values()
+        if any(parameter.name == "encoder_settings" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+               for parameter in parameters):
+            kwargs["encoder_settings"] = encoder
+        return FFMPEG_VideoWriter(path, size, fps, **kwargs)
+
+
+    def _write_segment_state(self, root, frames, done=False):
+        self._atomic_json(Path(root) / "state.json", {
+            "frames": max(0, int(frames)), "parts": [], "done": bool(done), "version": 2,
+        })
+
+
+    def _run_splice_segments(self, source_video, target_video, frame_start, frame_end, fps, threads,
+                             skip_audio, paints, plan, encoder, kx, size):
+        root = Path(os.path.dirname(target_video)) / "parts" / Path(source_video).stem
+        root.mkdir(parents=True, exist_ok=True)
+        self._active_plan, self._active_key_index = plan, kx
+        self._segment_state_root = root
+        self.mask_start = frame_start
+        self.gate = Gate()
+        self.gate.decided(np.asarray([plan.is_ai(index) for index in range(frame_start, frame_end)], dtype=bool))
+        self.gate.finish()
+        self.last_splice_report = None
+        segment_parts, prefix = {}, 0
+        all_complete = True
+        for segment in plan.segments:
+            if not roop.globals.processing:
+                all_complete = False
+                break
+            if segment.kind == "copy":
+                prefix += segment.length
+                self._write_segment_state(root, prefix)
+                if self.progress_gradio is not None:
+                    self.progress_gradio((self.frames_before + prefix, self.total_frames),
+                                         desc="Processing", total=self.total_frames, unit="frames")
+                continue
+
+            stem = f"{Path(source_video).stem}/seg-{segment.first:08d}"
+            parts = Parts(os.path.dirname(target_video), stem,
+                          lambda path: self._segment_writer(path, size, fps, encoder))
+            before = prefix
+            if parts.frames < segment.length and roop.globals.processing:
+                self._progress_offset = before
+                self._swap_rest(parts, source_video, segment.first, segment.end, threads, paints, segment_mode=True)
+            else:
+                parts.close()
+            local_done = min(parts.frames, segment.length)
+            prefix += local_done
+            if local_done == segment.length:
+                segment_parts[segment.first] = [parts.folder / part["file"] for part in parts.state["parts"] if part.get("file")]
+                last = parts.last()
+                if last:
+                    self.met_before = [{**person, "identity": np.float32(person["identity"])}
+                                       for person in last.get("people", ()) if person.get("identity") is not None]
+            else:
+                all_complete = False
+            self._write_segment_state(root, prefix)
+            if local_done < segment.length:
+                break
+
+        self._progress_offset = 0
+        if not all_complete or prefix != frame_end - frame_start:
+            self._active_plan = None
+            self._active_key_index = None
+            self._segment_state_root = None
+            self.gate = None
+            return True
+        try:
+            report, spans = splice_merge.merge(
+                source_video, plan, segment_parts, target_video, kx, encoder,
+                keep_audio=False, quality=roop.globals.video_quality, work_dir=root)
+        except NotImplementedError:
+            # Day-0 compatibility: discard segment checkpoints and let the
+            # established full-frame writer produce the output.
+            self._active_plan = None
+            self._active_key_index = None
+            self._segment_state_root = None
+            self.gate = None
+            for child in root.glob("seg-*"):
+                shutil.rmtree(child, ignore_errors=True)
+            self._write_segment_state(root, 0)
+            return False
+        self.last_splice_report = report
+        self.sound_spans = list(spans or [])
+        self.skipped_frame_indices = []
+        self._write_segment_state(root, frame_end - frame_start, done=True)
+        report_data = report.to_json() if hasattr(report, "to_json") else report
+        roop.globals.last_splice_report = report_data
+        self._stage("splice", "done", 1, "Smart-Splice merge complete", report_data)
+        # The completed output no longer needs segment checkpoints. Removing
+        # them here also keeps the older Parts.finish() safe before WS-C lands.
+        for child in root.glob("seg-*"):
+            shutil.rmtree(child, ignore_errors=True)
+        self._active_plan = None
+        self._active_key_index = None
+        self._segment_state_root = None
+        self.gate = None
+        return True
+
+
     def run_batch_inmem(self, source_video, target_video, frame_start, frame_end, fps, threads:int = 1, skip_audio=False, paints=()):
         self.skipped_frame_indices = []     # those of the video before would cut the sound of this one
         self.sound_spans = []       # the seconds of the input that the result shows
+        self.last_splice_report = None
+        self.stage_decode_counts = {"scan": 0, "prepass": 0, "swap": 0}
+        kx = None
+        try:
+            kx = frame_times.key_index(source_video)
+        except NotImplementedError:
+            pass
+        if kx is not None and kx.count > 0:
+            frame_end = min(frame_end, kx.count)
+        frame_end = max(frame_start, frame_end)
         if source_video.lower().endswith('.webp'):
             frames = [frame for frame, _ in self._frames(source_video, frame_start, frame_end)]
             height, width = frames[0].shape[:2] if frames else (0, 0)
@@ -812,11 +1118,19 @@ class ProcessMgr():
                 processed_resolution = p.getProcessedResolution(width, height)
                 print(f"Processed resolution: {processed_resolution}")
         if processed_resolution is not None:
-            width = processed_resolution[0]
-            height = processed_resolution[1]
+            width, height = processed_resolution
 
         self.total_frames = frame_count
         self.num_threads = threads
+        context = self._splice_plan(source_video, target_video, frame_start, frame_end, fps, kx)
+        if context is not None:
+            plan, encoder = context
+            if self._run_splice_segments(source_video, target_video, frame_start, frame_end, fps, threads,
+                                         skip_audio, paints, plan, encoder, kx, (width, height)):
+                return
+
+        self._active_plan = None
+        self._active_key_index = None
         parts = Parts(os.path.dirname(target_video), Path(source_video).stem, lambda path: FFMPEG_VideoWriter(
             path, (width, height), fps, codec=roop.globals.video_encoder, crf=roop.globals.video_quality, audiofile=None))
         if parts.frames < frame_count:
@@ -826,11 +1140,12 @@ class ProcessMgr():
             self.sound_spans = parts.join(run_ffmpeg, target_video, fps, frame_start)
 
 
-    def _swap_rest(self, parts, source_video, frame_start, frame_end, threads, paints):
+    def _swap_rest(self, parts, source_video, frame_start, frame_end, threads, paints, segment_mode=False):
         """Swap and write everything that is not in `parts` yet."""
         warm_up = min(WARM_UP, parts.frames)
         begin, counted_from = frame_start + parts.frames - warm_up, None
-        self.met_before, self.first_track = [], None
+        previous_people = self.met_before if segment_mode else []
+        self.met_before, self.first_track = previous_people, None
         self.num_failed_frames += parts.failed()
         if parts.frames:
             before = parts.last()
@@ -842,11 +1157,14 @@ class ProcessMgr():
             if seen is None or fingerprint(seen) != before["check"]:
                 counted_from = frame_start
 
-        self.gate, self.mask_start = None, frame_start
+        if self._active_plan is None:
+            self.gate, self.mask_start = None, frame_start
         scanner = None
-        if self._may_skip_faceless():
+        if self._active_plan is None and self._may_skip_faceless():
             self.gate = Gate()
             scanner = Thread(target=self._scan_faceless, args=(source_video, frame_start, frame_end, self.gate))
+        elif self._active_plan is not None:
+            self._stage('scan', 'skipped', detail='Using the persisted segment plan')
         else:
             self._stage('scan', 'skipped', detail='Every frame is searched')
         records = follower = None
@@ -866,7 +1184,9 @@ class ProcessMgr():
         frames, results, times = Queue(4), Queue(threads + 2), deque()
         progress_bar_format = '{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]'
         with tqdm(total=self.total_frames, initial=parts.frames, desc='Processing', unit='frames', dynamic_ncols=True, bar_format=progress_bar_format) as progress:
-            reader = Thread(target=self._read_frames, args=(source_video, begin, frame_end, frames, times, counted_from))
+            reader = Thread(target=self._read_frames,
+                            args=(source_video, begin, frame_end, frames, times, counted_from),
+                            kwargs={"colour": True, "stage": "swap"})
             writer = Thread(target=self._write_frames, args=(results, times, parts, warm_up, lambda: self.update_progress(progress)))
             if scanner is not None:
                 scanner.start()
@@ -949,8 +1269,13 @@ class ProcessMgr():
             cap = cv2.VideoCapture(source_video)
             fps = cap.get(cv2.CAP_PROP_FPS) or 25
             cap.release()
-            found = scan((frame for frame, _ in self._frames(source_video, frame_start, frame_end)), self._face_probe(),
-                         total, fps, stopped=lambda: not roop.globals.processing, decided=gate.decided,
+            def scan_frames():
+                for frame, _ in self._frames(source_video, frame_start, frame_end, colour=False):
+                    self.stage_decode_counts["scan"] += 1
+                    yield frame
+
+            found = scan(scan_frames(), self._face_probe(), total, fps,
+                         stopped=lambda: not roop.globals.processing, decided=gate.decided,
                          cuts=Cuts(turn=_gpu_turn),
                          progress=lambda done, of: self._stage('scan', 'running', done / max(of, 1)))
             if found is not None:
@@ -976,7 +1301,8 @@ class ProcessMgr():
         })
         progress.update(1)
         if self.progress_gradio is not None:
-            self.progress_gradio((self.frames_before + progress.n, self.total_frames), desc='Processing', total=self.total_frames, unit='frames')
+            self.progress_gradio((self.frames_before + self._progress_offset + progress.n, self.total_frames),
+                                 desc='Processing', total=self.total_frames, unit='frames')
 
 
     def process_frame(self, frame:Frame, chosen=None, paints=(), number=0):

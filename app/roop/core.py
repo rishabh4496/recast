@@ -295,6 +295,7 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
                               expression_strength=expression_strength,
                               expression_preset=expression_preset,
                               steady_video=steady_video, match_light=match_light)
+    options.splice_mode = getattr(options, "splice_mode", getattr(roop.globals, "splice_mode", "auto"))
     process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
 
     batch_process(files)
@@ -364,6 +365,11 @@ def batch_process(files:list[ProcessEntry]) -> None:
             else:
                 skip_audio = roop.globals.skip_audio
             process_mgr.run_batch_inmem(v.filename, v.finalname, v.startframe, v.endframe, fps,roop.globals.execution_threads, skip_audio, v.paints)
+            # The server stage callback consumes the same report for job history;
+            # keep it available to other Stage 4 callers as well.
+            roop.globals.last_splice_report = getattr(process_mgr, "last_splice_report", None)
+            roop.globals.last_stage_decode_counts = dict(getattr(process_mgr, "stage_decode_counts", {}))
+            roop.globals.last_scan_stats = list(getattr(process_mgr, "scanned", ()))
 
             if not roop.globals.processing:
                 end_processing('Processing stopped!')
