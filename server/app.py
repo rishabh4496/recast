@@ -833,7 +833,7 @@ def create_app(engine=None, data_dir=None):
                             decoded = time.perf_counter()
                             stages = dict.fromkeys(("analysis", "swap", "mask", "enhance", "composite"), 0.0)
                             frame = engine.preview(raw, body.options, face_sets, faces, painted, body.frame,
-                                                   stage_timings=stages)
+                                                   stage_timings=stages, cancelled=ticket.cancelled.is_set)
                             swapped = time.perf_counter()
                         if ticket.cancelled.is_set():
                             return None, None

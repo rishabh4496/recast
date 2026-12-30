@@ -608,7 +608,8 @@ class Engine:
         from roop.paint import Paint
         return Paint(embedding, keys)
 
-    def _preview_unlocked(self, frame, options: SwapOptions, face_sets, target_faces, paints=(), number=0, stage_timings=None):
+    def _preview_unlocked(self, frame, options: SwapOptions, face_sets, target_faces, paints=(), number=0, stage_timings=None,
+                          cancelled=None):
         from roop.ProcessOptions import ProcessOptions
         self._apply(options, face_sets, target_faces)
         return self.core.live_swap(frame, ProcessOptions(
@@ -618,13 +619,14 @@ class Engine:
             use_3d_recon=options.match_pose, use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0],
             inner_mouth_blend=options.inner_mouth_blend,
             expression_strength=options.expression_strength, expression_preset=self._expression(options),
-            match_light=options.match_light), paints, number, stage_timings)
+            match_light=options.match_light), paints, number, stage_timings, cancelled=cancelled)
 
-    def preview(self, frame, options: SwapOptions, face_sets, target_faces, paints=(), number=0, stage_timings=None):
+    def preview(self, frame, options: SwapOptions, face_sets, target_faces, paints=(), number=0, stage_timings=None,
+                cancelled=None):
         if getattr(self._turn_held, "active", False):
-            return self._preview_unlocked(frame, options, face_sets, target_faces, paints, number, stage_timings)
+            return self._preview_unlocked(frame, options, face_sets, target_faces, paints, number, stage_timings, cancelled)
         with self._turn():
-            return self._preview_unlocked(frame, options, face_sets, target_faces, paints, number, stage_timings)
+            return self._preview_unlocked(frame, options, face_sets, target_faces, paints, number, stage_timings, cancelled)
 
     def run(self, items, output_dir, options: SwapOptions, face_sets, target_faces, on_progress, draft=False):
         """Swap whole files. `items` is [(path, start, end, fps, paints)] with `end` exclusive.

@@ -275,6 +275,7 @@ class ProcessMgr():
         self.gate, self.mask_start = None, 0
         self._face_pool = None          # shared by _swap_chosen during a video job
         self._preview_stage_timings = None
+        self._preview_cancelled = None
         self._preview_timing_lock = Lock()
 
         if progress is not None:
@@ -936,6 +937,8 @@ class ProcessMgr():
         """Swap one frame. In a video `chosen` holds the [(face set, face)] to
         swap and the number of faces in the picture, found beforehand. Otherwise
         `paints` are the painted masks and `number` is that of the frame in its file."""
+        if self._preview_is_cancelled():
+            return frame
         if len(self.input_face_datas) < 1:
             return frame
         in_video = chosen is not None
@@ -945,6 +948,8 @@ class ProcessMgr():
             result = self._swap_chosen(frame, pairs) if pairs else frame
         else:
             num_faces, num_swapped, result = self.swap_faces(frame, paints, number)
+        if self._preview_is_cancelled():
+            return frame
         if num_swapped > 0:
             self.num_frames_no_face = 0
             self.last_swapped_frame = None if in_video else result.copy()
@@ -968,10 +973,18 @@ class ProcessMgr():
     def retry_rotated(self, frame, paints=(), number=0):
         """Only for upright detection: the search at any angle has looked there already."""
         for turn, back in ((rotate_clockwise, rotate_anticlockwise), (rotate_anticlockwise, rotate_clockwise)):
+            if self._preview_is_cancelled():
+                return frame
             _, num_swapped, result = self.swap_faces(np.ascontiguousarray(turn(frame)), paints, number)
+            if self._preview_is_cancelled():
+                return frame
             if num_swapped > 0:
                 return np.ascontiguousarray(back(result))
         return frame
+
+    def _preview_is_cancelled(self):
+        cancelled = self._preview_cancelled
+        return cancelled is not None and cancelled()
 
 
     def _unused_models(self):
@@ -988,16 +1001,25 @@ class ProcessMgr():
 
     def find_faces(self, frame, skip=(), side_by_side=map):
         lenient = roop.globals.no_face_action == eNoFaceAction.RETRY_ROTATED
-        return get_all_faces_auto(frame, lenient=lenient, skip=skip, side_by_side=side_by_side) or []
+        return get_all_faces_auto(frame, lenient=lenient, skip=skip, side_by_side=side_by_side,
+                                  cancelled=self._preview_cancelled) or []
 
 
     def swap_faces(self, frame, paints=(), number=0):
         """(faces in the picture, faces swapped, picture) for a picture on its own."""
         analysis_started = time.perf_counter() if self._preview_stage_timings is not None else None
         faces = self.find_faces(frame, self._unused_models())
+        if self._preview_is_cancelled():
+            if analysis_started is not None:
+                self._add_preview_time("analysis", time.perf_counter() - analysis_started)
+            return 0, 0, frame
         # Temporal hint: if detection failed, retry each last-known face region
         if not faces and self.last_found_bboxes is not None:
             faces = [f for f in (_detect_face_in_roi(frame, bbox) for bbox in self.last_found_bboxes) if f is not None]
+        if self._preview_is_cancelled():
+            if analysis_started is not None:
+                self._add_preview_time("analysis", time.perf_counter() - analysis_started)
+            return 0, 0, frame
         if analysis_started is not None:
             self._add_preview_time("analysis", time.perf_counter() - analysis_started)
         if not faces:
@@ -1006,6 +1028,8 @@ class ProcessMgr():
         pairs = self._choose(faces)
         for person, paint in match_paint(paints, [face.get('embedding') for face in faces]).items():
             faces[person]['paint'] = paints[paint].at(number)
+        if self._preview_is_cancelled():
+            return len(faces), 0, frame
         return len(faces), len(pairs), self._swap_chosen(frame, pairs) if pairs else frame
 
 
@@ -1146,7 +1170,11 @@ class ProcessMgr():
                 parallel = False
         if not parallel:
             for index, face in pairs:
+                if self._preview_is_cancelled():
+                    return frame
                 temp_frame = self.process_face(index, face, temp_frame)
+                if self._preview_is_cancelled():
+                    return frame
             return temp_frame
         futures = [self._face_pool.submit(self.process_face, index, face, temp_frame) for index, face in pairs[1:]]
         error = None
@@ -1308,6 +1336,8 @@ class ProcessMgr():
         fake_frame = aligned_for_swap
 
         for p in self.processors:
+            if self._preview_is_cancelled():
+                return frame
             stage_started = time.perf_counter() if self._preview_stage_timings is not None else None
             if p.type == 'swap':
                 tiles = self.implode_pixel_boost(aligned_for_swap, model_output_size, subsample_total)
@@ -1334,6 +1364,8 @@ class ProcessMgr():
                 enhanced_frame, _ = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
                 if stage_started is not None:
                     self._add_preview_time("enhance", time.perf_counter() - stage_started)
+            if self._preview_is_cancelled():
+                return frame
 
         # ── Expression warp (post-swap, pre-paste) ───────────────────────────
         # Warps the swapped face crop toward the user-supplied expression

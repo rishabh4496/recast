@@ -3,6 +3,7 @@
     app/env/Scripts/python -m unittest tests.test_any_angle      (from the app folder)
 """
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -205,6 +206,34 @@ class Measuring(unittest.TestCase):
             self.assertEqual(looks, [(True, 0, 0.3, 1), (True, aa.CLOSE_UP_BORDER, 0.3, 1)])
             self.assertEqual(find(lenient=True), [sideways])
             self.assertEqual(looks[-1], (False, 0, 0.5, 4))
+
+    def test_cancelled_turn_scan_stops_before_the_next_view(self):
+        cancelled = threading.Event()
+        calls = []
+
+        def detect(model, image, threshold):
+            calls.append(1)
+            cancelled.set()
+            return []
+
+        with mock.patch.object(aa, "_detect", detect):
+            aa._scan(object(), PICTURE, 0, 0.5, views=4, cancelled=cancelled.is_set)
+        self.assertEqual(len(calls), 1)
+
+    def test_cancelled_lenient_search_does_not_start_later_scans(self):
+        cancelled = threading.Event()
+        calls = []
+
+        def scan(*args, **kwargs):
+            calls.append((args, kwargs))
+            cancelled.set()
+            return [], []
+
+        analyser = SimpleNamespace(det_model=object(), scanner=object())
+        with mock.patch.object(aa, "_scan", scan):
+            faces = aa.find_faces(analyser, PICTURE, 0.5, lenient=True, cancelled=cancelled.is_set)
+        self.assertEqual(faces, [])
+        self.assertEqual(len(calls), 1)
 
     def test_swap_ends_where_the_face_does(self):
         def side(eyes, nose):   # eyes this far apart, nose this far in front of them

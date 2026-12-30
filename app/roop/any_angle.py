@@ -108,7 +108,7 @@ def _detect(model, image, threshold):
     return [(float(scores[i]), boxes[i].astype(np.float64), points[i].astype(np.float64)) for i in order[keep]]
 
 
-def _scan(model, frame, border, threshold, side=SCAN, views=4):
+def _scan(model, frame, border, threshold, side=SCAN, views=4, cancelled=None):
     """Hits of the turned views in frame coordinates: (strong ones, uncertain ones)."""
     h, w = frame.shape[:2]
     longest = max(h, w)
@@ -121,6 +121,11 @@ def _scan(model, frame, border, threshold, side=SCAN, views=4):
 
     strong, weak = [], []
     for turns in range(views):
+        # ONNX inference itself cannot be interrupted. Check between views so
+        # an obsolete interactive preview does not keep scanning the rest of
+        # the frame after the user has moved on.
+        if cancelled is not None and cancelled():
+            break
         view = np.ascontiguousarray(np.rot90(square, turns)) if turns else square
         for score, _, points in _detect(model, view, threshold):
             roll = abs(roll_of(similarity(points, TEMPLATE)))
@@ -158,17 +163,21 @@ def _best_per_place(hits):
 
 
 # ── measuring ────────────────────────────────────────────────────────────────
-def measure(analyser, frame, points, threshold, skip=()):
+def measure(analyser, frame, points, threshold, skip=(), cancelled=None):
     """The face near `points`, measured upright, or None if there is none."""
     model = analyser.det_model
     enough = max(threshold * CONFIRM, min(threshold, LEAST))
     for attempt in range(3):
+        if cancelled is not None and cancelled():
+            return None
         matrix = similarity(points, _CROP_TEMPLATE)
         if not 1e-3 < scale_of(matrix) < 100:
             return None
         crop = warp_shrinking(frame, matrix, (CROP, CROP))
         hits = [hit for hit in _detect(model, crop, enough)
                 if _same_place(hit[2], _CROP_TEMPLATE)]
+        if cancelled is not None and cancelled():
+            return None
         if not hits:
             return None
         score, box, found = max(hits, key=lambda hit: hit[0])
@@ -186,13 +195,17 @@ def measure(analyser, frame, points, threshold, skip=()):
     # face, and the 68 landmarks. The last ones are unreliable in profile, and
     # collapse on a deeply bowed head, which shows in their size.
     mirrored = _with_mirror(model, crop, found, enough)
+    if cancelled is not None and cancelled():
+        return None
     if mirrored is None and score < TURNED_MIN_SCORE * threshold / 0.5:
         return None     # an ear or a hand looks like a face from one side only
     found = found if mirrored is None else mirrored
     visible = _visible(found)
     if not visible:
         return None
-    outline = _outline(analyser, crop)
+    outline = _outline(analyser, crop) if cancelled is None or not cancelled() else None
+    if cancelled is not None and cancelled():
+        return None
     if outline is not None:
         other = five_of(outline)
         if np.hypot(*(other - found).T).mean() < 0.15 * 112 * FACE_SCALE:
@@ -207,7 +220,11 @@ def measure(analyser, frame, points, threshold, skip=()):
     face = Face(bbox=box.astype(np.float32), kps=found.astype(np.float32), det_score=score, visible=visible)
     for name, other in analyser.models.items():
         if name != 'detection' and name not in skip:
+            if cancelled is not None and cancelled():
+                return None
             other.get(crop, face)
+            if cancelled is not None and cancelled():
+                return None
     corners = move([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]], back)
     face.bbox = np.concatenate([corners.min(0), corners.max(0)]).astype(np.float32)
     face.kps = points.astype(np.float32)
@@ -289,33 +306,70 @@ def anyone(analyser, frame, threshold, turned=True):
     return None if doubt else False
 
 
-def find_faces(analyser, frame, threshold, lenient=False, skip=(), side_by_side=map):
+def find_faces(analyser, frame, threshold, lenient=False, skip=(), side_by_side=map, cancelled=None):
     """All faces from left to right. `lenient` also accepts less certain sideways hits."""
     scanner, guesses = getattr(analyser, 'scanner', None), []
     for border in (0, CLOSE_UP_BORDER):
+        if cancelled is not None and cancelled():
+            return []
         if scanner is not None:
-            strong, weak = _scan(scanner, frame, border, threshold * SCANNER_SHARE, views=1)
+            if cancelled is None:
+                strong, weak = _scan(scanner, frame, border, threshold * SCANNER_SHARE, views=1)
+            else:
+                strong, weak = _scan(scanner, frame, border, threshold * SCANNER_SHARE, views=1, cancelled=cancelled)
         else:
-            strong, weak = _scan(analyser.det_model, frame, border, threshold)
+            if cancelled is None:
+                strong, weak = _scan(analyser.det_model, frame, border, threshold)
+            else:
+                strong, weak = _scan(analyser.det_model, frame, border, threshold, cancelled=cancelled)
+        if cancelled is not None and cancelled():
+            return []
         guesses += weak
-        faces = _measured(analyser, frame, strong, threshold, skip, side_by_side)
+        if cancelled is None:
+            faces = _measured(analyser, frame, strong, threshold, skip, side_by_side)
+        else:
+            faces = _measured(analyser, frame, strong, threshold, skip, side_by_side, cancelled=cancelled)
+        if cancelled is not None and cancelled():
+            return []
         if faces:
-            return faces if border else _with_close_up(analyser, frame, faces, threshold, skip, side_by_side)
+            if border:
+                return faces
+            if cancelled is None:
+                return _with_close_up(analyser, frame, faces, threshold, skip, side_by_side)
+            return _with_close_up(analyser, frame, faces, threshold, skip, side_by_side, cancelled=cancelled)
     if not lenient:
         return []
     if scanner is not None:     # the turned views of the other detector are one more chance
-        guesses = sum(_scan(analyser.det_model, frame, 0, threshold), [])
-    return _measured(analyser, frame, guesses, threshold, skip, side_by_side)
+        if cancelled is not None and cancelled():
+            return []
+        if cancelled is None:
+            guesses = sum(_scan(analyser.det_model, frame, 0, threshold), [])
+        else:
+            guesses = sum(_scan(analyser.det_model, frame, 0, threshold, cancelled=cancelled), [])
+    if cancelled is None:
+        return _measured(analyser, frame, guesses, threshold, skip, side_by_side)
+    if cancelled():
+        return []
+    return _measured(analyser, frame, guesses, threshold, skip, side_by_side, cancelled=cancelled)
 
 
-def _with_close_up(analyser, frame, faces, threshold, skip, side_by_side=map):
+def _with_close_up(analyser, frame, faces, threshold, skip, side_by_side=map, cancelled=None):
     """The detector can miss a face that fills the frame and see only an ear, or somebody small behind it.
     When all faces are small, one quick look with a border around the frame tells."""
     room = CLOSE_UP_SIZE * min(frame.shape[:2])
     if max(np.ptp(face.bbox.reshape(2, 2), 0).max() for face in faces) >= room:
         return faces
-    strong, _ = _scan(analyser.det_model, frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN)
-    large = [face for face in _measured(analyser, frame, strong, threshold, skip, side_by_side)
+    if cancelled is None:
+        strong, _ = _scan(analyser.det_model, frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN)
+        large_faces = _measured(analyser, frame, strong, threshold, skip, side_by_side)
+    else:
+        if cancelled():
+            return []
+        strong, _ = _scan(analyser.det_model, frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN, cancelled=cancelled)
+        if cancelled():
+            return []
+        large_faces = _measured(analyser, frame, strong, threshold, skip, side_by_side, cancelled=cancelled)
+    large = [face for face in large_faces
              if np.ptp(face.bbox.reshape(2, 2), 0).max() >= room]
     # The large face comes first: what was seen in it, or uncertainly at its edge, like the ear, goes.
     kept = large + [face for face in faces if not any(
@@ -329,8 +383,19 @@ def _covered(small, large):
     return sides.prod() / max((small[2:4] - small[:2]).prod(), 1e-6)
 
 
-def _measured(analyser, frame, hits, threshold, skip, side_by_side=map):
-    faces = list(side_by_side(lambda points: measure(analyser, frame, points, threshold, skip), _best_per_place(hits)))
+def _measured(analyser, frame, hits, threshold, skip, side_by_side=map, cancelled=None):
+    if cancelled is None:
+        faces = list(side_by_side(lambda points: measure(analyser, frame, points, threshold, skip), _best_per_place(hits)))
+    else:
+        faces = []
+        for points in _best_per_place(hits):
+            if cancelled():
+                break
+            face = measure(analyser, frame, points, threshold, skip, cancelled=cancelled)
+            if cancelled():
+                break
+            if face is not None:
+                faces.append(face)
     return sorted(_one_per_head([face for face in faces if face is not None]), key=lambda face: face.bbox[0])
 
 

@@ -94,6 +94,37 @@ class FaceSelection(unittest.TestCase):
         self.assertEqual(self.run_dissimilar([face(0, 0, 9, 9, (1.0, 0.0))]).max(), 1, "match: swap")
 
 
+class PreviewCancellation(unittest.TestCase):
+    def test_preview_cancellation_reaches_face_search(self):
+        m = manager()
+        stopped = threading.Event()
+        m._preview_cancelled = stopped.is_set
+
+        def search(*args, cancelled=None, **kwargs):
+            self.assertIsNotNone(cancelled)
+            stopped.set()
+            self.assertTrue(cancelled())
+            return []
+
+        with mock.patch.object(pm, "get_all_faces_auto", side_effect=search):
+            self.assertEqual(m.find_faces(FRAME), [])
+        self.assertTrue(stopped.is_set())
+
+    def test_cancelled_preview_does_not_finish_swapping_the_old_frame(self):
+        m = manager()
+        stopped = threading.Event()
+        swapped = FRAME + 1
+
+        def scan(*args, **kwargs):
+            stopped.set()
+            return 1, 1, swapped
+
+        m._preview_cancelled = stopped.is_set
+        m.swap_faces = scan
+        result = m.process_frame(FRAME)
+        self.assertIs(result, FRAME)
+
+
 class Colours(unittest.TestCase):
     def test_colours_meet_at_the_edge(self):
         size = 512

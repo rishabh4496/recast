@@ -28,9 +28,11 @@ class GateFakeEngine(Engine):
         self.events = []
         self.events_lock = threading.Lock()
         self.preview_started = threading.Event()
+        self.preview_cancel_observed = threading.Event()
         self.preview_release = threading.Event()
         self.preview_release.set()
         self.hold_preview_frames = set()
+        self.cooperate_preview_frames = set()
         self.preview_delay_s = 0.0
         self.batch_started = threading.Event()
         self.batch_release = threading.Event()
@@ -59,11 +61,17 @@ class GateFakeEngine(Engine):
     def _apply(self, options, face_sets, target_faces):
         pass
 
-    def _fake_live_swap(self, frame, opts, paints=(), number=0, stage_timings=None):
+    def _fake_live_swap(self, frame, opts, paints=(), number=0, stage_timings=None, cancelled=None):
         self._record(f"preview:{number}")
         if number in self.hold_preview_frames:
             self.preview_started.set()
-            self.preview_release.wait(timeout=5)
+            if number in self.cooperate_preview_frames:
+                while not self.preview_release.wait(timeout=0.01):
+                    if cancelled is not None and cancelled():
+                        self.preview_cancel_observed.set()
+                        break
+            else:
+                self.preview_release.wait(timeout=5)
         if self.preview_delay_s:
             time.sleep(self.preview_delay_s)
         return frame
@@ -304,6 +312,24 @@ class PreviewQueueServerTest(unittest.TestCase):
 
         asyncio.run(scenario())
         self.assertEqual(self.engine.events, ["preview:6"], "f5 was superseded during decode so GPU preview must be skipped")
+
+    def test_superseded_running_preview_cooperates_with_face_work(self):
+        async def scenario():
+            self.engine.hold_preview_frames = {0}
+            self.engine.cooperate_preview_frames = {0}
+            self.engine.preview_release.clear()
+            async with httpx.AsyncClient(base_url=self.base, timeout=10) as client:
+                headers = {"X-Recast-Client": "tab-a"}
+                old = asyncio.create_task(client.post("/api/preview", json=self._body(0), headers=headers))
+                while not self.engine.preview_started.is_set():
+                    await asyncio.sleep(0.005)
+                latest = asyncio.create_task(client.post("/api/preview", json=self._body(1), headers=headers))
+                old_response, latest_response = await asyncio.gather(old, latest)
+                self.assertEqual((old_response.status_code, latest_response.status_code), (499, 200))
+
+        asyncio.run(scenario())
+        self.assertTrue(self.engine.preview_cancel_observed.is_set())
+        self.assertEqual(self.engine.events, ["preview:0", "preview:1"])
 
     def test_two_tabs_and_phone_do_not_supersede_each_other(self):
         async def scenario():

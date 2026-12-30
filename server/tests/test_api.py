@@ -46,7 +46,7 @@ class FakeEngine(Engine):
     def _face_set(self, pairs):
         return SimpleNamespace(faces=[f for f, _ in pairs], ref_images=[i for _, i in pairs])
 
-    def preview(self, frame, options, face_sets, target_faces, paints=(), number=0, stage_timings=None):
+    def preview(self, frame, options, face_sets, target_faces, paints=(), number=0, stage_timings=None, cancelled=None):
         self.seen, self.paints = (options, face_sets, target_faces), paints
         return frame
 
@@ -120,11 +120,11 @@ class ApiTest(ApiCase):
         source, target = self.ready()
         original_preview = self.engine.preview
 
-        def slow_preview(frame, options, face_sets, target_faces, paints=(), number=0, stage_timings=None):
+        def slow_preview(frame, options, face_sets, target_faces, paints=(), number=0, stage_timings=None, cancelled=None):
             time.sleep(0.025)
             if stage_timings is not None:
                 stage_timings["analysis"] = 0.004
-            return original_preview(frame, options, face_sets, target_faces, paints, number, stage_timings)
+            return original_preview(frame, options, face_sets, target_faces, paints, number, stage_timings, cancelled)
 
         self.engine.preview = slow_preview
         response = self.client.post("/api/preview", json={"source_ids": [source], "target_id": target})

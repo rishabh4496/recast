@@ -99,11 +99,11 @@ def get_face_analyser() -> Any:
 _CLOSE_UP_BORDER = 0.6
 
 
-def _retry_with_border(detect, frame: Frame) -> Any:
+def _retry_with_border(detect, frame: Frame, cancelled=None) -> Any:
     """Run `detect`, and once more with a border around the frame if it finds
     nothing. Coordinates are always returned relative to the original frame."""
     faces = detect(frame)
-    if faces or faces is None:
+    if faces or faces is None or (cancelled is not None and cancelled()):
         return faces
     h, w = frame.shape[:2]
     pad = int(max(h, w) * _CLOSE_UP_BORDER)
@@ -135,19 +135,19 @@ def get_first_face(frame: Frame) -> Any:
     return faces[0] if faces else None
 
 
-def get_all_faces(frame: Frame) -> Any:
+def get_all_faces(frame: Frame, cancelled=None) -> Any:
     """All faces from left to right, [] if there are none, None on an error."""
     try:
-        return _retry_with_border(_detect_upright, frame)
+        return _retry_with_border(_detect_upright, frame, cancelled)
     except Exception as exc:
         print(f"[face_util] Face detection failed: {exc!r}")
         return None
 
 
-def get_all_faces_any_orientation(frame: Frame, lenient=False, skip=(), side_by_side=map) -> Any:
+def get_all_faces_any_orientation(frame: Frame, lenient=False, skip=(), side_by_side=map, cancelled=None) -> Any:
     """Faces at ANY angle, see any_angle.py. [] if there are none, None on an error."""
     try:
-        return find_faces(get_face_analyser(), frame, _det_threshold(), lenient, skip, side_by_side)
+        return find_faces(get_face_analyser(), frame, _det_threshold(), lenient, skip, side_by_side, cancelled)
     except Exception as exc:
         print(f"[face_util] Face detection failed: {exc!r}")
         return None
@@ -162,12 +162,14 @@ def _det_threshold():
     return float(getattr(roop.globals, 'det_score_threshold', 0.5))
 
 
-def get_all_faces_auto(frame: Frame, lenient=False, skip=(), side_by_side=map) -> Any:
+def get_all_faces_auto(frame: Frame, lenient=False, skip=(), side_by_side=map, cancelled=None) -> Any:
     """get_all_faces(), upgraded to any-orientation detection when the
     'Auto rotate tilted Faces' option is on."""
     if getattr(roop.globals, 'autorotate_faces', False):
-        return get_all_faces_any_orientation(frame, lenient, skip, side_by_side)
-    return get_all_faces(frame)
+        return get_all_faces_any_orientation(frame, lenient, skip, side_by_side, cancelled)
+    if cancelled is not None and cancelled():
+        return []
+    return get_all_faces(frame, cancelled)
 
 
 def rotate_image_90(image, rotate=True):
