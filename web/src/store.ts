@@ -1048,7 +1048,9 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
     setPlaying(playing) {
       const target = get().targets.find((t) => t.id === get().targetId);
-      set({ playing: playing && target?.kind === "video", viewing: playing ? null : get().viewing });
+      const next = playing && target?.kind === "video";
+      if (next) stalePreview();
+      set({ playing: next, viewing: playing ? null : get().viewing });
       if (!playing) touch();
     },
     setTrim(id, [start, end]) {
