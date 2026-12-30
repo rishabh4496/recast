@@ -36,6 +36,9 @@ SIDEWAYS = (45.0, 65.0)    # yaw over which the 68 landmarks lose their say to t
 
 TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
                      [41.5493, 92.3655], [70.7299, 92.2041]], dtype=np.float64)
+_TEMPLATE_EYE_SPAN = float(TEMPLATE[1, 0] - TEMPLATE[0, 0])
+_TEMPLATE_MOUTH_SPAN = float(TEMPLATE[4, 0] - TEMPLATE[3, 0])
+_PROFILE_MAX_SHIFT = 14.0
 _CROP_TEMPLATE = (TEMPLATE - 56) * FACE_SCALE + CROP / 2
 
 
@@ -208,9 +211,10 @@ def measure(analyser, frame, points, threshold, skip=(), cancelled=None):
         return None
     if outline is not None:
         other = five_of(outline)
-        if np.hypot(*(other - found).T).mean() < 0.15 * 112 * FACE_SCALE:
+        if _outline_fits(found, outline, other):
             low, high = SIDEWAYS
-            share = 0.5 * np.clip((high - abs(yaw_of(outline))) / (high - low), 0, 1)
+            yaw = max(abs(yaw_of(outline)), _kps_yaw(found))
+            share = 0.5 * np.clip((high - yaw) / (high - low), 0, 1)
             apart = abs(np.log(scale_of(similarity(other, TEMPLATE)) / scale_of(similarity(found, TEMPLATE))))
             share *= np.clip((0.2 - apart) / 0.12, 0, 1)
             found = found * (1 - share) + other * share
@@ -260,6 +264,77 @@ def _visible(points):
     nose = upright[2, 0] - upright[[0, 1], 0].mean()
     eyes = (upright[1, 0] - upright[0, 0]) * np.sign(nose)
     return float(max(np.clip((abs(nose) - 10.5) / 2, 0, 1), np.clip((abs(eyes) - 5) / 5, 0, 1)))
+
+
+def _kps_yaw(points):
+    """Approximate yaw magnitude (degrees) from 5-point foreshortening."""
+    upright = move(points, similarity(points, TEMPLATE))
+    nose_off = abs(float(upright[2, 0] - 0.5 * (upright[0, 0] + upright[1, 0])))
+    if nose_off <= 4.0:
+        return 0.0
+    eye_span = abs(float(upright[1, 0] - upright[0, 0]))
+    yaw = float(np.degrees(np.arccos(np.clip(eye_span / _TEMPLATE_EYE_SPAN, 0.0, 1.0))))
+    return yaw * float(np.clip((nose_off - 4.0) / 4.0, 0.0, 1.0))
+
+
+def _outline_fits(found, outline, other):
+    """Whether the 68-landmark outline agrees with the 5-point detector well enough to keep."""
+    errors = np.hypot(*(other - found).T)
+    limit = 112 * FACE_SCALE
+    if errors.mean() >= 0.15 * limit or errors.max() >= 0.22 * limit:
+        return False
+    align = similarity(found, TEMPLATE)
+    f_up = move(found, align)
+    o_up = move(other, align)
+    f_eye = abs(float(f_up[1, 0] - f_up[0, 0]))
+    f_mouth = abs(float(f_up[4, 0] - f_up[3, 0]))
+    f_nose = abs(float(f_up[2, 0] - 0.5 * (f_up[0, 0] + f_up[1, 0])))
+    # In deep profile the 68-point landmarker often collapses toward a frontal mesh,
+    # twisting roll or pulling the visible mouth corner backward onto the cheek.
+    if f_eye < 14.0 and f_nose > 9.0:
+        o_eye = abs(float(o_up[1, 0] - o_up[0, 0]))
+        o_mouth = abs(float(o_up[4, 0] - o_up[3, 0]))
+        roll_diff = abs((roll_of(similarity(other, TEMPLATE)) - roll_of(align) + 180.0) % 360.0 - 180.0)
+        if (o_eye > f_eye + 8.0 or o_mouth > f_mouth + 8.0
+                or abs(yaw_of(outline)) < 38.0 or roll_diff > 12.0):
+            return False
+    return True
+
+
+def profile_offset(points, align=None):
+    """Horizontal shift in 112-px template space correcting 5-point Umeyama bias on deep profiles.
+
+    In a steep side profile the occluded eye and mouth corner collapse onto the visible side,
+    pulling the 5-point similarity fit toward the crop centre. Swap models then see cheek skin
+    in the frontal eye/mouth slots and hallucinate a shifted 3/4 nose and lips onto the cheek.
+    Shifting the crop smoothly back toward the visible eye/mouth template side keeps the profile
+    aligned without changing frontal or moderate-angle crops (returns 0.0 for them).
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.shape != (5, 2):
+        return 0.0
+    if align is None:
+        align = similarity(pts, TEMPLATE)
+    up = move(pts, align)
+    eye_mid = 0.5 * (float(up[0, 0]) + float(up[1, 0]))
+    nose_off = float(up[2, 0]) - eye_mid
+    if abs(nose_off) <= 5.0:
+        return 0.0
+    eye_span = abs(float(up[1, 0]) - float(up[0, 0]))
+    mouth_span = abs(float(up[4, 0]) - float(up[3, 0]))
+    span = 0.5 * (eye_span / _TEMPLATE_EYE_SPAN + mouth_span / _TEMPLATE_MOUTH_SPAN)
+    w_span = float(np.clip((0.55 - span) / 0.40, 0.0, 1.0))
+    w_nose = float(np.clip((abs(nose_off) - 5.0) / 6.0, 0.0, 1.0))
+    weight = w_span * w_nose
+    if weight <= 0.0:
+        return 0.0
+    if nose_off > 0.0:
+        excess = 0.5 * ((float(up[0, 0]) - float(TEMPLATE[0, 0])) + (float(up[3, 0]) - float(TEMPLATE[3, 0])))
+        dx = -weight * max(0.0, excess)
+    else:
+        excess = 0.5 * ((float(TEMPLATE[1, 0]) - float(up[1, 0])) + (float(TEMPLATE[4, 0]) - float(up[4, 0])))
+        dx = weight * max(0.0, excess)
+    return float(np.clip(dx, -_PROFILE_MAX_SHIFT, _PROFILE_MAX_SHIFT))
 
 
 def _outline(analyser, crop):

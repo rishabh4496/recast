@@ -316,5 +316,103 @@ class Following(unittest.TestCase):
         self.assertLess(max(off), 3.0)
 
 
+class SideProfileAlignment(unittest.TestCase):
+    """Profile-aware crop alignment and 68-landmark collapse guards."""
+
+    @staticmethod
+    def _profile_kps(side=1.0, eye_span=2.0, mouth_span=1.5, nose_off=14.0):
+        mid = 56.0 - side * 2.5
+        return np.array([
+            [mid - eye_span / 2, 52.0],
+            [mid + eye_span / 2, 52.5],
+            [mid + side * nose_off, 71.0],
+            [mid - mouth_span / 2, 91.0],
+            [mid + mouth_span / 2, 91.5],
+        ], dtype=np.float64)
+
+    def test_frontal_and_mild_angles_have_zero_profile_offset(self):
+        self.assertEqual(aa.profile_offset(aa.TEMPLATE), 0.0)
+        # Mild 3/4 turn (~35 deg) stays untouched
+        mild = self._profile_kps(side=1.0, eye_span=28.0, mouth_span=23.0, nose_off=5.5)
+        self.assertEqual(aa.profile_offset(mild), 0.0)
+        self.assertEqual(aa.profile_offset(np.zeros((3, 2))), 0.0)
+
+    def test_deep_profile_offset_is_symmetric_and_bounded(self):
+        right = self._profile_kps(side=1.0, eye_span=1.5, mouth_span=1.2, nose_off=14.5)
+        # Exact horizontal mirror swaps left/right eyes and mouth corners
+        left = np.column_stack([112.0 - right[:, 0], right[:, 1]])[[1, 0, 2, 4, 3]]
+        dx_right = aa.profile_offset(right)
+        dx_left = aa.profile_offset(left)
+        self.assertLess(dx_right, -8.0)
+        self.assertGreaterEqual(dx_right, -14.0)
+        # ArcFace TEMPLATE itself is slightly asymmetric (~0.2 px), so mirror symmetry holds to < 0.05 px
+        self.assertAlmostEqual(dx_right, -dx_left, delta=0.05)
+
+    def test_profile_offset_ramps_smoothly_across_yaw(self):
+        values = []
+        for frac in np.linspace(0.0, 1.0, 9):
+            kps = self._profile_kps(
+                side=1.0,
+                eye_span=35.0 * (1 - 0.95 * frac),
+                mouth_span=29.0 * (1 - 0.95 * frac),
+                nose_off=15.0 * frac,
+            )
+            values.append(aa.profile_offset(kps))
+        self.assertEqual(values[0], 0.0)
+        self.assertLess(values[-1], -8.0)
+        # Monotonically non-increasing as right-profile yaw increases
+        self.assertTrue(all(b <= a + 1e-6 for a, b in zip(values, values[1:])), values)
+
+    def test_outline_guard_rejects_outlier_and_profile_collapse(self):
+        # Clean frontal 68-pt outline matching found passes
+        outline = np.zeros((68, 2), dtype=np.float64)
+        outline[:17, 0] = np.linspace(120, 260, 17)
+        outline[:17, 1] = 200.0
+        outline[36:42] = aa._CROP_TEMPLATE[0]
+        outline[42:48] = aa._CROP_TEMPLATE[1]
+        outline[30] = aa._CROP_TEMPLATE[2]
+        outline[48] = aa._CROP_TEMPLATE[3]
+        outline[54] = aa._CROP_TEMPLATE[4]
+        self.assertTrue(aa._outline_fits(aa._CROP_TEMPLATE, outline, aa.five_of(outline)))
+
+        # Single-point mouth jump (> 0.22 * 112 * FACE_SCALE) is rejected even if mean is low
+        bad_mouth = outline.copy()
+        bad_mouth[48, 0] -= 50.0
+        self.assertFalse(aa._outline_fits(aa._CROP_TEMPLATE, bad_mouth, aa.five_of(bad_mouth)))
+
+        # Collapsed frontal outline on a deep profile face is rejected
+        prof = (self._profile_kps(side=1.0, eye_span=1.5, mouth_span=1.2, nose_off=14.0) - 56) * aa.FACE_SCALE + aa.CROP / 2
+        collapsed = outline.copy()
+        # Move outline near prof so mean distance is small, but keep wide frontal eye span & low yaw
+        shift = prof.mean(0) - aa.five_of(outline).mean(0)
+        collapsed += shift
+        collapsed[36:42] = prof[0] + [-18.0, 0.0]
+        collapsed[42:48] = prof[1] + [18.0, 0.0]
+        collapsed[30] = prof[2]
+        collapsed[48] = prof[3] + [-14.0, 0.0]
+        collapsed[54] = prof[4] + [14.0, 0.0]
+        self.assertFalse(aa._outline_fits(prof, collapsed, aa.five_of(collapsed)))
+
+    def test_crop_matrix_shifts_deep_profile_only(self):
+        from roop.ProcessMgr import ProcessMgr
+        frontal = Face(kps=aa.TEMPLATE.astype(np.float32))
+        m_front = ProcessMgr.crop_matrix(frontal, 256)
+        expected_front = (aa.similarity(aa.TEMPLATE, aa.TEMPLATE) + [[0, 0, 8], [0, 0, 0]]) * 2.0
+        np.testing.assert_allclose(m_front, expected_front, atol=1e-5)
+
+        # Dict with align only (no kps) works without shifting
+        align_only = {'align': aa.similarity(aa.TEMPLATE, aa.TEMPLATE)}
+        np.testing.assert_allclose(ProcessMgr.crop_matrix(align_only, 256), expected_front, atol=1e-5)
+
+        # Deep right profile shifts crop horizontally by 2 * profile_offset at size=256
+        prof_kps = self._profile_kps(side=1.0, eye_span=1.5, mouth_span=1.2, nose_off=14.5).astype(np.float32)
+        prof_face = Face(kps=prof_kps)
+        m_prof = ProcessMgr.crop_matrix(prof_face, 256)
+        base_m = (aa.similarity(prof_kps, aa.TEMPLATE) + [[0, 0, 8], [0, 0, 0]]) * 2.0
+        dx = aa.profile_offset(prof_kps)
+        self.assertAlmostEqual(m_prof[0, 2] - base_m[0, 2], dx * 2.0, places=5)
+        self.assertAlmostEqual(m_prof[1, 2], base_m[1, 2], places=5)
+
+
 if __name__ == "__main__":
     unittest.main()

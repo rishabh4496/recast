@@ -11,7 +11,7 @@ import psutil
 from roop.ProcessOptions import ProcessOptions
 
 from roop.colour import Video
-from roop.any_angle import TEMPLATE, anyone, move, scale_of, similarity, warp_shrinking
+from roop.any_angle import TEMPLATE, anyone, move, profile_offset, scale_of, similarity, warp_shrinking
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.paint import match as match_paint
 from roop.parts import WARM_UP, Parts, fingerprint
@@ -1836,10 +1836,12 @@ class ProcessMgr():
     def crop_matrix(face, size):
         """Frame -> upright crop of `size` pixels, a multiple of 128."""
         align = face.get('align') if isinstance(face, dict) else None
+        kps = face.get('kps') if isinstance(face, dict) else getattr(face, 'kps', None)
         if align is None:
-            align = similarity(face.kps, TEMPLATE)
+            align = similarity(kps, TEMPLATE)
+        dx = profile_offset(kps, align) if kps is not None else 0.0
         # The swap models expect the 112 px template with 8 px more on each side.
-        return (align + [[0, 0, 8], [0, 0, 0]]) * (size / 128)
+        return (align + [[0, 0, 8 + dx], [0, 0, 0]]) * (size / 128)
 
 
     def paste_face(self, fake_face, enhanced, M, target_img, mask_offsets, face_landmarks=None, paint=None, strength=1.0, link=None):
