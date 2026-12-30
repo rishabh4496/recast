@@ -1,6 +1,6 @@
 import { motion } from "motion/react";
-import { useMemo, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type PointerEvent } from "react";
-import { api, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl } from "../api/client";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type PointerEvent } from "react";
+import { api, captureAnglesProgressText, captureFailureText, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl, isAbortError } from "../api/client";
 import type { Faceset, Source, SwapOptions, TargetFace } from "../api/types";
 import { useEditor } from "../editor/store";
 import { useHdrStore } from "../hdr/store";
@@ -265,10 +265,15 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
   const [destinationId, setDestinationId] = useState("");
   const [capturing, setCapturing] = useState(false);
   const [captureNote, setCaptureNote] = useState<{ text: string; error?: boolean } | null>(null);
+  /** The angle scan that is running, if any. Closing its panel or leaving this view stops it. */
+  const scan = useRef<AbortController | null>(null);
+  // Leaving the view or switching to another clip stops a scan that is still running for the old one.
+  useEffect(() => () => scan.current?.abort(), [targetId]);
   const currentFrame = targetId !== null && peopleFrame === frame;
 
   const openCapture = (face: TargetFace, label: string) => {
     if (captureFace === face.id) {
+      scan.current?.abort();
       setCaptureFace(null);
       setCaptureNote(null);
       return;
@@ -280,8 +285,12 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
     if (facesets === null) void loadFacesets();
   };
 
+  const cancelScan = () => scan.current?.abort();
+
   const runCapture = async (face: TargetFace, createNew: boolean) => {
     if (!targetId || target?.kind !== "video" || capturing || !currentFrame) return;
+    const controller = new AbortController();
+    scan.current = controller;
     setCapturing(true);
     setCaptureNote({ text: `Scanning up to ${FACESET_ANGLE_MAX_FRAMES} spaced frames for this person…` });
     let createdSetId: string | null = null;
@@ -297,19 +306,25 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
         setName = created.name;
       }
       if (!setId) throw new Error("Choose a face set first.");
-      const answer = await api.captureFacesetAngles(setId, targetId, face.id);
+      const answer = await api.captureFacesetAngles(setId, targetId, face.id, (job) => {
+        setCaptureNote({ text: captureAnglesProgressText(job) });
+      }, controller.signal);
+      // Cancelled or left just as the answer came in: no refresh and no note about the set.
+      if (controller.signal.aborted) return;
       await loadFacesets();
       const views = answer.views.length ? answer.views.join(", ") : "none";
       const missing = answer.missing.length ? ` Missing: ${answer.missing.join(", ")}.` : " All five view groups were found.";
       const limit = answer.timed_out ? ` Scan reached the ${FACESET_ANGLE_LIMIT_SECONDS}-second limit.` : "";
       setCaptureNote({ text: `Scanned ${answer.scanned} frames and added ${answer.added} views (${views}) to ${setName}.${missing}${limit}` });
     } catch (error) {
+      const cancelled = isAbortError(error) || controller.signal.aborted;
       if (createdSetId) {
         try { await api.deleteFaceset(createdSetId); } catch { /* Keep the original capture error visible. */ }
       }
-      await loadFacesets();
-      setCaptureNote({ text: error instanceof Error ? error.message : String(error), error: true });
+      if (!cancelled || createdSetId) await loadFacesets();
+      setCaptureNote(cancelled ? { text: "Scan cancelled." } : { text: captureFailureText(error), error: true });
     } finally {
+      if (scan.current === controller) scan.current = null;
       setCapturing(false);
     }
   };
@@ -383,6 +398,7 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
                             </>
                           ) : facesets !== null ? <p className="lib-angle-empty">No saved sets yet. Create a new set to capture these angles.</p> :
                             <p className="lib-angle-empty">Loading saved face sets…</p>}
+                          {capturing && <Button look="soft" emoji="⏹️" onClick={cancelScan}>Cancel scan</Button>}
                           {captureNote && <p className={`lib-angle-note${captureNote.error ? " is-error" : ""}`} role="status">{captureNote.text}</p>}
                         </div>
                       )}

@@ -3,6 +3,7 @@ import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Night } from "../api/types";
 import { useRunningJob, useStore } from "../store";
 import { Button, Segmented, Toggle } from "../ui/ui";
+import { AuditHistory } from "../jobs/AuditHistory";
 import { StageReportSummary, StageSteps } from "../jobs/StageSteps";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { clockInputToEpoch, epochToClockInput, timeLeft } from "./format";
@@ -287,6 +288,11 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
         </section>
       )}
 
+      {/* Swap audit history: the newest finished swap opens by itself */}
+      <div className="ph-card ph-audit-card">
+        <AuditHistory compact />
+      </div>
+
       <ConfirmSheet
         open={Boolean(throwAway)}
         title="Throw away unfinished swap?"
@@ -301,12 +307,32 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
   );
 }
 
+const FINALIZE_MESSAGES = new Set(["Putting the partial video together", "Finishing the result", "Putting it together"]);
+/** True once the result is being assembled or finished. The preview must be closed by then, before the server moves the file. */
+const isFinalizingJob = (job: Job) =>
+  job.state === "done" || job.stage === "finalize" || job.can_cancel === false || FINALIZE_MESSAGES.has(job.message) || (job.total > 0 && job.done >= job.total);
+
+/** Checkpoint preview. Loads only when the user asks, so a long swap does not re-mux a multi-GB file on every tick. */
 function JobPreview({ job }: { job: Job }) {
-  if (!job.items.some((item) => item.kind === "video") || job.preview_frames <= 0) return null;
+  // Keeps the job id with the version so a different job never shows this one's preview.
+  const [loaded, setLoaded] = useState<{ jobId: string; version: number } | null>(null);
+  if (isFinalizingJob(job) || !job.items.some((item) => item.kind === "video") || job.preview_frames <= 0) return null;
+  const loadedVersion = loaded?.jobId === job.id ? loaded.version : null;
+  const newer = loadedVersion !== null && job.preview_frames > loadedVersion;
+  const load = () => setLoaded({ jobId: job.id, version: job.preview_frames });
+  if (loadedVersion === null) {
+    return (
+      <div className="ph-job-preview">
+        <Button look="soft" emoji="🎞️" onClick={load}>Preview progress ({job.preview_frames.toLocaleString()} frames)</Button>
+      </div>
+    );
+  }
   return (
     <div className="ph-job-preview">
-      <video key={`${job.id}-${job.preview_frames}`} src={jobPreviewUrl(job.id, job.preview_frames)} controls playsInline preload="metadata" />
-      <small className="ph-muted">{job.preview_frames.toLocaleString()} processed frames in this preview</small>
+      <video key={`${job.id}-${loadedVersion}`} src={jobPreviewUrl(job.id, loadedVersion)} controls playsInline preload="metadata" />
+      <small className="ph-muted">{loadedVersion.toLocaleString()} processed frames in this preview</small>
+      {newer && <Button look="soft" emoji="🔄" onClick={load}>Refresh preview ({job.preview_frames.toLocaleString()} frames)</Button>}
+      <Button look="ghost" onClick={() => setLoaded(null)}>Hide preview</Button>
     </div>
   );
 }

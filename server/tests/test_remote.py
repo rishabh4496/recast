@@ -34,6 +34,13 @@ class PhoneCase(ApiCase):
     def test_models_route_is_statically_allowed_for_phones(self):
         self.assertIn(("GET", r"/api/models"), PHONE_PATHS)
 
+    def test_capture_and_audit_routes_are_allowed_for_phones(self):
+        self.assertTrue(phone_route_allowed("POST", "/api/facesets/set-1/capture-angles"))
+        self.assertTrue(phone_route_allowed("GET", "/api/facesets/set-1/capture-angles/job-1"))
+        self.assertTrue(phone_route_allowed("POST", "/api/facesets/set-1/capture-angles/job-1/cancel"))
+        self.assertTrue(phone_route_allowed("GET", "/api/audits"))
+        self.assertTrue(phone_route_allowed("GET", "/api/audits/" + "a" * 32))
+
     def setUp(self):
         super().setUp()
         self.phone = self.client.app.state.phone_access

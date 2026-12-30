@@ -3,6 +3,7 @@ import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Result, Target } from "../api/types";
 import { currentSelection, type Trim, useJobProgress, useStore, useTarget } from "../store";
 import { Button, Panel } from "../ui/ui";
+import { AuditHistory } from "./AuditHistory";
 import { StageReportSummary, StageSteps } from "./StageSteps";
 import "./jobs.css";
 
@@ -19,6 +20,7 @@ export function Jobs() {
         <Unfinished />
         <Failure />
         <Shelf />
+        <AuditHistory />
       </div>
     </Panel>
   );
@@ -158,12 +160,32 @@ function Finalizing() {
   );
 }
 
+const FINALIZE_MESSAGES = new Set(["Putting the partial video together", "Finishing the result", "Putting it together"]);
+/** True once the result is being assembled or finished. The preview must be closed by then, before the server moves the file. */
+const isFinalizingJob = (job: Job) =>
+  job.state === "done" || job.stage === "finalize" || job.can_cancel === false || FINALIZE_MESSAGES.has(job.message) || (job.total > 0 && job.done >= job.total);
+
+/** Checkpoint preview. Loads only when the user asks, so a long swap does not re-mux a multi-GB file on every tick. */
 function JobPreview({ job }: { job: Job }) {
-  if (!job.items.some((item) => item.kind === "video") || job.preview_frames <= 0) return null;
+  // Keeps the job id with the version so a different job never shows this one's preview.
+  const [loaded, setLoaded] = useState<{ jobId: string; version: number } | null>(null);
+  if (isFinalizingJob(job) || !job.items.some((item) => item.kind === "video") || job.preview_frames <= 0) return null;
+  const loadedVersion = loaded?.jobId === job.id ? loaded.version : null;
+  const newer = loadedVersion !== null && job.preview_frames > loadedVersion;
+  const load = () => setLoaded({ jobId: job.id, version: job.preview_frames });
+  if (loadedVersion === null) {
+    return (
+      <div className="job-preview">
+        <Button look="soft" emoji="🎞️" onClick={load}>Preview progress ({job.preview_frames.toLocaleString()} frames)</Button>
+      </div>
+    );
+  }
   return (
     <div className="job-preview">
-      <video key={`${job.id}-${job.preview_frames}`} src={jobPreviewUrl(job.id, job.preview_frames)} controls playsInline preload="metadata" />
-      <p>Preview: {job.preview_frames.toLocaleString()} processed frames</p>
+      <video key={`${job.id}-${loadedVersion}`} src={jobPreviewUrl(job.id, loadedVersion)} controls playsInline preload="metadata" />
+      <p>Preview: {loadedVersion.toLocaleString()} processed frames</p>
+      {newer && <Button look="soft" emoji="🔄" onClick={load}>Refresh preview ({job.preview_frames.toLocaleString()} frames)</Button>}
+      <Button look="ghost" onClick={() => setLoaded(null)}>Hide preview</Button>
     </div>
   );
 }

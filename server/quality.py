@@ -93,7 +93,16 @@ def measure(frame, face):
         return None
     gray = cv2.resize(cv2.cvtColor(frame[b:d, a:c], cv2.COLOR_BGR2GRAY), (SIDE, SIDE), interpolation=cv2.INTER_AREA)
     parts = _light(gray)
-    yaw, pitch, roll = angles(np.asarray(face.kps, float)[:5]) if getattr(face, "kps", None) is not None else (0.0, 0.0, 0.0)
+    yaw, pitch, roll = 0.0, 0.0, 0.0
+    keypoints = getattr(face, "kps", None)
+    if keypoints is not None:
+        try:
+            points = np.asarray(keypoints, float)
+            if points.ndim == 2 and points.shape[0] >= 5 and points.shape[1] >= 2 and np.isfinite(points[:5, :2]).all():
+                yaw, pitch, roll = angles(points[:5, :2])
+        except (TypeError, ValueError, IndexError):
+            # A usable face box still gives us a crop when its landmarks are absent or malformed.
+            pass
     vector = getattr(face, "normed_embedding", None)
     vector = np.array(face.embedding if vector is None else vector, np.float32).ravel()
     return {

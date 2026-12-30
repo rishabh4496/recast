@@ -7,7 +7,7 @@ import unittest
 from server import screen
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07")
-_SIZES = ((1, 1), (10, 3), (35, 6), (60, 12), (80, 24), (120, 35), (180, 50))
+_SIZES = ((1, 1), (10, 3), (35, 6), (60, 12), (80, 24), (120, 35), (180, 50), (256, 60), (320, 60))
 _STATES = ("starting", "ready", "working", "paused", "error", "unknown", None)
 _KINDS = ("swap", "draft", "redo", "edit", None)
 _BAD_TEXTS = (
@@ -190,6 +190,75 @@ class ScreenTest(unittest.TestCase):
         self.assertIn("Video edit", text)
         self.assertNotIn("estimating time left", text)
 
+    def test_stage_lines_show_live_progress_and_detail(self):
+        snap = dict(screen._demo_snaps()["working"])
+        snap["job"] = dict(snap["job"], message="Scanning the video for frames that need a swap", stages=[
+            {"id": "scan", "name": "Scan", "state": "running", "progress": 0.4,
+             "seconds": 12.0, "note": "Scanned 400 of 1,000 frames"},
+            {"id": "prepass", "name": "Prepass", "state": "waiting", "progress": 0.0,
+             "seconds": None, "note": ""},
+            {"id": "swap", "name": "Swap", "state": "waiting", "progress": 0.0,
+             "seconds": None, "note": ""},
+            {"id": "finalize", "name": "Finalize", "state": "waiting", "progress": 0.0,
+             "seconds": None, "note": ""},
+        ])
+        lines = screen.compose(snap, 160, 35, color="none")
+        self.assert_fits(lines, 160, 35, "none")
+        text = "\n".join(lines)
+        self.assertIn("Scanning the video", text)
+        self.assertIn("Scan", text)
+        self.assertIn("40%", text)
+        self.assertIn("Scanned 400 of 1,000 frames", text)
+
+    def test_active_scan_prepass_and_finalize_drive_the_hero(self):
+        base = dict(screen._demo_snaps()["working"])
+        job = dict(base["job"])
+        for stage_id, name in (("scan", "Scan"), ("prepass", "Prepass"), ("finalize", "Finalize")):
+            with self.subTest(stage=stage_id):
+                snap = dict(base, tick=4)
+                snap["job"] = dict(job, active_stage={
+                    "id": stage_id, "name": name, "progress": 0.4, "done": 400, "total": 1000,
+                    "remaining": 600, "rate": 42.1, "eta_s": 14, "note": "Checking frame flow",
+                })
+                lines = screen.compose(snap, 160, 35, color="none")
+                self.assert_fits(lines, 160, 35, "none")
+                text = "\n".join(lines)
+                self.assertIn(f"{name} 40%", text)
+                self.assertIn("400 / 1,000 frames", text)
+                self.assertIn("600 left", text)
+                self.assertIn("42.1 fps", text)
+                self.assertIn("14s left", text)
+                self.assertIn("ready at about", text)
+
+    def test_swap_hero_shows_remaining_frames_rate_and_eta(self):
+        snap = dict(screen._demo_snaps()["working"])
+        snap["job"] = dict(snap["job"], active_stage={
+            "id": "swap", "name": "Swap", "progress": 0.4, "done": 1240, "total": 3000,
+            "remaining": 1760, "rate": 28.4, "eta_s": 62, "note": "Swapping",
+        })
+        text = "\n".join(screen.compose(snap, 160, 35, color="none"))
+        self.assertIn("1,240 / 3,000 frames", text)
+        self.assertIn("1,760 left", text)
+        self.assertIn("28.4 fps", text)
+        self.assertIn("1m 02s left", text)
+
+    def test_pipeline_steps_show_live_model_cost_and_active_step(self):
+        snap = dict(screen._demo_snaps()["working"])
+        snap["job"] = dict(snap["job"], pipeline_steps=[
+            {"id": "analysis", "label": "Detect", "model": "InsightFace", "avg_ms": 2.1, "calls": 10},
+            {"id": "swapper", "label": "Swapper", "model": "HyperSwap Zero", "avg_ms": 14.3, "calls": 10, "active": True},
+            {"id": "mask", "label": "Mask", "model": "XSeg Zero", "avg_ms": 3.2, "calls": 10},
+            {"id": "enhancer", "label": "Enhancer", "model": "GPEN Zero", "avg_ms": 18.1, "calls": 10},
+            {"id": "composite", "label": "Composite", "model": "Composite", "avg_ms": 0.8, "calls": 10},
+        ])
+        lines = screen.compose(snap, 180, 35, color="none")
+        self.assert_fits(lines, 180, 35, "none")
+        text = "\n".join(lines)
+        self.assertIn("Swap steps", text)
+        self.assertIn("HyperSwap Zero", text)
+        self.assertIn("14.3ms/f", text)
+        self.assertIn("XSeg Zero", text)
+
     def test_detailed_shows_many_notes(self):
         snap = dict(screen._demo_snaps()["idle"])
         snap["notes"] = [{"time": 1798486000.0 + i, "level": "info", "text": f"Note number {i}", "count": 1} for i in range(50)]
@@ -221,6 +290,30 @@ class ScreenTest(unittest.TestCase):
                 plain = "\n".join(_ANSI.sub("", ln) for ln in lines)
                 self.assertIn("clip recast.mp4", plain)
 
+    def test_audit_receipt_shows_stage_model_and_file_details_without_overflow(self):
+        job = {"name": "holiday_dinner.mp4", "kind": "swap", "done": 300, "total": 300,
+               "elapsed": 48.0, "fps": 25.0, "message": "Finished", "results": ["holiday recast.mp4"],
+               "stage_wall_s": {"scan": 4.2, "prepass": 1.8, "swap": 38.6, "finalize": 2.1},
+               "model_timings_ms": {"analysis": 420, "swapper": 2800, "enhancer": 3600},
+               "model_calls": {"analysis": 200, "swapper": 200, "enhancer": 200},
+               "audit_file": "job-audits/0123456789abcdef.json", "verified": True}
+        for width in (36, 50, 80, 120, 180):
+            for cm in ("true", "256", "none"):
+                with self.subTest(width=width, color=cm):
+                    lines = screen.receipt(job, True, width, color=cm)
+                    self.assertLessEqual(len(lines), 10)
+                    self.assert_fits(lines, width, 10, cm)
+                    plain = "\n".join(_ANSI.sub("", line) for line in lines)
+                    self.assertIn("Stages:", plain)
+                    self.assertIn("Scan 4.2s", plain)
+                    self.assertIn("Models:", plain)
+                    if width >= 50:
+                        self.assertIn("2.1ms/call", plain)
+                    if width >= 80:
+                        self.assertIn("Verified", plain)
+                    self.assertIn("Audit:", plain)
+                    self.assertIn("job-audits", plain)
+
     def test_opening_animation_and_widths(self):
         for w in (36, 60, 80, 120):
             for t in (0, 5, 15, 20):
@@ -228,6 +321,23 @@ class ScreenTest(unittest.TestCase):
                     lines = screen.opening(t, w, color=cm)
                     self.assert_fits(lines, w, None, cm)
         self.assertEqual(screen.opening(20, 120, color="none"), screen.opening(99, 120, color="none"))
+
+    def test_wide_dashboard_uses_the_full_terminal_width(self):
+        snap = dict(screen._demo_snaps()["starting"], tick=2, url=None)
+        for width in (161, 180, 256, 320):
+            lines = screen.compose(snap, width, 35, color="none")
+            self.assert_fits(lines, width, 35, "none")
+            self.assertEqual(screen.visible_len(lines[0]), width)
+            self.assertEqual(screen.visible_len(lines[-1]), width)
+
+    def test_starting_status_has_a_subtle_moving_spinner(self):
+        snap = dict(screen._demo_snaps()["starting"], url=None, message="Warming the default swap models")
+        first = screen.compose(dict(snap, tick=0), 180, 35, color="none")
+        second = screen.compose(dict(snap, tick=1), 180, 35, color="none")
+        first_status = next(line for line in first if "Warming the default swap models" in line)
+        second_status = next(line for line in second if "Warming the default swap models" in line)
+        self.assertNotEqual(first_status, second_status)
+        self.assertEqual(screen.visible_len(first_status), screen.visible_len(second_status))
 
     def test_steps_panel(self):
         data = {

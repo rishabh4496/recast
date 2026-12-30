@@ -117,3 +117,82 @@
 .job-draft-full.btn { margin: 4px 0 0 16px; min-height: 32px; padding: 0 10px; font-size: 12px; }
 .job-draft-full-hint { margin: 4px 16px 0; color: var(--ink-2); font-size: 12px; line-height: 1.35; }
 .job-report { margin: 8px 0 0; }
+
+/* Swap audit history, on the desktop panel and in the phone queue (`is-compact`).
+   Every box can shrink to 320px: long names and values wrap inside it, nothing sticks out. */
+.job-audit-history { display: grid; gap: 10px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.job-audit-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 4px 10px; min-width: 0; }
+.job-audit-head h3 { margin: 0; }
+.job-audit-head p { margin: 3px 0 0; color: var(--ink-2); font-size: 12px; line-height: 1.4; }
+.job-audit-count { flex: none; padding: 3px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--raise); color: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.job-audit-empty, .job-audit-error { margin: 0; color: var(--ink-2); font-size: 12px; line-height: 1.4; }
+.job-audit-error { color: var(--bad); }
+.job-audit-callout {
+  margin: 0; padding: 8px 10px; border-left: 3px solid var(--accent); border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--accent) 12%, var(--raise)); color: var(--ink);
+  font-size: 12px; line-height: 1.4; overflow-wrap: anywhere;
+}
+
+.job-audit-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.job-audit-row { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); overflow: hidden; }
+.job-audit-row details { min-width: 0; }
+.job-audit-row summary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 40px; padding: 8px 10px;
+  color: var(--ink); font-size: 13px; cursor: pointer; list-style: none;
+}
+.job-audit-row summary::-webkit-details-marker { display: none; }
+.job-audit-row summary::before { content: "▸"; flex: none; color: var(--ink-2); transition: transform 0.2s var(--ease); }
+.job-audit-row details[open] > summary::before { transform: rotate(90deg); }
+.job-audit-row summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius-s); }
+/* The text is always --ink; the colour only marks the dot and border, so every theme keeps the contrast. */
+.job-audit-outcome {
+  flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+  border: 1px solid var(--tone, var(--line)); border-radius: 999px; background: var(--raise-2);
+  color: var(--ink); font: 650 11px/1.2 var(--font-body);
+}
+.job-audit-outcome::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--tone, var(--ink-3)); }
+.job-audit-outcome.is-done { --tone: var(--ok); }
+.job-audit-outcome.is-error { --tone: var(--bad); }
+.job-audit-outcome.is-cancelled { --tone: var(--hot); }
+.job-audit-name { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; font-weight: 600; line-height: 1.3; }
+.job-audit-date { flex: 1 0 100%; padding-left: 16px; color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+.job-audit-details { display: grid; gap: 12px; min-width: 0; padding: 10px 10px 12px; border-top: 1px solid var(--line); }
+.job-audit-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 8px 12px; margin: 0; min-width: 0; }
+.job-audit-facts > div { display: grid; gap: 2px; min-width: 0; }
+.job-audit-facts dt { color: var(--ink-2); font-size: 11px; font-weight: 600; }
+.job-audit-facts dd { margin: 0; color: var(--ink); font-size: 12.5px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.job-audit-block { display: grid; gap: 7px; min-width: 0; }
+.job-audit-block h4 { margin: 0; color: var(--ink-2); font: 650 12px/1.3 var(--font-display); overflow-wrap: anywhere; }
+.job-audit-rows { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.job-audit-item { display: grid; gap: 4px; min-width: 0; }
+.job-audit-line {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: baseline; gap: 2px 10px; min-width: 0;
+  color: var(--ink); font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+.job-audit-line > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.job-audit-line > b { font-weight: 650; white-space: nowrap; }
+.job-audit-share { color: var(--ink-2); font-size: 11.5px; white-space: nowrap; }
+.job-audit-meta { margin: 0; color: var(--ink-2); font-size: 11.5px; line-height: 1.35; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.job-audit-bar { display: block; height: 6px; border-radius: 6px; background: var(--raise-2); overflow: hidden; }
+.job-audit-bar > span {
+  display: block; height: 100%; border-radius: inherit; background: var(--accent);
+  transform-origin: 0 50%; transform: scaleX(var(--share, 0)); transition: transform 0.5s var(--ease);
+}
+:root:is([data-rendering], [data-calm]) .job-audit-bar > span { transition: none; }
+.job-audit-note { margin: 0; color: var(--ink-2); font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.job-audit-check { margin: 0; color: var(--ink); font-size: 12.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.job-audit-check.is-ok > span[aria-hidden] { color: var(--ok); }
+.job-audit-check.is-bad > span[aria-hidden] { color: var(--bad); }
+.job-audit-warnings {
+  display: grid; gap: 4px; margin: 0; padding: 8px 10px 8px 26px; border-radius: var(--radius-s);
+  background: var(--hot); color: var(--hot-ink); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere;
+}
+.job-audit-results { margin: 0; color: var(--ink-2); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.job-audit-results b { color: var(--ink); }
+.job-audit-download.btn { justify-self: start; max-width: 100%; min-height: 32px; padding: 0 12px; font-size: 12px; white-space: normal; }
+
+/* Phone: the same rows, with taller tap targets. */
+.job-audit-history.is-compact .job-audit-row summary { min-height: 48px; }
+.job-audit-history.is-compact .job-audit-details { padding-inline: 12px; }
+.job-audit-history.is-compact .job-audit-download.btn { min-height: 44px; }

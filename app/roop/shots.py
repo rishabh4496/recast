@@ -26,6 +26,21 @@ _session = None
 _session_force_cpu = None
 
 
+def _providers(force_cpu, providers):
+    """Keep selected providers except TensorRT, preserving any provider options."""
+    if force_cpu:
+        return ['CPUExecutionProvider']
+    wanted = []
+    for entry in providers:
+        name = entry[0] if isinstance(entry, tuple) else entry
+        if str(name).lower() != 'tensorrtexecutionprovider':
+            wanted.append(entry)
+    if not any((entry[0] if isinstance(entry, tuple) else entry) == 'CPUExecutionProvider'
+               for entry in wanted):
+        wanted.append('CPUExecutionProvider')
+    return wanted
+
+
 def small(frame):
     """A frame as the network wants it."""
     # nearest first: averaging a whole 4K frame costs more than the rest of the scan
@@ -48,12 +63,7 @@ def _model():
             if hashlib.sha256(file.read()).hexdigest() != SHA256:
                 raise RuntimeError(f'{path} is damaged, delete it to download it again')
         from roop import utilities
-        if force_cpu:
-            wanted = ['CPUExecutionProvider']
-        else:
-            wanted = [p for p in roop.globals.execution_providers if p in ('CUDAExecutionProvider', 'CPUExecutionProvider')]
-            if 'CPUExecutionProvider' not in wanted:
-                wanted.append('CPUExecutionProvider')
+        wanted = _providers(force_cpu, roop.globals.execution_providers)
         _session = utilities.create_inference_session(path, None, wanted)
         _session_force_cpu = force_cpu
     return _session

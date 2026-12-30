@@ -10,6 +10,7 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -118,6 +119,69 @@ def _sha256(path):
     return digest.hexdigest()
 
 
+def _verification_cache_key(source_path, output_path, start, end, expect_audio, fps,
+                            allowed_drop, draft, splice_summary):
+    """Return a stable key for an unchanged source/output pair, or None if either is unavailable."""
+    try:
+        source_stat = source_path.stat()
+        output_stat = output_path.stat()
+    except OSError:
+        return None
+    context = {
+        "version": 1,
+        "source_path": str(source_path.resolve()),
+        "source_size": source_stat.st_size,
+        "source_mtime_ns": source_stat.st_mtime_ns,
+        "output_size": output_stat.st_size,
+        "output_mtime_ns": output_stat.st_mtime_ns,
+        "start": start,
+        "end": end,
+        "expect_audio": bool(expect_audio),
+        "fps": fps,
+        "allowed_drop": allowed_drop,
+        "draft": bool(draft),
+        "splice": splice_summary,
+    }
+    encoded = json.dumps(context, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _read_verification_cache(output_path, key):
+    sidecar = output_path.with_name(output_path.name + ".verified.json")
+    try:
+        cached = json.loads(sidecar.read_text("utf-8"))
+        report = cached.get("report")
+        if cached.get("key") == key and isinstance(report, dict) and report.get("verified") is True:
+            return FinalizeReport(report)
+    except (OSError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _write_verification_cache(output_path, key, report):
+    sidecar = output_path.with_name(output_path.name + ".verified.json")
+    temporary = None
+    try:
+        handle, temporary_name = tempfile.mkstemp(prefix=f".{sidecar.name}.", suffix=".tmp",
+                                                  dir=sidecar.parent)
+        temporary = Path(temporary_name)
+        with os.fdopen(handle, "w", encoding="utf-8") as cache_file:
+            json.dump({"key": key, "report": report}, cache_file, separators=(",", ":"))
+            cache_file.flush()
+            os.fsync(cache_file.fileno())
+        os.replace(temporary, sidecar)
+    except (OSError, TypeError, ValueError):
+        # The cache is an optimization; a read-only output directory or an
+        # uncacheable report must not make an otherwise verified render fail.
+        pass
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _tail_decode(path, full=False, timeout=120):
     command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror", *_INPUT_OPTIONS]
     if not full:
@@ -185,6 +249,14 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         fail(f"invalid finalize input: {exc}")
         report["wall_s"] = round(time.perf_counter() - began, 3)
         return report
+    cache_key = _verification_cache_key(
+        source_path, output_path, frame_start, frame_end, expect_audio, fps, drops, draft, splice_summary,
+    )
+    if cache_key is not None:
+        cached_report = _read_verification_cache(output_path, cache_key)
+        if cached_report is not None:
+            cached_report["wall_s"] = round(time.perf_counter() - began, 3)
+            return cached_report
     if output_path.is_file():
         try:
             report["output_bytes"] = output_path.stat().st_size
@@ -210,6 +282,27 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
     output_video = (output or {}).get("video")
     source_audio = (source or {}).get("audio")
     output_audio = (output or {}).get("audio")
+    output_packet_data = None
+    source_packet_data = None
+    output_packet_error = None
+    source_packet_error = None
+    if splice is not None and output_video:
+        summary = splice_summary if isinstance(splice_summary, dict) else {}
+        copy_ranges = summary.get("copy_ranges") or ()
+        copy_hashes_needed = (
+            source_video is not None
+            and summary.get("mode") == "copy"
+            and bool(copy_ranges)
+        )
+        try:
+            output_packet_data = _packet_rows(output_path, with_hash=copy_hashes_needed)
+        except Exception as exc:
+            output_packet_error = exc
+        if source_video is not None:
+            try:
+                source_packet_data = _packet_rows(source_path, with_hash=copy_hashes_needed)
+            except Exception as exc:
+                source_packet_error = exc
     if output_video:
         checks["video_stream"] = True
     else:
@@ -282,7 +375,8 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
             actual_frames = output_video.get("frames")
         if splice is not None:
             try:
-                actual_frames = _count_packets(output_path)
+                actual_frames = (len(output_packet_data[1]) if output_packet_data is not None
+                                 else _count_packets(output_path))
                 expected_frames = max(0, span_frames - drops)
                 checks["packet_count"] = actual_frames == expected_frames
                 if not checks["packet_count"]:
@@ -364,8 +458,12 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
     else:
         try:
             ranges = [(int(a), int(b)) for a, b in (splice_summary or {}).get("encode_ranges") or ()]
-            checks["tail_decode"] = all(_decode_range(output_path, a - frame_start, b - frame_start)
-                                        for a, b in ranges)
+            if ranges and output_packet_data is None:
+                raise ValueError(f"could not scan output packets: {output_packet_error}")
+            checks["tail_decode"] = all(
+                _decode_range(output_path, a - frame_start, b - frame_start, output_packet_data)
+                for a, b in ranges
+            )
             if not checks["tail_decode"]:
                 fail("one or more encoded splice segments did not decode cleanly")
         except Exception as exc:
@@ -374,13 +472,29 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
 
     if splice is not None and output_video is not None and source_video is not None:
         try:
-            checks["packet_pts"] = _check_packet_pts(source_path, output_path, frame_start, frame_end)
+            if source_packet_data is None:
+                raise ValueError(f"could not scan source packets: {source_packet_error}")
+            if output_packet_data is None:
+                raise ValueError(f"could not scan output packets: {output_packet_error}")
+            checks["packet_pts"] = _check_packet_pts(
+                source_path, output_path, frame_start, frame_end,
+                source_packet_data=source_packet_data, output_packet_data=output_packet_data,
+            )
             if not checks["packet_pts"]:
                 fail("output packet PTS differ from the source by more than one tick or are not monotonic")
         except Exception as exc:
             fail(f"could not verify output packet PTS: {exc}")
         try:
-            checks["copy_lossless"] = _check_copy_hashes(source_path, output_path, frame_start, splice_summary)
+            if (isinstance(splice_summary, dict) and splice_summary.get("mode") == "copy"
+                    and splice_summary.get("copy_ranges")):
+                if source_packet_data is None:
+                    raise ValueError(f"could not scan source packets: {source_packet_error}")
+                if output_packet_data is None:
+                    raise ValueError(f"could not scan output packets: {output_packet_error}")
+            checks["copy_lossless"] = _check_copy_hashes(
+                source_path, output_path, frame_start, splice_summary,
+                source_packet_data=source_packet_data, output_packet_data=output_packet_data,
+            )
             if not checks["copy_lossless"]:
                 fail("one or more copied video packets differ from the source")
         except Exception as exc:
@@ -394,13 +508,17 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
 
     report["verified"] = not errors
     report["wall_s"] = round(time.perf_counter() - began, 3)
+    if report["verified"] and cache_key is not None:
+        _write_verification_cache(output_path, cache_key, report)
     return report
 
 
-def _packet_rows(path):
-    command = ["ffprobe", "-v", "error", *_INPUT_OPTIONS, "-select_streams", "V:0", "-show_packets",
-               "-show_data_hash", "SHA256", "-show_entries", "stream=time_base:packet=pts,dts,flags,data_hash",
-               "-of", "json", str(path)]
+def _packet_rows(path, with_hash=False):
+    packet_fields = "pts,dts,flags" + (",data_hash" if with_hash else "")
+    command = ["ffprobe", "-v", "error", *_INPUT_OPTIONS, "-select_streams", "V:0", "-show_packets"]
+    if with_hash:
+        command += ["-show_data_hash", "SHA256"]
+    command += ["-show_entries", f"stream=time_base:packet={packet_fields}", "-of", "json", str(path)]
     result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False, **NO_WINDOW)
     if result.returncode:
         raise ValueError((result.stderr or "ffprobe packet scan failed").strip())
@@ -418,9 +536,11 @@ def _packet_rows(path):
             pts = int(packet["pts"])
         except (KeyError, TypeError, ValueError):
             continue
-        rows.append({"pts": pts, "dts": _integer(packet.get("dts")),
-                     "key": "K" in str(packet.get("flags") or ""),
-                     "hash": packet.get("data_hash")})
+        row = {"pts": pts, "dts": _integer(packet.get("dts")),
+               "key": "K" in str(packet.get("flags") or "")}
+        if with_hash:
+            row["hash"] = packet.get("data_hash")
+        rows.append(row)
     return base, rows
 
 
@@ -434,9 +554,9 @@ def _count_packets(path):
     return int(result.stdout.strip().splitlines()[0])
 
 
-def _check_packet_pts(source, output, start, end):
-    source_base, source_rows = _packet_rows(source)
-    output_base, output_rows = _packet_rows(output)
+def _check_packet_pts(source, output, start, end, source_packet_data=None, output_packet_data=None):
+    source_base, source_rows = source_packet_data or _packet_rows(source)
+    output_base, output_rows = output_packet_data or _packet_rows(output)
     source_rows.sort(key=lambda row: row["pts"])
     output_rows.sort(key=lambda row: row["pts"])
     source_rows = source_rows[start:end]
@@ -451,11 +571,11 @@ def _check_packet_pts(source, output, start, end):
                    (src["pts"] - source_origin) * source_base) / source_base for src, out in zip(source_rows, output_rows)) <= 1
 
 
-def _check_copy_hashes(source, output, start, splice):
+def _check_copy_hashes(source, output, start, splice, source_packet_data=None, output_packet_data=None):
     if not splice or splice.get("mode") != "copy":
         return True
-    _, source_rows = _packet_rows(source)
-    _, output_rows = _packet_rows(output)
+    _, source_rows = source_packet_data or _packet_rows(source, with_hash=True)
+    _, output_rows = output_packet_data or _packet_rows(output, with_hash=True)
     source_rows.sort(key=lambda row: row["pts"])
     output_rows.sort(key=lambda row: row["pts"])
     ranges = splice.get("copy_ranges") or []
@@ -540,11 +660,11 @@ def _check_seams(source, output, start, end, splice):
     return True
 
 
-def _decode_range(path, first, end):
+def _decode_range(path, first, end, packet_data=None):
     """Decode only a planned encode segment, seeking to its first packet."""
     if end <= first:
         return True
-    base, rows = _packet_rows(path)
+    base, rows = packet_data or _packet_rows(path)
     rows.sort(key=lambda row: row["pts"])
     if first < 0 or end > len(rows):
         return False

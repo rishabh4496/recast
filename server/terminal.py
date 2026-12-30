@@ -29,39 +29,69 @@ NAMES = {"hyperswap_zero": "HyperSwap Zero", "hyperswap": "HyperSwap", "inswappe
          "codeformer": "CodeFormer", "restoreformer": "RestoreFormer", "dmdnet": "DMDNet",
          "xseg_zero": "XSeg Zero", "xseg": "XSeg", "clip": "CLIP", "none": "None"}
 assert not (set(SWAPPERS) | set(ENHANCERS) | set(MASKS)) - set(NAMES), "a model without a name"
-STAGES = ("Load the models", "Swap the faces", "Put it together")
-
-
 class Watch:
-    """What the terminal remembers about one job, because the job itself only knows its present state."""
+    """Keep short-term FPS history; render the real stages reported by the job."""
     def __init__(self, job):
-        self.id, self.stage, self.speeds = job.id, 0, deque(maxlen=240)
-        self.began, self.spent = [time.time(), None, None], [None, None, None]
+        self.id, self.speeds = job.id, deque(maxlen=240)
         self.counted = (time.time(), job.done)
 
-    def update(self, job, info):
+    def update(self, job):
         now = time.time()
-        stage = 2 if job.finishing else 1 if job.first_frame else 0
-        while self.stage < stage:
-            self.spent[self.stage] = now - self.began[self.stage]
-            self.stage += 1
-            self.began[self.stage] = now
-            self.counted = now, job.done     # the time before says nothing about the speed
+        backend = getattr(job, "stages", None)
+        if backend and backend.current() != "swap":
+            self.counted = (now, job.done)
+            return
         at, done = self.counted
-        if stage == 1 and now - at >= 1:
+        if now - at >= 1:
             self.speeds.append((job.done - done) / (now - at))
             self.counted = now, job.done
 
-    def stages(self, state="running"):
-        now, lines = time.time(), []
-        for index, name in enumerate(STAGES):
-            if index > self.stage:
-                lines.append({"name": name, "state": "waiting", "seconds": None, "note": ""})
-            elif index < self.stage or state == "done":
-                spent = self.spent[index]
-                lines.append({"name": name, "state": "done", "seconds": now - self.began[index] if spent is None else spent, "note": ""})
-            else:
-                lines.append({"name": name, "state": state, "seconds": now - self.began[index], "note": ""})
+    def stages(self, job):
+        """Adapt backend stage telemetry to the terminal's display fields."""
+        backend = getattr(job, "stages", None)
+        rows = backend.info() if backend else None
+        if not rows:
+            return []
+
+        # Stage timing snapshots use the same lock as Stages.set. This also works
+        # when the terminal attaches after a stage has already begun or finished.
+        lock = getattr(backend, "lock", None)
+        if lock:
+            with lock:
+                wall = dict(getattr(backend, "wall", {}))
+                began = dict(getattr(backend, "began", {}))
+        else:
+            wall, began = {}, {}
+        now = time.monotonic()
+        job_total = max(0, int(getattr(job, "total", 0) or 0))
+        job_done = max(0, int(getattr(job, "done", 0) or 0))
+        final_state = getattr(job, "state", "running")
+        lines = []
+        for row in rows:
+            state = row.get("state", "pending")
+            key = row.get("id")
+            if state == "pending":
+                state = "waiting"
+            if state == "running" and final_state == "done":
+                state = "done"
+            elif state == "running" and final_state in {"error", "cancelled"}:
+                state = "failed"
+            seconds = wall.get(key)
+            if key in began:
+                seconds = max(0.0, now - began[key])
+            progress = row.get("progress", 0.0)
+            if key == "swap" and job_total:
+                # The job frame counter is the authoritative live swap progress.
+                progress = min(1.0, job_done / job_total)
+            lines.append({
+                "id": key,
+                "name": row.get("label") or key or "Step",
+                "state": state,
+                "progress": progress,
+                "seconds": seconds,
+                "note": row.get("detail") or "",
+                **{field: row.get(field) for field in ("done", "total", "remaining", "rate", "eta_s")},
+            })
         return lines
 
 
@@ -69,6 +99,8 @@ class Terminal:
     def __init__(self, data: Path, version):
         self.data, self.version, self.started = data, version, time.time()
         self.ctx = self.url = self.watch = self.last = self.flash = None
+        self._pending_url = None
+        self._url_lock = threading.Lock()
         self.notes, self.words, self.downloads = Notes(), (Translator(), Translator()), {}
         self.console = Console(sieve=self._sieve, log_path=data / "logs" / "details.log")
         self.meters = Meters(data if data.is_dir() else data.parent)
@@ -89,13 +121,30 @@ class Terminal:
 
     def attach(self, ctx):
         self.ctx = ctx
+        self._publish_url_if_ready()
 
     def ready(self, url):
-        """The server listens. Pinokio opens the first address that it sees, so nothing shows one before this."""
-        # start.js waits for this line. Without it Pinokio never offers the page inside its own window.
-        self.console.announce(f"Recast is running on {url}")
-        self.url = url
+        """Remember the listening URL, but publish it only after the engine is warmed and ready."""
+        with self._url_lock:
+            self._pending_url = url
+        self._publish_url_if_ready()
         self._wake()
+
+    def _publish_url_if_ready(self, engine_state=None):
+        if engine_state is None:
+            engine = self.ctx and getattr(self.ctx, "engine", None)
+            engine_state = getattr(engine, "state", None)
+        if engine_state != "ready":
+            return False
+        with self._url_lock:
+            url = self._pending_url
+            if not url or self.url:
+                return False
+            self.url = url
+            self._pending_url = None
+        # start.js waits for this line, so Pinokio can expose its links only after warm-up.
+        self.console.announce(f"Recast is running on {url}")
+        return True
 
     def close(self):
         self.closing = True
@@ -187,8 +236,11 @@ class Terminal:
     def snapshot(self):
         self.tick += 1
         now, engine, jobs = time.time(), self.ctx and self.ctx.engine, self._jobs()
+        engine_state = engine.state if engine else "starting"
+        if engine_state == "ready":
+            self._publish_url_if_ready(engine_state)
         snap = {"now": now, "tick": self.tick, "version": self.version, "url": self.url, "started": self.started,
-                "state": engine.state if engine else "starting", "message": engine.message if engine else "Starting",
+                "state": engine_state, "message": engine.message if engine else "Starting",
                 "phone": self._phones(), "system": self.meters.read(), "gpu_history": list(self.meters.gpu_history),
                 "job": None, "last": self.last, "queue": [], "queue_paused": bool(jobs and jobs.paused), "queue_left": None,
                 "downloads": [{k: v for k, v in d.items() if k != "began"} for d in list(self.downloads.values())],
@@ -216,8 +268,8 @@ class Terminal:
                 self.watch = Watch(running)
                 if not self.console.live:
                     self.console.above([f"Started: {self._title(running)}"])
-            self.watch.update(running, info)
-            snap["job"] = self._job(running, info, self.watch.stages())
+            self.watch.update(running)
+            snap["job"] = self._job(running, info, self.watch.stages(running))
         else:
             edits = getattr(self.ctx.app.state, "editor", None)
             edit = next((e for e in list(edits.jobs.values()) if e.state == "running"), None) if edits else None
@@ -249,17 +301,69 @@ class Terminal:
         look, target = job.options, job.items[0][0] if job.items else None
         size = f"{target.width}×{target.height}" if getattr(target, "width", None) else None
         looks = [("Face", NAMES[look.swapper]), ("Detail", NAMES["none" if job.kind == "draft" else look.enhancer]), ("Mask", NAMES[look.mask])]
+        stage_messages = {
+            "scan": "Scanning the video for frames that need a swap",
+            "prepass": "Tracking faces and preparing the swap",
+            "swap": "Swapping faces",
+            "finalize": "Assembling and checking the result",
+        }
+        active = next((stage for stage in stages if stage["state"] == "running"), None)
+        message = stage_messages.get(active.get("id"), info["message"]) if active else info["message"]
+        backend = getattr(job, "stages", None)
+        metrics = backend.model_metrics() if backend else {}
+        model_times = metrics.get("model_timings_ms", {})
+        model_calls = metrics.get("model_calls", {})
+        model_names = metrics.get("model_names", {})
+        pipeline_steps = []
+        labels = (("analysis", "Detect"), ("swapper", "Swapper"), ("mask", "Mask"),
+                  ("enhancer", "Enhancer"), ("composite", "Composite"))
+        for step_id, label in labels:
+            calls = max(0, int(model_calls.get(step_id, 0) or 0))
+            ms = max(0.0, float(model_times.get(step_id, 0.0) or 0.0))
+            pipeline_steps.append({"id": step_id, "label": label,
+                                   "model": model_names.get(step_id) or label,
+                                   "ms": ms, "calls": calls,
+                                   "avg_ms": round(ms / calls, 2) if calls else None,
+                                   "active": metrics.get("active_step") == step_id})
+        active_stage = None
+        if active:
+            active_stage = {"id": active.get("id"), "name": active.get("name"),
+                            **{key: active.get(key) for key in
+                               ("progress", "done", "total", "remaining", "rate", "eta_s")},
+                            "note": active.get("note", "")}
+        preparing = getattr(backend, "preparing", "") if backend else ""
+        preparing_since = getattr(backend, "preparing_since", None) if backend else None
+        preparing_elapsed = max(0.0, time.monotonic() - preparing_since) if preparing_since is not None else None
         return {"name": self._title(job), "kind": job.kind, "kept": info["kept"], "looks": looks, "size": size, "stages": stages,
+                "message": message,
+                "active_stage": active_stage, "preparing": preparing, "preparing_elapsed": preparing_elapsed,
+                "pipeline_steps": pipeline_steps, "remaining": max(0, info["total"] - info["done"]),
                 "part": None, "fps_history": list(self.watch.speeds) if self.watch else [],
-                **{key: info[key] for key in ("message", "done", "total", "fps", "elapsed", "seconds_left")}}
+                **{key: info[key] for key in ("done", "total", "fps", "elapsed", "seconds_left")}}
 
     def _finished(self, job):
         """Leave a small card in the history, so that a glance back shows what the night brought."""
         if job is None or job.state == "queued":
             return      # taken off the list, or it waits again because the queue is paused
         info, ok = job.info(False), job.state == "done"
-        ended = {**self._job(job, info, self.watch.stages("done" if ok else "failed")), "results": list(job.results)}
-        self.last = {"name": ended["name"], "ok": ok, "message": info["message"], "elapsed": info["elapsed"], "done": info["done"], "fps": info["fps"]}
+        metrics = job.stages.model_metrics()
+        audit_path = self.data / "job-audits" / f"{job.id}.json"
+        ended = {**self._job(job, info, self.watch.stages(job)), "results": list(job.results),
+                 "stage_wall_s": job.stages.durations(),
+                 "model_timings_ms": metrics.get("model_timings_ms", job.report.get("model_timings_ms", {})),
+                 "model_calls": metrics.get("model_calls", job.report.get("model_calls", {})),
+                 "verified": job.report.get("verified") if isinstance(job.report, dict) else None,
+                 "audit_file": f"job-audits/{job.id}.json" if audit_path.is_file() else None}
+        model_summaries = []
+        names = metrics.get("model_names", {})
+        for key in ("swapper", "enhancer"):
+            calls = int(metrics.get("model_calls", {}).get(key, 0) or 0)
+            total_ms = float(metrics.get("model_timings_ms", {}).get(key, 0.0) or 0.0)
+            if calls:
+                model_summaries.append(f"{names.get(key, key)} {total_ms / calls:.1f}ms/call")
+        timing_summary = " · ".join(model_summaries) or ""
+        self.last = {"name": ended["name"], "ok": ok, "message": info["message"], "elapsed": info["elapsed"],
+                     "done": info["done"], "fps": info["fps"], "timing_summary": timing_summary}
         self.console.above(screen.receipt(ended, ok, self.console.size()[0], self.theme, self.console.colors))
 
     def _phones(self):

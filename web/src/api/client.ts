@@ -1,7 +1,7 @@
 import type {
   FacesetCheck, FacesetImport, Me, Night, Pairing, PhoneAccess, ProblemScan, SharedFolder, SharedList,
   About, Catalogue, EditJob, EditPart, EditRequest, Faceset, Job, JobRequest, Preset, PreviewTimings, Queue, Result, Selection, ServerEvent, ServerSettings, Source, Status, Storage, SwapOptions,
-  Paint, ProjectRecord, ProjectSummary, OpenedProject, Sound, Target, TargetFace,
+  Paint, ProjectRecord, ProjectSummary, OpenedProject, Sound, Target, TargetFace, CaptureAnglesJob, CaptureAnglesResult, SwapAudit,
   BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary, SettingsPatch,
   ConvertCapabilities, ConvertEstimate, ConvertJob, ConvertRequest,
 } from "./types";
@@ -50,6 +50,79 @@ const upload = <T>(url: string, files: File[]) => {
 export const FACESET_ANGLE_MAX_FRAMES = 24;
 export const FACESET_ANGLE_LIMIT_SECONDS = 35;
 
+/** True for a request or scan that was stopped on purpose (a signal, or the server's cancel). */
+export function isAbortError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "AbortError";
+}
+
+const ENGINE_BUSY_TEXT = "The engine is busy with a swap. Try again when it has finished.";
+const CAPTURE_CANCELLED_TEXT = "Face-angle capture was cancelled.";
+
+/** The words to show for a failed capture or scan; a busy engine (409) is spelled out. */
+export function captureFailureText(error: unknown): string {
+  if (error instanceof ApiError && error.status === 409) return ENGINE_BUSY_TEXT;
+  return error instanceof Error ? error.message : String(error);
+}
+
+function captureClock(seconds: number) {
+  const total = Math.max(0, Math.round(Number.isFinite(seconds) ? seconds : 0));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}
+
+const CAPTURE_STAGE_LABELS: Record<string, string> = {
+  prepare: "Preparing",
+  scan: "Scanning frames",
+  detect: "Finding faces",
+  identify: "Matching the person",
+  rank: "Ranking the views",
+  save: "Saving views",
+  complete: "Complete",
+};
+
+/** One line for the progress note: stage, message, frames, time, and time left when it means something. */
+export function captureAnglesProgressText(job: CaptureAnglesJob) {
+  const key = (job.stage ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_").replace(/^detect_faces$/, "detect");
+  const plainStage = job.stage?.trim().replace(/[_-]+/g, " ");
+  const label = CAPTURE_STAGE_LABELS[key]
+    ?? (plainStage ? plainStage.charAt(0).toUpperCase() + plainStage.slice(1) : "Capturing face angles");
+  const message = job.message?.trim();
+  const scanned = Math.max(0, Number.isFinite(job.scanned) ? job.scanned : 0);
+  const total = Math.max(0, Number.isFinite(job.total) ? job.total : 0);
+  const running = job.state === "queued" || job.state === "running";
+  const parts = [`${label}${message && message.toLowerCase() !== label.toLowerCase() ? `: ${message}` : ""}`];
+  if (key !== "prepare" && total > 0) parts.push(`${scanned} of ${total} frames`);
+  if ((key === "scan" || key === "detect") && total > 0 && scanned < total) parts.push(`${total - scanned} frames to go`);
+  parts.push(`${captureClock(job.elapsed)} elapsed`);
+  if (running && key !== "prepare" && key !== "save") {
+    parts.push(job.seconds_left == null || !Number.isFinite(job.seconds_left)
+      ? "ETA calculating" : `about ${captureClock(job.seconds_left)} left`);
+  }
+  return parts.join(" · ");
+}
+
+/** Path of the scans of one set; `/cancel` follows a scan id. */
+const captureJobPath = (id: string) => `/api/facesets/${encodeURIComponent(id)}/capture-angles`;
+
+/** Asks the server to stop a scan. Best effort: the page does not wait for or show the answer. */
+function stopCaptureJob(id: string, jobId: string) {
+  void fetch(`${captureJobPath(id)}/${encodeURIComponent(jobId)}/cancel`, { method: "POST", keepalive: true }).catch(() => {});
+}
+
+const CAPTURE_POLL_MS = 500;
+/** The longest the page keeps polling one scan before it gives up and asks the server to stop it. */
+const CAPTURE_POLL_CAP_MS = 180_000;
+
+const captureAbort = () => new DOMException(CAPTURE_CANCELLED_TEXT, "AbortError");
+
+/** Waits between polls; rejects at once (and drops the timer) when the signal aborts. */
+const capturePollDelay = (milliseconds: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+  if (signal?.aborted) { reject(captureAbort()); return; }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => { clearTimeout(timer); reject(captureAbort()); };
+  timer = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, milliseconds);
+  signal?.addEventListener("abort", stop, { once: true });
+});
+
 export const api = {
   projects: () => get<ProjectSummary[]>("/api/projects"),
   createProject: (name: string, state: Record<string, unknown>) => send<ProjectRecord>("POST", "/api/projects", { name, state }),
@@ -66,6 +139,8 @@ export const api = {
       .then((response) => response.json() as Promise<{ ok: boolean }>);
   },
   status: () => get<Status>("/api/status"),
+  swapAudits: (limit = 25) => get<SwapAudit[]>(`/api/audits?limit=${Math.max(0, Math.min(500, Math.trunc(limit)))}`),
+  swapAudit: (id: string) => get<SwapAudit>(`/api/audits/${encodeURIComponent(id)}`),
   options: () => get<Catalogue>("/api/options"),
   sources: () => get<Source[]>("/api/sources"),
   addSources: (files: File[]) => upload<Source[]>("/api/sources", files),
@@ -159,10 +234,55 @@ export const api = {
     upload<{ faceset: Faceset; added: number; skipped: string[] }>(`/api/facesets/${id}/pictures`, files),
   /** Adds a face that `findFaces` has found in a photo or video. */
   addFacesetFace: (id: string, target_id: string, face_id: string) => send<Faceset>("POST", `/api/facesets/${id}/faces`, { target_id, face_id }),
-  /** Samples up to 24 evenly spaced frames and adds the clearest views of this tracked person. */
-  captureFacesetAngles: (id: string, target_id: string, face_id: string) =>
-    send<{ faceset: Faceset; scanned: number; added: number; views: string[]; missing: string[]; timed_out: boolean }>(
-      "POST", `/api/facesets/${id}/capture-angles`, { target_id, face_id, max_frames: FACESET_ANGLE_MAX_FRAMES }),
+  /** Stops a running scan of angles. Answers with the job as the server now sees it. */
+  cancelCaptureAngles: (id: string, jobId: string) =>
+    send<CaptureAnglesJob>("POST", `${captureJobPath(id)}/${encodeURIComponent(jobId)}/cancel`),
+  /**
+   * Starts the scan and reports its progress until the result is ready. Aborting `signal` stops the polling and
+   * asks the server to stop the scan, then throws an AbortError (see isAbortError). A scan the server cancelled throws
+   * the same. A failed scan keeps the server's status (409: engine busy) on the ApiError.
+   */
+  captureFacesetAngles: async (
+    id: string, target_id: string, face_id: string, onProgress?: (job: CaptureAnglesJob) => void, signal?: AbortSignal,
+  ): Promise<CaptureAnglesResult> => {
+    const path = captureJobPath(id);
+    const started = Date.now();
+    let jobId: string | null = null;
+    try {
+      const response = await request(path, {
+        method: "POST", headers: { "Content-Type": "application/json" }, signal,
+        body: JSON.stringify({ target_id, face_id, max_frames: FACESET_ANGLE_MAX_FRAMES }),
+      });
+      let job = await response.json() as CaptureAnglesJob;
+      jobId = job.id;
+      if (!signal?.aborted) onProgress?.(job);
+      while (job.state === "queued" || job.state === "running") {
+        if (Date.now() - started >= CAPTURE_POLL_CAP_MS) {
+          stopCaptureJob(id, job.id);
+          throw new ApiError("Face-angle capture took too long to respond.", 504);
+        }
+        await capturePollDelay(CAPTURE_POLL_MS, signal);
+        job = await request(`${path}/${encodeURIComponent(job.id)}`, { signal }).then((r) => r.json() as Promise<CaptureAnglesJob>);
+        if (!signal?.aborted) onProgress?.(job);
+      }
+      if (job.state === "cancelled") throw captureAbort();
+      if (job.state === "error") {
+        const status = job.error_status ?? 422;
+        const fallback = status === 409 ? ENGINE_BUSY_TEXT : "Face-angle capture failed.";
+        throw new ApiError(job.error?.trim() || job.message?.trim() || fallback, status);
+      }
+      if (job.state !== "done" || !job.result) {
+        throw new ApiError(job.error?.trim() || "Face-angle capture finished without a result.", 500);
+      }
+      return job.result;
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) {
+        if (signal?.aborted && jobId) stopCaptureJob(id, jobId);
+        throw captureAbort();
+      }
+      throw error;
+    }
+  },
   deleteFacesetPicture: (id: string, picture: string) => send<Faceset>("DELETE", `/api/facesets/${id}/pictures/${picture}`),
   /** Puts the set among the source faces. */
   useFaceset: (id: string) => send<Source>("POST", `/api/facesets/${id}/use`),

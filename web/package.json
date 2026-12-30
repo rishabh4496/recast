@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit",
-    "test": "node --disable-warning=DEP0205 --import ./tests/register-loader.mjs --test ./tests/store-preview.test.mjs ./tests/phone-settings-a11y.test.mjs ./tests/convert.test.mjs"
+    "test": "node --disable-warning=DEP0205 --import ./tests/register-loader.mjs --test ./tests/store-preview.test.mjs ./tests/phone-settings-a11y.test.mjs ./tests/convert.test.mjs ./tests/capture-angles.test.mjs ./tests/audit-history.test.mjs"
   },
   "dependencies": {
     "@fontsource-variable/bricolage-grotesque": "^6.0.1",

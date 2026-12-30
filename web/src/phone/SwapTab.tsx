@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from "react";
-import { api, ApiError, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl } from "../api/client";
+import { api, ApiError, captureAnglesProgressText, captureFailureText, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl, isAbortError } from "../api/client";
 import { frameStart } from "../api/timing";
 import type { Catalogue, Faceset, Source, SwapOptions, Target, TargetFace } from "../api/types";
 import { CODEC_LINES, CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
@@ -760,6 +760,10 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null);
+  /** The angle scan that is running, if any. Closing the sheet or leaving the page stops it. */
+  const scan = useRef<AbortController | null>(null);
+  useEffect(() => () => scan.current?.abort(), []);
+  useEffect(() => { if (!open) scan.current?.abort(); }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -772,8 +776,16 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
     if (open && facesets === null) void loadFacesets();
   }, [open, facesets, loadFacesets]);
 
+  const cancelScan = () => scan.current?.abort();
+  const closeSheet = () => {
+    scan.current?.abort();
+    onClose();
+  };
+
   const capture = async (createNew: boolean) => {
     if (!targetId || !face || busy) return;
+    const controller = new AbortController();
+    scan.current = controller;
     setBusy(true);
     setNote({ text: `Scanning up to ${FACESET_ANGLE_MAX_FRAMES} spaced frames. This can take up to ${FACESET_ANGLE_LIMIT_SECONDS} seconds…` });
     let createdId: string | null = null;
@@ -789,7 +801,11 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
       }
       if (!setId) throw new Error("Choose a face set first.");
 
-      const result = await api.captureFacesetAngles(setId, targetId, face.id);
+      const result = await api.captureFacesetAngles(setId, targetId, face.id, (job) => {
+        setNote({ text: captureAnglesProgressText(job) });
+      }, controller.signal);
+      // Closed or cancelled just as the answer came in: the set is not selected, assigned or refreshed.
+      if (controller.signal.aborted) return;
       await loadFacesets();
       await useStore.getState().useFaceset(setId);
       const updated = useStore.getState().sources.find((source) => source.faceset_id === setId);
@@ -798,20 +814,25 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
       const views = result.views.length ? result.views.join(", ") : "none";
       const missing = result.missing.length ? ` Missing: ${result.missing.join(", ")}.` : " All five view groups were found.";
       const limit = result.timed_out ? ` Scan reached the ${FACESET_ANGLE_LIMIT_SECONDS}-second limit.` : "";
-      setNote({ text: `Scanned ${result.scanned} frames and added ${result.added} views (${views}) to ${setName}. The face set is selected and assigned to Person ${personNumber}.${missing}${limit}` });
+      const selection = updated
+        ? ` The face set is selected and assigned to Person ${personNumber}.`
+        : " Saved angles to the face set, but could not select it automatically.";
+      setNote({ text: `Scanned ${result.scanned} frames and added ${result.added} views (${views}) to ${setName}.${selection}${missing}${limit}` });
     } catch (error) {
+      const cancelled = isAbortError(error) || controller.signal.aborted;
       if (createdId) {
         try { await api.deleteFaceset(createdId); } catch { /* Keep the scan error visible. */ }
       }
-      await loadFacesets();
-      setNote({ text: error instanceof Error ? error.message : String(error), error: true });
+      if (!cancelled || createdId) await loadFacesets();
+      setNote(cancelled ? { text: "Scan cancelled." } : { text: captureFailureText(error), error: true });
     } finally {
+      if (scan.current === controller) scan.current = null;
       setBusy(false);
     }
   };
 
   return (
-    <Sheet open={open} onClose={onClose} title={`Capture angles · Person ${personNumber}`} emoji="📐">
+    <Sheet open={open} onClose={closeSheet} title={`Capture angles · Person ${personNumber}`} emoji="📐">
       <div className="ph-angle-sheet">
         <p className="ph-muted">Recast scans up to {FACESET_ANGLE_MAX_FRAMES} spaced frames and saves the clearest frontal, left, right, up, and down views it finds. It can only capture angles that appear in the video, and stops after {FACESET_ANGLE_LIMIT_SECONDS} seconds.</p>
         <label className="ph-field">New face set name
@@ -837,6 +858,7 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
             </Button>
           </>
         )}
+        {busy && <Button look="soft" emoji="⏹️" onClick={cancelScan}>Cancel scan</Button>}
         {note && <p className={`ph-angle-note${note.error ? " is-error" : ""}`} role="status">{note.text}</p>}
       </div>
     </Sheet>

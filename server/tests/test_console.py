@@ -517,6 +517,8 @@ class ModeTests(unittest.TestCase):
         c = Console(out=FakeTerminal(isatty=False))
         c._terminal_size = lambda: (120, 30)
         self.assertEqual(c.size(), (119, 29))
+        c._terminal_size = lambda: (320, 80)
+        self.assertEqual(c.size(), (319, 79))
         c._terminal_size = lambda: (10, 2)
         self.assertEqual(c.size(), (20, 4))
 

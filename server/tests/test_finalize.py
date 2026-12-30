@@ -10,7 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import server.finalize as finalize
 from server.finalize import promote, verify_output
+from server.media import save_result
 from server.jobs import Job, JobQueue
 from server.options import SwapOptions
 
@@ -96,6 +98,30 @@ class FinalizeTest(unittest.TestCase):
         failed = verify_output(self.source, short, 0, 20, False, 10,
                                splice={"mode": "transcode", "copy_ranges": [], "seams": []})
         self.assertFalse(failed["checks"]["packet_count"])
+
+    def test_spliced_ranges_reuse_packet_rows_and_verified_cache(self):
+        splice = {
+            "mode": "transcode",
+            "copy_ranges": [],
+            "encode_ranges": [[0, 5], [5, 10], [10, 15], [15, 20]],
+            "seams": [],
+        }
+        packet_rows = finalize._packet_rows
+        with mock.patch("server.finalize._packet_rows", wraps=packet_rows) as scan:
+            report = verify_output(self.source, self.output, 0, 20, True, 10, splice=splice)
+
+        self.assertTrue(report["verified"], report["errors"])
+        scanned_paths = [Path(call.args[0]) for call in scan.call_args_list]
+        self.assertEqual(scanned_paths.count(self.source), 1)
+        self.assertEqual(scanned_paths.count(self.output), 1)
+        self.assertTrue(all(call.kwargs.get("with_hash") is False for call in scan.call_args_list))
+
+        with mock.patch("server.finalize._packet_rows", wraps=packet_rows) as cached_scan:
+            cached = verify_output(self.source, self.output, 0, 20, True, 10, splice=splice)
+
+        self.assertTrue(cached["verified"], cached["errors"])
+        cached_scan.assert_not_called()
+        self.assertTrue((self.folder / "output.mp4.verified.json").is_file())
 
     def test_one_missing_frame_fails_for_a_short_clip(self):
         source = self.folder / "three-frames.mp4"
@@ -262,6 +288,86 @@ class FinalizeTest(unittest.TestCase):
         self.assertEqual(job.results, [])
         self.assertFalse((self.folder / "library").exists())
         self.assertFalse(job.report["finalize"]["verified"])
+
+
+class SaveResultTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.temp.name)
+        self.source = self.folder / "source.mp4"
+        self.source.write_bytes(b"verified output")
+        self.target_folder = self.folder / "library"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_cross_drive_copy_publishes_even_when_locked_source_cannot_be_removed(self):
+        original_stat = os.stat
+        original_unlink = Path.unlink
+        unlink_attempts = []
+        promotions = []
+
+        def stat(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if Path(path) == self.source.parent:
+                values = list(result)
+                values[2] = 101
+                return os.stat_result(values)
+            if Path(path) == self.target_folder:
+                values = list(result)
+                values[2] = 202
+                return os.stat_result(values)
+            return result
+
+        def unlink(path, *args, **kwargs):
+            if path == self.source:
+                unlink_attempts.append(path)
+                raise PermissionError(32, "sharing violation", str(path))
+            return original_unlink(path, *args, **kwargs)
+
+        def publish(temporary, target):
+            promotions.append((Path(temporary), Path(target)))
+            return promote(temporary, target)
+
+        with mock.patch("server.media.os.stat", side_effect=stat), \
+                mock.patch.object(Path, "unlink", new=unlink), \
+                mock.patch("server.media.time.sleep"), \
+                self.assertLogs("server.media", level="WARNING") as logged:
+            result = save_result(self.source, self.target_folder, "result.mp4", promote=publish)
+
+        self.assertEqual(result, self.target_folder / "result.mp4")
+        self.assertEqual(result.read_bytes(), b"verified output")
+        self.assertTrue(self.source.exists())
+        self.assertEqual(len(unlink_attempts), 5)
+        self.assertEqual(len(promotions), 1)
+        temporary, target = promotions[0]
+        self.assertEqual(temporary.parent, self.target_folder)
+        self.assertTrue(temporary.name.startswith(".result.mp4."))
+        self.assertEqual(target, result)
+        self.assertFalse(temporary.exists())
+        self.assertIn("could not remove source", "\n".join(logged.output))
+
+    def test_same_drive_locked_move_falls_back_to_copy_and_promotion(self):
+        promotions = []
+        source_attempts = []
+
+        def publish(temporary, target):
+            temporary, target = Path(temporary), Path(target)
+            promotions.append((temporary, target))
+            if temporary == self.source:
+                source_attempts.append(temporary)
+                raise PermissionError(32, "sharing violation", str(temporary))
+            return promote(temporary, target)
+
+        with mock.patch("server.media.time.sleep"):
+            result = save_result(self.source, self.target_folder, "result.mp4", promote=publish)
+
+        self.assertEqual(result.read_bytes(), b"verified output")
+        self.assertFalse(self.source.exists())
+        self.assertEqual(len(source_attempts), 4)
+        self.assertEqual(len(promotions), 5)
+        self.assertTrue(all(target == result for _, target in promotions))
+        self.assertEqual(promotions[-1][0].parent, self.target_folder)
 
 
 if __name__ == "__main__":

@@ -136,6 +136,37 @@ class Engine:
         self.threads, self.keep_models = 3, True
         self.engine_choice, self.precision, self.faster = "cuda", "mixed", "off"  # the settings choice; what the faster engine did at start
         self._cancel = threading.Event()
+        self._pipeline_manager = None
+        self.on_status = None
+        self.on_metrics = None
+
+    def _status(self, text):
+        """Publish the current preparation operation to the server and terminal."""
+        self.message = str(text or "")
+        callback = getattr(self, "on_status", None)
+        if callback:
+            try:
+                callback(self.message)
+            except Exception:
+                logging.getLogger(__name__).debug("A preparation status callback failed", exc_info=True)
+
+    def _download_status(self, path, received, total, state):
+        if state == "running":
+            self._status(f"Downloading model weights: {os.path.basename(str(path))}")
+
+    def pipeline_metrics(self):
+        """Return the current batch processor's live timing snapshot, if available."""
+        manager = self._pipeline_manager
+        metrics = getattr(manager, "pipeline_metrics", None)
+        return metrics() if callable(metrics) else {}
+
+    def _metrics_changed(self, metrics):
+        callback = getattr(self, "on_metrics", None)
+        if callback:
+            try:
+                callback(metrics)
+            except Exception:
+                logging.getLogger(__name__).debug("A pipeline metrics callback failed", exc_info=True)
 
     # ── start ────────────────────────────────────────────────────────────────
     def start(self):
@@ -150,11 +181,12 @@ class Engine:
             raise
 
     def _start(self):
-        self.message = "Loading the engine"
+        self._status("Loading the face processing engine")
         import roop.core as core
         import roop.face_util as face_util
         import roop.globals as g
         import roop.utilities as util
+        import roop.downloads as downloads
         from settings import Settings
 
         self.core, self.faces, self.g, self.util = core, face_util, g, util
@@ -170,10 +202,16 @@ class Engine:
         first = g.execution_providers[0]
         self.provider = (first[0] if isinstance(first, tuple) else first).replace("ExecutionProvider", "")
         g.g_desired_face_analysis = list(FACE_MODELS)
-        self.message = "Checking the models"
+        if self._download_status not in downloads.download_listeners:
+            downloads.download_listeners.append(self._download_status)
+        # `pre_check` downloads the default model set. Its download listener
+        # reports each filename and byte count to the terminal; this message
+        # identifies the model family while those bars are moving.
+        self._status("Checking and downloading face analysis, HyperSwap Zero, XSeg Zero and GPEN Zero weights")
+        core.update_status = self._status
         if not core.pre_check():
             raise EngineError("the engine's own check failed")
-        self.message = "Loading the face detector"
+        self._status("Initializing the InsightFace detector and analysis models")
         analyser = face_util.get_face_analyser()
         from roop import faster
         self._warm_up(analyser)
@@ -192,7 +230,7 @@ class Engine:
 
         manager = None
         try:
-            self.message = "Warming the face models"
+            self._status("Warming the InsightFace analysis models")
             # The default path uses detection, recognition, HRFFA, and the
             # scanner. InsightFace also loads two landmark networks that this
             # path does not run, so don't allocate their TensorRT plans here.
@@ -206,6 +244,9 @@ class Engine:
                 used_face_sessions.append(("scanner", analyser.scanner.session))
             for name, session in used_face_sessions:
                 self._check_warm_up_cancelled()
+                human = {"detection": "face detector", "recognition": "face recognition model",
+                         "landmarker": "face landmark model", "scanner": "shot scanner"}.get(name, name)
+                self._status(f"Warming {human} ({name})")
                 # Detection runs at the full 640x640 size on the default path.
                 # Use the max profile here so its first real frame doesn't need
                 # a second TensorRT shape setup after the warm-up.
@@ -227,11 +268,16 @@ class Engine:
                 expression_strength=options.expression_strength,
                 expression_preset=self._expression(options),
                 match_light=options.match_light,
-            ))
+            ), on_status=self._status)
 
-            self.message = "Warming the default swap models"
+            self._status("Warming the default swap models")
             warmed = set()
             for processor in manager.processors:
+                role = {"swap": "swapper", "mask": "mask", "enhance": "enhancer"}.get(
+                    getattr(processor, "type", ""))
+                model = manager.pipeline_metrics().get("model_names", {}).get(role) if role else None
+                model = model or getattr(processor, "processorname", None) or getattr(processor, "type", "processor")
+                self._status(f"Compiling or warming {model}")
                 for session in self._processor_sessions(processor):
                     if id(session) in warmed:
                         continue
@@ -245,6 +291,7 @@ class Engine:
             # and release remain serialized with them.
             with self.core._preview_lock:
                 self.core._preview_process_mgr = manager
+            self._status("Default face swap models are ready")
         except BaseException:
             if manager is not None:
                 try:
@@ -594,6 +641,8 @@ class Engine:
         g.video_quality = options.video_quality
         g.CFG.output_image_format = options.image_format
         g.CFG.output_video_format = options.video_format
+        g.on_status = self._status
+        g.on_pipeline_metrics = self._metrics_changed
         g.INPUT_FACESETS = list(face_sets)
         g.TARGET_FACES = list(target_faces)
         for face_set in face_sets:
@@ -648,6 +697,7 @@ class Engine:
         """
         core, g = self.core, self.g
         manager = None
+        self._pipeline_manager = None
         if draft:
             options = options.model_copy(update=DRAFT)
             if self.provider not in ("CUDA", "Tensorrt") or not all(encodes_on_gpu(path) for path, *_ in items):
@@ -658,11 +708,17 @@ class Engine:
         def progress(position, **_):
             nonlocal manager
             manager = core.process_mgr
+            self._pipeline_manager = manager
             if self._cancel.is_set():
                 g.processing = False
             on_progress(position[0])
+            on_stage = getattr(self, "on_stage", None)
+            metrics = getattr(manager, "pipeline_metrics", None)
+            if on_stage and metrics:
+                on_stage("swap", "running", stats=metrics())
 
         try:
+            self._pipeline_manager = None
             with self._batch_turn():
                 self._apply(options, face_sets, target_faces)
                 g.output_path, g.draft = str(output_dir), draft

@@ -1,16 +1,23 @@
 """The staged render: what is scanned, what is skipped, and the hand-over between stages."""
 import sys
+import tempfile
 import threading
+import time
 import unittest
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app"))
 
 import roop.globals  # noqa: E402
-from roop import prescan, shots  # noqa: E402
-from roop.ProcessMgr import Ahead, Gate  # noqa: E402
+from roop import prescan, shots, splice_merge  # noqa: E402
+from roop.ProcessMgr import Ahead, Gate, ProcessMgr  # noqa: E402
+from roop.splice_merge import EncoderSettings  # noqa: E402
+from roop.splice_plan import Plan, Segment  # noqa: E402
 
 from server.stages import Stages  # noqa: E402
 
@@ -165,6 +172,63 @@ class StagesTest(unittest.TestCase):
         self.assertEqual((report["skipped_frames_pct"], report["active_frames"], report["effective_fps"],
                           report["verified"], report["warnings"]), (25.0, 75, 10.0, True, ["w"]))
 
+    def test_report_keeps_measured_model_stage_timings(self):
+        stages = Stages(video=True)
+        stages.set("swap", "running", 0.5, "Swapped 50 of 100 frames",
+                    {"model_timings_ms": {"swapper": 125.5, "enhancer": 20.0},
+                     "model_calls": {"swapper": 10, "enhancer": 10}})
+        report = stages.report(100, 10)
+        self.assertEqual(report["model_timings_ms"], {"swapper": 125.5, "enhancer": 20.0})
+        self.assertEqual(report["model_calls"], {"swapper": 10, "enhancer": 10})
+
+    def test_stage_info_has_counts_rate_remaining_and_eta(self):
+        stages = Stages(video=True)
+        stages.set("scan", "running", 0.1, "Scanning", done=10, total=100)
+        time.sleep(0.01)
+        stages.set("scan", "running", 0.2, "Scanning", done=20, total=100)
+        scan_row = stages.info()[0]
+        self.assertEqual((scan_row["done"], scan_row["total"], scan_row["remaining"]), (20, 100, 80))
+        self.assertGreater(scan_row["rate"], 0)
+        self.assertGreater(scan_row["eta_s"], 0)
+        stages.set("scan", "done", 1, done=100, total=100)
+        self.assertIsNone(stages.info()[0]["eta_s"])
+
+    def test_still_images_keep_model_metrics_without_video_stages(self):
+        stages = Stages(video=False)
+        stages.record_metrics({"analysis": 420.0, "swapper": 2800.0},
+                              {"analysis": 200, "swapper": 200}, "swapper",
+                              {"swapper": "HyperSwap Zero"})
+        self.assertIsNone(stages.info())
+        self.assertEqual(stages.model_metrics(), {
+            "model_timings_ms": {"analysis": 420.0, "swapper": 2800.0},
+            "model_calls": {"analysis": 200, "swapper": 200},
+            "active_step": "swapper", "model_names": {"swapper": "HyperSwap Zero"},
+        })
+
+    def test_model_metrics_are_stored_even_without_a_video_stage_row(self):
+        stages = Stages(video=False)
+        self.assertFalse(stages.set("swap", "running", stats={
+            "model_timings_ms": {"swapper": 125.5}, "model_calls": {"swapper": 10},
+            "active_step": "mask", "model_names": {"swapper": "HyperSwap Zero"},
+        }))
+        self.assertEqual(stages.model_metrics()["model_timings_ms"], {"swapper": 125.5})
+        self.assertEqual(stages.model_metrics()["active_step"], "mask")
+
+    def test_pipeline_call_finalizer_counts_failed_calls_and_clears_active_step(self):
+        from roop.ProcessMgr import ProcessMgr
+
+        manager = ProcessMgr(None)
+        token, started = manager._pipeline_start("swapper")
+        try:
+            raise RuntimeError("inference failed")
+        except RuntimeError:
+            pass
+        finally:
+            manager._pipeline_finish(token, "swapper", started)
+        metrics = manager.pipeline_metrics()
+        self.assertEqual(metrics["model_calls"]["swapper"], 1)
+        self.assertIsNone(metrics["active_step"])
+
     def test_pictures_have_no_stages(self):
         stages = Stages(video=False)
         self.assertFalse(stages.set("swap", "running"))
@@ -186,6 +250,84 @@ class GpuTurnTest(unittest.TestCase):
             cuts.add(shots.small(frame))
         cuts.finish()
         self.assertTrue(held and all(held))
+
+
+class ProviderFallbackTest(unittest.TestCase):
+    def test_shot_model_keeps_cuda_options_excludes_tensorrt_and_adds_cpu(self):
+        cuda = ("CUDAExecutionProvider", {"device_id": 0})
+        self.assertEqual(shots._providers(False, [cuda, "TensorRTExecutionProvider"]),
+                         [cuda, "CPUExecutionProvider"])
+        self.assertEqual(shots._providers(False, [cuda, "CPUExecutionProvider"]),
+                         [cuda, "CPUExecutionProvider"])
+
+
+class SpliceMergeProgressTest(unittest.TestCase):
+    def test_assemble_probes_source_timing_once_and_reports_segment_progress(self):
+        plan = Plan(0, 4, "copy", "fixture", (
+            Segment("encode", 0, 2, ((0, 2),)),
+            Segment("encode", 2, 4, ((2, 4),)),
+        ))
+        encoder = EncoderSettings("libx264", "h264", "yuv420p", 64, 48)
+        kx = SimpleNamespace(count=4, pts=np.arange(4), time_base=Fraction(1, 1), last_duration=1)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.mp4"
+            parts = {0: root / "part-0.mp4", 2: root / "part-2.mp4"}
+            source_timing_calls = []
+
+            def packet_timing(path):
+                if Path(path) == source:
+                    source_timing_calls.append(path)
+                    rows = [{"pts": number, "dts": number} for number in range(4)]
+                else:
+                    rows = [{"pts": number, "dts": number} for number in range(2)]
+                return Fraction(1, 1), rows
+
+            progress = []
+            with mock.patch.object(splice_merge, "_probe", return_value={"video": {"codec_name": "h264"}}), \
+                 mock.patch.object(splice_merge, "_packet_timing", side_effect=packet_timing), \
+                 mock.patch.object(splice_merge, "_packet_count",
+                                   side_effect=lambda path: 4 if Path(path).name == "silent.nut" else 2), \
+                 mock.patch.object(splice_merge, "_ffmpeg"):
+                splice_merge._assemble(source, plan, parts, root / "silent.nut", kx, encoder, 18,
+                                       on_progress=lambda done, total, detail:
+                                       progress.append((done, total, detail)))
+
+        self.assertEqual(len(source_timing_calls), 1)
+        self.assertEqual([row[2] for row in progress], [
+            "Assembling segment 1 / 2", "Assembling segment 2 / 2", "Muxing assembled segments",
+        ])
+
+
+class ScanCompletionTest(unittest.TestCase):
+    def test_swap_rest_does_not_mark_a_fresh_scan_skipped(self):
+        class Parts:
+            frames = 0
+
+            def failed(self):
+                return 0
+
+            def close(self):
+                pass
+
+        manager = ProcessMgr(None)
+        manager._active_plan = object()
+        manager._scan_completed = True
+        events = []
+        old_processing = roop.globals.processing
+        old_callback = getattr(roop.globals, "on_stage", None)
+        had_callback = hasattr(roop.globals, "on_stage")
+        roop.globals.processing = False
+        roop.globals.on_stage = lambda stage, state, *args, **kwargs: events.append((stage, state))
+        try:
+            manager._swap_rest(Parts(), "source.mp4", 0, 1, 1, [])
+        finally:
+            roop.globals.processing = old_processing
+            if had_callback:
+                roop.globals.on_stage = old_callback
+            else:
+                del roop.globals.on_stage
+        self.assertNotIn(("scan", "skipped"), events)
 
 
 if __name__ == "__main__":

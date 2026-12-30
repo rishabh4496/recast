@@ -464,12 +464,10 @@ def _short_gpu(name: Any) -> str:
 # ── drawing primitives ────────────────────────────────────────────────────────────────────────────────────────────
 
 class _Box:
-    """Rounded box frame; capped at 160 cols on ultrawide displays for readability."""
-
-    MAX_WIDTH = 160
+    """Rounded box frame sized to the terminal viewport."""
 
     def __init__(self, width: int, pal: dict[str, tuple[int, int, int]], color: str) -> None:
-        self.width = min(max(1, int(width)), self.MAX_WIDTH)
+        self.width = max(1, int(width))
         self.pal = pal
         self.color = color
         self.pad = 2 if self.width >= 30 else (1 if self.width >= 10 else 0)
@@ -781,6 +779,65 @@ def _render_hero_working(snap: dict[str, Any], job: dict[str, Any], width: int, 
     part = clean_text(job.get("part"))
     msg = clean_text(job.get("message")) or ("Paused — press P to carry on" if paused else "Working on your video")
     ready = _ready_at(snap.get("now"), left)
+    active = _as_dict(job.get("active_stage"))
+    preparing = clean_text(job.get("preparing"))
+
+    if preparing:
+        elapsed = _num(job.get("preparing_elapsed"))
+        headline = f"{_paint(_spin(tick), pal['accent'], color, bold=True)}  {_paint('Preparing models', pal['accent'], color, bold=True)}"
+        detail = truncate_visible(_paint(preparing, pal["text"], color), width)
+        clock = f"Preparing for {_fmt_short(elapsed)}" if elapsed is not None else "Preparing selected models"
+        out = [truncate_visible(headline, width), detail, _paint(clock, pal["muted"], color)]
+        if width >= 48:
+            out.append(_bar(((tick % 12) + 1) / 12.0, width, pal, color, tick=tick, glint=True))
+        return out
+
+    stage_id = str(active.get("id") or "").lower()
+    if active and stage_id in {"scan", "prepass", "finalize"}:
+        stage_name = clean_text(active.get("name")) or stage_id.title()
+        stage_done = _int(active.get("done"))
+        stage_total = _int(active.get("total"))
+        stage_left = _int(active.get("remaining"))
+        stage_progress = _num(active.get("progress"))
+        if stage_done is not None:
+            done = stage_done
+        if stage_total is not None:
+            total = stage_total
+        if stage_left is None and stage_total is not None:
+            stage_left = max(0, stage_total - done)
+        frac = _clamp(stage_progress) if stage_progress is not None else _frac(done, total)
+        pct_int = int(round(frac * 100))
+        stage_rate = _num(active.get("rate"))
+        stage_eta = _num(active.get("eta_s"))
+        note = clean_text(active.get("note"))
+        frame_text = f"{_fmt_count(done)} / {_fmt_count(total)} frames" if stage_total is not None else f"{_fmt_count(done)} frames"
+        if stage_left is not None:
+            frame_text += f" · {_fmt_count(stage_left)} left"
+        rate_text = f"{stage_rate:.1f} fps" if stage_rate is not None and stage_rate > 0 else ""
+        eta_text = f"{_fmt_short(stage_eta)} left" if stage_eta is not None and stage_eta >= 0 else ""
+        stage_ready = _ready_at(snap.get("now"), stage_eta) if eta_text else None
+        ready_text = f"ready at about {stage_ready}" if stage_ready else ""
+        timing = " · ".join(bit for bit in (rate_text, eta_text, ready_text) if bit)
+        title = f"{_paint(_ellipsize(name, max(8, width - len(stage_name) - 12)), pal['text'], color, bold=True)}  "
+        title += _paint(f"{stage_name} {pct_int}%", pal["accent"], color, bold=True)
+        detail = _paint(frame_text, pal["text"], color)
+        if timing:
+            detail += f"  {_paint(timing, pal['hot'] if eta_text else pal['muted'], color)}"
+        out = [truncate_visible(title, width),
+               _bar(frac, width, pal, color, tick=tick, glint=not paused, c1=pal["accent"], c2=pal["hot"]),
+               truncate_visible(detail, width)]
+        if note and width >= 54:
+            out.append(truncate_visible(_paint(f"{stage_name}: {note}", pal["muted"], color), width))
+        return out
+
+    if active and stage_id == "swap":
+        stage_rate = _num(active.get("rate"))
+        stage_eta = _num(active.get("eta_s"))
+        if stage_rate is not None and stage_rate > 0:
+            fps = stage_rate
+        if stage_eta is not None:
+            left = stage_eta
+            ready = _ready_at(snap.get("now"), left)
 
     meta_bits = [kind]
     if size:
@@ -789,7 +846,9 @@ def _render_hero_working(snap: dict[str, Any], job: dict[str, Any], width: int, 
         meta_bits.append(part)
     meta_str = " · ".join(meta_bits)
 
-    count_str = f"{_fmt_count(done)} of {_fmt_count(total)} frames" if total > 0 else f"{_fmt_count(done)} frames"
+    remaining = max(0, total - done)
+    count_str = (f"{_fmt_count(done)} / {_fmt_count(total)} frames · {_fmt_count(remaining)} left"
+                 if total > 0 else f"{_fmt_count(done)} frames")
     if kept is not None and kept > 0 and kept != done:
         count_str += f" · {_fmt_count(kept)} saved"
 
@@ -909,11 +968,26 @@ def _render_stages(stages_raw: Any, width: int, pal: dict[str, tuple[int, int, i
         for s in stages:
             st = str(s.get("state") or "waiting").lower()
             nm = clean_text(s.get("name")) or "Step"
+            progress = _num(s.get("progress"))
+            pct = f" {int(round(_clamp(progress) * 100))}%" if st == "running" and progress is not None else ""
             if shorten and len(nm.split()) > 1:
                 nm = nm.split()[0]
             if st == "running":
                 mark = _paint(_spin(tick), pal["accent"], color, bold=True)
-                parts.append(f"{mark} {_paint(nm, pal['accent'], color, bold=True)}")
+                done, total = _int(s.get("done")), _int(s.get("total"))
+                remaining = _int(s.get("remaining"))
+                meta = ""
+                if done is not None and total is not None and total > 0 and width >= 54:
+                    meta = f" {done:,}/{total:,}"
+                    if remaining is not None and width >= 68:
+                        meta += f" {remaining:,} left"
+                eta = _num(s.get("eta_s"))
+                if eta is not None and eta >= 0 and width >= 82:
+                    meta += f" {_fmt_short(eta)} left"
+                note = clean_text(s.get("note"))
+                if note and width >= 104:
+                    meta += f" {note}"
+                parts.append(f"{mark} {_paint(nm + pct + meta, pal['accent'], color, bold=True)}")
             else:
                 ch, key = _STAGE_MARK.get(st, ("○", "muted"))
                 parts.append(f"{_paint(ch, pal[key], color)} {_paint(nm, pal['text'] if st == 'done' else pal['muted'], color)}")
@@ -928,13 +1002,36 @@ def _render_stages(stages_raw: Any, width: int, pal: dict[str, tuple[int, int, i
         st = str(s.get("state") or "waiting").lower()
         secs = _num(s.get("seconds"))
         note = clean_text(s.get("note"))
+        progress = _num(s.get("progress"))
+        done, total = _int(s.get("done")), _int(s.get("total"))
+        remaining = _int(s.get("remaining"))
+        rate, eta = _num(s.get("rate")), _num(s.get("eta_s"))
         if st == "running":
             mark = _paint(_spin(tick), pal["accent"], color, bold=True)
             nm_p = _paint(pad_visible(nm, w_name), pal["accent"], color, bold=True)
             sec_p = _paint(pad_visible(_fmt_short(secs) if secs is not None else "", w_sec, ">"), pal["text"], color)
+            progress_p = ""
+            if progress is not None:
+                pct = f"{int(round(_clamp(progress) * 100))}%"
+                if width >= 76:
+                    progress_p = _bar(progress, 10, pal, color, tick=tick, glint=True)
+                note = f"{pct} {note}" if note else f"{pct} complete"
+            stats = []
+            if done is not None and total is not None and total > 0:
+                stats.append(f"{done:,}/{total:,}")
+                if remaining is not None:
+                    stats.append(f"{remaining:,} left")
+            if rate is not None and rate > 0:
+                stats.append(f"{rate:.1f} fps")
+            if eta is not None and eta >= 0:
+                stats.append(f"{_fmt_short(eta)} left")
+            if stats:
+                note = " · ".join(stats + ([note] if note else []))
             if not note:
                 note = "working now"
-            note_p = _paint(note, pal["text"], color)
+            prefix = f"{mark}  {nm_p}  {sec_p}  {progress_p} "
+            note_cap = max(0, width - visible_len(prefix))
+            note_p = _paint(truncate_visible(note, note_cap), pal["text"], color)
         else:
             ch, key = _STAGE_MARK.get(st, ("○", "muted"))
             mark = _paint(ch, pal[key], color, bold=(st == "failed"))
@@ -944,9 +1041,49 @@ def _render_stages(stages_raw: Any, width: int, pal: dict[str, tuple[int, int, i
             if not note:
                 note = {"done": "done", "waiting": "waiting", "skipped": "not needed", "failed": "stopped"}.get(st, "")
             note_p = _paint(note, pal["bad"] if st == "failed" else pal["muted"], color)
-        line = f"{mark}  {nm_p}  {sec_p}   {note_p}"
+            progress_p = ""
+        line = f"{mark}  {nm_p}  {sec_p}  {progress_p} {note_p}"
         out.append(truncate_visible(line, width))
     return out
+
+
+def _render_pipeline_steps(raw: Any, width: int, pal: dict[str, tuple[int, int, int]],
+                           color: str, tick: int) -> list[str]:
+    """Show the measured operations that make up a swap, in one or two rows."""
+    steps = [_as_dict(item) for item in _as_list(raw)]
+    if not steps or width <= 0:
+        return []
+    items = []
+    for step in steps:
+        label = clean_text(step.get("label")) or clean_text(step.get("id")) or "Step"
+        model = clean_text(step.get("model"))
+        step_id = str(step.get("id") or "").lower()
+        name = model if step_id not in {"analysis", "composite"} and model and model.lower() not in {label.lower(), "none"} else label
+        avg = _num(step.get("avg_ms"))
+        calls = _int(step.get("calls")) or 0
+        timing = f" {avg:.1f}ms/f" if avg is not None else ""
+        name = _ellipsize(name, max(8, min(24, width // 3)))
+        active = bool(step.get("active"))
+        glyph = "▸" if active else "●" if calls else "○"
+        rgb = pal["hot"] if active else pal["accent"] if calls else pal["muted"]
+        items.append(_paint(glyph, rgb, color, bold=active) + " " +
+                     _paint(name + timing, rgb if active else pal["text"] if calls else pal["muted"], color,
+                            bold=active))
+
+    prefix = _paint("Swap steps", pal["accent"], color, bold=True) + "  "
+    rows = [prefix]
+    current = prefix
+    for item in items:
+        candidate = current + ("  " if current != prefix else "") + item
+        if visible_len(candidate) > width and current != prefix and len(rows) < 2:
+            rows.append("  " + item)
+            current = rows[-1]
+        else:
+            if visible_len(candidate) > width:
+                item = truncate_visible(item, max(0, width - visible_len(current)))
+            current = candidate
+            rows[-1] = current
+    return [truncate_visible(row, width) for row in rows]
 
 
 def _render_meters(system: dict[str, Any], width: int, pal: dict[str, tuple[int, int, int]],
@@ -1272,7 +1409,7 @@ def _render_idle(snap: dict[str, Any], width: int, height: int, pal: dict[str, t
             bits.append(f"{_fmt_count(last.get('done'))} frames")
         if _num(last.get("fps")) is not None and _num(last.get("fps")) > 0:
             bits.append(f"{_num(last.get('fps')):.1f} fps")
-        lmsg = clean_text(last.get("message"))
+        lmsg = clean_text(last.get("timing_summary")) or clean_text(last.get("message"))
         left_blk = [
             _inline_rule(_paint("How to begin", pal["muted"], color), col_w, pal, color),
             f"  {_paint('1.', pal['accent'], color, bold=True)}  {_paint('Add a photo of the face you want to use', pal['text'], color)}",
@@ -1312,7 +1449,7 @@ def _render_idle(snap: dict[str, Any], width: int, height: int, pal: dict[str, t
                 bits.append(f"{_num(last.get('fps')):.1f} fps")
             out.append(_inline_rule(_paint("Made last", pal["muted"], color), width, pal, color))
             out.append(truncate_visible(f"  {st_txt}   {_paint(' · '.join(bits), pal['text'], color)}", width))
-            lmsg = clean_text(last.get("message"))
+            lmsg = clean_text(last.get("timing_summary")) or clean_text(last.get("message"))
             if lmsg:
                 out.append(truncate_visible(f"  {_paint(lmsg, pal['muted'], color)}", width))
     return out
@@ -1328,8 +1465,8 @@ def _render_starting(snap: dict[str, Any], width: int, height: int, pal: dict[st
         for i, row in enumerate(wm):
             out.append(_grad_text(row, pal["accent"], pal["hot"], color, bold=True, phase=i * 0.08))
         out.append("")
-    out.append(truncate_visible(f"{_paint('●', pal['warn'], color, bold=True)}  {_paint(msg, pal['text'], color, bold=True)}", width))
-    bar_w = min(44, max(12, width - 2))
+    out.append(truncate_visible(f"{_paint(_spin(tick), pal['warn'], color, bold=True)}  {_paint(msg, pal['text'], color, bold=True)}", width))
+    bar_w = max(12, width)
     out.append(_bar(0.35, bar_w, pal, color, tick=tick, glint=True))
     if url:
         out.append(_render_url_line(url, "Will open at", width, pal, color))
@@ -1405,6 +1542,9 @@ def compose(snap: Any, width: int, height: int, theme: str = "nebula",
         if stages:
             compact_stages = height < 22 or (detailed and height < 26)
             sections.append(("stages", _render_stages(stages, box.inner, pal, cm, tick, compact=compact_stages)))
+        pipeline = _as_list(job.get("pipeline_steps"))
+        if pipeline and height >= 18:
+            sections.append(("pipeline", _render_pipeline_steps(pipeline, box.inner, pal, cm, tick)))
     elif state == "starting":
         sections.append(("starting", _render_starting(s, box.inner, body_cap, pal, cm, tick)))
     elif state == "error":
@@ -1616,12 +1756,21 @@ def receipt(job: Any, ok: bool, width: int, theme: str = "nebula", color: str = 
     elapsed = _num(j.get("elapsed"))
     fps = _num(j.get("fps"))
     msg = clean_text(j.get("message"))
+    stage_wall = _as_dict(j.get("stage_wall_s"))
+    model_times = _as_dict(j.get("model_timings_ms"))
+    model_calls = _as_dict(j.get("model_calls"))
+    audit_file = clean_text(j.get("audit_file"))
+    has_audit = any(key in j and j.get(key) is not None
+                    for key in ("stage_wall_s", "model_timings_ms", "model_calls", "audit_file"))
 
     status = _paint("✓ Finished" if ok else "✗ Stopped", pal["ok"] if ok else pal["bad"], cm, bold=True)
     right = _paint(_fmt_short(elapsed), pal["muted"], cm) if elapsed is not None else ""
 
     if width < 16:
-        return _finalize([f"{'OK' if ok else 'STOP'} {name}", msg or kind, _fmt_short(elapsed)], width, 6, cm)
+        narrow = [f"{'OK' if ok else 'STOP'} {name}", msg or kind, _fmt_short(elapsed)]
+        if has_audit and audit_file:
+            narrow.append(f"Audit: {audit_file}")
+        return _finalize(narrow, width, 10 if has_audit else 6, cm)
 
     box = _Box(min(width, 96), pal, cm)
     detail_bits = [kind]
@@ -1636,18 +1785,65 @@ def receipt(job: Any, ok: bool, width: int, theme: str = "nebula", color: str = 
         detail_bits.append(size)
 
     results = [clean_text(r) for r in _as_list(j.get("results")) if clean_text(r)]
+    cap = 6
+    detail_text = " · ".join(detail_bits)
+    detail_line = _paint(detail_text, pal["muted"], cm)
+    if has_audit and j.get("verified") is True:
+        verified_plain = " | Verified"
+        if visible_len(detail_text) + visible_len(verified_plain) <= box.inner:
+            detail_line += _paint(verified_plain, pal["ok"], cm)
     out = [
         box.top(status, right),
         box.row(_paint(name, pal["text"], cm, bold=True)),
-        box.row(_paint(" · ".join(detail_bits), pal["muted"], cm)),
+        box.row(detail_line),
     ]
+    if has_audit:
+        cap = 10
+        stage_labels = (("scan", "Scan"), ("prepass", "Prepass"), ("swap", "Swap"), ("finalize", "Finalize"))
+        def stage_time(value):
+            seconds = _num(value)
+            return f"{seconds:.1f}s" if seconds is not None and seconds < 60 else _fmt_short(seconds)
+
+        stage_parts = [f"{label} {stage_time(stage_wall[key])}"
+                       for key, label in stage_labels if _num(stage_wall.get(key)) is not None]
+        if stage_parts:
+            out.append(box.row(_paint("Stages: " + " · ".join(stage_parts), pal["muted"], cm)))
+
+        model_labels = {"analysis": "Detect", "swapper": "Swapper", "mask": "Mask",
+                        "enhancer": "Enhancer", "composite": "Composite"}
+        model_parts = []
+        for key in ("analysis", "swapper", "mask", "enhancer", "composite"):
+            ms = _num(model_times.get(key))
+            calls = _int(model_calls.get(key))
+            if ms is None and calls is None:
+                continue
+            ms = max(0.0, ms or 0.0)
+            count = max(0, calls or 0)
+            total_text = f"{ms / 1000:.1f}s" if ms >= 1000 else f"{ms:.0f}ms"
+            avg_text = f"{ms / count:.1f}ms/call" if count else "0ms/call"
+            model_parts.append(f"{model_labels[key]} {total_text} ({avg_text} × {count})")
+        if model_parts:
+            model_rows, current = [], "Models: "
+            for part in model_parts:
+                candidate = current + (" · " if current != "Models: " else "") + part
+                if visible_len(candidate) > box.inner and current != "Models: ":
+                    model_rows.append(current)
+                    current = "  " + part
+                else:
+                    current = candidate
+            if current.strip():
+                model_rows.append(current)
+            for row in model_rows[:3]:
+                out.append(box.row(_paint(truncate_visible(row, box.inner), pal["muted"], cm)))
+        if audit_file:
+            out.append(box.row(_paint(f"Audit: {audit_file}", pal["accent"], cm)))
     if results:
         shown = ", ".join(results[:2]) + (f" (+{len(results) - 2} more)" if len(results) > 2 else "")
         out.append(box.row(_paint(f"Saved: {shown}", pal["text"], cm)))
-    if msg and not (ok and msg == "Finished"):
+    if msg and not (ok and msg == "Finished") and not (has_audit and len(out) + 2 > cap):
         out.append(box.row(_paint(msg, pal["ok"] if ok else pal["warn"], cm)))
     out.append(box.bottom())
-    return _finalize(out, width, 6, cm)
+    return _finalize(out, width, cap, cm)
 
 
 def steps(snap_steps: Any, width: int, height: int, theme: str = "nebula",

@@ -1,4 +1,5 @@
 """A queue that swaps files one job at a time on a background thread."""
+import errno
 import shutil
 import json
 import logging
@@ -15,14 +16,63 @@ from .media import clean_name, save_result
 from .options import SwapOptions
 from .unfinished import _parts, frame_counts, is_done, load, mark, prepare, result_of
 
+
+def _cleanup_preview_artifacts(folder):
+    """Remove temporary previews and old v2 segment joins from a job folder."""
+    if not folder:
+        return
+    logger = logging.getLogger(__name__)
+    for pattern in ("preview-*.mp4", "splice-seg-*.mp4"):
+        try:
+            paths = list(Path(folder).glob(pattern))
+        except OSError as exc:
+            logger.warning("Could not list %s files in %s: %s", pattern, folder, exc)
+            continue
+        for path in paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                # A browser may still have a preview open on Windows.
+                logger.warning("Could not remove temporary job file %s: %s", path.name, exc)
+
+
+def _prune_preview_files(folder, keep):
+    """Keep only the preview returned to the current request when Windows permits."""
+    logger = logging.getLogger(__name__)
+    try:
+        paths = list(Path(folder).glob("preview-*.mp4"))
+    except OSError as exc:
+        logger.warning("Could not list old previews in %s: %s", folder, exc)
+        return
+    for path in paths:
+        if path == keep:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            # A browser may still be streaming the older preview.
+            logger.warning("Could not remove older preview %s: %s", path.name, exc)
+
+
+def _failure_message(exc):
+    """Turn common finalization failures into concise instructions for the user."""
+    if (isinstance(exc, PermissionError) or
+            isinstance(exc, OSError) and
+            (getattr(exc, "winerror", None) in (5, 32) or exc.errno in (errno.EACCES, errno.EPERM))):
+        return ("Could not save the finished file because Windows reported it is in use by another program. "
+                "Close any preview or media player and click Carry on.")
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return "Not enough free disk space to save the finished file."
+
+    # Engine/media/runtime text can include paths or implementation details, so
+    # keep the concise fallback unless it matches one of the actionable cases above.
+    return "This job could not be completed. Try again."
+
 FINISHED = {"done", "cancelled", "error"}
 
 
-def _v2_splice(folder, target, options):
-    """Load a persisted v2 plan and any available segment checkpoints."""
-    from roop.frame_times import key_index
-    from roop.parts import Parts
-    from roop.splice_merge import EncoderSettings, encoder_settings
+def _v2_splice(folder, target, options=None, *, join_dir=None, load_parts=True):
+    """Load a persisted v2 plan and, when needed, its available checkpoint files."""
     from roop.splice_plan import Plan
 
     root = Path(folder) / "parts" / target.path.stem
@@ -35,31 +85,65 @@ def _v2_splice(folder, target, options):
         plan = Plan.from_json(plan_payload)
         if not plan.segments:
             return None
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+    # Finalize needs only this plan to construct its verification summary. In
+    # particular, it must not probe media, open Parts, or perform any joins.
+    if not load_parts:
+        return {"root": root, "data": data, "plan": plan, "kx": None,
+                "encoder": None, "parts": {}}
+
+    from roop.parts import Parts
+    from roop.frame_times import key_index
+    from roop.splice_merge import EncoderSettings, encoder_settings
+
+    try:
         kx = key_index(target.path)
-        if kx is None:
-            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if kx is None:
+        return None
+    try:
         if isinstance(data.get("encoder"), dict):
             encoder = EncoderSettings.from_json(data["encoder"])
-        else:
+        elif options is not None:
             encoder = encoder_settings(target.path, f"out.{options.video_format}", options.video_codec,
                                        quality=options.video_quality, draft=False, apple_safe=options.apple_safe)
+        else:
+            return None
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return None
     parts_by_start = {}
     for segment in plan.encode_segments():
         stem = f"{target.path.stem}/seg-{segment.first:08d}"
-        parts = Parts(folder, stem)
+        parts = None
         try:
+            parts = Parts(folder, stem)
             if parts.frames <= 0:
                 continue
-            joined = Path(folder) / f"splice-seg-{segment.first:08d}.mp4"
-            parts.join(__import__("roop.util_ffmpeg", fromlist=["run_ffmpeg"]).run_ffmpeg,
-                       str(joined), target.fps or 25, segment.first)
-            parts_by_start[segment.first] = (joined, min(parts.frames, segment.length))
-        except (OSError, RuntimeError):
-            pass
+            part_files = []
+            root_parts = parts.folder.resolve()
+            for saved_part in parts.state.get("parts", ()):
+                filename = saved_part.get("file") if isinstance(saved_part, dict) else None
+                if not isinstance(filename, str) or not filename:
+                    continue
+                candidate = (parts.folder / filename).resolve()
+                if candidate != root_parts and root_parts not in candidate.parents:
+                    raise RuntimeError("an encoded part is outside its job folder")
+                if candidate.is_file():
+                    part_files.append(candidate)
+            if part_files:
+                parts_by_start[segment.first] = part_files
+            else:
+                logging.getLogger(__name__).warning(
+                    "Could not load encoded segment %s:%s for preview or partial save", segment.first, segment.end)
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            logging.getLogger(__name__).warning(
+                "Could not load encoded segment %s:%s for preview or partial save: %s",
+                segment.first, segment.end, exc)
         finally:
-            parts.closer.shutdown(wait=False)
+            if parts is not None:
+                parts.closer.shutdown(wait=False)
     return {"root": root, "data": data, "plan": plan, "kx": kx,
             "encoder": encoder, "parts": parts_by_start}
 
@@ -94,6 +178,7 @@ class Job:
     preview_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     made: list = field(default_factory=list)  # [(result name, target id, start, end)]
     report: dict = field(default_factory=dict)
+    audit_saved: bool = field(default=False, repr=False)
     stages: Stages = field(default_factory=Stages, repr=False)
     pausing: bool = False  # stopped to pause the queue: it waits again at the front
     again: Callable | None = field(default=None, repr=False)  # makes this job anew, for one with files of its own
@@ -144,6 +229,7 @@ class JobQueue:
         self.waiting = []  # in the order they will run
         self.paused = self.closing = False
         self.on_change = None  # called after every change, from any thread: it must not wait for a lock
+        self.on_terminal = None  # saves a durable audit record after a terminal state
         self.lock = threading.Condition()
         self.thread = threading.Thread(target=self._work, name="jobs", daemon=True)
         self.thread.start()
@@ -228,6 +314,8 @@ class JobQueue:
         if finish_queued:
             threading.Thread(target=self._finish_queued_stop, args=(job, job.folder),
                              name=f"partial-{job.id[:8]}", daemon=True).start()
+        elif not running:
+            self._save_audit(job)
 
     def forget(self, job):
         """Drop a finished job from the list; its results stay."""
@@ -281,12 +369,52 @@ class JobQueue:
         if self.on_change:
             self.on_change()
 
+    def _save_audit(self, job):
+        callback = self.on_terminal
+        if callback is None:
+            return
+        with self.lock:
+            if job.audit_saved or job.state not in FINISHED:
+                return
+        try:
+            callback(job)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not save swap audit for job %s", job.id)
+            return
+        with self.lock:
+            job.audit_saved = True
+
+    def _record_job_metrics(self, job):
+        """Snapshot processor telemetry before a terminal state is audited."""
+        try:
+            query = getattr(self.engine, "pipeline_metrics", None)
+            metrics = query() if callable(query) else {}
+            if not metrics:
+                manager = getattr(getattr(self.engine, "core", None), "process_mgr", None)
+                query = getattr(manager, "pipeline_metrics", None)
+                metrics = query() if callable(query) else {}
+            if not isinstance(metrics, dict):
+                return
+            job.stages.record_metrics(
+                metrics.get("model_timings_ms"), metrics.get("model_calls"),
+                metrics.get("active_step"), metrics.get("model_names"),
+            )
+            if isinstance(job.report, dict):
+                job.report.update(job.stages.model_metrics())
+        except Exception:
+            logging.getLogger(__name__).exception("Could not snapshot model telemetry for job %s", job.id)
+
     def preview_path(self, job, version):
         """Build (once per saved-frame version) a playable view of the latest checkpoint."""
+        if job.finishing or job.state == "done":
+            return None
         folder = job.folder
         if not folder or not folder.is_dir() or not job.has_video:
             return None
         with job.preview_lock:
+            # Finalize may have started while this request waited for another preview.
+            if job.finishing or job.state == "done":
+                return None
             for target, start, end, _ in job.items:
                 if target.kind != "video":
                     continue
@@ -295,16 +423,19 @@ class JobQueue:
                     continue
                 path = folder / f"preview-{version}.mp4"
                 if path.is_file() and path.stat().st_size:
+                    _prune_preview_files(folder, path)
                     return path
                 from roop.splice_merge import merge_prefix
                 try:
                     made = merge_prefix(target.path, splice["plan"],
-                                        {key: value[0] for key, value in splice["parts"].items()},
-                                        path, splice["kx"], splice["encoder"], work_dir=folder)
+                                        splice["parts"], path, splice["kx"], splice["encoder"],
+                                        work_dir=folder)
                 except (OSError, RuntimeError, ValueError):
                     made = None
                 if made and Path(made).is_file() and Path(made).stat().st_size:
-                    return Path(made)
+                    made = Path(made)
+                    _prune_preview_files(folder, made)
+                    return made
                 path.unlink(missing_ok=True)
             # The active target has chunk files. A completed earlier target may be used
             # while the next target is still before its first checkpoint.
@@ -315,6 +446,7 @@ class JobQueue:
                 target, start = active
                 path = folder / f"preview-{version}.mp4"
                 if path.is_file() and path.stat().st_size:
+                    _prune_preview_files(folder, path)
                     return path
                 from roop.parts import Parts
                 from roop.util_ffmpeg import run_ffmpeg
@@ -322,24 +454,14 @@ class JobQueue:
                 try:
                     parts.join(run_ffmpeg, str(path), target.fps or 25, start)
                 except (OSError, RuntimeError):
-                    # The engine can finish and clean up old chunks while a request
-                    # was joining them. Its completed target file is a valid fallback.
                     path.unlink(missing_ok=True)
-                    made = result_of(target, folder)
-                    if made:
-                        return made
                     return None
                 finally:
                     parts.closer.shutdown(wait=False)
                 if path.is_file() and path.stat().st_size:
+                    _prune_preview_files(folder, path)
                     return path
                 path.unlink(missing_ok=True)
-            # A prior item may have completed while a later one is loading.
-            for target, *_ in reversed(job.items):
-                if target.kind == "video":
-                    made = result_of(target, folder)
-                    if made:
-                        return made
         return None
 
     def _save_partial(self, job, folder):
@@ -427,6 +549,7 @@ class JobQueue:
             message = "Stopped; the partial video could not be assembled."
         with self.lock:
             job.state, job.message, job.finished, job.finishing = "cancelled", message, time.time(), False
+        self._save_audit(job)
         self._tell(job)
 
     def _work(self):
@@ -439,9 +562,15 @@ class JobQueue:
             state, message = "error", "Something went wrong"
             try:
                 state, message = self._run(job, folder)
-            except Exception:
+            except Exception as exc:
                 logging.getLogger(__name__).exception("Job %s failed", job.id)
-                message = "This job could not be completed. Try again."
+                message = _failure_message(exc)
+            finally:
+                self._record_job_metrics(job)
+            if state == "error" and not job.cancelled:
+                active = job.stages.current()
+                if active:
+                    job.stages.set(active, "failed", detail=message)
             kept, preview = frame_counts(job, folder) if job.has_video else (0, 0)
             with self.lock:
                 if job.cancelled:
@@ -453,6 +582,9 @@ class JobQueue:
                         job.done = kept
                 elif state == "done":
                     job.kept = job.done = job.total
+            if job.folder:
+                with job.preview_lock:
+                    _cleanup_preview_artifacts(job.folder)
             if job.pausing:
                 self._wait_again(job, folder)
                 continue
@@ -470,6 +602,7 @@ class JobQueue:
                 job.folder = None
             with self.lock:
                 job.state, job.message, job.finished, job.finishing = state, message, time.time(), False
+            self._save_audit(job)
             self._tell(job)
 
     def _wait_again(self, job, folder):
@@ -502,6 +635,7 @@ class JobQueue:
                 return False
             job.resuming = True
         try:
+            _cleanup_preview_artifacts(job.folder)
             if not job.face_sets:
                 load(job)
         except Exception:
@@ -515,7 +649,7 @@ class JobQueue:
                 job.resuming = False
                 return False
             job.state, job.message, job.finished = "queued", "Waiting", 0
-            job.cancelled, job.shutting_down, job.resuming = False, False, False
+            job.cancelled, job.shutting_down, job.resuming, job.audit_saved = False, False, False, False
             job.start_done = job.done = job.kept
             job.first_frame = 0
             self.waiting.append(job)
@@ -529,11 +663,25 @@ class JobQueue:
         job.stages = Stages(job.has_video)
         last_told = 0
 
-        def stage(name, state, progress=None, detail="", stats=None):
-            changed = job.stages.set(name, state, progress, detail, stats)
+        def stage(name, state, progress=None, detail="", stats=None, done=None, total=None):
+            changed = job.stages.set(name, state, progress, detail, stats, done=done, total=total)
+            if state == "running":
+                job.stages.set_preparing("")
             if changed or time.monotonic() - told[0] > 0.1:
                 told[0] = time.monotonic()
                 self._tell(job)
+
+        def preparing(text):
+            job.message = str(text or "Preparing models")
+            job.stages.set_preparing(job.message)
+            self._tell(job)
+
+        def metrics_changed(metrics):
+            if isinstance(metrics, dict):
+                job.stages.record_metrics(
+                    metrics.get("model_timings_ms"), metrics.get("model_calls"),
+                    metrics.get("active_step"), metrics.get("model_names"),
+                )
 
         told = [0]
 
@@ -544,6 +692,12 @@ class JobQueue:
                 job.first_frame = job.first_frame or time.time()
             if not job.cancelled:
                 job.message = "Swapping"
+            job.stages.set_preparing("")
+            if job.has_video:
+                job.stages.set("swap", "running", job.done / max(1, job.total),
+                               f"Swapped {job.done:,} / {job.total:,} frames ({max(0, job.total - job.done):,} left)",
+                               done=job.done, total=job.total, baseline=job.start_done)
+            self._record_job_metrics(job)
             if time.monotonic() - last_told > 0.1:
                 last_told = time.monotonic()
                 if job.has_video:
@@ -552,15 +706,32 @@ class JobQueue:
 
         # A video that is done but has no file was handed out just before the computer went off.
         handed_out = {target.id for target, *_ in job.items if is_done(target, folder) and not result_of(target, folder)}
+        prior_stage = getattr(self.engine, "on_stage", None)
+        prior_status = getattr(self.engine, "on_status", None)
+        prior_metrics = getattr(self.engine, "on_metrics", None)
         self.engine.on_stage = stage
-        failed = self.engine.run([(t.path, start, end, t.fps, paints) for t, start, end, paints in job.items], folder,
-                                 job.options, job.face_sets, job.target_faces, progress, draft=job.kind == "draft")
+        self.engine.on_status = preparing
+        self.engine.on_metrics = metrics_changed
+        preparing("Preparing selected swap models")
+        try:
+            failed = self.engine.run([(t.path, start, end, t.fps, paints) for t, start, end, paints in job.items], folder,
+                                     job.options, job.face_sets, job.target_faces, progress, draft=job.kind == "draft")
+        finally:
+            self._record_job_metrics(job)
+            self.engine.on_stage = prior_stage
+            if getattr(self.engine, "g", None) is not None:
+                self.engine.g.on_stage = prior_stage
+            self.engine.on_status = prior_status
+            self.engine.on_metrics = prior_metrics
+            job.stages.set_preparing("")
         with self.lock:
             if job.cancelled:
                 return "cancelled", "Stopped"
             job.finishing = True    # too late to stop: the results are handed out
             job.message = "Finishing the result"
         self._tell(job)
+        with job.preview_lock:
+            _cleanup_preview_artifacts(folder)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         missing = []
         if job.finish:
@@ -598,30 +769,36 @@ class JobQueue:
             if target.kind == "video":
                 job.message = "Verifying the result"
                 stage("swap", "done", 1)
+                for earlier in ("scan", "prepass"):
+                    steps = job.stages.info() or []
+                    step = next((one for one in steps if one["id"] == earlier), None)
+                    if step and step["state"] == "pending":
+                        stage(earlier, "skipped", detail="Already completed")
                 stage("finalize", "running")
                 state = _parts(target, folder)
                 dropped = 0
                 if job.options.no_face in {"skip", "skip_if_other_person"}:
                     dropped = sum(len(part.get("dropped", ())) for part in state.get("parts", []))
-                v2_splice = _v2_splice(folder, target, job.options)
                 splice_summary = None
-                if v2_splice is not None:
-                    plan = v2_splice["plan"]
-                    splice_summary = {
-                        "mode": plan.mode, "reason": plan.reason,
-                        "copied_frames": plan.copied_frames, "encoded_frames": plan.encoded_frames,
-                        "ai_frames": plan.ai_frames,
-                        "seams": [left.end for left, right in zip(plan.segments, plan.segments[1:])
-                                  if left.kind != right.kind],
-                        "copy_ranges": [[one.first, one.end] for one in plan.copy_segments()],
-                        "encode_ranges": [[one.first, one.end] for one in plan.encode_segments()],
-                    }
                 sidecar = Path(str(made) + ".splice.json")
                 if sidecar.is_file():
                     try:
                         splice_summary = json.loads(sidecar.read_text("utf-8"))
                     except (OSError, ValueError, TypeError):
                         pass
+                else:
+                    v2_splice = _v2_splice(folder, target, load_parts=False)
+                    if v2_splice is not None:
+                        plan = v2_splice["plan"]
+                        splice_summary = {
+                            "mode": plan.mode, "reason": plan.reason,
+                            "copied_frames": plan.copied_frames, "encoded_frames": plan.encoded_frames,
+                            "ai_frames": plan.ai_frames,
+                            "seams": [left.end for left, right in zip(plan.segments, plan.segments[1:])
+                                      if left.kind != right.kind],
+                            "copy_ranges": [[one.first, one.end] for one in plan.copy_segments()],
+                            "encode_ranges": [[one.first, one.end] for one in plan.encode_segments()],
+                        }
                 report = verify_output(
                     target.path, made, start, end, job.options.keep_audio, target.fps,
                     allowed_drop=dropped, draft=job.kind == "draft",

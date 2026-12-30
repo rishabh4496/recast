@@ -27,7 +27,9 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from . import ROOT, VERSION, backup, commit, converter, data_folder, files, hdr, media, models, night, problems, projects, quality, remote
+from .audit import AuditStore
 from .context import Context
+from .captures import CaptureJobs
 from .editor import MADE, Edit, Editor, FrameRequest, change_picture, probe, write_picture
 from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
 from .facesets import MAX_FSZ_BYTES, Facesets, clean_tags, read_about
@@ -491,11 +493,42 @@ def create_app(engine=None, data_dir=None):
     data = Path(data_dir) if data_dir else data_folder()
     uploads, work = data / "uploads", data / "jobs"
     saved, facesets = Store(data), Facesets(data / "facesets", engine)
+    audit_store = AuditStore(data / "job-audits")
     installer = Faster()
     hub, sources, targets, sounds = Hub(), {}, {}, {}
+    capture_jobs = CaptureJobs()
     table_lock = threading.RLock()
     keep = threading.RLock()  # a file cannot be deleted while an edit or read is using it
     target_users = {}
+
+    def save_job_audit(job):
+        stage_metrics = job.stages.model_metrics()
+        report = dict(job.report or {})
+        measured = report.get("model_timings_ms") or stage_metrics["model_timings_ms"]
+        calls = report.get("model_calls") or stage_metrics["model_calls"]
+        audit_store.save({
+            "id": job.id,
+            "created": job.created,
+            "started": job.started or None,
+            "finished": job.finished,
+            "outcome": job.state,
+            "kind": job.kind,
+            "batch": job.batch,
+            "targets": [{"name": target.name, "kind": target.kind, "start": start, "end": end,
+                         "frames": end - start} for target, start, end, _ in job.items],
+            "frame_counts": {"done": job.done, "total": job.total, "saved": job.kept},
+            "models": {"swapper": job.options.swapper, "enhancer": job.options.enhancer,
+                       "mask": job.options.mask},
+            "provider": engine.provider,
+            "settings": job.options.model_dump(mode="json"),
+            "stage_wall_s": job.stages.durations(),
+            "model_timings_ms": measured,
+            "model_calls": calls,
+            "timing_basis": "Wall time around model processor calls; includes processor-side preparation and output conversion, not GPU-kernel-only time.",
+            "stage_details": job.stages.info() or [],
+            "results": list(job.results),
+            "report": report,
+        })
 
     def apply_settings():
         engine.threads, engine.keep_models = saved.settings.threads, saved.settings.keep_models
@@ -520,6 +553,9 @@ def create_app(engine=None, data_dir=None):
         restored = restore_all(work)
         hub.loop = asyncio.get_running_loop()
         app.state.jobs = JobQueue(engine, work, saved, hub.publish, restored)
+        app.state.jobs.on_terminal = save_job_audit
+        app.state.audit_store = audit_store
+        app.state.capture_jobs = capture_jobs
         app.state.editor = Editor(work, saved, hub.publish)
         await call(ctx.on_start)
 
@@ -536,6 +572,7 @@ def create_app(engine=None, data_dir=None):
         await call(ctx.on_stop)
         await asyncio.to_thread(app.state.editor.close)
         await asyncio.to_thread(app.state.jobs.close)
+        capture_jobs.close()
 
     app = FastAPI(title="Recast", lifespan=lifespan, docs_url="/api/docs", redoc_url=None, openapi_url="/api/openapi.json")
     app.add_middleware(LocalOnly)
@@ -977,6 +1014,20 @@ def create_app(engine=None, data_dir=None):
                 raise HTTPException(404, "This job does not exist any more")
             return app.state.jobs.jobs[job_id]
 
+    @app.get("/api/audits")
+    def list_swap_audits(limit: Annotated[int, Query(ge=0, le=500)] = 50):
+        return app.state.audit_store.list(limit)
+
+    @app.get("/api/audits/{job_id}")
+    def get_swap_audit(job_id: str):
+        try:
+            record = app.state.audit_store.get(job_id)
+        except ValueError as exc:
+            raise HTTPException(404, "This swap audit does not exist") from exc
+        if record is None:
+            raise HTTPException(404, "This swap audit does not exist")
+        return record
+
     @app.get("/api/jobs")
     def list_jobs():
         with app.state.jobs.lock:
@@ -1343,55 +1394,172 @@ def create_app(engine=None, data_dir=None):
         facesets.add(faceset(key), [crop])
         return facesets.info(key)
 
-    def _capture_faceset_angles(key: str, request: CaptureAngles):
-        """Sample a short, evenly spaced set of frames and keep the clearest face per view."""
+    def _capture_faceset_angles(key: str, request: CaptureAngles, capture_job=None):
+        """Sample spaced video frames and keep the clearest face crop per view."""
+        import inspect
         import cv2
         import numpy as np
+        from .engine import MAX_FACESET_IMAGES
 
         engine.require_ready()
         set_key = faceset(key)
+        with facesets.lock:
+            record = facesets.sets.get(set_key)
+            if record is None:
+                raise HTTPException(404, "This face set does not exist any more")
+            remaining_slots = MAX_FACESET_IMAGES - len(record["pictures"])
+        if remaining_slots <= 0:
+            raise HTTPException(422, "This face set is full (200 pictures). Remove some pictures or create a new face set.")
         from .quality import measure, view_of
         best = {}
         views = ("front", "left", "right", "up", "down")
         scanned = 0
         timed_out, broken = False, None
         deadline = time.monotonic() + 35
+
+        def normalized_embedding(face):
+            for name in ("normed_embedding", "embedding"):
+                raw = getattr(face, name, None)
+                if raw is None:
+                    continue
+                try:
+                    vector = np.asarray(raw, dtype=np.float64)
+                    if vector.ndim != 1 or not vector.size or not np.isfinite(vector).all():
+                        continue
+                    norm = float(np.linalg.norm(vector))
+                    if norm > 1e-12:
+                        return vector / norm
+                except (TypeError, ValueError):
+                    pass
+            return None
+
+        def cancelled():
+            return capture_job is not None and capture_job.cancelled.is_set()
+
+        seed_candidate = None
         with using_target(request.target_id) as target:
+            if capture_job:
+                capture_job.update("prepare", "Checking the selected face and video")
             if target.kind != "video" or target.frames < 2:
                 raise HTTPException(422, "Choose a video with more than one frame")
             seed, _, seed_frame = find(target.faces, request.face_id, "face")
-            identified = identify([(seed, None)], target.people)
-            if not identified:
-                raise HTTPException(422, "Recast could not identify the selected face")
-            person = identified[0]
+            seed_vector = normalized_embedding(seed)
+            person = None
+            if seed_vector is None:
+                try:
+                    identified = identify([(seed, None)], target.people)
+                    if identified:
+                        person = identified[0]
+                except EngineBusy as exc:
+                    raise HTTPException(409, "A swap is currently using the engine. Wait for it to finish or pause it, then try auto-capture again.") from exc
+                except EngineError as exc:
+                    broken = exc
 
-            # A single decoder and a smaller sample keep this responsive even on longer clips.
-            sample_count = min(47, max(1, request.max_frames - 1), target.frames)
+            try:
+                seed_picture = target.frame(seed_frame)
+                seed_quality = measure(seed_picture, seed)
+                seed_crop = crop_face(seed_picture, seed, 0.5) if seed_quality is not None else None
+                if seed_quality is not None and seed_crop is not None and seed_crop.size:
+                    seed_view = view_of(seed_quality["yaw"], seed_quality["pitch"])
+                    seed_score = seed_quality["sharp"] * seed_quality["light"] * seed_quality["size"]
+                    seed_candidate = (seed_view, seed_score, seed_crop)
+            except (cv2.error, IndexError, TypeError, ValueError, MediaError):
+                pass
+
+            sample_count = min(request.max_frames, target.frames)
             frames = set(int(value) for value in np.linspace(0, target.frames - 1, sample_count))
-            frames.add(seed_frame)
-            frames = sorted(frames)[:request.max_frames]
             if seed_frame not in frames:
-                frames[-1] = seed_frame
-                frames.sort()
+                nearest = min(frames, key=lambda value: abs(value - seed_frame))
+                frames.remove(nearest)
+                frames.add(seed_frame)
+            frames = sorted(frames)
+            if capture_job:
+                capture_job.update("scan", f"Sampling up to {len(frames)} spaced frames", scanned=0, total=len(frames))
 
-            for number, picture in target.frames_at(frames):
-                if scanned and time.monotonic() >= deadline:
+            def on_skip(number):
+                nonlocal scanned
+                scanned += 1
+                if capture_job:
+                    capture_job.update("detect", f"Skipping unreadable video frame {number + 1}",
+                                       scanned=scanned, total=len(frames))
+
+            method = target.frames_at
+            try:
+                params = inspect.signature(method).parameters
+                accepts = (any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or
+                           {"deadline", "cancelled", "on_skip"}.issubset(params))
+            except (TypeError, ValueError):
+                accepts = False
+            options = {"deadline": deadline, "cancelled": capture_job.cancelled.is_set if capture_job else None,
+                       "on_skip": on_skip}
+            frame_iter = method(frames, **options) if accepts else method(frames)
+
+            for number, picture in frame_iter:
+                if cancelled():
+                    return {}
+                if time.monotonic() >= deadline:
                     timed_out = True
                     break
-                scanned += 1
+                if capture_job:
+                    capture_job.update("detect",
+                        f"Detecting sampled frame {scanned + 1} of {len(frames)} (video frame {number + 1})",
+                        total=len(frames))
+                found = []
                 try:
+                    if cancelled():
+                        return {}
                     found = engine.find_faces(picture)
-                except EngineBusy:
-                    raise
+                    if cancelled():
+                        return {}
+                except EngineBusy as exc:
+                    raise HTTPException(409, "A swap is currently using the engine. Wait for it to finish or pause it, then try auto-capture again.") from exc
                 except EngineError as exc:
-                    broken = exc    # one bad frame must not end the scan
-                    continue
+                    broken = exc
+                if cancelled():
+                    return {}
+                if time.monotonic() >= deadline:
+                    scanned += 1
+                    if capture_job:
+                        capture_job.update("detect", f"Processed {scanned} of {len(frames)} sampled frames",
+                                           scanned=scanned, total=len(frames))
+                    timed_out = True
+                    break
                 if not found:
+                    scanned += 1
+                    if capture_job:
+                        capture_job.update("detect", f"Processed {scanned} of {len(frames)} sampled frames",
+                                           scanned=scanned, total=len(frames))
                     continue
-                people = identify(found, target.people)
-                for (face, _), found_person in zip(found, people):
-                    if found_person != person:
-                        continue
+
+                selected, comparable = [], []
+                if seed_vector is not None:
+                    for item in found:
+                        vector = normalized_embedding(item[0])
+                        if vector is not None and vector.shape == seed_vector.shape:
+                            comparable.append((float(seed_vector @ vector), item))
+                if comparable:
+                    comparable.sort(key=lambda pair: pair[0], reverse=True)
+                    if comparable[0][0] >= 0.35 and (len(comparable) == 1 or
+                            comparable[0][0] - comparable[1][0] >= 0.05):
+                        selected = [comparable[0][1]]
+                else:
+                    try:
+                        if person is None:
+                            identified = identify([(seed, None)], target.people)
+                            if identified:
+                                person = identified[0]
+                        if person is not None:
+                            if capture_job:
+                                capture_job.update("identify",
+                                    f"Matching detected faces to the selected person - sample {scanned + 1} of {len(frames)}")
+                            people = identify(found, target.people)
+                            selected = [item for item, who in zip(found, people) if who == person]
+                    except EngineBusy as exc:
+                        raise HTTPException(409, "A swap is currently using the engine. Wait for it to finish or pause it, then try auto-capture again.") from exc
+                    except EngineError as exc:
+                        broken = exc
+
+                for face, _ in selected:
                     try:
                         quality = measure(picture, face)
                         crop = crop_face(picture, face, 0.5) if quality is not None else None
@@ -1399,43 +1567,100 @@ def create_app(engine=None, data_dir=None):
                         continue
                     if quality is None or crop is None or not crop.size:
                         continue
+                    if capture_job:
+                        capture_job.update("rank", f"Ranking the clearest face angle - sample {scanned + 1} of {len(frames)}")
                     view = view_of(quality["yaw"], quality["pitch"])
-                    # Prefer clear, well-lit, large samples and retain only the best crop in each view.
                     score = quality["sharp"] * quality["light"] * quality["size"]
                     if view not in best or score > best[view][0]:
                         best[view] = (score, crop)
-                if len(best) == len(views) and all(best[view][0] >= 0.58 for view in views):
+                scanned += 1
+                if capture_job:
+                    capture_job.update("detect", f"Processed {scanned} of {len(frames)} sampled frames",
+                                       scanned=scanned, total=len(frames))
+                if len(best) == len(views) and all(best[v][0] >= 0.58 for v in views):
+                    if time.monotonic() >= deadline:
+                        timed_out = True
                     break
+
+            if time.monotonic() >= deadline:
+                timed_out = True
+            if cancelled():
+                return {}
+            if seed_candidate is not None:
+                seed_view, seed_score, seed_crop = seed_candidate
+                if seed_view not in best or seed_score > best[seed_view][0]:
+                    best[seed_view] = (seed_score, seed_crop)
 
         if not best:
             if broken:
                 raise broken
             raise HTTPException(422, "Recast could not find the selected person in the sampled frames. Try another clear part of the video.")
-        chosen = [best[view][1] for view in views if view in best]
-        try:
-            facesets.add(set_key, chosen)
-        except EngineError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        except (cv2.error, OSError, ValueError) as exc:
-            traceback.print_exc()
-            raise HTTPException(422, "Recast found the face angles but could not save them. Check the Recast details log.") from exc
+
+        with facesets.lock:
+            record = facesets.sets.get(set_key)
+            if record is None:
+                raise HTTPException(404, "This face set does not exist any more")
+            remaining_slots = MAX_FACESET_IMAGES - len(record["pictures"])
+            if remaining_slots <= 0:
+                raise HTTPException(422, "This face set is full (200 pictures). Remove some pictures or create a new face set.")
+            available_views = [view for view in views if view in best]
+            if len(available_views) > remaining_slots:
+                keep = set(sorted(available_views, key=lambda view: best[view][0], reverse=True)[:remaining_slots])
+                available_views = [view for view in available_views if view in keep]
+            chosen = [best[view][1] for view in available_views]
+            if capture_job:
+                capture_job.update("save", f"Saving {len(chosen)} selected face angle(s)", scanned=scanned, total=len(frames))
+            try:
+                facesets.add(set_key, chosen)
+            except EngineError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except (cv2.error, OSError, ValueError) as exc:
+                traceback.print_exc()
+                raise HTTPException(422, "Recast found the face angles but could not save them. Check the Recast details log.") from exc
+
         return {"faceset": facesets.info(set_key), "scanned": scanned, "added": len(chosen),
-                "views": [view for view in views if view in best], "missing": [view for view in views if view not in best],
+                "views": available_views, "missing": [view for view in views if view not in available_views],
                 "timed_out": timed_out}
 
-    @app.post("/api/facesets/{key}/capture-angles")
+    @app.post("/api/facesets/{key}/capture-angles", status_code=202)
     def capture_faceset_angles(key: str, request: CaptureAngles):
+        engine.require_ready()
+        faceset(key)
+
+        def work(job):
+            try:
+                return _capture_faceset_angles(key, request, job)
+            except HTTPException:
+                raise
+            except EngineBusy as exc:
+                raise HTTPException(409, "A swap is currently using the engine. Wait for it to finish or pause it, then try auto-capture again.") from exc
+            except EngineError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except Exception as exc:
+                traceback.print_exc()
+                raise HTTPException(500, "Face-angle capture hit an unexpected error. Check Recast's details log for the cause.") from exc
+
         try:
-            return _capture_faceset_angles(key, request)
-        except HTTPException:
-            raise
-        except EngineBusy as exc:
-            raise HTTPException(409, str(exc)) from exc
-        except EngineError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        except Exception as exc:
-            traceback.print_exc()
-            raise HTTPException(500, "Face-angle capture hit an unexpected error. Check Recast's details log for the cause.") from exc
+            job = app.state.capture_jobs.start(key, work)
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        return job.info()
+
+    @app.get("/api/facesets/{key}/capture-angles/{job_id}")
+    def capture_faceset_angles_status(key: str, job_id: str):
+        faceset(key)
+        job = app.state.capture_jobs.get(key, job_id)
+        if job is None:
+            raise HTTPException(404, "This face-angle capture no longer exists")
+        return job.info()
+
+    @app.post("/api/facesets/{key}/capture-angles/{job_id}/cancel")
+    def cancel_faceset_angles(key: str, job_id: str):
+        faceset(key)
+        job = app.state.capture_jobs.cancel(key, job_id)
+        if job is None:
+            raise HTTPException(404, "This face-angle capture no longer exists")
+        return job.info()
 
     @app.get("/api/facesets/{key}/pictures/{picture}")
     def faceset_picture(key: str, picture: str, width: Annotated[int | None, Query(ge=16, le=4096)] = None):

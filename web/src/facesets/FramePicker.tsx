@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
-import { api, ApiError, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl } from "../api/client";
+import { api, ApiError, captureAnglesProgressText, captureFailureText, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl, isAbortError } from "../api/client";
 import type { Target, TargetFace } from "../api/types";
 import { useStore } from "../store";
 import { formatTime } from "../timeline/view";
@@ -26,7 +26,10 @@ function boxStyle(face: TargetFace, target: Target): CSSProperties {
 
 export function FramePicker({ setId, onClose }: { setId: string; onClose(): void }) {
   const titleId = useId(), selectId = useId(), dialog = useRef<HTMLDialogElement>(null);
+  /** The angle scan that is running, if any. Closing the picker or leaving the page stops it. */
+  const scan = useRef<AbortController | null>(null);
   useEffect(() => dialog.current?.showModal(), []);
+  useEffect(() => () => scan.current?.abort(), []);
   const targets = useStore((s) => s.targets);
   const faceset = useStore((s) => s.facesets?.find((item) => item.id === setId));
   const changeFacesets = useStore((s) => s.changeFacesets);
@@ -43,6 +46,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   const [found, setFound] = useState<{ where: string; faces: TargetFace[] } | null>(null);
   const [finding, setFinding] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [scanning, setScanning] = useState(false);
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null);
 
   const target = targets.find((item) => item.id === clipId) ?? null;
@@ -105,20 +109,36 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
 
   const captureAngles = async (face: TargetFace, number: number) => {
     if (!target || target.kind !== "video" || adding) return;
+    const controller = new AbortController();
+    scan.current = controller;
     setAdding(true);
+    setScanning(true);
     setNote({ text: `Scanning up to ${FACESET_ANGLE_MAX_FRAMES} spaced frames for face ${number}…` });
     try {
-      const answer = await api.captureFacesetAngles(setId, target.id, face.id);
+      const answer = await api.captureFacesetAngles(setId, target.id, face.id, (job) => {
+        setNote({ text: captureAnglesProgressText(job) });
+      }, controller.signal);
+      // Closed or cancelled just as the answer came in: the set is not refreshed or changed any more.
+      if (controller.signal.aborted) return;
       await loadFacesets();
       const foundViews = answer.views.length ? answer.views.join(", ") : "none";
       const missing = answer.missing.length ? ` Missing: ${answer.missing.join(", ")}.` : " All five view groups were found.";
       const timeNote = answer.timed_out ? ` Scan reached the ${FACESET_ANGLE_LIMIT_SECONDS}-second limit.` : "";
       setNote({ text: `Scanned ${answer.scanned} frames and added ${answer.added} clear views (${foundViews}).${missing}${timeNote}` });
     } catch (error) {
-      setNote({ text: error instanceof Error ? error.message : String(error), error: true });
+      if (isAbortError(error) || controller.signal.aborted) setNote({ text: "Scan cancelled." });
+      else setNote({ text: captureFailureText(error), error: true });
     } finally {
+      if (scan.current === controller) scan.current = null;
       setAdding(false);
+      setScanning(false);
     }
+  };
+
+  const cancelScan = () => scan.current?.abort();
+  const closePicker = () => {
+    scan.current?.abort();
+    onClose();
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
@@ -131,12 +151,12 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   const noteText = note?.text ?? (faces?.length ? "Click a face to add it to the set." : "");
 
   return (
-    <dialog ref={dialog} className="fs-picker" aria-labelledby={titleId} onClose={onClose} onKeyDown={onKeyDown}
-      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <dialog ref={dialog} className="fs-picker" aria-labelledby={titleId} onClose={closePicker} onKeyDown={onKeyDown}
+      onClick={(event) => { if (event.target === event.currentTarget) closePicker(); }}>
       <div className="fs-picker-box">
         <header className="fs-picker-head">
           <h2 id={titleId}>Add faces</h2>
-          <Button autoFocus={!target} onClick={onClose}>Close</Button>
+          <Button autoFocus={!target} onClick={closePicker}>Close</Button>
         </header>
 
         {faceset && (
@@ -198,6 +218,11 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
         )}
 
         <p className={`fs-picker-note${note?.error ? " fs-picker-note-error" : ""}`} role="status">{noteText}</p>
+        {scanning && (
+          <div className="fs-picker-find">
+            <Button look="soft" emoji="⏹️" onClick={cancelScan}>Cancel scan</Button>
+          </div>
+        )}
 
         {faces?.length === 0 && (
           <div className="fs-picker-empty">

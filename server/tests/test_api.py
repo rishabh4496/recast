@@ -175,6 +175,22 @@ class ApiTest(ApiCase):
         self.assertEqual(self.client.delete(f"/api/results/{results[0]['name']}").status_code, 204)
         self.assertEqual(len(self.client.get("/api/results").json()), 1)
 
+    def test_completed_job_audit_survives_forgetting_the_queue_row(self):
+        started = self.start()
+        completed = self.wait(started)
+        self.assertEqual(completed["state"], "done")
+
+        audit = self.client.get(f"/api/audits/{started['id']}")
+        self.assertEqual(audit.status_code, 200, audit.text)
+        record = audit.json()
+        self.assertEqual((record["id"], record["outcome"]), (started["id"], "done"))
+        self.assertEqual(record["models"]["swapper"], "hyperswap_zero")
+        self.assertTrue(record["finished"] >= record["created"])
+        self.assertEqual(self.client.get("/api/audits").json()[0]["id"], started["id"])
+
+        self.assertEqual(self.client.delete(f"/api/jobs/{started['id']}").status_code, 204)
+        self.assertEqual(self.client.get(f"/api/audits/{started['id']}").status_code, 200)
+
     def test_failed_job_reports_why(self):
         self.engine.fail = "out of memory"
         with self.assertLogs("server.jobs", level="ERROR") as logged:

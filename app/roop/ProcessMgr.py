@@ -209,7 +209,7 @@ class Ahead:
     been decided from that much more than what it is swapping, and Stage 2 waits
     when it is `room` frames in front, which bounds the memory."""
 
-    def __init__(self, lead=48, room=600):
+    def __init__(self, lead=48, room=192):
         self.lead, self.room = lead, max(room, lead + 1)
         self.records = {}
         self.made = self.taken = 0
@@ -312,8 +312,16 @@ class ProcessMgr():
         self._preview_stage_timings = None
         self._preview_cancelled = None
         self._preview_timing_lock = Lock()
+        self._pipeline_metrics_lock = Lock()
+        self._pipeline_times = {}
+        self._pipeline_calls = {}
+        self._pipeline_active = {}
+        self._pipeline_serial = 0
+        self._active_step = None
+        self._model_names = {}
         self.last_splice_report = None
         self._active_plan = None
+        self._scan_completed = False
         self._progress_offset = 0
         self._segment_state_root = None
         self.stage_decode_counts = {"scan": 0, "prepass": 0, "swap": 0}
@@ -326,6 +334,49 @@ class ProcessMgr():
             with self._preview_timing_lock:
                 self._preview_stage_timings[stage] = self._preview_stage_timings.get(stage, 0.0) + elapsed
 
+    def _record_pipeline_time(self, stage, started, preview_stage=None):
+        elapsed = max(0.0, time.perf_counter() - started)
+        with self._pipeline_metrics_lock:
+            self._pipeline_times[stage] = self._pipeline_times.get(stage, 0.0) + elapsed
+            self._pipeline_calls[stage] = self._pipeline_calls.get(stage, 0) + 1
+        self._add_preview_time(preview_stage or stage, elapsed)
+
+    def _pipeline_start(self, stage):
+        with self._pipeline_metrics_lock:
+            self._pipeline_serial += 1
+            token = self._pipeline_serial
+            self._pipeline_active[token] = stage
+            self._active_step = stage
+        self._notify_pipeline_metrics()
+        return token, time.perf_counter()
+
+    def _pipeline_finish(self, token, stage, started, preview_stage=None):
+        # Record first, so a snapshot taken as the call exits includes its time.
+        self._record_pipeline_time(stage, started, preview_stage)
+        with self._pipeline_metrics_lock:
+            self._pipeline_active.pop(token, None)
+            self._active_step = next(reversed(self._pipeline_active.values()), None) if self._pipeline_active else None
+        self._notify_pipeline_metrics()
+
+    def _notify_pipeline_metrics(self):
+        tell = getattr(roop.globals, "on_pipeline_metrics", None)
+        if callable(tell):
+            try:
+                tell(self.pipeline_metrics())
+            except Exception as exc:
+                print(f"[ProcessMgr] Metrics callback failed: {exc}")
+
+    def pipeline_metrics(self):
+        """Measured wall time around each actual per-face model/render operation."""
+        with self._pipeline_metrics_lock:
+            return {
+                "model_timings_ms": {name: round(seconds * 1000, 2)
+                                     for name, seconds in self._pipeline_times.items()},
+                "model_calls": dict(self._pipeline_calls),
+                "active_step": self._active_step,
+                "model_names": dict(self._model_names),
+            }
+
     def reuseOldProcessor(self, name:str):
         for p in self.processors:
             if p.processorname == name:
@@ -333,7 +384,29 @@ class ProcessMgr():
         return None
 
 
-    def initialize(self, input_faces, target_faces, options):
+    def _emit_status(self, text, callback=None):
+        tell = callback or getattr(roop.globals, "on_status", None)
+        if callable(tell):
+            try:
+                tell(str(text))
+            except Exception as exc:
+                print(f"[ProcessMgr] Status callback failed: {exc}")
+
+    @staticmethod
+    def _processor_display_name(key, settings):
+        model = settings.get("model") if isinstance(settings, dict) else None
+        model = str(model or key)
+        friendly = {
+            "hyperswap_zero": "HyperSwap Zero", "hyperswap": "HyperSwap", "inswapper": "InSwapper",
+            "alphaface": "AlphaFace", "zero": "GPEN Zero", "256": "GPEN 256", "512": "GPEN 512",
+            "1024": "GPEN 1024", "gpen_zero": "GPEN Zero", "xseg_zero": "XSeg Zero",
+            "mask_xseg_zero": "XSeg Zero", "mask_xseg": "XSeg", "mask_clip2seg": "CLIP",
+            "xseg": "XSeg", "clip": "CLIP", "gfpgan": "GFPGAN", "codeformer": "CodeFormer",
+            "dmdnet": "DMDNet", "restoreformer++": "RestoreFormer",
+        }
+        return friendly.get(model.lower(), model.replace("_", " ").title())
+
+    def initialize(self, input_faces, target_faces, options, on_status=None):
         self.input_face_datas = input_faces
         self.target_face_datas = target_faces
         self.num_frames_no_face = 0
@@ -346,9 +419,14 @@ class ProcessMgr():
         self.scanned = []
         self.first_track = None
         self.options = options
+        with self._pipeline_metrics_lock:
+            self._pipeline_times, self._pipeline_calls = {}, {}
+            self._pipeline_active, self._active_step = {}, None
         devicename = get_device()
 
         roop.globals.g_desired_face_analysis = ["landmark_3d_68", "landmark_2d_106", "detection", "recognition"]
+        self._emit_status("Initializing InsightFace detector and analysis model (buffalo_l)", on_status)
+        get_face_analyser()
 
         for p in self.processors:
             newp = next((x for x in options.processors.keys() if x == p.processorname), None)
@@ -358,6 +436,8 @@ class ProcessMgr():
 
         newprocessors = []
         for key, extoption in options.processors.items():
+            display_name = self._processor_display_name(key, extoption)
+            self._emit_status(f"Initializing {display_name} ({key})", on_status)
             p = self.reuseOldProcessor(key)
             if p is None:
                 classname = self.plugins[key]
@@ -370,6 +450,19 @@ class ProcessMgr():
             else:
                 print(f"Not using {module}")
         self.processors = newprocessors
+        names = {"analysis": "InsightFace buffalo_l"}
+        for key, settings in options.processors.items():
+            display = self._processor_display_name(key, settings)
+            if key == "faceswap":
+                names["swapper"] = display
+            elif key.startswith("mask_"):
+                names["mask"] = display
+            elif key in {"gpen", "gfpgan", "codeformer", "dmdnet", "restoreformer++"}:
+                names["enhancer"] = display
+        names["composite"] = "Face compositor"
+        with self._pipeline_metrics_lock:
+            self._model_names = names
+        self._emit_status("Selected face swap models are initialized", on_status)
 
         # ── Pose-aware source crop warping ───────────────────────────────────
         # Cache a 512-px align_crop of each source face for use each frame.
@@ -688,8 +781,12 @@ class ProcessMgr():
         serial = _gpu_turn() is _gpu_lock
 
         def look(frame):
-            with _gpu_turn():
-                return self.find_faces(frame, skip, side_by_side=map if serial else followers.map)
+            token, started = self._pipeline_start("analysis")
+            try:
+                with _gpu_turn():
+                    return self.find_faces(frame, skip, side_by_side=map if serial else followers.map)
+            finally:
+                self._pipeline_finish(token, "analysis", started)
 
         def kick_ahead():
             if serial or not turned:
@@ -713,7 +810,14 @@ class ProcessMgr():
              ThreadPoolExecutor(6, thread_name_prefix='follow') as followers:
             try:
                 skip = self._unused_models()
-                tracker = Tracker((lambda picture, points: measure_face(picture, points, RESEARCH, skip)) if turned else None,
+                def measure_tracked(picture, points):
+                    token, started = self._pipeline_start("analysis")
+                    try:
+                        return measure_face(picture, points, RESEARCH, skip)
+                    finally:
+                        self._pipeline_finish(token, "analysis", started)
+
+                tracker = Tracker(measure_tracked if turned else None,
                                   getattr(roop.globals, 'det_score_threshold', 0.5),
                                   side_by_side=map if serial else followers.map)
                 tracker.skip(max(0, first - self.mask_start))
@@ -758,7 +862,7 @@ class ProcessMgr():
     def _prepass(self, source_video, begin, frame_end, counted_from, ahead):
         """Stage 2 over everything that is still to swap, into `ahead`: per frame
         [(track, face)] and the tracks alive."""
-        self._stage('prepass', 'running', 0)
+        self._stage('prepass', 'running', 0, done=0, total=frame_end - begin)
         total = max(1, frame_end - begin)
         frames, people, faces = Queue(4), set(), 0
 
@@ -766,9 +870,17 @@ class ProcessMgr():
             nonlocal faces
             faces += len(tracked)
             people.update(track.number for track, _ in tracked)
+            next_made = ahead.made + 1
+            waiting = ahead.made - ahead.taken >= ahead.room
+            if next_made == 1 or next_made % 10 == 0 or waiting:
+                reported = ahead.made if waiting else next_made
+                detail = (f'Tracked {reported:,} / {total:,} frames ({max(0, total - reported):,} left) · '
+                          f'{len(people):,} people, {faces:,} faces')
+                if waiting:
+                    detail += ' (waiting for swap to catch up)'
+                self._stage('prepass', 'running', min(1, reported / total), detail,
+                            done=reported, total=total)
             ahead.put((tracked, alive))
-            if ahead.made % 10 == 0:
-                self._stage('prepass', 'running', min(1, ahead.made / total))
 
         reader = Thread(target=self._read_frames,
                         args=(source_video, begin, frame_end, frames, deque(), counted_from),
@@ -778,7 +890,9 @@ class ProcessMgr():
             self._follow(frames, emit, begin)
             reader.join()
             if roop.globals.processing:
-                self._stage('prepass', 'done', 1, f'{len(people)} tracks, {faces} faces in {ahead.made} frames')
+                self._stage('prepass', 'done', 1,
+                            f'Tracked {ahead.made:,} / {total:,} frames ({max(0, total - ahead.made):,} left) · '
+                            f'{len(people):,} people, {faces:,} faces', done=ahead.made, total=total)
         except Exception as exc:
             self._fail(exc)
         finally:
@@ -933,14 +1047,18 @@ class ProcessMgr():
 
         if encoder is None:
             return None
-        self._stage("scan", "running", 0)
+        total_frames = max(0, frame_end - frame_start)
+        self._stage("scan", "running", 0, done=0, total=total_frames)
         scan_result = None
         scan_start = frame_start + len(resume_mask)
         try:
             scan_result = prescan.scan_video(
                 source_video, scan_start, frame_end, fps, self._face_probe(),
                 stopped=lambda: not roop.globals.processing,
-                progress=lambda done, total: self._stage("scan", "running", done / max(total, 1)),
+                progress=lambda done, total: self._stage(
+                    "scan", "running", done / max(total, 1),
+                    f"Scanned {done:,} / {total:,} frames ({max(0, total - done):,} left)",
+                    done=done, total=total),
                 cuts=Cuts(turn=_gpu_turn))
         except NotImplementedError:
             scan_result = None
@@ -948,7 +1066,12 @@ class ProcessMgr():
             found = prescan.scan(
                 (frame for frame, _ in self._frames(source_video, scan_start, frame_end, colour=False)),
                 self._face_probe(), frame_end - scan_start, fps,
-                stopped=lambda: not roop.globals.processing, cuts=Cuts(turn=_gpu_turn))
+                stopped=lambda: not roop.globals.processing,
+                progress=lambda done, total: self._stage(
+                    "scan", "running", done / max(total, 1),
+                    f"Scanned {done:,} / {total:,} frames ({max(0, total - done):,} left)",
+                    done=done, total=total),
+                cuts=Cuts(turn=_gpu_turn))
             if found is None:
                 return None
             mask, cuts = found
@@ -983,7 +1106,9 @@ class ProcessMgr():
             "plan": plan.to_json(),
         }
         self._atomic_json(plan_path, record)
-        self._stage("scan", "done", 1, f"Built {len(plan.encode_segments())} encode segment(s)")
+        self._scan_completed = True
+        self._stage("scan", "done", 1, f"Built {len(plan.encode_segments())} encode segment(s)",
+                    done=total_frames, total=total_frames)
         return plan, encoder
 
 
@@ -1059,9 +1184,15 @@ class ProcessMgr():
             self.gate = None
             return True
         try:
+            self._stage("swap", "done", 1.0,
+                        f"Swapped {self.total_frames:,} / {self.total_frames:,} frames")
+            self._stage("finalize", "running", 0.0, "Assembling swapped segments...")
             report, spans = splice_merge.merge(
                 source_video, plan, segment_parts, target_video, kx, encoder,
-                keep_audio=False, quality=roop.globals.video_quality, work_dir=root)
+                keep_audio=False, quality=roop.globals.video_quality, work_dir=root,
+                on_progress=lambda done, total, detail: self._stage(
+                    "finalize", "running", done / max(1, total) * 0.85,
+                    detail, done=done, total=total))
         except NotImplementedError:
             # Day-0 compatibility: discard segment checkpoints and let the
             # established full-frame writer produce the output.
@@ -1080,7 +1211,7 @@ class ProcessMgr():
         self._write_segment_state(root, frame_end - frame_start, done=True)
         report_data = report.to_json() if hasattr(report, "to_json") else report
         roop.globals.last_splice_report = report_data
-        self._stage("splice", "done", 1, "Smart-Splice merge complete", report_data)
+        self._stage("finalize", "running", 0.85, "Merged video; checking output...", report_data)
         # The completed output no longer needs segment checkpoints. Removing
         # them here also keeps the older Parts.finish() safe before WS-C lands.
         for child in root.glob("seg-*"):
@@ -1096,6 +1227,7 @@ class ProcessMgr():
         self.skipped_frame_indices = []     # those of the video before would cut the sound of this one
         self.sound_spans = []       # the seconds of the input that the result shows
         self.last_splice_report = None
+        self._scan_completed = False
         self.stage_decode_counts = {"scan": 0, "prepass": 0, "swap": 0}
         kx = None
         try:
@@ -1171,7 +1303,8 @@ class ProcessMgr():
             self.gate = Gate()
             scanner = Thread(target=self._scan_faceless, args=(source_video, frame_start, frame_end, self.gate))
         elif self._active_plan is not None:
-            self._stage('scan', 'skipped', detail='Using the persisted segment plan')
+            if not self._scan_completed:
+                self._stage('scan', 'skipped', detail='Using the persisted segment plan')
         else:
             self._stage('scan', 'skipped', detail='Every frame is searched')
         records = follower = None
@@ -1190,7 +1323,7 @@ class ProcessMgr():
         # Both queues are short: they bound how many pictures are in memory.
         frames, results, times = Queue(4), Queue(threads + 2), deque()
         progress_bar_format = '{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]'
-        with tqdm(total=self.total_frames, initial=parts.frames, desc='Processing', unit='frames', dynamic_ncols=True, bar_format=progress_bar_format) as progress:
+        with tqdm(total=self.total_frames, initial=min(self.total_frames, self._progress_offset + parts.frames), desc='Processing', unit='frames', dynamic_ncols=True, bar_format=progress_bar_format) as progress:
             reader = Thread(target=self._read_frames,
                             args=(source_video, begin, frame_end, frames, times, counted_from),
                             kwargs={"colour": True, "stage": "swap"})
@@ -1217,10 +1350,10 @@ class ProcessMgr():
 
 
     @staticmethod
-    def _stage(stage, state, progress=None, detail='', stats=None):
+    def _stage(stage, state, progress=None, detail='', stats=None, done=None, total=None):
         tell = getattr(roop.globals, 'on_stage', None)
         if tell is not None:
-            tell(stage, state, progress, detail, stats)
+            tell(stage, state, progress, detail, stats, done=done, total=total)
 
 
     def _may_skip_faceless(self):
@@ -1243,6 +1376,13 @@ class ProcessMgr():
         threshold = getattr(roop.globals, 'det_score_threshold', 0.5) * SCAN_SHARE
 
         def has_face(picture):
+            token, started = self._pipeline_start("analysis")
+            try:
+                return search(picture)
+            finally:
+                self._pipeline_finish(token, "analysis", started)
+
+        def search(picture):
             if not targets:     # anyone will do: the detector alone answers that
                 try:
                     with _gpu_turn():
@@ -1270,8 +1410,8 @@ class ProcessMgr():
 
     def _scan_faceless(self, source_video, frame_start, frame_end, gate):
         """Stage 1, telling `gate` which frames to swap as soon as it knows."""
-        self._stage('scan', 'running', 0)
         total = frame_end - frame_start
+        self._stage('scan', 'running', 0, done=0, total=total)
         try:
             cap = cv2.VideoCapture(source_video)
             fps = cap.get(cv2.CAP_PROP_FPS) or 25
@@ -1284,15 +1424,18 @@ class ProcessMgr():
             found = scan(scan_frames(), self._face_probe(), total, fps,
                          stopped=lambda: not roop.globals.processing, decided=gate.decided,
                          cuts=Cuts(turn=_gpu_turn),
-                         progress=lambda done, of: self._stage('scan', 'running', done / max(of, 1)))
+                         progress=lambda done, of: self._stage(
+                             'scan', 'running', done / max(of, 1),
+                             f'Scanned {done:,} / {of:,} frames ({max(0, of - done):,} left)',
+                             done=done, total=of))
             if found is not None:
                 mask, cuts = found
                 active = int(mask.sum())
                 self.scanned.append({'ranges': len(ranges_of(mask)), 'active': active, 'total': len(mask),
                                      'shots': len(cuts) + 1})
                 self._stage('scan', 'done', 1,
-                            f'{len(cuts) + 1} shot(s), {len(mask) - active} of {len(mask)} frames have no face to swap',
-                            self.scanned[-1])
+                            f'{len(cuts) + 1} shot(s), {len(mask) - active:,} of {len(mask):,} frames have no face to swap',
+                            self.scanned[-1], done=len(mask), total=len(mask))
         except Exception as exc:
             print(f'[ProcessMgr] The scan failed, every remaining frame is searched: {exc!r}')
             self._stage('scan', 'failed', detail='Every frame is searched')
@@ -1308,7 +1451,7 @@ class ProcessMgr():
         })
         progress.update(1)
         if self.progress_gradio is not None:
-            self.progress_gradio((self.frames_before + self._progress_offset + progress.n, self.total_frames),
+            self.progress_gradio((self.frames_before + progress.n, self.total_frames),
                                  desc='Processing', total=self.total_frames, unit='frames')
 
 
@@ -1389,21 +1532,18 @@ class ProcessMgr():
 
     def swap_faces(self, frame, paints=(), number=0):
         """(faces in the picture, faces swapped, picture) for a picture on its own."""
-        analysis_started = time.perf_counter() if self._preview_stage_timings is not None else None
-        faces = self.find_faces(frame, self._unused_models())
+        token, analysis_started = self._pipeline_start("analysis")
+        try:
+            faces = self.find_faces(frame, self._unused_models())
+            # Temporal hint: if detection failed, retry each last-known face region.
+            if not faces and self.last_found_bboxes is not None:
+                faces = [f for f in (_detect_face_in_roi(frame, bbox) for bbox in self.last_found_bboxes) if f is not None]
+        finally:
+            self._pipeline_finish(token, "analysis", analysis_started)
         if self._preview_is_cancelled():
-            if analysis_started is not None:
-                self._add_preview_time("analysis", time.perf_counter() - analysis_started)
             return 0, 0, frame
-        # Temporal hint: if detection failed, retry each last-known face region
-        if not faces and self.last_found_bboxes is not None:
-            faces = [f for f in (_detect_face_in_roi(frame, bbox) for bbox in self.last_found_bboxes) if f is not None]
         if self._preview_is_cancelled():
-            if analysis_started is not None:
-                self._add_preview_time("analysis", time.perf_counter() - analysis_started)
             return 0, 0, frame
-        if analysis_started is not None:
-            self._add_preview_time("analysis", time.perf_counter() - analysis_started)
         if not faces:
             return 0, 0, frame
         self.last_found_bboxes = np.array([f.bbox for f in faces])
@@ -1717,35 +1857,34 @@ class ProcessMgr():
         for p in self.processors:
             if self._preview_is_cancelled():
                 return frame
-            stage_started = time.perf_counter() if self._preview_stage_timings is not None else None
-            if p.type == 'swap':
-                tiles = self.implode_pixel_boost(aligned_for_swap, model_output_size, subsample_total)
-                tiles = tiles[..., ::-1].transpose(0, 3, 1, 2).astype(np.float32) / 255.0
-                if self.options.num_swap_steps > 1 and callable(getattr(p, 'Run_steps', None)):
-                    tiles = p.Run_steps(inputface, target_face, tiles, self.options.num_swap_steps)
-                else:
-                    for _ in range(0, self.options.num_swap_steps):
-                        tiles = np.rint(p.Run(inputface, target_face, tiles) * 255.0).clip(0, 255) / 255.0
-                        tiles = tiles.astype(np.float32)
-                tiles = np.rint(tiles * 255.0).astype(np.uint8).transpose(0, 2, 3, 1)[..., ::-1]
-                fake_frame = self.explode_pixel_boost(tiles, model_output_size, subsample_total, subsample_size)
+            step = "swapper" if p.type == "swap" else "mask" if p.type == "mask" else "enhancer"
+            preview_stage = "swap" if step == "swapper" else "enhance" if step == "enhancer" else None
+            token, stage_started = self._pipeline_start(step)
+            try:
+                if p.type == 'swap':
+                    tiles = self.implode_pixel_boost(aligned_for_swap, model_output_size, subsample_total)
+                    tiles = tiles[..., ::-1].transpose(0, 3, 1, 2).astype(np.float32) / 255.0
+                    if self.options.num_swap_steps > 1 and callable(getattr(p, 'Run_steps', None)):
+                        tiles = p.Run_steps(inputface, target_face, tiles, self.options.num_swap_steps)
+                    else:
+                        for _ in range(0, self.options.num_swap_steps):
+                            tiles = np.rint(p.Run(inputface, target_face, tiles) * 255.0).clip(0, 255) / 255.0
+                            tiles = tiles.astype(np.float32)
+                    tiles = np.rint(tiles * 255.0).astype(np.uint8).transpose(0, 2, 3, 1)[..., ::-1]
+                    fake_frame = self.explode_pixel_boost(tiles, model_output_size, subsample_total, subsample_size)
                 # ── Defrontalize after swap (Option 2) ────────────────────────
-                if M_frontal is not None:
-                    try:
-                        from roop.face_frontalize import defrontalize_crop
-                        fake_frame = defrontalize_crop(fake_frame, M_frontal)
-                    except Exception as e:
-                        print(f"[ProcessMgr] Defrontalization failed: {e}")
-                if stage_started is not None:
-                    self._add_preview_time("swap", time.perf_counter() - stage_started)
-            elif p.type == 'mask':
-                fake_frame = self.process_mask(p, aligned_img, fake_frame, paint)
-                if stage_started is not None:
-                    self._add_preview_time("mask", time.perf_counter() - stage_started)
-            else:
-                enhanced_frame, _ = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
-                if stage_started is not None:
-                    self._add_preview_time("enhance", time.perf_counter() - stage_started)
+                    if M_frontal is not None:
+                        try:
+                            from roop.face_frontalize import defrontalize_crop
+                            fake_frame = defrontalize_crop(fake_frame, M_frontal)
+                        except Exception as e:
+                            print(f"[ProcessMgr] Defrontalization failed: {e}")
+                elif p.type == 'mask':
+                    fake_frame = self.process_mask(p, aligned_img, fake_frame, paint)
+                else:
+                    enhanced_frame, _ = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
+            finally:
+                self._pipeline_finish(token, step, stage_started, preview_stage)
             if self._preview_is_cancelled():
                 return frame
 
@@ -1807,15 +1946,18 @@ class ProcessMgr():
         if self.options.restore_original_mouth:
             _mouth_data = self.create_mouth_mask(target_face, frame, mask_offsets)
 
-        composite_started = time.perf_counter() if self._preview_stage_timings is not None else None
         kps = target_face.get('kps') if isinstance(target_face, dict) else getattr(target_face, 'kps', None)
         align = target_face.get('align') if isinstance(target_face, dict) else None
         profile_dx = profile_offset(kps, align) if kps is not None else 0.0
         auto_mouth = not self.options.restore_original_mouth and _imb <= 0.0
-        result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, paint,
-                                 target_face.get('visible', 1.0) if isinstance(target_face, dict) else 1.0,
-                                 target_face.get('steady') if isinstance(target_face, dict) else None,
-                                 kps=kps, profile_dx=profile_dx, auto_mouth=auto_mouth)
+        composite_token, composite_started = self._pipeline_start("composite")
+        try:
+            result = self.paste_face(fake_frame, enhanced_frame, M, frame, mask_offsets, face_lm if outline is None else outline, paint,
+                                     target_face.get('visible', 1.0) if isinstance(target_face, dict) else 1.0,
+                                     target_face.get('steady') if isinstance(target_face, dict) else None,
+                                     kps=kps, profile_dx=profile_dx, auto_mouth=auto_mouth)
+        finally:
+            self._pipeline_finish(composite_token, "composite", composite_started)
 
         # ── Inner-mouth (teeth / tongue) blend ───────────────────────────────
         # Blends the original target frame back into the inner-lip opening so
@@ -1833,8 +1975,6 @@ class ProcessMgr():
         if _mouth_data is not None:
             result = self.apply_mouth_area(result, *_mouth_data, mask_offsets[5])
 
-        if composite_started is not None:
-            self._add_preview_time("composite", time.perf_counter() - composite_started)
         return result
 
 

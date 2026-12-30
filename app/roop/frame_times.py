@@ -116,8 +116,8 @@ def _key_index(path, _changed):
 def _ffprobe(path, *what):
     try:
         return subprocess.run(["ffprobe", "-v", "error", *_INPUT_OPTIONS, "-select_streams", "V:0", *what, path],
-                              capture_output=True, **NO_WINDOW).stdout
-    except OSError:
+                              capture_output=True, timeout=30, **NO_WINDOW).stdout
+    except (OSError, subprocess.SubprocessError):
         return b""
 
 

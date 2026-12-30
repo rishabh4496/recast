@@ -257,15 +257,37 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             </span>
           ))}
         </div>
-        {job.items.some((item) => item.kind === "video") && job.preview_frames > 0 && (
-          <div className="bat-job-preview">
-            <video key={`${job.id}-${job.preview_frames}`} src={jobPreviewUrl(job.id, job.preview_frames)} controls playsInline preload="metadata" />
-            <p>{job.preview_frames.toLocaleString()} processed frames available in preview</p>
-          </div>
-        )}
+        <BatchJobPreview job={job} />
         {job.partial_result && <a className="bat-partial-link" href={resultUrl(job.partial_result)} target="_blank" rel="noreferrer">Open partial result</a>}
       </div>
     </li>
+  );
+}
+
+const FINALIZE_MESSAGES = new Set(["Putting the partial video together", "Finishing the result", "Putting it together"]);
+const isFinalizingJob = (job: Job) =>
+  job.state === "done" || job.stage === "finalize" || job.can_cancel === false || FINALIZE_MESSAGES.has(job.message) || (job.total > 0 && job.done >= job.total);
+
+function BatchJobPreview({ job }: { job: Job }) {
+  const [loaded, setLoaded] = useState<{ jobId: string; version: number } | null>(null);
+  if (isFinalizingJob(job) || !job.items.some((item) => item.kind === "video") || job.preview_frames <= 0) return null;
+  const loadedVersion = loaded?.jobId === job.id ? loaded.version : null;
+  const newer = loadedVersion !== null && job.preview_frames > loadedVersion;
+  const load = () => setLoaded({ jobId: job.id, version: job.preview_frames });
+  if (loadedVersion === null) {
+    return (
+      <div className="bat-job-preview">
+        <Button look="soft" emoji="🎞️" onClick={load}>Preview progress ({job.preview_frames.toLocaleString()} frames)</Button>
+      </div>
+    );
+  }
+  return (
+    <div className="bat-job-preview">
+      <video key={`${job.id}-${loadedVersion}`} src={jobPreviewUrl(job.id, loadedVersion)} controls playsInline preload="metadata" />
+      <p>{loadedVersion.toLocaleString()} processed frames in preview</p>
+      {newer && <Button look="soft" emoji="🔄" onClick={load}>Refresh preview ({job.preview_frames.toLocaleString()} frames)</Button>}
+      <Button look="ghost" onClick={() => setLoaded(null)}>Hide preview</Button>
+    </div>
   );
 }
 

@@ -141,6 +141,53 @@ export type Faceset = {
   used: number; // Unix time of the last "use in the studio", 0 for never
   quality: { score: number; grade: "good" | "ok" | "poor"; checked: number } | null; // the last picture check, while the pictures are the same
 };
+export type CaptureAnglesResult = {
+  faceset: Faceset;
+  scanned: number;
+  added: number;
+  views: string[];
+  missing: string[];
+  timed_out: boolean;
+};
+/** A background scan for face angles. `error_status` is the HTTP status for a failed scan (409: engine busy). */
+export type CaptureAnglesJob = {
+  id: string;
+  faceset_id: string;
+  state: "queued" | "running" | "done" | "error" | "cancelled";
+  stage: string;
+  message: string;
+  scanned: number;
+  total: number;
+  progress: number; // 0 to 1
+  elapsed: number;
+  seconds_left: number | null;
+  result?: CaptureAnglesResult | null;
+  error?: string | null;
+  error_status?: number | null;
+};
+export type SwapAudit = {
+  id: string;
+  created: number;
+  started: number | null;
+  finished: number;
+  outcome: "done" | "cancelled" | "error";
+  kind: "swap" | "draft" | "redo";
+  targets: { name: string; kind: "image" | "video"; start: number; end: number; frames: number }[];
+  frame_counts: { done: number; total: number; saved: number };
+  models: { swapper: string; enhancer: string; mask: string };
+  provider: string | null;
+  settings: Record<string, unknown>;
+  stage_wall_s: Record<string, number>;
+  model_timings_ms: Record<string, number>;
+  model_calls: Record<string, number>;
+  timing_basis: string;
+  stage_details: { id: string; label: string; state: string; progress: number; detail: string }[];
+  results: string[];
+  report: Record<string, unknown>;
+  batch?: string | null;
+  format?: string;
+  version?: number;
+};
 /** Answer of an import of many files: the sets made, and the files that could not be read. */
 export type FacesetImport = { facesets: Faceset[]; failed: { name: string; why: string }[] };
 export type Preset = { id: string; name: string; emoji: string; options: SwapOptions };

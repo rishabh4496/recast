@@ -155,7 +155,7 @@ def encoder_settings(source_path, output_path, preferred_codec: str, *,
 def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output_path,
           kx, encoder: EncoderSettings, *, keep_audio: bool = True,
           quality: int = 18, work_dir: Path | None = None,
-          _allow_partial: bool = False) -> tuple[SpliceReport, list[tuple[float, float]]]:
+          _allow_partial: bool = False, on_progress=None) -> tuple[SpliceReport, list[tuple[float, float]]]:
     """Merge untouched source segments with encoded swap segments into *output_path*."""
     source_path, output_path = Path(source_path), Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,7 +186,7 @@ def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output
         try:
             silent = _assemble(source_path, plan, segment_parts, folder / ("silent" + output_path.suffix),
                                kx, encoder, quality, transcode=False, allow_partial=_allow_partial,
-                               seam_info=seam_info)
+                               seam_info=seam_info, on_progress=on_progress)
             report.mode = "copy" if plan.mode == "copy" else plan.mode
         except Exception as exc:
             report.fallbacks.append(f"copy -> transcode: {exc}")
@@ -194,7 +194,7 @@ def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output
             try:
                 silent = _assemble(source_path, plan, segment_parts, folder / ("transcoded" + output_path.suffix),
                                    kx, encoder, quality, transcode=True, allow_partial=_allow_partial,
-                                   seam_info=seam_info)
+                                   seam_info=seam_info, on_progress=on_progress)
                 report.mode = "transcode"
                 report.copied_frames = 0
                 report.encoded_frames = plan.total
@@ -237,12 +237,16 @@ def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output
         if legacy_done:
             pass
         elif keep_audio:
+            if on_progress is not None:
+                on_progress(len(plan.segments), len(plan.segments), "Muxing audio and final video")
             spans = [_source_span(kx, plan.frame_start, plan.frame_end)] if plan.total else []
             if spans and restore_audio(str(silent), str(source_path), spans, str(output_path)):
                 pass
             else:
                 shutil.copy2(silent, output_path)
         else:
+            if on_progress is not None:
+                on_progress(len(plan.segments), len(plan.segments), "Muxing final video")
             shutil.copy2(silent, output_path)
     if not output_path.is_file() or output_path.stat().st_size == 0:
         raise RuntimeError("FFmpeg did not produce the merged video")
@@ -371,7 +375,8 @@ def _segment_filter(encoder):
     return None
 
 
-def _make_encode_piece(source, segment, source_part, destination, kx, encoder, quality, native=False):
+def _make_encode_piece(source, segment, source_part, destination, kx, encoder, quality, native=False,
+                       source_timing=None):
     if native:
         if source_part is None:
             start, _ = _source_span(kx, segment.first, segment.end)
@@ -419,9 +424,9 @@ def _make_encode_piece(source, segment, source_part, destination, kx, encoder, q
             args += ["-forced-idr", "1"]
         args += ["-force_key_frames", "expr:eq(n,0)", "-f", "nut", str(destination)]
     else:
-        setts = _retime_filter(source_part, segment, source, kx)
+        setts = _retime_filter(source_part, segment, source, kx, source_timing=source_timing)
         if setts and len(setts) > 16000:
-            _retime_chunked(source, segment, source_part, destination, kx, encoder)
+            _retime_chunked(source, segment, source_part, destination, kx, encoder, source_timing)
             return
         args = ["-copyts", "-i", str(source_part), "-map", "0:v:0", "-an", "-c:v", "copy"]
         bsf = _segment_filter(encoder)
@@ -433,7 +438,7 @@ def _make_encode_piece(source, segment, source_part, destination, kx, encoder, q
     _ffmpeg(args, copy=not native)
 
 
-def _retime_chunked(source, segment, source_part, destination, kx, encoder):
+def _retime_chunked(source, segment, source_part, destination, kx, encoder, source_timing=None):
     """Retime a long non-linear VFR encoded part in <=200-frame closed-GOP chunks to stay below Windows CLI limits."""
     part_kx = key_index(source_part)
     if part_kx is None or part_kx.count != segment.length:
@@ -458,7 +463,7 @@ def _retime_chunked(source, segment, source_part, destination, kx, encoder):
     for idx, (a, b) in enumerate(zip(edges, edges[1:])):
         chunk = folder / f"chunk-{idx:05d}.nut"
         sub_seg = type(segment)("encode", segment.first + a, segment.first + b, ())
-        sub_setts = _retime_filter(chunk, sub_seg, source, kx)
+        sub_setts = _retime_filter(chunk, sub_seg, source, kx, source_timing=source_timing)
         out_chunk = folder / f"timed-{idx:05d}.nut"
         bsf = (sub_setts + ("," + bsf_tail if bsf_tail else "")) if sub_setts else bsf_tail
         cmd = ["-copyts", "-i", str(chunk), "-map", "0:v:0", "-an", "-c:v", "copy"]
@@ -475,7 +480,7 @@ def _retime_chunked(source, segment, source_part, destination, kx, encoder):
 
 
 def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, quality, transcode=False,
-              allow_partial=False, seam_info=None):
+              allow_partial=False, seam_info=None, on_progress=None):
     if kx is None:
         raise RuntimeError("source packet timing is unavailable")
     folder = Path(silent_path).parent
@@ -491,6 +496,11 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
     extracted = {}
     if not transcode and plan.copy_segments():
         extracted = _extract_copy_segments(source, plan, folder, family, kx.count)
+    source_timing = None
+    if not transcode and any(segment.kind == "encode" and segment.first in segment_parts
+                             for segment in plan.segments):
+        source_timing = _packet_timing(source)
+    total_segments = len(plan.segments)
     for number, segment in enumerate(plan.segments):
         piece = folder / f"piece-{number:05d}.nut"
         if segment.kind == "copy" and not transcode:
@@ -514,12 +524,14 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
                                               tuple((a, min(b, segment.first + found_before))
                                                     for a, b in segment.ai if a < segment.first + found_before))
                 head = folder / f"piece-{number:05d}-uniform-head.nut"
-                _make_encode_piece(source, head_segment, part_value, head, kx, encoder, quality, native=True)
+                _make_encode_piece(source, head_segment, part_value, head, kx, encoder, quality, native=True,
+                                   source_timing=source_timing)
                 tail_segment = type(segment)("encode", segment.first + found_before, segment.end,
                                               tuple((max(a, segment.first + found_before), b)
                                                     for a, b in segment.ai if b > segment.first + found_before))
                 tail = folder / f"piece-{number:05d}-uniform-tail.nut"
-                _make_encode_piece(source, tail_segment, None, tail, kx, encoder, quality, native=True)
+                _make_encode_piece(source, tail_segment, None, tail, kx, encoder, quality, native=True,
+                                   source_timing=source_timing)
                 combined = folder / f"piece-{number:05d}-uniform.nut"
                 listing = folder / f"piece-{number:05d}-uniform.txt"
                 _concat_listing([head, tail], [_segment_duration(kx, head_segment.first, head_segment.end),
@@ -529,7 +541,8 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
                          "-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(combined)], copy=True)
                 piece = combined
             else:
-                _make_encode_piece(source, segment, part_value, piece, kx, encoder, quality, native=True)
+                _make_encode_piece(source, segment, part_value, piece, kx, encoder, quality, native=True,
+                                   source_timing=source_timing)
             found = _packet_count(piece)
             if found != segment.length:
                 raise RuntimeError(f"uniform encode piece {segment.first}:{segment.end} has {found} packets, expected {segment.length}")
@@ -539,7 +552,8 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
             if isinstance(part_value, tuple) and len(part_value) == 2 and isinstance(part_value[1], int):
                 part_value, explicit_count = part_value
             part_path = _part_input(part_value, folder, number)
-            _make_encode_piece(source, segment, part_path, piece, kx, encoder, quality)
+            _make_encode_piece(source, segment, part_path, piece, kx, encoder, quality,
+                               source_timing=source_timing)
             found = _packet_count(piece)
             if explicit_count is not None:
                 found = min(found, explicit_count)
@@ -549,7 +563,8 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
                                              tuple((max(a, segment.first + found), b) for a, b in segment.ai
                                                    if b > segment.first + found))
                 tail = folder / f"piece-{number:05d}-tail.nut"
-                _make_encode_piece(source, tail_segment, None, tail, kx, encoder, quality, native=True)
+                _make_encode_piece(source, tail_segment, None, tail, kx, encoder, quality, native=True,
+                                   source_timing=source_timing)
                 combined = folder / f"piece-{number:05d}-combined.nut"
                 listing = folder / f"piece-{number:05d}-concat.txt"
                 _concat_listing([head, tail], [_segment_duration(kx, segment.first, segment.first + found),
@@ -564,7 +579,8 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
         else:
             if segment.kind == "encode" and segment.ai:
                 raise RuntimeError(f"missing encoded part for frames {segment.first}:{segment.end}")
-            _make_encode_piece(source, segment, None, piece, kx, encoder, quality, native=True)
+            _make_encode_piece(source, segment, None, piece, kx, encoder, quality, native=True,
+                               source_timing=source_timing)
             found = _packet_count(piece)
             if found != segment.length:
                 raise RuntimeError(f"transcoded piece {segment.first}:{segment.end} has {found} packets, expected {segment.length}")
@@ -581,8 +597,13 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
                     seam_info[frame - plan.frame_start] = digest[0]
         pieces.append(piece)
         durations.append(_segment_duration(kx, segment.first, segment.end))
+        if on_progress is not None:
+            on_progress(number + 1, total_segments,
+                        f"Assembling segment {number + 1} / {total_segments}")
     if not pieces:
         raise RuntimeError("the plan contains no frames")
+    if on_progress is not None:
+        on_progress(total_segments, total_segments, "Muxing assembled segments")
     listing = folder / "concat.txt"
     _concat_listing(pieces, durations, listing, folder)
     args = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "concat,nut,mov,matroska",
@@ -768,9 +789,9 @@ def _compact_expr(values):
     return _lookup_expr(values)
 
 
-def _retime_filter(part_path, segment, source_path, kx):
+def _retime_filter(part_path, segment, source_path, kx, source_timing=None):
     part_base, part_rows = _packet_timing(part_path)
-    source_base, source_rows = _packet_timing(source_path)
+    source_base, source_rows = source_timing if source_timing is not None else _packet_timing(source_path)
     if len(part_rows) != segment.length:
         return None
     first_pts = int(kx.pts[segment.first])

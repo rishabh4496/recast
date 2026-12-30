@@ -1,6 +1,7 @@
 """Uploaded pictures and videos: what they are, and how to read one frame."""
 import atexit
 import errno
+import logging
 import os
 import re
 import shutil
@@ -689,16 +690,25 @@ class Target:
             raise MediaError("This frame could not be read")
         return frame
 
-    def frames_at(self, indices):
+    def frames_at(self, numbers, *, deadline=None, cancelled=None, on_skip=None):
         """Read a small ordered selection of video frames using one decoder."""
-        numbers = sorted({int(index) for index in indices})
+        numbers = sorted({int(index) for index in numbers})
         if any(index < 0 or index >= self.frames for index in numbers):
             raise MediaError(f"This file has frames 0 to {self.frames - 1}")
+
+        def should_stop():
+            return ((cancelled is not None and cancelled()) or
+                    (deadline is not None and time.monotonic() >= deadline))
+
         if self.kind != "video" or self.path.suffix.lower() == ".webp":
             for index in numbers:
+                if should_stop():
+                    break
                 try:
                     yield index, self.frame(index)
                 except MediaError:
+                    if on_skip:
+                        on_skip(index)
                     continue
             return
 
@@ -708,14 +718,22 @@ class Target:
         capture = Video(self.path)
         try:
             for position, index in enumerate(numbers):
+                if should_stop():
+                    break
                 following = numbers[position + 1] if position + 1 < len(numbers) else None
                 try:
                     go_to(capture, index, str(self.path), following)
+                    if should_stop():
+                        break
                     ok, frame = capture.read()
                 except (cv2.error, OSError, ValueError):
+                    if on_skip:
+                        on_skip(index)
                     continue
                 if ok and frame is not None:
                     yield index, frame
+                elif on_skip:
+                    on_skip(index)
         finally:
             capture.release()
 
@@ -765,28 +783,94 @@ def open_target(target_id, name, path: Path, publish=None, workspace=None):
 
 def save_result(source: Path, folder: Path, name: str, promote=None):
     """Move a finished file to `folder` as `name`, never replacing another one."""
+    source = Path(source)
+    folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
+
+    def copy_and_promote(target):
+        handle, temporary_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=folder
+        )
+        os.close(handle)
+        temporary = Path(temporary_name)
+        try:
+            shutil.copy2(source, temporary)
+            # copy2 has closed its destination by this point. Flush and sync it
+            # before publishing so the rename never exposes unwritten bytes.
+            with temporary.open("rb+") as copied:
+                copied.flush()
+                os.fsync(copied.fileno())
+            promote(temporary, target)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                logging.getLogger(__name__).warning(
+                    "Could not remove temporary result file %s: %s", temporary, exc,
+                )
+
+        # The destination is already published. Windows scanners can keep the
+        # source open briefly; that must not turn a successful delivery into a
+        # failed job.
+        for attempt in range(5):
+            try:
+                source.unlink()
+                break
+            except OSError as exc:
+                if _is_sharing_or_permission_error(exc) and attempt < 4:
+                    time.sleep(0.2)
+                    continue
+                logging.getLogger(__name__).warning(
+                    "Published result %s but could not remove source %s: %s",
+                    target, source, exc,
+                )
+                break
+
+    # Drive letters catch Windows cross-volume paths even where st_dev is not
+    # useful. st_dev also catches mount points and works on POSIX filesystems.
+    source_drive = os.path.splitdrive(os.path.abspath(source))[0].lower()
+    folder_drive = os.path.splitdrive(os.path.abspath(folder))[0].lower()
+    different_volume = bool(source_drive and folder_drive and source_drive != folder_drive)
+    if not different_volume:
+        try:
+            different_volume = os.stat(source.parent).st_dev != os.stat(folder).st_dev
+        except OSError:
+            pass
+
     stem, ext = os.path.splitext(name)
     for number in range(1, 10000):
         target = folder / (name if number == 1 else f"{stem} ({number}){ext}")
         if not target.exists():
             if promote is None:
                 shutil.move(source, target)
+            elif different_volume:
+                copy_and_promote(target)
             else:
-                try:
-                    promote(source, target)
-                except OSError as exc:
-                    if exc.errno != errno.EXDEV:
-                        raise
-                    # A render folder and the output library can be on different volumes. Copy into
-                    # a private file beside the destination, then atomically promote that file.
-                    handle, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=folder)
-                    os.close(handle)
+                move_error = None
+                for attempt in range(4):
                     try:
-                        shutil.copy2(source, temporary)
-                        promote(temporary, target)
-                        Path(source).unlink()
-                    finally:
-                        Path(temporary).unlink(missing_ok=True)
+                        promote(source, target)
+                        move_error = None
+                        break
+                    except OSError as exc:
+                        if exc.errno == errno.EXDEV:
+                            move_error = exc
+                            break
+                        if _is_sharing_or_permission_error(exc):
+                            move_error = exc
+                            if attempt < 3:
+                                time.sleep((0.15, 0.3, 0.5)[attempt])
+                                continue
+                            break
+                        raise
+                if move_error is not None:
+                    if move_error.errno == errno.EXDEV or _is_sharing_or_permission_error(move_error):
+                        copy_and_promote(target)
+                    else:
+                        raise move_error
             return target
     raise MediaError("Too many results with the same name")
+
+
+def _is_sharing_or_permission_error(exc):
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 32
