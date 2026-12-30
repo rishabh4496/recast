@@ -19,8 +19,8 @@ android {
         applicationId = "app.recast.phone"
         minSdk = 29
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.0.8"
+        versionCode = 10
+        versionName = "1.0.9"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
