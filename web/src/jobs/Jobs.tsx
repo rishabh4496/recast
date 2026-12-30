@@ -79,7 +79,7 @@ function Launch() {
           {running ? "Queue another" : label}
         </Button>
         {target?.kind === "video" && (
-          <Button className="job-draft" emoji="⚡" disabled={!canStart}
+          <Button className="job-draft" emoji="⚡" disabled={!canStart} aria-describedby="job-launch-hint"
             title="Half the size, no enhancer, much faster. Good for checking who gets which face."
             aria-label="Quick draft. Half the size, no enhancer, much faster. Good for checking who gets which face."
             onClick={() => void startDraft()}>

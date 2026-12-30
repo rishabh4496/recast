@@ -145,12 +145,14 @@ function Status() {
   const job = useRunningJob();
   const matchesFrame = useStore((s) => !s.playing && s.preview.key !== null && s.preview.key === `${s.targetId}:${s.frame}`);
   const details = matchesFrame && preview.timings ? timingDetails(preview.timings) : null;
+  const noSwap = matchesFrame && !preview.loading && !preview.error && preview.timings?.stages.swap === 0;
   const [emoji, text] = engine.state !== "ready" ? ["⏳", engine.message]
     : playing ? ["🎬", "Playing the original"]
     : job ? ["🚀", "Preview waits for the swap"]
     : !ready ? picking ? ["🎯", "Choose who gets which face"] : ["🙂", "Add a face to start"]
     : preview.loading ? ["🪄", "Swapping this frame"]
     : preview.error ? ["⚠️", preview.error]
+    : noSwap ? ["👀", "No face was swapped in this frame. Try another frame."]
     : !live ? ["⚪", "Live preview is off"]
     : matchesFrame && preview.seconds !== null ? ["⚡", `Swapped in ${preview.seconds.toFixed(3)} s`] : ["✨", "Ready"];
   return (
