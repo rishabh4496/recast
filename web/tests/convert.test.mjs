@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { api } from "../src/api/client.ts";
-import { clampTargetMb, formatConvertRatio, isVideoFileName, makeConvertRequest } from "../src/convert/helpers.ts";
+import { clampTargetMb, formatConvertRatio, formatDuration, isVideoFileName, makeConvertRequest } from "../src/convert/helpers.ts";
 
 const root = new URL("../src/", import.meta.url);
 const source = (path) => readFile(new URL(path, root), "utf8");
@@ -16,9 +16,10 @@ test("converter API helpers use the WS-1 routes and request fields", async () =>
     if (init.method === "DELETE") return new Response(null, { status: 204 });
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
   };
+  const estimateController = new AbortController();
   try {
     await api.convertCapabilities();
-    await api.convertEstimate({ source_kind: "result", source_id: "clip.mp4", preset: "everywhere", goal: "auto" });
+    await api.convertEstimate({ source_kind: "result", source_id: "clip.mp4", preset: "everywhere", goal: "auto" }, estimateController.signal);
     await api.convertJobs();
     await api.startConvert({ source_kind: "target", source_id: "target 1", preset: "smallest", goal: "target_size", target_mb: 200 });
     await api.cancelConvert("job /1");
@@ -34,14 +35,18 @@ test("converter API helpers use the WS-1 routes and request fields", async () =>
     "DELETE /api/convert/jobs/job%20%2F1",
   ]);
   assert.deepEqual(JSON.parse(calls[1].init.body), { source_kind: "result", source_id: "clip.mp4", preset: "everywhere", goal: "auto" });
+  assert.equal(calls[1].init.signal, estimateController.signal);
   assert.deepEqual(JSON.parse(calls[3].init.body), { source_kind: "target", source_id: "target 1", preset: "smallest", goal: "target_size", target_mb: 200 });
 });
 
 test("converter helpers clamp target sizes, format ratios, and recognize video names", () => {
   assert.equal(clampTargetMb("350"), 350);
+  assert.equal(clampTargetMb(""), 200);
   assert.equal(clampTargetMb(-12), 1);
-  assert.equal(clampTargetMb(100001), 100000);
+  assert.equal(clampTargetMb(99999), 50000);
   assert.equal(clampTargetMb("not a number"), 200);
+  assert.equal(formatDuration(59.6), "1:00");
+  assert.equal(formatDuration(Number.NaN), "0:00");
   assert.equal(formatConvertRatio(10485760, 2097152), "5.0× smaller");
   assert.equal(formatConvertRatio(2097152, 10485760), "5.0× larger");
   assert.equal(formatConvertRatio(0, 20), "Size unavailable");
@@ -78,7 +83,11 @@ test("converter styles use theme tokens and keep Lite mode surfaces readable", a
   const convertCss = await readFile(new URL("../src/convert/convert.css", import.meta.url), "utf8");
   assert.doesNotMatch(phoneCss, /#[0-9a-f]{3,8}\b/i);
   assert.doesNotMatch(convertCss, /#[0-9a-f]{3,8}\b/i);
-  assert.match(phoneCss, /:root\[data-calm\].*\.cvt-phone-file/s);
+  assert.doesNotMatch(phoneCss, /:root\[data-calm\][^{]*\.cvt-phone-(?:file|toggle|estimate)/);
+  assert.match(phoneCss, /\.cvt-phone-file \{[^}]*background: var\(--raise\)/s);
+  assert.match(phoneCss, /\.cvt-phone-toggle \{[^}]*background: var\(--raise\)/s);
+  assert.match(phoneCss, /\.cvt-phone-estimate \{[^}]*background: var\(--raise\)/s);
+  assert.doesNotMatch(convertCss, /\[data-calm\][^{]*\.cvt-(?:job|estimate)/);
   assert.match(convertCss, /\[data-calm\] \.cvt-panel/);
   assert.match(phoneCss, /\.cvt-phone-start \{ min-height: 48px/);
   assert.match(phoneCss, /\.ph-convert-cancel \{[^}]*min-height: 44px/s);

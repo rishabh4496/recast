@@ -1041,12 +1041,14 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
     updateConvert(job) {
       const before = get().converts.find((other) => other.id === job.id);
-      if (before && ["done", "error", "cancelled"].includes(before.state) && !["done", "error", "cancelled"].includes(job.state)) return;
+      if (before && ["done", "error", "cancelled"].includes(before.state)) return;
+      if (before?.state === "running" && job.state === "queued") return;
+      if (before?.state === "running" && job.state === "running" && job.progress < before.progress && job.stage === before.stage) return;
       set({ converts: [job, ...get().converts.filter((other) => other.id !== job.id)] });
       if (job.state === "done" && before?.state !== "done") {
         const after = job.output_bytes;
-        const ratio = after && after > 0 ? ` (${formatConvertRatio(job.input_bytes, after)})` : "";
-        const sizes = after === null ? "" : ` — ${formatBytes(job.input_bytes)} → ${formatBytes(after)}${ratio}`;
+        const ratio = after !== null && after > 0 ? ` (${formatConvertRatio(job.input_bytes, after)})` : "";
+        const sizes = after !== null && after > 0 ? ` — ${formatBytes(job.input_bytes)} → ${formatBytes(after)}${ratio}` : "";
         get().toast(`${job.name} compressed${sizes}`, "success");
         api.results().then((results) => set({ results })).catch(fail);
       } else if (job.state === "error" && before?.state !== "error") {

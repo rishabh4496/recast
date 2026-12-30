@@ -3,20 +3,9 @@ import { api } from "../api/client";
 import type { ConvertEstimate, ConvertGoal, ConvertPreset } from "../api/types";
 import { formatBytes } from "../settings/format";
 import { useStore } from "../store";
-import { formatConvertRatio, makeConvertRequest } from "../convert/helpers";
+import { formatConvertRatio, formatDuration, GOALS, makeConvertRequest, PRESETS } from "../convert/helpers";
 import { Button } from "../ui/ui";
 import { Sheet } from "./Sheet";
-
-const PRESETS: { value: ConvertPreset; title: string; detail: string }[] = [
-  { value: "everywhere", title: "Plays everywhere", detail: "TVs, phones, tablets, and projectors." },
-  { value: "smallest", title: "Smallest file", detail: "Maximum savings on modern screens." },
-  { value: "older", title: "Older screens", detail: "For older USB projectors and TVs." },
-];
-const GOALS: { value: ConvertGoal; title: string }[] = [
-  { value: "auto", title: "Auto quality" },
-  { value: "target_size", title: "Target size" },
-  { value: "max_quality", title: "Max quality" },
-];
 
 export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }: {
   open: boolean;
@@ -42,6 +31,10 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
     [sourceKind, sourceId, preset, goal, targetMb, maxShrink, smoothGradients]);
 
   useEffect(() => {
+    setEstimate(null);
+    setEstimateError(null);
+    setEstimateLoading(false);
+    setSubmitting(false);
     if (!open) return;
     setPreset("everywhere");
     setGoal("auto");
@@ -51,23 +44,24 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
   }, [open, sourceKind, sourceId]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !sourceId) return;
     let current = true;
+    const controller = new AbortController();
     setEstimateLoading(true);
     setEstimateError(null);
     const timer = window.setTimeout(() => {
-      api.convertEstimate(request).then((value) => { if (current) setEstimate(value); }).catch((error) => {
-        if (current) {
+      api.convertEstimate(request, controller.signal).then((value) => { if (current) setEstimate(value); }).catch((error) => {
+        if (current && !(error instanceof Error && error.name === "AbortError")) {
           setEstimate(null);
           setEstimateError(error instanceof Error ? error.message : "Could not estimate this conversion.");
         }
       }).finally(() => { if (current) setEstimateLoading(false); });
     }, 250);
-    return () => { current = false; window.clearTimeout(timer); };
-  }, [open, request]);
+    return () => { current = false; window.clearTimeout(timer); controller.abort(); };
+  }, [open, request, sourceId]);
 
   const submit = async () => {
-    if (submitting) return;
+    if (!sourceId || submitting) return;
     setSubmitting(true);
     try {
       const job = await startConvert(request);
@@ -103,7 +97,7 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
           </div>
           {goal === "target_size" && <div className="cvt-phone-target">
             <label htmlFor="cvt-phone-target-mb">Target size in MB</label>
-            <input id="cvt-phone-target-mb" type="number" inputMode="numeric" min={1} max={100000} value={targetMb} onChange={(event) => setTargetMb(event.target.value)} />
+            <input id="cvt-phone-target-mb" type="number" inputMode="numeric" min={1} max={50000} value={targetMb} onChange={(event) => setTargetMb(event.target.value)} />
             <div className="cvt-phone-chips" aria-label="Common target sizes">
               {[100, 200, 350, 500].map((value) => <button key={value} type="button" aria-pressed={Number(targetMb) === value}
                 onClick={() => setTargetMb(String(value))}>{value} MB</button>)}
@@ -119,13 +113,13 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
             <p><span>Original size</span><strong>{formatBytes(estimate.input_bytes)}</strong></p>
             <p><span>Estimated output</span><strong>~{formatBytes(estimate.estimated_bytes)}</strong></p>
             <p className="cvt-phone-ratio">~{formatConvertRatio(estimate.input_bytes, estimate.estimated_bytes)}</p>
-            <small>{estimate.width} × {estimate.height} · {Math.floor(estimate.duration / 60)}:{String(Math.round(estimate.duration % 60)).padStart(2, "0")} · {estimate.encoder_label}</small>
+            <small>{estimate.width} × {estimate.height} · {formatDuration(estimate.duration)} · {estimate.encoder_label}</small>
             {estimate.warning && <p className="cvt-phone-warning" role="status">{estimate.warning}</p>}
           </> : estimateError ? <p className="cvt-phone-estimate-note" role="status">{estimateError} You can still start the conversion.</p>
             : <p className="cvt-phone-estimate-note">{size && size > 0 ? `Original size: ${formatBytes(size)}.` : "Getting the video size and estimate…"}</p>}
         </section>
 
-        <Button look="solid" className="ph-wide-btn cvt-phone-start" disabled={submitting} onClick={() => void submit()}>
+        <Button look="solid" className="ph-wide-btn cvt-phone-start" disabled={!sourceId || submitting} onClick={() => void submit()}>
           {submitting ? "Starting…" : "Start compressing"}
         </Button>
       </div>

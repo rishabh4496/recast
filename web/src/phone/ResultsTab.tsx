@@ -7,6 +7,7 @@ import { Button } from "../ui/ui";
 import { canShareFiles, saveFile, shareFile } from "./bridge";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { ConvertSheet } from "./ConvertSheet";
+import { stageLabel } from "../convert/helpers";
 import { timeAgo } from "./format";
 import { useBackClose } from "./history";
 
@@ -66,8 +67,7 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
       {activeConverts.length > 0 && <section className="ph-convert-strip" aria-label="Video conversions in progress">
         {activeConverts.map((job) => {
           const percent = Math.round(Math.max(0, Math.min(1, job.progress)) * 100);
-          const stage = job.state === "queued" ? "Waiting to start" : job.stage === "analyzing" ? "Finding best quality…"
-            : job.stage === "encoding" ? "Compressing video…" : job.stage === "verifying" ? "Checking quality…" : "Compressing video…";
+          const stage = stageLabel(job);
           return <div className="ph-convert-progress" key={job.id}>
             <div className="ph-convert-progress-top"><strong>{job.name}</strong><span>{stage} · {percent}%</span>
               <button type="button" className="ph-convert-cancel" onClick={() => void cancelConvert(job.id)}>Cancel</button></div>

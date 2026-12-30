@@ -1046,9 +1046,6 @@ button.ph-preview-pill { cursor: pointer; min-height: 44px; min-width: 44px; pad
   .cvt-phone-goals button { text-align: left; padding-inline: 12px; }
 }
 
-:root[data-calm] .cvt-phone-file,
-:root[data-calm] .cvt-phone-toggle,
-:root[data-calm] .cvt-phone-estimate,
 :root[data-calm] .ph-convert-progress,
 :root[data-calm] .ph-convert-done { background: var(--panel); }
 

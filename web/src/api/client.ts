@@ -29,7 +29,7 @@ async function request(url: string, init?: RequestInit) {
   try {
     response = await fetch(url, init);
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    if (error instanceof Error && error.name === "AbortError") throw error;
     throw new ApiError("Recast's engine is not answering. Is it still running?", 0);
   }
   if (response.ok) return response;
@@ -118,7 +118,9 @@ export const api = {
   useResult: (name: string) => send<Target>("POST", `/api/results/${encodeURIComponent(name)}/use`),
 
   convertCapabilities: () => get<ConvertCapabilities>("/api/convert/capabilities"),
-  convertEstimate: (body: ConvertRequest) => send<ConvertEstimate>("POST", "/api/convert/estimate", body),
+  convertEstimate: (body: ConvertRequest, signal?: AbortSignal) => request("/api/convert/estimate", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
+  }).then((r) => r.json() as Promise<ConvertEstimate>),
   convertJobs: () => get<ConvertJob[]>("/api/convert/jobs"),
   startConvert: (body: ConvertRequest) => send<ConvertJob>("POST", "/api/convert/jobs", body),
   cancelConvert: (id: string) => send<ConvertJob>("POST", `/api/convert/jobs/${encodeURIComponent(id)}/cancel`),

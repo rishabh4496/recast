@@ -252,7 +252,7 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
               <Button look="soft" emoji="🎬" onClick={() => { view(result); setPage("studio"); }}>
                 Open result{job.results.length > 1 ? ` ${index + 1}` : ""} in studio
               </Button>
-              {(job.items.some((item) => item.kind === "video") || isVideoFileName(result)) &&
+              {isVideoFileName(result) &&
                 <Button look="ghost" onClick={() => useStore.getState().openInConverter("result", result)}>Compress</Button>}
             </span>
           ))}

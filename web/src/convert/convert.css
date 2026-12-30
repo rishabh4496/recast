@@ -21,7 +21,7 @@
 .cvt-list-tabs { display: flex; gap: 6px; margin: 12px 0 8px; border-bottom: 1px solid var(--line); }
 .cvt-list-tabs button { min-height: 40px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--ink-2); font: 650 13px/1 var(--font-body); cursor: pointer; }
 .cvt-list-tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--ink); }
-.cvt-video-list { display: grid; gap: 7px; max-height: 300px; overflow: auto; }
+.cvt-video-list-items { display: grid; gap: 7px; max-height: 300px; overflow: auto; }
 .cvt-video-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; min-width: 0; padding: 7px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--panel); color: var(--ink); text-align: left; cursor: pointer; }
 .cvt-video-row:hover { background: var(--raise); }
 .cvt-video-row[aria-pressed="true"] { border-color: var(--accent); background: var(--raise-2); }
@@ -98,4 +98,4 @@
   .cvt-selected-mark { grid-column: 2; justify-self: start; }
 }
 
-[data-calm] .cvt-panel, [data-calm] .cvt-job, [data-calm] .cvt-estimate { background: var(--panel); }
+[data-calm] .cvt-panel { background: var(--panel); }
