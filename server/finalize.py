@@ -57,7 +57,7 @@ def _color(value):
     return None if text in _UNSET else text
 
 
-def _probe(path, count_frames=False):
+def _probe(path, count_frames=False, timeout=60):
     entries = (
         "format=duration:stream=codec_type,width,height,duration,nb_frames,nb_read_frames,avg_frame_rate,"
         "r_frame_rate,color_range,color_space,color_transfer,color_primaries:stream_side_data=rotation:stream_tags=rotate"
@@ -66,7 +66,7 @@ def _probe(path, count_frames=False):
     if count_frames:
         args.append("-count_frames")
     args += ["-show_entries", entries, "-of", "json", str(path)]
-    result = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False, **NO_WINDOW)
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False, **NO_WINDOW)
     if result.returncode:
         detail = (result.stderr or "").strip()
         raise ValueError(detail or f"ffprobe exited with code {result.returncode}")
@@ -251,7 +251,8 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         )
         if needs_decoded_count:
             try:
-                counted = _probe(output_path, count_frames=True)
+                # counting decodes every frame, so a long video needs longer
+                counted = _probe(output_path, count_frames=True, timeout=max(60, actual_duration * 4 + 60))
                 counted_video = counted.get("video")
                 actual_frames = (counted_video or {}).get("read_frames")
                 if actual_frames is None:
