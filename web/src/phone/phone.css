@@ -254,6 +254,7 @@
 }
 
 .ph-wide-btn { width: 100%; min-height: 48px; }
+.phone-app .btn-solid { min-height: 48px; }
 .ph-btn-danger { background: var(--bad) !important; color: var(--accent-ink) !important; }
 .ph-btn-outline-danger { border-color: var(--bad) !important; color: var(--bad) !important; }
 

@@ -47,7 +47,7 @@ export function ProjectMenu() {
 
   return (
     <div className="project-menu-wrap" ref={root}>
-      <Menu emoji={"\u{1F5C2}\uFE0F"} label={`${name}${dirty ? " \u2022" : ""}`} hint={dirty ? "Project has unsaved changes" : "Save and open projects"} wide>
+      <Menu icon="files" label={`${name}${dirty ? " \u2022" : ""}`} hint={dirty ? "Project has unsaved changes" : "Save and open projects"} wide>
       {(close) => {
         const requestOpen = (projectId: string) => {
           if (atRisk) setPending({ kind: "open", id: projectId });
