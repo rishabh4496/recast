@@ -595,6 +595,9 @@ export const useStore = create<State & Actions>()((set, get) => {
           (latest.state === "running" && job.state === "running" &&
             (latest.done > job.done || (latest.can_cancel === false && job.can_cancel !== false)))) return;
     }
+    // A reply and the events use separate connections: the older "waiting" event of
+    // a quick job can arrive after its result and must not put it back in the queue.
+    if (prev?.state === "done" && job.state !== "done") return;
     if (prev && latest && job.state === "running" && !hasDiscreteJobChange(prev, job)) {
       if (sameJobProgress(latest, job)) return;
       pendingJobs.set(job.id, job);
