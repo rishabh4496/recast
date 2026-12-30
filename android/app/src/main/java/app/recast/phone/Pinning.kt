@@ -35,7 +35,7 @@ data class PairingInfo(val origin: Origin, val code: String, val fingerprintHex:
 object Pinning {
     const val DEFAULT_PORT = 8601
     private val HEX_64 = Regex("^[0-9a-f]{64}$")
-    private val CODE_PATTERN = Regex("^[A-Za-z0-9_-]{4,32}$")
+    private val CODE_PATTERN = Regex("^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$")
     private val UNSAFE_FILE_CHARS = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]+")
 
     fun normalizeHexFingerprint(raw: String?): String? {

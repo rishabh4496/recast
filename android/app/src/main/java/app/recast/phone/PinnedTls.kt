@@ -39,7 +39,7 @@ object PinnedTls {
                 if (chain.isNullOrEmpty()) {
                     throw CertificateException("Server did not present a certificate")
                 }
-                if (!Pinning.verifyPin(chain[0], pin)) {
+                if (!acceptsServerCertificate(chain, pin)) {
                     throw CertificateException("Certificate fingerprint mismatch")
                 }
             }
@@ -56,7 +56,7 @@ object PinnedTls {
             } catch (_: Exception) {
                 null
             }
-            Pinning.verifyPin(cert, pin)
+            acceptsServerCertificate(if (cert == null) null else arrayOf(cert), pin)
         }
 
         return PinnedTlsConfig(sslContext.socketFactory, hostnameVerifier)
@@ -65,6 +65,15 @@ object PinnedTls {
     fun applyTo(connection: HttpsURLConnection, config: PinnedTlsConfig) {
         connection.sslSocketFactory = config.sslSocketFactory
         connection.hostnameVerifier = config.hostnameVerifier
+    }
+
+    internal fun acceptsServerCertificate(
+        chain: Array<out X509Certificate>?,
+        expectedFingerprintHex: String
+    ): Boolean {
+        val expected = Pinning.normalizeHexFingerprint(expectedFingerprintHex) ?: return false
+        val leaf = chain?.firstOrNull() ?: return false
+        return Pinning.verifyPin(leaf, expected)
     }
 
     /**

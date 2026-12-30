@@ -2,6 +2,7 @@ package app.recast.phone
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -42,5 +43,18 @@ class PendingShareFilesTest {
         }
         assertTrue(PendingShareFiles.readyFiles(directory).isEmpty())
         assertTrue(directory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun destinationCannotEscapePendingDirectory() {
+        val directory = temporaryFolder.newFolder("pending")
+
+        assertThrows(IOException::class.java) {
+            PendingShareFiles.copyAtomically(directory, "../outside.bin") { output ->
+                output.write(byteArrayOf(1))
+            }
+        }
+        assertTrue(directory.listFiles().orEmpty().isEmpty())
+        assertTrue(!temporaryFolder.root.resolve("outside.bin").exists())
     }
 }

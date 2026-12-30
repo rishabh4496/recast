@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import java.util.UUID
 import java.io.IOException
 import java.util.concurrent.Executors
 
@@ -18,23 +19,34 @@ class ShareReceiverActivity : AppCompatActivity() {
     private companion object {      // for files that wait in the app until it is connected
         const val MAX_SAVED = 50
         const val KEEP_FREE = 1L shl 30
+        const val STATE_REQUEST_ID = "share_request_id"
+        const val STATE_STARTED_UPLOAD = "share_started_upload"
+        const val STATE_APPROVED = "share_approved"
+        const val STATE_APPROVED_FOR_LATER = "share_approved_for_later"
+        const val STATE_AWAITING_NOTIFICATION_PERMISSION = "share_awaiting_notification_permission"
+        const val STATE_URIS = "share_uris"
     }
 
     private lateinit var store: SecureStore
     private lateinit var statusText: TextView
     private val io = Executors.newSingleThreadExecutor()
     private var startedUpload = false
+    private var approved = false
+    private var approvedForLater = false
+    private var awaitingNotificationPermission = false
+    private var requestId = UUID.randomUUID().toString()
     private var pendingUris: List<Uri> = emptyList()
 
     private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
+        awaitingNotificationPermission = false
         proceedWithUris(pendingUris)
     }
 
-    private val uploadListener: (success: Boolean, error: String?) -> Unit = { success, error ->
+    private val uploadListener: (String, Boolean, String?) -> Unit = { completedRequestId, success, error ->
         runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (completedRequestId != requestId || isFinishing || isDestroyed) return@runOnUiThread
             if (success) {
                 startActivity(Intent(this, MainActivity::class.java).apply {
                     // The app has a task of its own. In the one of the share, Android would take the
@@ -60,18 +72,50 @@ class ShareReceiverActivity : AppCompatActivity() {
         store = SecureStore(this)
         Notifications.ensureChannels(this)
 
-        val uris = extractSharedUris(intent)
+        if (savedInstanceState != null) {
+            requestId = savedInstanceState.getString(STATE_REQUEST_ID) ?: requestId
+            startedUpload = savedInstanceState.getBoolean(STATE_STARTED_UPLOAD)
+            approved = savedInstanceState.getBoolean(STATE_APPROVED)
+            approvedForLater = savedInstanceState.getBoolean(STATE_APPROVED_FOR_LATER)
+            awaitingNotificationPermission = savedInstanceState.getBoolean(STATE_AWAITING_NOTIFICATION_PERMISSION)
+            @Suppress("DEPRECATION")
+            val restoredUris = savedInstanceState.getParcelableArrayList<Uri>(STATE_URIS)
+            pendingUris = restoredUris.orEmpty()
+        } else {
+            pendingUris = extractSharedUris(intent)
+        }
+
+        val uris = pendingUris
         if (uris.isEmpty()) {
             Toast.makeText(this, R.string.share_no_files, Toast.LENGTH_SHORT).show()
             finish()
             return
         }
 
-        requestShareConfirmation(uris)
+        when {
+            startedUpload -> {
+                statusText.setText(R.string.share_sending_title)
+                UploadService.addListener(requestId, uploadListener)
+            }
+            approvedForLater -> saveForLaterAndOpenConnect(uris)
+            approved && !awaitingNotificationPermission -> proceedWithUris(uris)
+            awaitingNotificationPermission -> statusText.setText(R.string.share_sending_title)
+            else -> requestShareConfirmation(uris)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_REQUEST_ID, requestId)
+        outState.putBoolean(STATE_STARTED_UPLOAD, startedUpload)
+        outState.putBoolean(STATE_APPROVED, approved)
+        outState.putBoolean(STATE_APPROVED_FOR_LATER, approvedForLater)
+        outState.putBoolean(STATE_AWAITING_NOTIFICATION_PERMISSION, awaitingNotificationPermission)
+        outState.putParcelableArrayList(STATE_URIS, ArrayList(pendingUris))
     }
 
     override fun onDestroy() {
-        UploadService.removeListener(uploadListener)
+        UploadService.removeListener(requestId, uploadListener)
         io.shutdownNow()
         super.onDestroy()
     }
@@ -79,11 +123,15 @@ class ShareReceiverActivity : AppCompatActivity() {
     private fun requestShareConfirmation(uris: List<Uri>) {
         val connected = store.isConnected()
         val gate = ShareApprovalGate {
+            approved = true
             if (!connected) {
+                approvedForLater = true
                 saveForLaterAndOpenConnect(uris)
             } else {
+                approvedForLater = false
                 pendingUris = uris
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !Notifications.hasNotificationPermission(this)) {
+                    awaitingNotificationPermission = true
                     notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 } else {
                     proceedWithUris(uris)
@@ -97,9 +145,14 @@ class ShareReceiverActivity : AppCompatActivity() {
         }
         val positiveLabel = if (connected) R.string.share_send else R.string.share_save_for_later
 
-        AlertDialog.Builder(this)
+        val names = uris.map { uri -> Pinning.sanitizeFileName(queryDisplayName(uri), "shared file") }
+        val dialogMessage = buildString {
+            append(message)
+            if (names.isNotEmpty()) append("\n\n").append(names.joinToString("\n") { "• $it" })
+        }
+        val dialog = AlertDialog.Builder(this)
             .setTitle(if (connected) R.string.share_confirm_title else R.string.share_save_title)
-            .setMessage(message)
+            .setMessage(dialogMessage)
             .setPositiveButton(positiveLabel) { _, _ -> gate.approve() }
             .setNegativeButton(android.R.string.cancel) { _, _ ->
                 gate.cancel()
@@ -109,17 +162,28 @@ class ShareReceiverActivity : AppCompatActivity() {
                 gate.cancel()
                 finish()
             }
-            .show()
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).filterTouchesWhenObscured = true
+        }
+        dialog.show()
     }
 
     private fun proceedWithUris(uris: List<Uri>) {
         if (startedUpload) return
         startedUpload = true
-        UploadService.addListener(uploadListener)
+        UploadService.addListener(requestId, uploadListener)
         try {
-            UploadService.startForUris(this, uris)
+            UploadService.startForUris(this, uris, requestId)
         } catch (_: SecurityException) {    // the other app did not let Recast read the file
+            startedUpload = false
+            UploadService.removeListener(requestId, uploadListener)
             Toast.makeText(this, R.string.share_copy_failed, Toast.LENGTH_LONG).show()
+            finish()
+        } catch (_: IllegalStateException) {
+            startedUpload = false
+            UploadService.removeListener(requestId, uploadListener)
+            Toast.makeText(this, R.string.err_unreachable, Toast.LENGTH_LONG).show()
             finish()
         }
     }
@@ -129,13 +193,20 @@ class ShareReceiverActivity : AppCompatActivity() {
         io.execute {
             val dir = store.pendingShareDir()
             var copiedCount = 0
-            val availableSlots = (MAX_SAVED - store.getPendingSharedFiles().size).coerceAtLeast(0)
+            val existingNames = store.getPendingSharedFiles().map { it.name }.toMutableSet()
+            val requestPrefix = "share_${requestId}_"
+            var availableSlots = (MAX_SAVED - existingNames.count { !it.startsWith(requestPrefix) }).coerceAtLeast(0)
             for (uri in uris.take(availableSlots)) {
                 try {
                     val originalName = queryDisplayName(uri) ?: "shared_${System.currentTimeMillis()}"
                     val safeName = Pinning.sanitizeFileName(originalName, "shared_${System.currentTimeMillis()}")
+                    val savedName = "$requestPrefix$safeName"
+                    if (savedName in existingNames) {
+                        copiedCount++
+                        continue
+                    }
                     contentResolver.openInputStream(uri)?.use { input ->
-                        PendingShareFiles.copyAtomically(dir, safeName) { output ->
+                        PendingShareFiles.copyAtomically(dir, savedName) { output ->
                             val buf = ByteArray(RecastHttpClient.BUFFER_SIZE)
                             while (true) {
                                 val read = input.read(buf)
@@ -144,7 +215,11 @@ class ShareReceiverActivity : AppCompatActivity() {
                                 output.write(buf, 0, read)
                             }
                         }
-                    }?.let { copiedCount++ }
+                    }?.let {
+                        copiedCount++
+                        existingNames.add(savedName)
+                        availableSlots--
+                    }
                 } catch (_: Exception) {
                     // Atomic copies remove temporary files on ordinary failures. A process-killed
                     // copy remains hidden and is reaped later by PendingShareFiles.
@@ -168,33 +243,7 @@ class ShareReceiverActivity : AppCompatActivity() {
 
     private fun extractSharedUris(intent: Intent?): List<Uri> {
         if (intent == null) return emptyList()
-        val result = ArrayList<Uri>()
-        when (intent.action) {
-            Intent.ACTION_SEND -> {
-                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                }
-                if (uri != null) result.add(uri)
-            }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
-                }
-                list?.forEach { if (it != null) result.add(it) }
-            }
-        }
-        intent.clipData?.let { clip ->
-            for (index in 0 until clip.itemCount) {
-                clip.getItemAt(index).uri?.let(result::add)
-            }
-        }
-        return result.filter { it.scheme == "content" }.distinct()     // never a path, which could point into this app
+        return ShareUriFilter.extractSharedUris(intent, "$packageName.fileprovider")
     }
 
     private fun queryDisplayName(uri: Uri): String? {

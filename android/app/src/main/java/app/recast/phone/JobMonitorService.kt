@@ -102,7 +102,18 @@ class JobMonitorService : Service() {
         try {
             val client = RecastHttpClient(config.origin, config.fingerprintHex, config.token)
             val jobs = client.fetchJobs()
+            val queuePaused = client.isQueuePaused()
             consecutiveErrors = 0
+
+            if (JobMonitorPolicy.shouldStopForPausedQueue(jobs, queuePaused)) {
+                val finishedIds = JobMonitorPolicy.finishedTrackedIds(jobs, trackedActiveIds)
+                if (finishedIds.isNotEmpty()) {
+                    val hadError = jobs.any { it.id in finishedIds && it.state == "error" }
+                    postFinishedNotification(finishedIds.size, hadError)
+                }
+                mainHandler.post { stopCleanly() }
+                return
+            }
 
             val active = jobs.filter { it.state == "running" || it.state == "queued" }
             if (active.isNotEmpty()) {
@@ -110,10 +121,10 @@ class JobMonitorService : Service() {
                 updateProgressNotification(active)
                 scheduleNextPoll()
             } else {
-                val trackedCount = trackedActiveIds.size
-                val hadError = jobs.any { it.id in trackedActiveIds && it.state == "error" }
-                if (trackedCount > 0) {
-                    postFinishedNotification(trackedCount, hadError)
+                val finishedIds = JobMonitorPolicy.finishedTrackedIds(jobs, trackedActiveIds)
+                val hadError = jobs.any { it.id in finishedIds && it.state == "error" }
+                if (finishedIds.isNotEmpty()) {
+                    postFinishedNotification(finishedIds.size, hadError)
                 }
                 mainHandler.post { stopCleanly() }
             }

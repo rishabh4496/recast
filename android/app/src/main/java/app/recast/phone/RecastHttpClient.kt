@@ -145,6 +145,16 @@ class RecastHttpClient(
         }
     }
 
+    fun isQueuePaused(): Boolean {
+        val conn = openConnection("/api/queue")
+        try {
+            conn.requestMethod = "GET"
+            return JSONObject(readBodyOrThrow(conn)).optBoolean("paused", false)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     /**
      * Streams multipart/form-data (`files` field) directly to `/api/targets` without buffering
      * whole videos in memory.
@@ -186,7 +196,7 @@ class RecastHttpClient(
             -1L
         }
 
-        val conn = openConnection("/api/targets", connectTimeoutMs = 15_000, readTimeoutMs = 120_000)
+        val conn = openConnection("/api/targets", connectTimeoutMs = 15_000, readTimeoutMs = UPLOAD_READ_TIMEOUT_MS)
         try {
             conn.requestMethod = "POST"
             conn.doOutput = true
@@ -301,6 +311,7 @@ class RecastHttpClient(
 
     companion object {
         const val BUFFER_SIZE = 64 * 1024
+        const val UPLOAD_READ_TIMEOUT_MS = 600_000
 
         fun copyStreamWithProgress(
             input: InputStream,

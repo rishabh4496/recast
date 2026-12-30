@@ -3,7 +3,7 @@
     android:id="@+id/scanRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#FF000000">
+    android:background="@android:color/black">
 
     <com.journeyapps.barcodescanner.DecoratedBarcodeView
         android:id="@+id/barcodeView"
@@ -26,7 +26,7 @@
             android:gravity="center"
             android:lineSpacingExtra="2dp"
             android:text="@string/scan_hint"
-            android:textColor="#FFFFFFFF"
+            android:textColor="@android:color/white"
             android:textSize="15sp" />
 
         <LinearLayout

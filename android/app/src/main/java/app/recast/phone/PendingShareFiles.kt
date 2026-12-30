@@ -23,6 +23,9 @@ internal object PendingShareFiles {
                 output.fd.sync()
             }
             val destination = uniqueFile(directory, fileName)
+            if (destination.canonicalFile.parentFile != directory.canonicalFile) {
+                throw IOException("Shared file destination is outside the pending directory")
+            }
             if (!temporary.renameTo(destination)) throw IOException("Could not save shared file")
             return destination
         } catch (error: Exception) {

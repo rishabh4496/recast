@@ -18,7 +18,7 @@ data class RecastReleaseUpdate(
     val assetId: Long,
     val assetUrl: String,
     val assetSize: Long,
-    val sha256: String?,
+    val sha256: String,
     val releaseUrl: String,
     val releaseNotes: String
 )
@@ -33,7 +33,7 @@ class GitHubUpdater(private val context: Context) {
                 throw UpdateException("GitHub could not find a published release. Check that this token can read rishabh4496/recast.")
             }
             if (status !in 200..299) throw httpError(status)
-            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val body = connection.inputStream.use(GitHubUpdatePolicy::readReleaseJson)
             val release = JSONObject(body)
             val assets = release.optJSONArray("assets")
                 ?: throw UpdateException("The latest GitHub release has no assets.")
@@ -55,13 +55,13 @@ class GitHubUpdater(private val context: Context) {
             val assetId = apk.optLong("id", -1L)
             val assetUrl = apk.optString("url")
             val assetSize = apk.optLong("size", -1L)
-            if (assetId <= 0 || !assetUrl.startsWith("https://api.github.com/")) {
+            if (!GitHubUpdatePolicy.isAllowedAssetUrl(assetUrl, assetId)) {
                 throw UpdateException("GitHub returned an invalid Android APK asset.")
             }
             if (assetSize !in 1..MAX_APK_BYTES) throw UpdateException("The Android APK size is missing or too large.")
 
-            val digest = apk.optString("digest").takeIf { it.startsWith("sha256:", ignoreCase = true) }
-                ?.substringAfter(':')?.lowercase(Locale.ROOT)
+            val digest = GitHubUpdatePolicy.parseSha256(apk.optString("digest"))
+                ?: throw UpdateException("GitHub returned an invalid Android APK SHA-256 digest.")
             val releaseUrl = release.optString("html_url", "https://github.com/rishabh4496/recast/releases")
                 .takeIf { it.startsWith("https://github.com/rishabh4496/recast/") }
                 ?: "https://github.com/rishabh4496/recast/releases"
@@ -81,9 +81,20 @@ class GitHubUpdater(private val context: Context) {
     }
 
     fun download(update: RecastReleaseUpdate, token: String, onProgress: (Long, Long) -> Unit): File {
+        if (!GitHubUpdatePolicy.isAllowedAssetUrl(update.assetUrl, update.assetId)) {
+            throw UpdateException("GitHub returned an invalid Android APK asset.")
+        }
         val directory = File(context.cacheDir, "updates").apply { mkdirs() }
         val output = File(directory, "Recast-Android-${update.versionName}.apk")
         val partial = File(directory, "Recast-Android-${update.versionName}.download")
+        if (!GitHubUpdatePolicy.isConfinedUpdateFile(context.cacheDir, output) ||
+            partial.canonicalFile.parentFile?.equals(directory.canonicalFile) != true
+        ) {
+            throw UpdateException("The Android APK path is outside the update cache.")
+        }
+        if (GitHubUpdatePolicy.parseSha256("sha256:${update.sha256}") != update.sha256) {
+            throw UpdateException("The Android APK SHA-256 digest is invalid.")
+        }
         val connection = assetConnection(update.assetUrl, token)
         try {
             val status = connection.responseCode
@@ -111,7 +122,7 @@ class GitHubUpdater(private val context: Context) {
             }
             if (copied != update.assetSize) throw UpdateException("The Android APK download was incomplete. Try again.")
             val actualDigest = digest.digest().joinToString("") { "%02x".format(it) }
-            if (update.sha256 != null && !actualDigest.equals(update.sha256, ignoreCase = true)) {
+            if (actualDigest != update.sha256) {
                 throw UpdateException("The downloaded APK failed GitHub's SHA-256 check.")
             }
             if (output.exists() && !output.delete()) throw UpdateException("Could not replace the cached Android APK.")
@@ -170,9 +181,10 @@ class GitHubUpdater(private val context: Context) {
         if (location.isNullOrBlank()) throw UpdateException("GitHub did not provide the APK download location.")
         val redirected = URL(URL(address), location)
         val host = redirected.host.lowercase(Locale.ROOT)
-        val allowed = host == "github.com" || host.endsWith(".githubusercontent.com") ||
-            host == "amazonaws.com" || host.endsWith(".amazonaws.com")
-        if (redirected.protocol != "https" || !allowed) throw UpdateException("GitHub returned an unsafe APK download address.")
+        val allowed = GitHubUpdatePolicy.isAllowedRedirectHost(host)
+        if (redirected.protocol != "https" || redirected.userInfo != null || redirected.port !in listOf(-1, 443) || !allowed) {
+            throw UpdateException("GitHub returned an unsafe APK download address.")
+        }
         return (redirected.openConnection() as HttpsURLConnection).apply {
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS

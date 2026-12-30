@@ -16,8 +16,9 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 
 /**
@@ -28,6 +29,9 @@ class UploadService : Service() {
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var store: SecureStore
     private val runGates = ConcurrentHashMap<Int, UploadRunGate>()
+    private val requestIds = ConcurrentHashMap<Int, String>()
+    private val pendingStartIds = ConcurrentHashMap.newKeySet<Int>()
+    private val pendingFileStartIds = ConcurrentHashMap.newKeySet<Int>()
 
     override fun onCreate() {
         super.onCreate()
@@ -52,11 +56,16 @@ class UploadService : Service() {
 
         val usePendingFiles = intent?.getBooleanExtra(EXTRA_PENDING_FILES, false) == true
         val uris = if (usePendingFiles) emptyList() else extractUris(intent)
+        val requestId = intent?.getStringExtra(EXTRA_REQUEST_ID)?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString()
         val gate = UploadRunGate()
+        pendingStartIds.add(startId)
+        if (usePendingFiles) pendingFileStartIds.add(startId)
         runGates[startId] = gate
+        requestIds[startId] = requestId
 
         worker.execute {
-            runUpload(uris, usePendingFiles, startId, gate)
+            runUpload(uris, usePendingFiles, startId, requestId, gate)
         }
 
         return START_NOT_STICKY
@@ -64,28 +73,32 @@ class UploadService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         val gate = runGates[startId]
+        val requestId = requestIds[startId]
         if (gate?.claimTerminal() == true) {
             val message = getString(R.string.notif_upload_timeout_body)
             UploadTimeoutReport.send(
                 message = message,
                 notifyFailure = ::notifyFailure,
-                emitDone = { success, error -> emitDone(success, error) }
+                emitDone = { success, error -> requestId?.let { emitDone(it, success, error) } }
             )
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(startId)
+        runGates.remove(startId)
+        requestIds.remove(startId)
+        finishService(startId)
     }
 
     override fun onDestroy() {
         worker.shutdownNow()
+        pendingFileStartIds.clear()
+        pendingFilesActive.set(false)
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun runUpload(uris: List<Uri>, usePendingFiles: Boolean, startId: Int, gate: UploadRunGate) {
+    private fun runUpload(uris: List<Uri>, usePendingFiles: Boolean, startId: Int, requestId: String, gate: UploadRunGate) {
         runUploadTask(
-            task = { runUploadAttempt(uris, usePendingFiles, gate) },
+            task = { runUploadAttempt(uris, usePendingFiles, requestId, gate) },
             onFailure = { e ->
                 if (gate.claimTerminal()) {
                     val msg = when (e) {
@@ -99,22 +112,23 @@ class UploadService : Service() {
                         else -> getString(R.string.err_unreachable)
                     }
                     notifyFailure(msg)
-                    emitDone(false, msg)
+                    emitDone(requestId, false, msg)
                 }
             },
             finish = {
                 runGates.remove(startId, gate)
+                requestIds.remove(startId)
                 finishService(startId)
             }
         )
     }
 
-    private fun runUploadAttempt(uris: List<Uri>, usePendingFiles: Boolean, gate: UploadRunGate) {
+    private fun runUploadAttempt(uris: List<Uri>, usePendingFiles: Boolean, requestId: String, gate: UploadRunGate) {
         val config = store.loadConnection()
         if (config == null) {
             if (gate.claimTerminal()) {
                 notifyFailure(getString(R.string.err_auth_expired))
-                emitDone(false, getString(R.string.err_auth_expired))
+                emitDone(requestId, false, getString(R.string.err_auth_expired))
             }
             return
         }
@@ -135,7 +149,7 @@ class UploadService : Service() {
         }
 
         if (parts.isEmpty()) {
-            if (gate.claimTerminal()) emitDone(false, getString(R.string.share_no_files))
+            if (gate.claimTerminal()) emitDone(requestId, false, getString(R.string.share_no_files))
             return
         }
 
@@ -176,7 +190,7 @@ class UploadService : Service() {
                 .setAutoCancel(true)
                 .setContentIntent(Notifications.openMainIntent(this, openResults = false))
             Notifications.notifyIfAllowed(this, Notifications.ID_UPLOAD_DONE, doneBuilder)
-            emitDone(true, null)
+            emitDone(requestId, true, null)
         }
     }
 
@@ -248,8 +262,13 @@ class UploadService : Service() {
     }
 
     private fun finishService(startId: Int) {
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(startId)
+        pendingStartIds.remove(startId)
+        pendingFileStartIds.remove(startId)
+        if (pendingFileStartIds.isEmpty()) pendingFilesActive.set(false)
+        if (pendingStartIds.isEmpty()) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+        }
     }
 
     private fun extractUris(intent: Intent?): List<Uri> {
@@ -260,30 +279,33 @@ class UploadService : Service() {
             @Suppress("DEPRECATION")
             intent.getParcelableArrayListExtra(EXTRA_URIS)
         }
-        return list.orEmpty()
+        return ShareUriFilter.filter(list.orEmpty(), "$packageName.fileprovider")
     }
 
     companion object {
         private const val EXTRA_URIS = "uris"
         private const val EXTRA_PENDING_FILES = "pending_files"
+        private const val EXTRA_REQUEST_ID = "request_id"
+        private val pendingFilesActive = AtomicBoolean(false)
 
-        private val listeners = CopyOnWriteArraySet<(Boolean, String?) -> Unit>()
+        fun isPendingFilesUploadActive(): Boolean = pendingFilesActive.get()
 
-        fun addListener(listener: (Boolean, String?) -> Unit) {
-            listeners.add(listener)
+        fun addListener(requestId: String, listener: (String, Boolean, String?) -> Unit) {
+            UploadCompletionRegistry.addListener(requestId, listener)
         }
 
-        fun removeListener(listener: (Boolean, String?) -> Unit) {
-            listeners.remove(listener)
+        fun removeListener(requestId: String, listener: (String, Boolean, String?) -> Unit) {
+            UploadCompletionRegistry.removeListener(requestId, listener)
         }
 
-        private fun emitDone(success: Boolean, error: String?) {
-            listeners.forEach { it(success, error) }
+        private fun emitDone(requestId: String, success: Boolean, error: String?) {
+            UploadCompletionRegistry.complete(requestId, success, error)
         }
 
-        fun startForUris(context: Context, uris: List<Uri>) {
+        fun startForUris(context: Context, uris: List<Uri>, requestId: String = UUID.randomUUID().toString()): String {
             val intent = Intent(context, UploadService::class.java).apply {
                 putParcelableArrayListExtra(EXTRA_URIS, ArrayList(uris))
+                putExtra(EXTRA_REQUEST_ID, requestId)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 if (uris.isNotEmpty()) {
                     val clip = ClipData.newRawUri("recast_upload", uris[0])
@@ -294,13 +316,22 @@ class UploadService : Service() {
                 }
             }
             ContextCompat.startForegroundService(context, intent)
+            return requestId
         }
 
-        fun startForPendingFiles(context: Context) {
+        fun startForPendingFiles(context: Context, requestId: String = UUID.randomUUID().toString()): String {
+            if (!pendingFilesActive.compareAndSet(false, true)) return ""
             val intent = Intent(context, UploadService::class.java).apply {
                 putExtra(EXTRA_PENDING_FILES, true)
+                putExtra(EXTRA_REQUEST_ID, requestId)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (error: Exception) {
+                pendingFilesActive.set(false)
+                throw error
+            }
+            return requestId
         }
     }
 }

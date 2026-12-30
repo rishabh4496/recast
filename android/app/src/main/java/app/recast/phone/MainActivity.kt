@@ -27,6 +27,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.WebStorage
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -46,6 +47,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -72,6 +74,8 @@ class MainActivity : AppCompatActivity() {
     private var updateCheckRunning = false
     private var launchUpdateCheckStarted = false
     private var pendingUpdateInstall: File? = null
+    private var pendingSharesDialog: AlertDialog? = null
+    private var forgettingConnection = false
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingPhotoUri: Uri? = null
@@ -230,6 +234,7 @@ class MainActivity : AppCompatActivity() {
             webView.onResume()
         }
         resumePendingUpdateInstall()
+        maybeOfferPendingShareRetry()
     }
 
     override fun onPause() {
@@ -266,7 +271,7 @@ class MainActivity : AppCompatActivity() {
             databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
-            allowContentAccess = true
+            allowContentAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             setSupportMultipleWindows(false)
             builtInZoomControls = false
@@ -359,6 +364,16 @@ class MainActivity : AppCompatActivity() {
                     forgetAndReconnect(getString(R.string.err_auth_expired))
                 }
             }
+
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                if (view === webView) {
+                    recoverWebView(view)
+                } else {
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    view.destroy()
+                }
+                return true
+            }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -423,16 +438,14 @@ class MainActivity : AppCompatActivity() {
      */
     private fun ensureSessionCookie(config: ConnectionConfig, onReady: () -> Unit) {
         val cm = CookieManager.getInstance()
-        val existing = cm.getCookie(config.origin.baseUrl).orEmpty()
-        if (existing.contains("__Host-recast=")) {
+        if (SessionCookie.matches(cm.getCookie(config.origin.baseUrl), config.token)) {
             onReady()
             return
         }
-        val cookieValue = "__Host-recast=${config.token}; Path=/; Secure; HttpOnly; SameSite=Strict"
-        cm.setCookie(config.origin.baseUrl, cookieValue) {
+        cm.setCookie(config.origin.baseUrl, SessionCookie.value(config.token)) { accepted ->
             cm.flush()
             runOnUiThread {
-                if (!isFinishing && !isDestroyed) onReady()
+                if (accepted && !isFinishing && !isDestroyed) onReady()
             }
         }
     }
@@ -565,20 +578,8 @@ class MainActivity : AppCompatActivity() {
         if (launchUpdateCheckStarted || isFinishing || isDestroyed) return
         launchUpdateCheckStarted = true
         val token = store.loadGitHubToken()
-        if (token.isNullOrBlank()) {
-            if (!store.hasDismissedUpdateSetup()) showUpdateSetupPrompt()
-            return
-        }
+        if (token.isNullOrBlank()) return
         checkForAppUpdates(token, manual = false)
-    }
-
-    private fun showUpdateSetupPrompt() {
-        AlertDialog.Builder(this)
-            .setTitle("Keep Recast up to date")
-            .setMessage("Recast can check your private GitHub releases when the app opens. Add a fine-grained token with Contents: read-only access once; it is encrypted on this phone.")
-            .setPositiveButton("Set up updates") { _, _ -> showGitHubTokenDialog() }
-            .setNegativeButton("Not now") { _, _ -> store.dismissUpdateSetup() }
-            .show()
     }
 
     private fun showUpdateSettingsDialog() {
@@ -587,20 +588,20 @@ class MainActivity : AppCompatActivity() {
             return
         }
         AlertDialog.Builder(this)
-            .setTitle("Android app updates")
-            .setItems(arrayOf("Check GitHub now", "Change GitHub token", "Remove saved token")) { _, which ->
+            .setTitle(R.string.update_settings_title)
+            .setItems(resources.getStringArray(R.array.update_settings_actions)) { _, which ->
                 when (which) {
                     0 -> store.loadGitHubToken()?.let { checkForAppUpdates(it, manual = true) }
                     1 -> showGitHubTokenDialog()
                     2 -> AlertDialog.Builder(this)
-                        .setTitle("Remove update access?")
-                        .setMessage("Recast will stop checking your private GitHub releases on this phone. You can add a token again from Settings.")
-                        .setNegativeButton("Cancel", null)
-                        .setPositiveButton("Remove token") { _, _ -> store.clearGitHubToken() }
+                        .setTitle(R.string.update_remove_title)
+                        .setMessage(R.string.update_remove_message)
+                        .setNegativeButton(R.string.cancel, null)
+                        .setPositiveButton(R.string.update_remove_button) { _, _ -> store.clearGitHubToken() }
                         .show()
                 }
             }
-            .setNegativeButton("Close", null)
+            .setNegativeButton(R.string.close, null)
             .show()
     }
 
@@ -610,11 +611,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(24), dp(4), dp(24), 0)
         }
         content.addView(TextView(this).apply {
-            text = "Create a fine-grained personal access token for rishabh4496/recast. Select only Contents: read-only. Recast uses it only to check and download Android APKs from Releases."
+            text = getString(R.string.update_token_help)
             textSize = 14f
         })
         val input = EditText(this).apply {
-            hint = "GitHub token"
+            hint = getString(R.string.update_token_hint)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine(true)
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
@@ -631,23 +632,23 @@ class MainActivity : AppCompatActivity() {
         content.addView(status)
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Set up GitHub updates")
+            .setTitle(R.string.update_token_title)
             .setView(content)
-            .setNegativeButton("Cancel", null)
-            .setNeutralButton("Create token") { _, _ -> openExternal(Uri.parse(GITHUB_TOKEN_SETTINGS_URL)) }
-            .setPositiveButton("Check and save", null)
+            .setNegativeButton(R.string.cancel, null)
+            .setNeutralButton(R.string.update_create_token) { _, _ -> openExternal(Uri.parse(GITHUB_TOKEN_SETTINGS_URL)) }
+            .setPositiveButton(R.string.update_check_save, null)
             .create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val token = input.text.toString().trim()
                 if (token.isBlank()) {
-                    status.text = "Paste your read-only GitHub token first."
+                    status.setText(R.string.update_token_required)
                     status.visibility = View.VISIBLE
                     return@setOnClickListener
                 }
                 val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 button.isEnabled = false
-                status.text = "Checking GitHub access…"
+                status.setText(R.string.update_checking_access)
                 status.visibility = View.VISIBLE
                 updateIo.execute {
                     val result = runCatching { GitHubUpdater(this).check(token) }
@@ -656,7 +657,7 @@ class MainActivity : AppCompatActivity() {
                         button.isEnabled = true
                         val update = result.getOrNull()
                         if (result.isFailure) {
-                            status.text = result.exceptionOrNull()?.message ?: "Could not check GitHub access."
+                            status.text = result.exceptionOrNull()?.message ?: getString(R.string.update_check_failed)
                             status.visibility = View.VISIBLE
                             return@runOnUiThread
                         }
@@ -666,7 +667,7 @@ class MainActivity : AppCompatActivity() {
                         if (update != null) {
                             showAvailableUpdate(update)
                         } else {
-                            Toast.makeText(this, "Update checks are on. Recast is up to date.", Toast.LENGTH_LONG).show()
+                            Toast.makeText(this, R.string.update_checks_enabled, Toast.LENGTH_LONG).show()
                         }
                     }
                 }
@@ -678,7 +679,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkForAppUpdates(token: String, manual: Boolean) {
         if (updateCheckRunning) {
-            if (manual) Toast.makeText(this, "An update check is already running.", Toast.LENGTH_SHORT).show()
+            if (manual) Toast.makeText(this, R.string.update_check_running, Toast.LENGTH_SHORT).show()
             return
         }
         updateCheckRunning = true
@@ -689,19 +690,19 @@ class MainActivity : AppCompatActivity() {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val update = result.getOrNull()
                 if (result.isFailure) {
-                    val error = result.exceptionOrNull()?.message ?: "Could not check GitHub for updates."
+                    val error = result.exceptionOrNull()?.message ?: getString(R.string.update_check_error)
                     if (manual || error.startsWith("GitHub rejected") || error.startsWith("GitHub denied")) {
                         AlertDialog.Builder(this)
-                            .setTitle("Could not check for updates")
+                            .setTitle(R.string.update_check_failed_title)
                             .setMessage(error)
-                            .setPositiveButton("Change token") { _, _ -> showGitHubTokenDialog() }
-                            .setNegativeButton("Close", null)
+                            .setPositiveButton(R.string.update_change_token) { _, _ -> showGitHubTokenDialog() }
+                            .setNegativeButton(R.string.close, null)
                             .show()
                     }
                     return@runOnUiThread
                 }
                 if (update == null) {
-                    if (manual) Toast.makeText(this, "Recast is up to date.", Toast.LENGTH_LONG).show()
+                    if (manual) Toast.makeText(this, R.string.update_up_to_date, Toast.LENGTH_LONG).show()
                 } else {
                     showAvailableUpdate(update)
                 }
@@ -712,15 +713,15 @@ class MainActivity : AppCompatActivity() {
     private fun showAvailableUpdate(update: RecastReleaseUpdate) {
         val notes = update.releaseNotes.trim().take(1400)
         val detail = buildString {
-            append("Version ${update.versionName} is available (you have ${BuildConfig.VERSION_NAME}).")
+            append(getString(R.string.update_available_message, update.versionName, BuildConfig.VERSION_NAME))
             if (notes.isNotBlank()) append("\n\n").append(notes)
-            append("\n\nRecast downloads the APK, checks GitHub's SHA-256 when available, and asks Android to install it over the current app.")
+            append("\n\n").append(getString(R.string.update_available_security))
         }
         AlertDialog.Builder(this)
-            .setTitle("Recast update available")
+            .setTitle(R.string.update_available_title)
             .setMessage(detail)
-            .setPositiveButton("Download and update") { _, _ -> downloadAndInstallUpdate(update) }
-            .setNegativeButton("Later", null)
+            .setPositiveButton(R.string.update_download_button) { _, _ -> downloadAndInstallUpdate(update) }
+            .setNegativeButton(R.string.later, null)
             .show()
     }
 
@@ -734,12 +735,12 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(4), dp(24), dp(8))
         }
-        val label = TextView(this).apply { text = "Downloading ${update.assetName}…"; textSize = 14f }
+        val label = TextView(this).apply { text = getString(R.string.update_downloading, update.assetName); textSize = 14f }
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
         content.addView(label)
         content.addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)).apply { topMargin = dp(12) })
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Downloading Recast update")
+            .setTitle(R.string.update_downloading_title)
             .setView(content)
             .setCancelable(false)
             .create()
@@ -751,16 +752,20 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         if (dialog.isShowing) {
                             progress.progress = ((copied * 1000L) / total.coerceAtLeast(1L)).toInt().coerceIn(0, 1000)
-                            label.text = "Downloading ${update.assetName}… ${((copied * 100L) / total.coerceAtLeast(1L)).toInt()}%"
+                            label.text = getString(
+                                R.string.update_downloading_percent,
+                                update.assetName,
+                                ((copied * 100L) / total.coerceAtLeast(1L)).toInt()
+                            )
                         }
                     }
                 }
                 val downloaded = updater.inspectApk(file)
                 val installed = updater.installedMetadata()
-                if (downloaded.versionName != update.versionName) throw IllegalStateException("The APK version does not match its GitHub release filename.")
-                if (downloaded.versionCode <= installed.versionCode) throw IllegalStateException("This APK does not have a newer Android version code.")
+                if (downloaded.versionName != update.versionName) throw IllegalStateException(getString(R.string.update_wrong_version))
+                if (downloaded.versionCode <= installed.versionCode) throw IllegalStateException(getString(R.string.update_not_newer))
                 if (downloaded.signerDigests.isEmpty() || downloaded.signerDigests != installed.signerDigests) {
-                    throw IllegalStateException("This APK was not signed with the key used by the installed Recast app. The current app was left unchanged.")
+                    throw IllegalStateException(getString(R.string.update_signer_mismatch))
                 }
                 file
             }
@@ -770,9 +775,9 @@ class MainActivity : AppCompatActivity() {
                 val file = result.getOrNull()
                 if (file == null) {
                     AlertDialog.Builder(this)
-                        .setTitle("Update download failed")
-                        .setMessage(result.exceptionOrNull()?.message ?: "Could not download the APK.")
-                        .setPositiveButton("Close", null)
+                        .setTitle(R.string.update_download_failed_title)
+                        .setMessage(result.exceptionOrNull()?.message ?: getString(R.string.update_download_failed))
+                        .setPositiveButton(R.string.close, null)
                         .show()
                 } else {
                     installDownloadedUpdate(file)
@@ -786,13 +791,13 @@ class MainActivity : AppCompatActivity() {
             pendingUpdateInstall = file
             store.savePendingUpdateApk(file.absolutePath)
             AlertDialog.Builder(this)
-                .setTitle("Allow Recast to install updates")
-                .setMessage("Android needs your approval for apps installed outside Google Play. Allow Recast to install this update, then the Android installer will ask you to confirm it.")
-                .setPositiveButton("Open install access") { _, _ ->
+                .setTitle(R.string.update_install_access_title)
+                .setMessage(R.string.update_install_access_message)
+                .setPositiveButton(R.string.update_open_install_access) { _, _ ->
                     val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
                     startActivity(intent)
                 }
-                .setNegativeButton("Later") { _, _ ->
+                .setNegativeButton(R.string.later) { _, _ ->
                     pendingUpdateInstall = null
                     store.savePendingUpdateApk(null)
                 }
@@ -804,9 +809,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun resumePendingUpdateInstall() {
         val file = pendingUpdateInstall ?: store.loadPendingUpdateApk()?.also { pendingUpdateInstall = it } ?: return
-        if (!file.isFile) {
+        if (!file.isFile || !GitHubUpdatePolicy.isConfinedUpdateFile(cacheDir, file)) {
             pendingUpdateInstall = null
             store.savePendingUpdateApk(null)
+            return
+        }
+        try {
+            val updater = GitHubUpdater(this)
+            val downloaded = updater.inspectApk(file)
+            val installed = updater.installedMetadata()
+            if (downloaded.versionCode <= installed.versionCode || !GitHubUpdatePolicy.signerMatches(downloaded, installed)) {
+                throw IllegalStateException(getString(R.string.update_cached_invalid))
+            }
+        } catch (_: Exception) {
+            file.delete()
+            pendingUpdateInstall = null
+            store.savePendingUpdateApk(null)
+            Toast.makeText(this, R.string.update_cached_invalid, Toast.LENGTH_LONG).show()
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
@@ -830,9 +849,9 @@ class MainActivity : AppCompatActivity() {
             startActivity(install)
         } catch (error: Exception) {
             AlertDialog.Builder(this)
-                .setTitle("Could not open Android installer")
+                .setTitle(R.string.update_installer_failed_title)
                 .setMessage(packageInstallerFailureMessage(error.message))
-                .setPositiveButton("Close", null)
+                .setPositiveButton(R.string.close, null)
                 .show()
         }
     }
@@ -863,12 +882,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun forgetAndReconnect(message: String? = null) {
+        if (forgettingConnection) return
+        forgettingConnection = true
         JobMonitorService.stop(this)
         store.clearConnection()
         connection = null
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().flush()
-        openConnectScreen(message)
+        if (::webView.isInitialized) {
+            webView.clearCache(true)
+            webView.clearHistory()
+            webView.clearFormData()
+        }
+        WebStorage.getInstance().deleteAllData()
+        File(cacheDir, "shared").deleteRecursively()
+        File(cacheDir, "camera").deleteRecursively()
+        CookieManager.getInstance().removeAllCookies {
+            CookieManager.getInstance().flush()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) openConnectScreen(message)
+            }
+        }
     }
 
     private fun openConnectScreen(message: String? = null) {
@@ -883,6 +915,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openExternal(uri: Uri) {
+        if (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https")) return
         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
         }
@@ -891,6 +924,56 @@ class MainActivity : AppCompatActivity() {
         } catch (_: ActivityNotFoundException) {
             Toast.makeText(this, R.string.external_open_failed, Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun recoverWebView(crashed: WebView) {
+        if (customView != null) exitFullscreenVideo()
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
+        if (::bridge.isInitialized) bridge.shutdown()
+        crashed.removeJavascriptInterface(JS_INTERFACE_NAME)
+        val parent = (crashed.parent as? ViewGroup) ?: rootLayout
+        val childIndex = parent.indexOfChild(crashed)
+        val index = if (childIndex >= 0) childIndex else 0
+        val layoutParams = crashed.layoutParams
+        parent.removeView(crashed)
+        crashed.destroy()
+
+        val replacement = WebView(this).apply {
+            id = R.id.webView
+        }
+        webView = replacement
+        parent.addView(
+            replacement,
+            index.coerceAtLeast(0),
+            layoutParams ?: FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        configureWebView()
+        hideErrorOverlay()
+        loadStartPage()
+    }
+
+    private fun maybeOfferPendingShareRetry() {
+        if (pendingSharesDialog?.isShowing == true || isFinishing || isDestroyed || UploadService.isPendingFilesUploadActive()) return
+        val count = store.getPendingSharedFiles().size
+        if (count == 0) return
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.pending_share_retry_title)
+            .setMessage(resources.getQuantityString(R.plurals.pending_share_retry_message, count, count))
+            .setPositiveButton(R.string.pending_share_retry_send) { _, _ ->
+                try {
+                    UploadService.startForPendingFiles(this)
+                } catch (_: IllegalStateException) {
+                    Toast.makeText(this, R.string.pending_share_retry_failed, Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton(R.string.pending_share_retry_later, null)
+            .create()
+        pendingSharesDialog = dialog
+        dialog.setOnDismissListener {
+            if (pendingSharesDialog === dialog) pendingSharesDialog = null
+        }
+        dialog.show()
     }
 
     /** Follows the page while it shows, and the phone while one of our own screens does. */

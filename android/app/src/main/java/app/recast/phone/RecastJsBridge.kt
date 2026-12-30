@@ -16,7 +16,11 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Exposed as `window.RecastApp` inside the WebView.
@@ -34,7 +38,7 @@ class RecastJsBridge(
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val io = Executors.newCachedThreadPool()
+    private val io = ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(16))
 
     @JavascriptInterface
     fun save(url: String?, name: String?) {
@@ -106,13 +110,19 @@ class RecastJsBridge(
         io.shutdownNow()
     }
 
+    internal fun isCurrentPageTrusted(): Boolean = trustedConfigForCurrentPage() != null
+
     private fun runIfPageTrusted(action: (ConnectionConfig) -> Unit) {
         mainHandler.post {
-            val config = configProvider() ?: return@post
-            val currentUrl = webView.url ?: return@post
-            if (!Pinning.isSameOrigin(currentUrl, config.origin)) return@post
+            val config = trustedConfigForCurrentPage() ?: return@post
             action(config)
         }
+    }
+
+    private fun trustedConfigForCurrentPage(): ConnectionConfig? {
+        val config = configProvider() ?: return null
+        val currentUrl = webView.url ?: return null
+        return config.takeIf { Pinning.isSameOrigin(currentUrl, it.origin) }
     }
 
     private fun startSave(config: ConnectionConfig, url: String, fileName: String) {
@@ -126,9 +136,19 @@ class RecastJsBridge(
             .setProgress(0, 0, true)
         Notifications.notifyIfAllowed(appContext, notifId, builder)
 
-        io.execute {
+        executeIo(
+            onRejected = {
+                val failed = NotificationCompat.Builder(appContext, Notifications.CHANNEL_DOWNLOADS)
+                    .setSmallIcon(R.drawable.ic_stat_recast)
+                    .setContentTitle(appContext.getString(R.string.notif_save_failed, fileName))
+                    .setContentText(appContext.getString(R.string.notif_save_failed_body))
+                    .setAutoCancel(true)
+                Notifications.notifyIfAllowed(appContext, notifId, failed)
+            }
+        ) {
             val resolver = appContext.contentResolver
             var insertedUri: android.net.Uri? = null
+            var published = false
             try {
                 val client = RecastHttpClient(config.origin, config.fingerprintHex, config.token)
                 val download = client.openDownload(url)
@@ -163,7 +183,10 @@ class RecastJsBridge(
                     val doneValues = ContentValues().apply {
                         put(MediaStore.MediaColumns.IS_PENDING, 0)
                     }
-                    resolver.update(insertedUri, doneValues, null, null)
+                    if (resolver.update(insertedUri, doneValues, null, null) <= 0) {
+                        throw IllegalStateException("Could not finish MediaStore entry")
+                    }
+                    published = true
 
                     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(insertedUri, mime)
@@ -186,12 +209,6 @@ class RecastJsBridge(
                     download.close()
                 }
             } catch (_: Exception) {
-                insertedUri?.let {
-                    try {
-                        resolver.delete(it, null, null)
-                    } catch (_: Exception) {
-                    }
-                }
                 val failBuilder = NotificationCompat.Builder(appContext, Notifications.CHANNEL_DOWNLOADS)
                     .setSmallIcon(R.drawable.ic_stat_recast)
                     .setContentTitle(appContext.getString(R.string.notif_save_failed, fileName))
@@ -199,17 +216,26 @@ class RecastJsBridge(
                     .setAutoCancel(true)
                     .setOngoing(false)
                 Notifications.notifyIfAllowed(appContext, notifId, failBuilder)
+            } finally {
+                if (!published) insertedUri?.let {
+                    try {
+                        resolver.delete(it, null, null)
+                    } catch (_: Exception) {
+                    }
+                }
             }
         }
     }
 
     private fun startShare(config: ConnectionConfig, url: String, fileName: String) {
         Toast.makeText(appContext, R.string.share_preparing, Toast.LENGTH_SHORT).show()
-        io.execute {
+        executeIo(onRejected = { Toast.makeText(appContext, R.string.share_failed, Toast.LENGTH_SHORT).show() }) {
             val sharedDir = File(appContext.cacheDir, "shared").apply { mkdirs() }
             cleanupOldSharedFiles(sharedDir)
-            val targetFile = File(sharedDir, fileName)
+            val shareDir = File(sharedDir, UUID.randomUUID().toString())
+            val targetFile = File(shareDir, fileName)
             try {
+                if (!shareDir.mkdirs()) throw IllegalStateException("Could not create share directory")
                 val client = RecastHttpClient(config.origin, config.fingerprintHex, config.token)
                 val download = client.openDownload(url)
                 val mime: String
@@ -236,11 +262,12 @@ class RecastJsBridge(
                     try {
                         context.startActivity(chooser)
                     } catch (_: Exception) {
+                        shareDir.deleteRecursively()
                         Toast.makeText(appContext, R.string.share_failed, Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (_: Exception) {
-                targetFile.delete()
+                shareDir.deleteRecursively()
                 mainHandler.post {
                     Toast.makeText(appContext, R.string.share_failed, Toast.LENGTH_SHORT).show()
                 }
@@ -281,9 +308,17 @@ class RecastJsBridge(
     private fun cleanupOldSharedFiles(dir: File) {
         val cutoff = System.currentTimeMillis() - 6 * 60 * 60 * 1000L
         dir.listFiles()?.forEach { file ->
-            if (file.isFile && file.lastModified() < cutoff) {
-                file.delete()
+            if (file.lastModified() < cutoff) {
+                if (file.isDirectory) file.deleteRecursively() else file.delete()
             }
+        }
+    }
+
+    private fun executeIo(onRejected: () -> Unit, task: () -> Unit) {
+        try {
+            io.execute(task)
+        } catch (_: RejectedExecutionException) {
+            onRejected()
         }
     }
 }

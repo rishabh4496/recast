@@ -21,6 +21,8 @@ import java.util.concurrent.Executors
 import javax.net.ssl.SSLException
 
 class ConnectActivity : AppCompatActivity() {
+    private enum class ScreenMode { SCAN, MANUAL, FINGERPRINT, BUSY }
+
     private lateinit var store: SecureStore
     private val io = Executors.newSingleThreadExecutor()
 
@@ -45,6 +47,7 @@ class ConnectActivity : AppCompatActivity() {
     private var pendingManualOrigin: Origin? = null
     private var pendingManualCode: String? = null
     private var pendingManualFp: String? = null
+    private var screenMode = ScreenMode.SCAN
 
     private val scanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -70,7 +73,8 @@ class ConnectActivity : AppCompatActivity() {
         applyBarAppearance()
 
         store = SecureStore(this)
-        updateAddressMode = intent.getBooleanExtra(EXTRA_UPDATE_ADDRESS, false)
+        updateAddressMode = savedInstanceState?.getBoolean(STATE_UPDATE_ADDRESS)
+            ?: intent.getBooleanExtra(EXTRA_UPDATE_ADDRESS, false)
 
         val root = findViewById<ScrollView>(R.id.connectRoot)
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
@@ -149,7 +153,49 @@ class ConnectActivity : AppCompatActivity() {
         }
 
         intent.getStringExtra(EXTRA_MESSAGE)?.takeIf { it.isNotBlank() }?.let { showError(it) }
+        if (savedInstanceState != null) restoreScreenState(savedInstanceState)
         refreshPendingBanner()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_UPDATE_ADDRESS, updateAddressMode)
+        outState.putString(STATE_SCREEN_MODE, screenMode.name)
+        outState.putString(STATE_ADDRESS, addressInput.text?.toString())
+        outState.putString(STATE_CODE, codeInput.text?.toString())
+        outState.putString(STATE_PENDING_HOST, pendingManualOrigin?.host)
+        outState.putInt(STATE_PENDING_PORT, pendingManualOrigin?.port ?: -1)
+        outState.putString(STATE_PENDING_CODE, pendingManualCode)
+        outState.putString(STATE_PENDING_FINGERPRINT, pendingManualFp)
+        outState.putString(STATE_ERROR_TEXT, errorBanner.text?.toString())
+        outState.putBoolean(STATE_ERROR_VISIBLE, errorBanner.visibility == View.VISIBLE)
+    }
+
+    private fun restoreScreenState(state: Bundle) {
+        addressInput.setText(state.getString(STATE_ADDRESS).orEmpty())
+        codeInput.setText(state.getString(STATE_CODE).orEmpty())
+        val host = state.getString(STATE_PENDING_HOST)
+        val port = state.getInt(STATE_PENDING_PORT, -1)
+        pendingManualOrigin = if (host != null && port in 1..65535) Origin(host, port) else null
+        pendingManualCode = state.getString(STATE_PENDING_CODE)
+        pendingManualFp = state.getString(STATE_PENDING_FINGERPRINT)
+        pendingManualFp?.let { fingerprint ->
+            fingerprintShort.text = Pinning.formatFingerprintShort(fingerprint)
+            fingerprintFull.text = Pinning.formatFingerprintFull(fingerprint)
+        }
+        when (runCatching { ScreenMode.valueOf(state.getString(STATE_SCREEN_MODE).orEmpty()) }.getOrNull()) {
+            ScreenMode.SCAN -> showScanMode()
+            ScreenMode.MANUAL, ScreenMode.BUSY -> showManualMode()
+            ScreenMode.FINGERPRINT -> if (pendingManualOrigin != null && pendingManualCode != null && pendingManualFp != null) {
+                showFingerprintMode()
+            } else {
+                showManualMode()
+            }
+            null -> showManualMode()
+        }
+        if (state.getBoolean(STATE_ERROR_VISIBLE)) {
+            showError(state.getString(STATE_ERROR_TEXT).orEmpty())
+        }
     }
 
     override fun onResume() {
@@ -334,6 +380,7 @@ class ConnectActivity : AppCompatActivity() {
     }
 
     private fun showScanMode() {
+        screenMode = ScreenMode.SCAN
         busySection.visibility = View.GONE
         manualSection.visibility = View.GONE
         fingerprintSection.visibility = View.GONE
@@ -341,6 +388,7 @@ class ConnectActivity : AppCompatActivity() {
     }
 
     private fun showManualMode() {
+        screenMode = ScreenMode.MANUAL
         busySection.visibility = View.GONE
         scanSection.visibility = View.GONE
         fingerprintSection.visibility = View.GONE
@@ -348,6 +396,7 @@ class ConnectActivity : AppCompatActivity() {
     }
 
     private fun showFingerprintMode() {
+        screenMode = ScreenMode.FINGERPRINT
         busySection.visibility = View.GONE
         scanSection.visibility = View.GONE
         manualSection.visibility = View.GONE
@@ -355,6 +404,7 @@ class ConnectActivity : AppCompatActivity() {
     }
 
     private fun setBusy(label: String) {
+        screenMode = ScreenMode.BUSY
         scanSection.visibility = View.GONE
         manualSection.visibility = View.GONE
         fingerprintSection.visibility = View.GONE
@@ -395,5 +445,15 @@ class ConnectActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_UPDATE_ADDRESS = "update_address"
         const val EXTRA_MESSAGE = "message"
+        private const val STATE_UPDATE_ADDRESS = "connect_update_address"
+        private const val STATE_SCREEN_MODE = "connect_screen_mode"
+        private const val STATE_ADDRESS = "connect_address"
+        private const val STATE_CODE = "connect_code"
+        private const val STATE_PENDING_HOST = "connect_pending_host"
+        private const val STATE_PENDING_PORT = "connect_pending_port"
+        private const val STATE_PENDING_CODE = "connect_pending_code"
+        private const val STATE_PENDING_FINGERPRINT = "connect_pending_fingerprint"
+        private const val STATE_ERROR_TEXT = "connect_error_text"
+        private const val STATE_ERROR_VISIBLE = "connect_error_visible"
     }
 }

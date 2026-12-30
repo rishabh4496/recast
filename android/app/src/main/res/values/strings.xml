@@ -4,7 +4,7 @@
 
     <!-- Connect screen -->
     <string name="connect_title">Connect to your computer</string>
-    <string name="connect_subtitle">Open Recast on your computer, go to Settings, and turn on phone access.</string>
+    <string name="connect_subtitle">In Recast on your computer, open Settings and turn on phone access.</string>
     <string name="connect_update_title">Update computer address</string>
     <string name="connect_update_subtitle">Your computer\'s address changed. Enter the new address below. Its security key stays pinned.</string>
     <string name="connect_scan">Scan the code</string>
@@ -26,7 +26,7 @@
 
     <!-- Fingerprint confirmation -->
     <string name="fp_title">Check this security key</string>
-    <string name="fp_body">Compare the start and end below with the fingerprint shown in Recast\'s settings on your computer. Only continue if they match.</string>
+    <string name="fp_body">Compare the fingerprints shown here and in Recast\'s computer settings. Continue only if they match.</string>
     <string name="fp_full_label">Full fingerprint</string>
     <string name="fp_trust">They match, connect</string>
     <string name="fp_reject">Cancel</string>
@@ -35,24 +35,24 @@
     <string name="err_invalid_qr">That QR code is not a Recast pairing code.</string>
     <string name="err_invalid_address">Enter a valid HTTPS address, like 192.168.1.5:8601.</string>
     <string name="err_missing_code">Enter the pairing code shown on your computer.</string>
-    <string name="err_unreachable">Could not reach your computer. Check that you are on the same Wi-Fi, Recast is running, and Windows Firewall allows port 8601.</string>
+    <string name="err_unreachable">Could not reach your computer. Check your Wi-Fi, Recast, and Windows Firewall on port 8601.</string>
     <string name="err_pin_mismatch">This computer\'s security key does not match the one you paired with. It may be a different computer or a new certificate.</string>
     <string name="err_pair_failed">Could not connect: %1$s</string>
-    <string name="err_bad_code">The pairing code was not accepted. It may have expired.</string>
-    <string name="err_auth_expired">This phone\'s access was removed on the computer. Connect again with a new code.</string>
+    <string name="err_bad_code">Your computer did not accept the pairing code. It may have expired.</string>
+    <string name="err_auth_expired">The computer removed this phone\'s access. Connect again with a new code.</string>
 
     <!-- Scanner screen -->
     <string name="scan_hint">Point the camera at the QR code in Recast\'s settings on your computer.</string>
     <string name="scan_cancel">Close</string>
     <string name="scan_manual">Type it instead</string>
-    <string name="scan_permission_denied">Camera permission is needed to scan the QR code. You can also type the address and code by hand.</string>
+    <string name="scan_permission_denied">Allow camera access to scan the QR code. Or enter the address and code by hand.</string>
 
     <!-- Main screen & unreachable -->
     <string name="unreachable_title">Computer not reachable</string>
     <string name="unreachable_body">Recast could not reach %1$s.</string>
-    <string name="unreachable_hint">Make sure:\n• Your phone is on the same Wi-Fi as your computer.\n• Recast is running on your computer.\n• Windows Firewall allows Recast on your private network.</string>
+    <string name="unreachable_hint">Check:\n• Use the same Wi-Fi on your phone and computer.\n• Keep Recast running on your computer.\n• Allow Recast through Windows Firewall on your private network.</string>
     <string name="unreachable_ssl_title">Security key changed</string>
-    <string name="unreachable_ssl_body">The computer at %1$s showed a different security key than the one this phone expects. Connection blocked for safety.</string>
+    <string name="unreachable_ssl_body">The computer at %1$s showed a different security key. This phone blocked the connection.</string>
     <string name="unreachable_retry">Try again</string>
     <string name="unreachable_change_address">Address changed</string>
     <string name="unreachable_reconnect">Connect again</string>
@@ -68,9 +68,9 @@
 
     <!-- Share receiver -->
     <string name="share_sending_title">Sending to Recast…</string>
-    <string name="share_no_files">No photos or videos were found to send.</string>
-    <string name="share_saved_for_later">Connect to your computer first. Your files are kept and will send right after.</string>
-    <string name="share_partially_saved_for_later">Saved %1$d of %2$d files. Connect to send the saved files; share the rest again.</string>
+    <string name="share_no_files">No photos or videos are available to send.</string>
+    <string name="share_saved_for_later">Connect to your computer. Recast will send these files when it connects.</string>
+    <string name="share_partially_saved_for_later">Saved %1$d of %2$d files. Connect to send them, then share the rest again.</string>
     <string name="share_copy_failed">Could not read one of the shared files.</string>
     <string name="share_confirm_title">Send to Recast?</string>
     <string name="share_save_title">Save for later?</string>
@@ -100,7 +100,7 @@
     <string name="notif_save_failed_body">Check that your computer is reachable and try again.</string>
 
     <string name="notif_uploading">Sending to Recast (%1$d of %2$d)</string>
-    <string name="notif_uploading_file">%1$s — %2$d%%</string>
+    <string name="notif_uploading_file">%1$s: %2$d%%</string>
     <string name="notif_uploading_file_unknown">%1$s</string>
     <string name="notif_upload_done_one">Sent 1 file to Recast</string>
     <string name="notif_upload_done_many">Sent %1$d files to Recast</string>
@@ -121,4 +121,60 @@
     <string name="notif_job_timeout_body">Open Recast to check progress.</string>
     <string name="notif_job_lost_title">Lost touch with your computer</string>
     <string name="notif_job_lost_body">Open Recast to check your swaps.</string>
+
+    <!-- Android app updates -->
+    <string name="cancel">Cancel</string>
+    <string name="close">Close</string>
+    <string name="later">Later</string>
+    <string name="update_settings_title">Android app updates</string>
+    <string name="update_remove_title">Remove update access?</string>
+    <string name="update_remove_message">Recast will stop checking your private GitHub releases on this phone. Add a token again in Settings.</string>
+    <string name="update_remove_button">Remove token</string>
+    <string name="update_token_help">Create a fine-grained personal token for rishabh4496/recast. Grant Contents: read-only. Recast encrypts it on this phone and uses it for Android APKs in Releases.</string>
+    <string name="update_token_hint">GitHub token</string>
+    <string name="update_token_title">Set up GitHub updates</string>
+    <string name="update_create_token">Create token</string>
+    <string name="update_check_save">Check and save</string>
+    <string name="update_token_required">Paste your read-only GitHub token first.</string>
+    <string name="update_checking_access">Checking GitHub access&#8230;</string>
+    <string name="update_check_failed">Could not check GitHub access.</string>
+    <string name="update_check_error">Could not check GitHub for updates.</string>
+    <string name="update_checks_enabled">Update checks are on. Recast is up to date.</string>
+    <string name="update_check_running">An update check is already running.</string>
+    <string name="update_check_failed_title">Could not check for updates</string>
+    <string name="update_change_token">Change token</string>
+    <string name="update_up_to_date">Recast is up to date.</string>
+    <string name="update_available_title">Recast update available</string>
+    <string name="update_available_message">Version %1$s is available (you have %2$s).</string>
+    <string name="update_available_security">Recast checks the APK\'s GitHub SHA-256. Android then asks you to install it over the current app.</string>
+    <string name="update_download_button">Download and update</string>
+    <string name="update_downloading">Downloading %1$s&#8230;</string>
+    <string name="update_downloading_percent">Downloading %1$s&#8230; %2$d%%</string>
+    <string name="update_downloading_title">Downloading Recast update</string>
+    <string name="update_wrong_version">The APK version does not match its GitHub release filename.</string>
+    <string name="update_not_newer">This APK does not have a newer Android version code.</string>
+    <string name="update_signer_mismatch">This APK was not signed with the key used by the installed Recast app. The current app was left unchanged.</string>
+    <string name="update_download_failed_title">Update download failed</string>
+    <string name="update_download_failed">Could not download the APK.</string>
+    <string name="update_install_access_title">Allow Recast to install updates</string>
+    <string name="update_install_access_message">Allow Recast to install apps from outside Google Play. Android will ask you to confirm the update after you allow access.</string>
+    <string name="update_open_install_access">Open install access</string>
+    <string name="update_cached_invalid">The saved Android update failed its security check. Download it again from Settings.</string>
+    <string name="update_installer_failed_title">Could not open Android installer</string>
+
+    <!-- Deferred shares -->
+    <string name="pending_share_retry_title">Files waiting to send</string>
+    <string name="pending_share_retry_send">Send now</string>
+    <string name="pending_share_retry_later">Later</string>
+    <string name="pending_share_retry_failed">Could not start the upload. Try again.</string>
+    <plurals name="pending_share_retry_message">
+        <item quantity="one">1 saved file is waiting. Send it to your computer now?</item>
+        <item quantity="other">%1$d saved files are waiting. Send them to your computer now?</item>
+    </plurals>
+
+    <string-array name="update_settings_actions">
+        <item>Check GitHub now</item>
+        <item>Change GitHub token</item>
+        <item>Remove saved token</item>
+    </string-array>
 </resources>

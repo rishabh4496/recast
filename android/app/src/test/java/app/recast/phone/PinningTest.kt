@@ -28,11 +28,11 @@ class PinningTest {
     @Test
     fun parsePairingLink_withDefaultPortAndColonFp() {
         val colonFp = Pinning.formatFingerprintFull(validFp)
-        val raw = "https://my-pc.local/pair#fp=$colonFp&code=ZYX987"
+        val raw = "https://my-pc.local/pair#fp=$colonFp&code=ZYX98765"
         val info = Pinning.parsePairingLink(raw)
         assertNotNull(info)
         assertEquals(Origin("my-pc.local", 443), info!!.origin)
-        assertEquals("ZYX987", info.code)
+        assertEquals("ZYX98765", info.code)
         assertEquals(validFp, info.fingerprintHex)
     }
 
@@ -152,5 +152,9 @@ class PinningTest {
         assertEquals("recast-file", Pinning.sanitizeFileName("   ...  "))
         assertEquals("ABCD2345", Pinning.normalizeCode(" abcd-2345 "))
         assertNull(Pinning.normalizeCode("a"))
+        assertNull(Pinning.normalizeCode("ABCD234"))
+        assertNull(Pinning.normalizeCode("ABCD23456"))
+        assertNull(Pinning.normalizeCode("ABCDI345"))
+        assertNull(Pinning.normalizeCode("ABCD1234"))
     }
 }
