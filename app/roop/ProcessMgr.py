@@ -36,6 +36,7 @@ from queue import Full, Queue
 # CUDA only needs one run at a time per model, see utilities.LockedSession.
 _gpu_lock = Lock()
 SCAN_SHARE = 0.8    # Stage 1 takes less certain hits too: missing a face costs more than a swap too many
+RENDER_DECODE_THREADS = 4  # bounded FFmpeg readers leave CPU for face workers and benchmark faster than its full-core default
 
 
 def _gpu_turn():
@@ -492,7 +493,7 @@ class ProcessMgr():
             for frame in frames[frame_start:frame_end if frame_end > frame_start else None]:
                 yield frame, None
             return
-        cap = Video(source_video)
+        cap = Video(source_video, RENDER_DECODE_THREADS)
         try:
             length = 1 / (cap.get(cv2.CAP_PROP_FPS) or 25)
             time, timed = None, not source_video.lower().endswith('.gif')    # a new GIF gets an even pace

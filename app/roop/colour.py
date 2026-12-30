@@ -64,7 +64,7 @@ class Video:
     """cv2.VideoCapture whose pictures have the right colours."""
 
     def __init__(self, path, threads=0):
-        """`threads` caps the decoder, 0 leaves it to FFmpeg, which takes every core: right for reading a whole video."""
+        """`threads` caps the decoder; 0 leaves the thread count to FFmpeg."""
         self._video = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, threads]) if threads else None
         if self._video is None or not self._video.isOpened():
             self._video = cv2.VideoCapture(str(path))

@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import cv2
+
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -137,6 +139,32 @@ class Colours(unittest.TestCase):
         np.testing.assert_allclose(matched[256, 60], original[0, 0], atol=2)
         self.assertGreater(matched[256, 256].min() - matched[205, 250].max(), 60)
         np.testing.assert_array_equal(pm.ProcessMgr.match_edges(face, original, matte * 0), face)
+
+
+class RenderDecode(unittest.TestCase):
+    def test_full_frame_decode_caps_ffmpeg_threads(self):
+        opened = []
+
+        class Capture:
+            def get(self, prop):
+                return 25 if prop == cv2.CAP_PROP_FPS else 0
+
+            def read(self):
+                return True, FRAME
+
+            def release(self):
+                pass
+
+        def open_video(path, threads=0):
+            opened.append(threads)
+            return Capture()
+
+        with mock.patch.object(pm, "Video", side_effect=open_video):
+            frames = list(pm.ProcessMgr._full_frames("clip.mp4", 0, 1))
+
+        self.assertEqual(opened, [4])
+        self.assertEqual(len(frames), 1)
+        self.assertIs(frames[0][0], FRAME)
 
 class VideoJobs(unittest.TestCase):
     @classmethod
