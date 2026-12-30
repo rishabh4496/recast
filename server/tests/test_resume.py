@@ -306,6 +306,24 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(again.faces[0].mask_offsets, [0, 1])
         self.assertIsNotNone(paint.at(3))
 
+    def test_saved_face_assignments_cannot_silently_drop_job_items(self):
+        import pickle
+        from server.unfinished import load
+
+        folder = Path(self.temp.name, "bad-saved-job")
+        folder.mkdir()
+        with (folder / "faces.pkl").open("wb") as file:
+            pickle.dump(([], {}, []), file)
+        original_items = [("clip", 0, 10, ["paint"])]
+        job = SimpleNamespace(folder=folder, items=original_items, face_sets=["keep"], target_faces={"keep": "yes"})
+
+        with self.assertRaisesRegex(ValueError, "Saved face assignments do not match"):
+            load(job)
+
+        self.assertEqual(job.items, original_items)
+        self.assertEqual(job.face_sets, ["keep"])
+        self.assertEqual(job.target_faces, {"keep": "yes"})
+
     def test_a_file_without_a_result_ends_the_job(self):
         """The other results are out already, so going on would never end well."""
         run = self.engine.run

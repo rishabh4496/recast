@@ -373,6 +373,55 @@ class ApiTest(ApiCase):
         uploads = Path(self.dir.name, "uploads")
         self.assertEqual([p.name for p in uploads.iterdir()], [target], "refused files must be removed")
 
+    def test_face_set_source_upload_is_size_limited(self):
+        with patch("server.app.MAX_FSZ_BYTES", 10):
+            response = self.upload("sources", "large.fsz", b"x" * 11)
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("large.fsz is too large", response.json()["detail"])
+        self.assertEqual(self.client.get("/api/sources").json(), [])
+        self.assertEqual(list(Path(self.dir.name, "uploads").iterdir()), [])
+
+    def test_group_photo_sources_are_named_and_selected_individually(self):
+        black = cv2.imencode(".png", np.zeros((80, 80, 3), np.uint8))[1].tobytes()
+        rejected = self.client.post("/api/sources", files=[
+            ("files", ("good.png", PICTURE)), ("files", ("no-face.png", black))])
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        self.assertEqual(self.client.get("/api/sources").json(), [])
+
+        faces = [
+            SimpleNamespace(bbox=np.array([10, 10, 45, 55.0]), embedding=np.array([1.0, 0.0, 0.0]), det_score=0.9),
+            SimpleNamespace(bbox=np.array([65, 10, 105, 55.0]), embedding=np.array([0.0, 1.0, 0.0]), det_score=0.9),
+        ]
+        with patch.object(self.engine, "detect", return_value=faces):
+            source_response = self.upload("sources", "group.png")
+            target = self.upload("targets", "group.png").json()[0]
+            people = self.client.post(f"/api/targets/{target['id']}/faces").json()
+        self.assertEqual([source["name"] for source in source_response.json()], ["group.png · face 1", "group.png · face 2"])
+        self.assertEqual(len(people), 2)
+
+        selected = [source["id"] for source in source_response.json()]
+        response = self.client.post("/api/preview", json={
+            "target_id": target["id"], "options": {"mode": "selected"},
+            "assignments": [{"face_id": face["id"], "source_id": source_id}
+                            for face, source_id in zip(people, selected)],
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        chosen_sources, chosen_faces = self.engine.seen[1:]
+        context = self.client.app.state.context
+        self.assertEqual([id(item) for item in chosen_sources], [id(context.sources[key].face_set) for key in selected])
+        self.assertEqual([id(item) for item in chosen_faces],
+                         [id(context.targets[target["id"]].faces[face["id"]][0]) for face in people])
+
+    def test_faces_endpoint_returns_empty_and_refuses_incomplete_tracking(self):
+        _, target = self.ready()
+        black = cv2.imencode(".png", np.zeros((80, 80, 3), np.uint8))[1].tobytes()
+        empty_target = self.upload("targets", "empty.png", black).json()[0]["id"]
+        self.assertEqual(self.client.post(f"/api/targets/{empty_target}/faces").json(), [])
+        with patch.object(self.engine, "people", return_value=[]):
+            response = self.client.post(f"/api/targets/{target}/faces")
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()["detail"], "Face tracking did not identify every detected face. Find faces again.")
+
     def test_files_outside_the_results_are_out_of_reach(self):
         Path(self.dir.name, "secret.txt").write_text("x")
         for name in ("..%2Fsecret.txt", "..%5Csecret.txt", "%2e%2e%2fsecret.txt", "C:%5CWindows%5Cwin.ini"):

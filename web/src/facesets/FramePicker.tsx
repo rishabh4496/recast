@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
-import { api, ApiError, frameUrl } from "../api/client";
+import { api, ApiError, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl } from "../api/client";
 import type { Target, TargetFace } from "../api/types";
 import { useStore } from "../store";
 import { formatTime } from "../timeline/view";
@@ -30,6 +30,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   const targets = useStore((s) => s.targets);
   const faceset = useStore((s) => s.facesets?.find((item) => item.id === setId));
   const changeFacesets = useStore((s) => s.changeFacesets);
+  const loadFacesets = useStore((s) => s.loadFacesets);
   // The studio's clip and frame are only the start: changing them here never changes the studio.
   const [clipId, setClipId] = useState(() => {
     const state = useStore.getState();
@@ -38,6 +39,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   const [frame, setFrame] = useState(() => useStore.getState().frame);
   const [shown, setShown] = useState({ clipId, frame });
   const [loaded, setLoaded] = useState("");
+  const [failed, setFailed] = useState("");
   const [found, setFound] = useState<{ where: string; faces: TargetFace[] } | null>(null);
   const [finding, setFinding] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -50,6 +52,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   const faces = found?.where === where ? found.faces : null;
   const picture = shown.clipId ? frameUrl(shown.clipId, shown.frame, 960) : null;
   const ready = picture !== null && loaded === picture;
+  const frameFailed = picture !== null && failed === picture;
 
   // The picture follows the frame once the slider has been still for a moment.
   useEffect(() => {
@@ -64,7 +67,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
     if (faces) {
       setFound(null);
       setNote({ text: MOVED });
-    }
+    } else setNote(null);
   };
 
   const pickClip = (id: string) => {
@@ -73,7 +76,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
     if (faces) {
       setFound(null);
       setNote({ text: "You changed clip. Find faces again." });
-    }
+    } else setNote(null);
   };
 
   const findFaces = async () => {
@@ -103,17 +106,19 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   const captureAngles = async (face: TargetFace, number: number) => {
     if (!target || target.kind !== "video" || adding) return;
     setAdding(true);
-    setNote({ text: `Scanning up to 48 spaced frames for face ${number}…` });
-    const answer = await changeFacesets(() => api.captureFacesetAngles(setId, target.id, face.id));
-    setAdding(false);
-    if (!answer) {
-      setNote({ text: "Angle capture did not finish. Try again when the engine is ready.", error: true });
-      return;
+    setNote({ text: `Scanning up to ${FACESET_ANGLE_MAX_FRAMES} spaced frames for face ${number}…` });
+    try {
+      const answer = await api.captureFacesetAngles(setId, target.id, face.id);
+      await loadFacesets();
+      const foundViews = answer.views.length ? answer.views.join(", ") : "none";
+      const missing = answer.missing.length ? ` Missing: ${answer.missing.join(", ")}.` : " All five view groups were found.";
+      const timeNote = answer.timed_out ? ` Scan reached the ${FACESET_ANGLE_LIMIT_SECONDS}-second limit.` : "";
+      setNote({ text: `Scanned ${answer.scanned} frames and added ${answer.added} clear views (${foundViews}).${missing}${timeNote}` });
+    } catch (error) {
+      setNote({ text: error instanceof Error ? error.message : String(error), error: true });
+    } finally {
+      setAdding(false);
     }
-    const foundViews = answer.views.length ? answer.views.join(", ") : "none";
-    const missing = answer.missing.length ? ` Missing: ${answer.missing.join(", ")}.` : " All five view groups were found.";
-    const timeNote = answer.timed_out ? " Scan stopped at the 50 second limit." : "";
-    setNote({ text: `Scanned ${answer.scanned} frames and added ${answer.added} clear views (${foundViews}).${missing}${timeNote}` });
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
@@ -157,10 +162,13 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
             <div className="fs-picker-stage" style={{ "--ratio": target.width / target.height } as CSSProperties}>
               {picture && (
                 <img className="fs-picker-frame" src={picture} alt={`${target.name}, frame ${shown.frame + 1}`}
-                  onLoad={() => setLoaded(picture)}
-                  onError={() => setNote({ text: "This frame could not be shown. Try another frame.", error: true })} />
+                  onLoad={() => { setLoaded(picture); setFailed(""); }}
+                  onError={() => {
+                    setFailed(picture);
+                    setNote({ text: "This frame could not be shown. Move to a nearby frame and try again.", error: true });
+                  }} />
               )}
-              {!ready && <div className="fs-picker-loading">Loading the frame…</div>}
+              {!ready && !frameFailed && <div className="fs-picker-loading">Loading the frame…</div>}
               {faces?.map((face, index) => (
                 <button key={face.id} type="button" className="fs-picker-box-mark" style={boxStyle(face, target)}
                   aria-label={`Add face ${index + 1}`} disabled={adding} onClick={() => void addFace(face, index + 1)}>
@@ -178,7 +186,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
             </div>
 
             <div className="fs-picker-find">
-              <Button look="solid" emoji={finding ? "⏳" : "🔍"} disabled={finding} onClick={() => void findFaces()}>
+              <Button look="solid" emoji={finding ? "⏳" : "🔍"} disabled={finding || !ready} onClick={() => void findFaces()}>
                 {finding ? "Looking…" : "Find faces in this frame"}
               </Button>
             </div>
@@ -214,7 +222,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
             ))}
           </ul>
         )}
-        {target?.kind === "video" && <p className="fs-picker-note">Capture samples up to 48 spaced frames, with a 50-second scan limit, and saves the clearest frontal, left, right, up, and down views found. It can’t create angles that aren’t present in the video.</p>}
+        {target?.kind === "video" && <p className="fs-picker-note">Capture samples up to {FACESET_ANGLE_MAX_FRAMES} spaced frames for the clearest frontal, left, right, up, and down views. It stops after {FACESET_ANGLE_LIMIT_SECONDS} seconds and can only save angles that appear in the video.</p>}
       </div>
     </dialog>
   );

@@ -560,6 +560,13 @@ def create_app(engine=None, data_dir=None):
             raise HTTPException(422, "Add a source face first")
         return [find(sources, key, "source face").face_set for key in selection.source_ids], []
 
+    def identify(found, known):
+        """Return one tracked person id for every detected face, or report a broken engine result."""
+        people = engine.people([face for face, _ in found], known)
+        if not isinstance(people, list) or len(people) != len(found):
+            raise EngineError("Face tracking did not identify every detected face. Find faces again.")
+        return people
+
     def paints(target, wanted: list[Paint]):
         if len({one.person for one in wanted}) != len(wanted):
             raise HTTPException(422, "The same person is painted twice")
@@ -592,7 +599,8 @@ def create_app(engine=None, data_dir=None):
         engine.require_ready()
         added = []
         for upload in files:
-            _, name, path = store(upload, None if (upload.filename or "").lower().endswith(".fsz") else MAX_PICTURE)
+            max_bytes = MAX_FSZ_BYTES if (upload.filename or "").lower().endswith(".fsz") else MAX_PICTURE
+            _, name, path = store(upload, max_bytes)
             try:
                 added += read_sources(path, name)
             finally:
@@ -610,7 +618,8 @@ def create_app(engine=None, data_dir=None):
             found = engine.sources_from_image(frame)
         if not found:
             raise HTTPException(422, f"No face found in {name}")
-        return [Source(name, face_set, thumb) for face_set, thumb in found]
+        return [Source(name if len(found) == 1 else f"{name} · face {index + 1}", face_set, thumb)
+                for index, (face_set, thumb) in enumerate(found)]
 
     def sources_from_file(path: Path, name):
         engine.require_ready()
@@ -722,7 +731,7 @@ def create_app(engine=None, data_dir=None):
         `person` stays the same for the same person in every frame of the file."""
         target = find(targets, target_id, "file")
         found, answer = engine.find_faces(target.frame(frame)), []
-        for (face, thumb), person in zip(found, engine.people([face for face, _ in found], target.people)):
+        for (face, thumb), person in zip(found, identify(found, target.people)):
             face_id = uuid.uuid4().hex
             target.faces[face_id] = (face, media.jpeg(thumb, 256), frame)
             answer.append({"id": face_id, "person": person, "box": [round(float(v), 1) for v in face.bbox[:4]],
@@ -1208,7 +1217,7 @@ def create_app(engine=None, data_dir=None):
         if target.kind != "video" or target.frames < 2:
             raise HTTPException(422, "Choose a video with more than one frame")
         seed, _, seed_frame = find(target.faces, request.face_id, "face")
-        identified = engine.people([seed], target.people)
+        identified = identify([(seed, None)], target.people)
         if not identified:
             raise HTTPException(422, "Recast could not identify the selected face")
         person = identified[0]
@@ -1233,18 +1242,10 @@ def create_app(engine=None, data_dir=None):
                 timed_out = True
                 break
             scanned += 1
-            try:
-                found = engine.find_faces(picture)
-            except EngineBusy:
-                raise
-            except EngineError:
-                continue
+            found = engine.find_faces(picture)
             if not found:
                 continue
-            try:
-                people = engine.people([face for face, _ in found], target.people)
-            except (IndexError, KeyError, TypeError, ValueError):
-                continue
+            people = identify(found, target.people)
             for (face, _), found_person in zip(found, people):
                 if found_person != person:
                     continue

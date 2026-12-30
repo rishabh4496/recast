@@ -40,6 +40,9 @@ const upload = <T>(url: string, files: File[]) => {
   return request(url, { method: "POST", body }).then((r) => r.json() as Promise<T>);
 };
 
+export const FACESET_ANGLE_MAX_FRAMES = 24;
+export const FACESET_ANGLE_LIMIT_SECONDS = 35;
+
 export const api = {
   projects: () => get<ProjectSummary[]>("/api/projects"),
   createProject: (name: string, state: Record<string, unknown>) => send<ProjectRecord>("POST", "/api/projects", { name, state }),
@@ -141,7 +144,7 @@ export const api = {
   /** Samples up to 24 evenly spaced frames and adds the clearest views of this tracked person. */
   captureFacesetAngles: (id: string, target_id: string, face_id: string) =>
     send<{ faceset: Faceset; scanned: number; added: number; views: string[]; missing: string[]; timed_out: boolean }>(
-      "POST", `/api/facesets/${id}/capture-angles`, { target_id, face_id, max_frames: 24 }),
+      "POST", `/api/facesets/${id}/capture-angles`, { target_id, face_id, max_frames: FACESET_ANGLE_MAX_FRAMES }),
   deleteFacesetPicture: (id: string, picture: string) => send<Faceset>("DELETE", `/api/facesets/${id}/pictures/${picture}`),
   /** Puts the set among the source faces. */
   useFaceset: (id: string) => send<Source>("POST", `/api/facesets/${id}/use`),

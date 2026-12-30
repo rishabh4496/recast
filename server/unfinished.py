@@ -77,8 +77,19 @@ def mark(folder, message, **changes):
 def load(job):
     """The faces and the paint of a job from an earlier run of the server."""
     with (job.folder / FACES_FILE).open("rb") as file:
-        job.face_sets, job.target_faces, paints = pickle.load(file)
-    job.items = [(target, start, end, paint) for (target, start, end, _), paint in zip(job.items, paints)]
+        saved = pickle.load(file)
+    if not isinstance(saved, (tuple, list)) or len(saved) != 3:
+        raise ValueError("Saved face assignments do not match this job's files")
+    face_sets, target_faces, paints = saved
+    if not isinstance(paints, (tuple, list)) or len(paints) != len(job.items):
+        raise ValueError("Saved face assignments do not match this job's files")
+    items = []
+    for item, paint in zip(job.items, paints):
+        if not isinstance(item, (tuple, list)) or len(item) != 4:
+            raise ValueError("Saved face assignments do not match this job's files")
+        target, start, end, _ = item
+        items.append((target, start, end, paint))
+    job.face_sets, job.target_faces, job.items = face_sets, target_faces, items
 
 
 def result_of(target, folder):

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from "react";
-import { api, frameUrl } from "../api/client";
+import { api, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl } from "../api/client";
 import { frameStart } from "../api/timing";
 import type { Catalogue, Faceset, Source, SwapOptions, Target, TargetFace } from "../api/types";
 import { CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
@@ -761,7 +761,7 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
   const capture = async (createNew: boolean) => {
     if (!targetId || !face || busy) return;
     setBusy(true);
-    setNote({ text: "Scanning up to 48 spaced frames. This can take up to 50 seconds…" });
+    setNote({ text: `Scanning up to ${FACESET_ANGLE_MAX_FRAMES} spaced frames. This can take up to ${FACESET_ANGLE_LIMIT_SECONDS} seconds…` });
     let createdId: string | null = null;
     try {
       let setId = destinationId;
@@ -783,7 +783,7 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
 
       const views = result.views.length ? result.views.join(", ") : "none";
       const missing = result.missing.length ? ` Missing: ${result.missing.join(", ")}.` : " All five view groups were found.";
-      const limit = result.timed_out ? " Scan stopped at the 50 second limit." : "";
+      const limit = result.timed_out ? ` Scan reached the ${FACESET_ANGLE_LIMIT_SECONDS}-second limit.` : "";
       setNote({ text: `Scanned ${result.scanned} frames and added ${result.added} views (${views}) to ${setName}. The face set is selected and assigned to Person ${personNumber}.${missing}${limit}` });
     } catch (error) {
       if (createdId) {
@@ -799,7 +799,7 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
   return (
     <Sheet open={open} onClose={onClose} title={`Capture angles · Person ${personNumber}`} emoji="📐">
       <div className="ph-angle-sheet">
-        <p className="ph-muted">Recast scans up to 48 spaced frames and saves the clearest frontal, left, right, up, and down views it finds. It can only capture angles that appear in the video.</p>
+        <p className="ph-muted">Recast scans up to {FACESET_ANGLE_MAX_FRAMES} spaced frames and saves the clearest frontal, left, right, up, and down views it finds. It can only capture angles that appear in the video, and stops after {FACESET_ANGLE_LIMIT_SECONDS} seconds.</p>
         <label className="ph-field">New face set name
           <input className="ph-input" value={name} maxLength={60} onChange={(event) => setName(event.target.value)} />
         </label>
