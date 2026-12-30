@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSPropert
 import { api, ApiError, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl } from "../api/client";
 import { frameStart } from "../api/timing";
 import type { Catalogue, Faceset, Source, SwapOptions, Target, TargetFace } from "../api/types";
-import { CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
+import { CODEC_LINES, CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
 import { missingFor, useRunningJob, useStore, useTarget } from "../store";
 import { useHdrStore } from "../hdr/store";
 import { Button, Segmented, Slider, Toggle } from "../ui/ui";
@@ -516,6 +516,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
                   </button>
                 ))}
               </div>
+              <p className="ph-setting-note">{QUICK_LOOKS.find((look) => look.matches(options))?.description ?? "Quick Looks apply a bundle of model, detail, and pass settings."}</p>
 
               <div className="ph-control-group">
                 <label className="ph-sublabel" htmlFor="ph-enhancer">Enhancer</label>
@@ -533,19 +534,23 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
                     ))}
                   </select>
                 </div>
+                <p className="ph-setting-note">{enhancers.find((model) => model.id === options.enhancer)?.line ?? "Enhancement can add or change face detail."}</p>
               </div>
 
               {options.enhancer !== "none" && (
-                <Slider
-                  label="Enhancement strength"
-                  emoji="🎚️"
-                  value={options.enhancer_blend}
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  format={pct}
-                  onChange={(v) => setOption("enhancer_blend", v)}
-                />
+                <div className="ph-control-group">
+                  <Slider
+                    label="Enhancement strength"
+                    emoji="🎚️"
+                    value={options.enhancer_blend}
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    format={pct}
+                    onChange={(v) => setOption("enhancer_blend", v)}
+                  />
+                  <p className="ph-setting-note">Lower values keep more of the raw swap. Stronger restoration can alter texture or facial detail.</p>
+                </div>
               )}
 
               <div className="ph-control-group">
@@ -556,29 +561,36 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
                   options={RESOLUTIONS.map((r) => ({ value: r.value, label: `${r.label} · ${r.word}` }))}
                   onChange={(v) => setOption("resolution", v)}
                 />
+                <p className="ph-setting-note">{RESOLUTIONS.find((item) => item.value === options.resolution)?.hint}</p>
               </div>
 
-              <Slider
-                label="Likeness strength"
-                emoji="🎯"
-                value={options.swap_steps}
-                min={1}
-                max={5}
-                step={1}
-                format={(v) => `${v} of 5`}
-                onChange={(v) => setOption("swap_steps", v)}
-              />
+              <div className="ph-control-group">
+                <Slider
+                  label="Likeness strength"
+                  emoji="🎯"
+                  value={options.swap_steps}
+                  min={1}
+                  max={5}
+                  step={1}
+                  format={(v) => `${v} of 5`}
+                  onChange={(v) => setOption("swap_steps", v)}
+                />
+                <p className="ph-setting-note">Each step repeats the swap pass and takes more processing. More steps do not guarantee a closer match.</p>
+              </div>
 
-              <Slider
-                label="Match the light"
-                emoji="🌗"
-                value={options.match_light}
-                min={0}
-                max={1}
-                step={0.01}
-                format={pct}
-                onChange={(v) => setOption("match_light", v)}
-              />
+              <div className="ph-control-group">
+                <Slider
+                  label="Match the light"
+                  emoji="🌗"
+                  value={options.match_light}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  format={pct}
+                  onChange={(v) => setOption("match_light", v)}
+                />
+                <p className="ph-setting-note">Matches the new face's lighting and skin tone to the scene. It also works on black-and-white footage.</p>
+              </div>
 
               <Toggle
                 label="Steady video"
@@ -586,6 +598,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
                 checked={options.steady_video}
                 onChange={(v) => setOption("steady_video", v)}
               />
+              <p className="ph-setting-note">Smooths face changes across video frames. It is not used for still previews and adds video-processing work.</p>
 
               <Button look="soft" emoji="⚙️" className="ph-wide-btn" onClick={() => setMoreOpen(true)}>
                 More settings
@@ -859,6 +872,7 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
               </option>
             ))}
           </select>
+          <p className="ph-setting-note">{swappers.find((model) => model.id === options.swapper)?.line || "Details are not available for this model."}</p>
         </div>
 
         <Slider
@@ -871,6 +885,7 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
           format={pct}
           onChange={(v) => setOption("detection_threshold", v)}
         />
+        <p className="ph-setting-note">Higher asks for more confidence and can miss real faces. Lower can accept false detections.</p>
 
         <Slider
           label="Recognise chosen person"
@@ -882,12 +897,14 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
           format={(v) => v.toFixed(2)}
           onChange={(v) => setOption("max_face_distance", v)}
         />
+        <p className="ph-setting-note">Only used when choosing a person. Higher accepts less similar faces and can match the wrong person; lower can reject more frames.</p>
 
         <div className="ph-toggle-stack">
           <Toggle label="Look for sideways faces" emoji="🔄" checked={options.auto_rotate} onChange={(v) => setOption("auto_rotate", v)} />
           <Toggle label="Match the head angle" emoji="🧊" checked={options.match_pose} onChange={(v) => setOption("match_pose", v)} />
           <Toggle label="Best pose from face set" emoji="🎞️" checked={options.source_bank} onChange={(v) => setOption("source_bank", v)} />
         </div>
+        <p className="ph-setting-note">Rotated detection and pose matching add processing. Best pose needs a face set with useful angle variation; it cannot create views that are missing.</p>
 
         <div className="ph-control-group">
           <label className="ph-sublabel" htmlFor="ph-noface">When no face is found</label>
@@ -899,6 +916,7 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
           >
             {NO_FACE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
+          <p className="ph-setting-note">{NO_FACE_OPTIONS.find((item) => item.value === options.no_face)?.hint}</p>
         </div>
 
         <hr className="ph-divider" />
@@ -917,6 +935,7 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
               </option>
             ))}
           </select>
+          <p className="ph-setting-note">{masks.find((model) => model.id === options.mask)?.line || "Details are not available for this mask."}</p>
         </div>
 
         {options.mask === "clip" && (
@@ -931,10 +950,12 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
               placeholder="glasses, hands, hair"
               onChange={(e) => setOption("mask_text", e.target.value)}
             />
+            <p className="ph-setting-note">List objects that should remain from the original, separated by commas. The mask can miss or over-select them.</p>
           </div>
         )}
 
         <Toggle label="Restore original mouth" emoji="👄" checked={options.restore_mouth} onChange={(v) => setOption("restore_mouth", v)} />
+        <p className="ph-setting-note">Keeps the target's mouth over the swap. The edge may not align well in every frame.</p>
 
         <div className="ph-control-group">
           <label className="ph-sublabel" htmlFor="ph-expression">Expression</label>
@@ -946,6 +967,7 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
           >
             {EXPRESSIONS.map((exp) => <option key={exp} value={exp}>{exp === "none" ? "Keep original" : exp}</option>)}
           </select>
+          <p className="ph-setting-note">Expression changes can look less natural when the source pose or mouth shape differs. Use the strength control gently.</p>
         </div>
 
         {options.expression !== "none" && (
@@ -975,6 +997,7 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
             ]}
             onChange={(v) => setOption("image_format", v)}
           />
+          <p className="ph-setting-note">PNG keeps image pixels losslessly but is usually larger. JPG is lossy; WebP can be lossy or lossless, and support depends on the app.</p>
         </div>
 
         <div className="ph-control-group">
@@ -989,6 +1012,7 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
             ]}
             onChange={(v) => setOption("video_format", v)}
           />
+          <p className="ph-setting-note">The container affects which video and audio codecs can be used and how widely the result plays.</p>
         </div>
 
         {codecs.length > 0 && (
@@ -1002,6 +1026,7 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
             >
               {codecs.map((c) => <option key={c} value={c}>{CODEC_NAMES[c]}</option>)}
             </select>
+            <p className="ph-setting-note">{CODEC_LINES[options.video_codec]}</p>
           </div>
         )}
 
@@ -1015,8 +1040,10 @@ function MoreSettingsSheet({ open, options, catalogue, onClose, onReset }: {
           format={(v) => `${v} / 51`}
           onChange={(v) => setOption("video_quality", 51 - v)}
         />
+        <p className="ph-setting-note">Moving right keeps more encoded detail and usually makes a larger file. The final size depends on the clip and encoder.</p>
 
         <Toggle label="Keep the sound" emoji="🔊" checked={options.keep_audio} onChange={(v) => setOption("keep_audio", v)} />
+        <p className="ph-setting-note">Keeps the original audio track when the chosen output supports it.</p>
 
         <Button look="ghost" emoji="↩️" className="ph-wide-btn" onClick={onReset}>
           Reset all settings

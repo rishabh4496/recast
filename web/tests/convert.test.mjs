@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { api } from "../src/api/client.ts";
-import { clampTargetMb, CONVERT_PROFILES, converterProfileById, detectConverterProfile, formatConvertRatio, formatDuration, isVideoFileName, makeConvertRequest } from "../src/convert/helpers.ts";
+import { clampTargetMb, CONVERT_PROFILES, converterProfileById, detectConverterProfile, formatConvertRatio, formatDuration, isVideoFileName, makeConvertRequest, PRESETS, GOALS } from "../src/convert/helpers.ts";
 
 const root = new URL("../src/", import.meta.url);
 const source = (path) => readFile(new URL(path, root), "utf8");
@@ -71,6 +71,25 @@ test("converter profiles define A as the default and detect the three profile se
     assert.equal(detectConverterProfile(profile.settings.preset, profile.settings.goal,
       profile.settings.maxShrink, profile.settings.smoothGradients), profile.id);
   }
+});
+
+test("converter profile sizes are framed as estimates and playback is not guaranteed", () => {
+  for (const profile of CONVERT_PROFILES) {
+    assert.match(profile.sizeCut, /^Typical estimate:/);
+    assert.match(profile.lengthGuide, /^Typical estimate:/);
+    assert.ok(profile.achieves.length > 0);
+    assert.ok(profile.downgrades.length > 0);
+  }
+  assert.match(PRESETS.find((item) => item.value === "older").detail, /no format can guarantee playback/i);
+  assert.doesNotMatch(CONVERT_PROFILES.map((profile) => [...profile.achieves, ...profile.downgrades].join(" ")).join(" "), /visually lossless|VMAF 9[5-7]\+|preserves every/i);
+  assert.match(CONVERT_PROFILES[2].summary, /Extra-small mode on/);
+  assert.match(CONVERT_PROFILES[2].achieves.join(" "), /If FFmpeg has VMAF/);
+  assert.match(CONVERT_PROFILES[0].achieves.join(" "), /Auto target of 95/);
+  assert.match(CONVERT_PROFILES[1].achieves.join(" "), /same Auto target of 95 as A/);
+  assert.match(CONVERT_PROFILES[2].achieves.join(" "), /97 instead of Auto's 95/);
+  assert.match(GOALS.find((item) => item.value === "max_quality").detail, /does not guarantee that score for the full clip/);
+  assert.match(CONVERT_PROFILES[2].achieves.join(" "), /up to five short samples/);
+  assert.match(CONVERT_PROFILES[2].downgrades.join(" "), /live estimate/);
 });
 
 test("desktop and phone converter wiring keeps conversion events separate from HDR", async () => {

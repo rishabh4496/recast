@@ -19,6 +19,8 @@ const { pairErrorMessage } = await import("../src/phone/PairScreen.tsx");
 const { isPartial } = await import("../src/phone/ResultsTab.tsx");
 const { NightCard } = await import("../src/phone/QueueTab.tsx");
 const { ApiError } = await import("../src/api/client.ts");
+const { SettingInfo } = await import("../src/ui/SettingInfo.tsx");
+const { badgeText, QUICK_LOOKS, RESOLUTIONS } = await import("../src/controls/modelInfo.ts");
 
 test("phone text size slider exposes its percentage to screen readers", () => {
   const html = renderToStaticMarkup(createElement(SettingsTab, {
@@ -27,6 +29,40 @@ test("phone text size slider exposes its percentage to screen readers", () => {
   }));
 
   assert.match(html, /id="ph-text-size"[^>]*aria-valuetext="120%"/);
+});
+
+test("converter choices and information controls have usable group and disclosure semantics", () => {
+  const html = renderToStaticMarkup(createElement(SettingsTab, {
+    me: { computer: "Recast computer", local: true },
+    onDisconnected: () => {},
+  }));
+  assert.match(html, /class="ph-converter-options" role="radiogroup" aria-label="Default video converter"/);
+  assert.match(html, /class="ph-converter-radio" type="radio"[^>]*id="ph-converter-a"[^>]*checked=""/);
+  assert.match(html, /label for="ph-converter-a" class="ph-converter-choice"/);
+  assert.match(html, /class="ph-converter-default" aria-hidden="true">Default/);
+  assert.doesNotMatch(html, /aria-pressed="true" class="ph-converter-choice"/);
+  assert.match(html, /class="ph-converter-info"[^>]*aria-expanded="false"/);
+  assert.match(html, /class="cvt-profile-details" role="region"/);
+});
+
+test("resolution and CLIP notes describe actual model and download limits", () => {
+  assert.match(RESOLUTIONS[0].hint, /256-native swappers use their 256px minimum/);
+  assert.match(QUICK_LOOKS[0].description, /256-native swappers stay at 256/);
+  assert.equal(badgeText({ id: "clip", installed: true, download_mb: 5 }), "Mask ready · base model may download on first use");
+  assert.match(badgeText({ id: "clip", installed: false, download_mb: 5 }), /5 MB mask \+ ~351 MB base model/);
+});
+
+test("setting information is keyboard-operable native disclosure with a clear name", () => {
+  const html = renderToStaticMarkup(createElement(SettingInfo, {
+    label: "Parallel work",
+    what: "Frame worker concurrency.",
+    benefits: ["Can overlap pipeline work."],
+    tradeoffs: ["Uses more memory."],
+  }));
+  assert.match(html, /<details class="setting-info">/);
+  assert.match(html, /<summary aria-label="More about Parallel work">/);
+  assert.match(html, /Can help/);
+  assert.match(html, /Costs or limits/);
 });
 
 test("phone header Lite mode toggle exposes its on state", () => {

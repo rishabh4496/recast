@@ -3,6 +3,7 @@ import { api } from "../api/client";
 import type { ServerSettings } from "../api/types";
 import { useStore } from "../store";
 import { Button, Segmented, Toggle } from "../ui/ui";
+import { SettingInfo } from "../ui/SettingInfo";
 import { formatBytes } from "./format";
 
 const NORMAL_THREADS = 3;
@@ -18,8 +19,8 @@ export function EngineSection() {
   const stateLine = !connected ? "Recast's engine is not answering. Is it still running?"
     : engine.state === "ready" ? (settings?.engine === "tensorrt"
       ? settings.faster_note === "on"
-        ? "TensorRT RTX is active on the NVIDIA CUDA GPU."
-        : `TensorRT RTX is not active; swaps use CUDA. ${!settings.faster_installed ? "Install the faster engine first." : settings.faster_note === "off" ? "Restart Recast to apply it." : "The faster engine could not start. Check Recast's engine log for details."}`
+        ? `Startup summary reports TensorRT RTX active. Status is not per-model; compatible sessions may fall back to ${engine.provider || "the available provider"}.`
+        : `TensorRT RTX is not reported active at startup; Recast uses ${engine.provider || "the available provider"}. ${!settings.faster_installed ? "Install the faster engine first." : settings.faster_note === "off" ? "Restart Recast to apply it." : "The startup summary can reflect one model failure even if other sessions started. Check Recast's runtime log in its data/logs folder."}`
       : engine.provider ? `Swaps run on ${engine.provider}.` : "Ready for swaps.")
     : engine.message || "Loading the models.";
 
@@ -71,7 +72,7 @@ export function EngineSection() {
       </header>
       <div className="set-facts">
         <EngineFact tone={tone} label={stateWord} line={stateLine} />
-        <GpuFact gpu={gpu} ready={engine.state === "ready"} />
+      <GpuFact gpu={gpu} ready={engine.state === "ready"} provider={engine.provider} />
       </div>
       <div className="set-block">
         <h3 className="set-h3">How much work at once</h3>
@@ -79,15 +80,21 @@ export function EngineSection() {
           <div className="set-card set-stack">
             <Threads draft={draft} setDraft={setDraft} commit={commit} current={settings.threads} />
             <p className="set-hint">
-              How many frames are swapped side by side. {NORMAL_THREADS} is normal. More can be faster, but each one needs its own share of graphics memory.
+              Controls how many frames can be worked on together. {NORMAL_THREADS} is the standard setting.
             </p>
+            <SettingInfo label="Parallel work" what="This sets worker concurrency for frame processing; it does not create a fixed number of GPU lanes."
+              benefits={["More workers can overlap parts of the video pipeline."]}
+              tradeoffs={["More workers use more CPU and memory, and can increase graphics-memory pressure.", "If swaps run out of graphics memory, try 1 or 2 workers."]} />
             <div>
               <Button look="ghost" emoji="↩️" disabled={draft === NORMAL_THREADS && settings.threads === NORMAL_THREADS}
                 onClick={() => { setDraft(NORMAL_THREADS); void applyThreads(NORMAL_THREADS); }}>Back to {NORMAL_THREADS}</Button>
             </div>
             <hr className="set-rule" />
             <Toggle emoji="🧠" label="Keep models ready between swaps" checked={settings.keep_models}
-              onChange={(on) => void setKeep(on)} hint="The next swap starts at once, but the graphics memory stays in use." />
+              onChange={(on) => void setKeep(on)} hint="Avoids reloading common models between swaps, but keeps graphics memory in use." />
+            <SettingInfo label="Keep models ready between swaps" what="Keeps the common model sessions loaded for later previews and jobs."
+              benefits={["Reduces model reload delays between swaps."]}
+              tradeoffs={["Uses graphics memory while Recast is idle.", "Turn it off if another app needs more graphics memory; the next swap may take longer to load models."]} />
           </div>
         ) : (
           <div className="set-card set-empty" role="status">
@@ -100,19 +107,27 @@ export function EngineSection() {
         {settings ? (
           <div className="set-card set-stack">
             <Segmented label="Processing engine" value={settings.engine} onChange={chooseEngine} options={[
-              { value: "cuda", label: "CUDA", emoji: "🟢", hint: "The normal engine. Always works." },
-              { value: "tensorrt", label: "TensorRT RTX", emoji: "⚡", hint: "Faster on RTX cards. Needs the optional install." },
+              { value: "cuda", label: "CUDA", emoji: "🟢", hint: "Uses CUDA when an NVIDIA device is detected at startup; CPU is selected if no CUDA device is available." },
+              { value: "tensorrt", label: "TensorRT RTX", emoji: "⚡", hint: "Optional runtime for compatible ONNX models on supported NVIDIA RTX hardware." },
             ]} />
             <p className="set-hint" role="status">{engineLine(settings, installed)}</p>
+            <SettingInfo label="Processing engine" what="CUDA is the usual GPU path. TensorRT RTX is an optional runtime for compatible ONNX models; unsupported models use the base provider selected at startup (CUDA when detected, otherwise CPU)."
+              benefits={["TensorRT RTX may improve throughput for some compatible models."]}
+              tradeoffs={["Setup needs 1 GB free, and compiled model caches can use several more GB. First use can take longer while a model engine is built.", "This Recast build's default portable targets do not include RTX 20-series (Turing) GPUs.", "CLIP and DMDNet use separate PyTorch paths, not TensorRT RTX."]}
+              note={<span>Compatibility depends on GPU generation and driver. Check NVIDIA's <a href="https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/getting-started/support-matrix.html" target="_blank" rel="noreferrer">TensorRT RTX support matrix</a>.</span>} />
             {notice && <p className="set-hint" role="alert">{notice}</p>}
             {settings.engine === "tensorrt" && installed && (
               <>
                 <Segmented label="Precision" value={settings.precision} onChange={(precision) => void changeSettings({ precision })} options={[
-                  { value: "mixed", label: "Mixed", emoji: "🎯", hint: "Fastest with nearly the same picture. Recommended." },
-                  { value: "fp32", label: "FP32", emoji: "🔬", hint: "Full precision. Slower." },
-                  { value: "fp16", label: "FP16", emoji: "🪶", hint: "Half precision everywhere. Masks and faces can differ visibly." },
+                  { value: "mixed", label: "Mixed", emoji: "🎯", hint: "Keeps selected sensitive regions in FP32; many other models use the same graph as FP16." },
+                  { value: "fp32", label: "FP32", emoji: "🔬", hint: "Uses the precision already present in each model graph." },
+                  { value: "fp16", label: "FP16", emoji: "🪶", hint: "Converts supported operations to FP16; some operations stay FP32 for compatibility." },
                 ]} />
                 <p className="set-hint">A new precision applies after Recast restarts, and its first start takes longer.</p>
+                <SettingInfo label="TensorRT precision" what="This choice only affects TensorRT RTX. CUDA ignores it. Mixed keeps selected sensitive regions in FP32; many other models use the same converted graph as FP16."
+                  benefits={["Reduced precision may use less memory or run faster on supported models."]}
+                  tradeoffs={["Mixed and FP16 can change masks or facial details.", "FP32 can be slower, and changing precision rebuilds affected model engines on first use."]}
+                  note="FP32 uses each model graph's existing data types. Recast's optimized InSwapper and GPEN graphs can already contain FP16 operations even when FP32 is selected." />
               </>
             )}
             {busy ? (
@@ -131,7 +146,7 @@ export function EngineSection() {
             ) : (
               <div>
                 <Button look="soft" emoji="📦" onClick={() => void changeFaster("install")}>Install faster engine</Button>
-                <p className="set-hint">Optional. It downloads about 0.2 GB and needs 1 GB free. Recast works without it.</p>
+                <p className="set-hint">Optional. It downloads about 0.2 GB and needs 1 GB free. Recast works without it. A compatible NVIDIA RTX GPU is required to use it.</p>
               </div>
             )}
           </div>
@@ -143,11 +158,12 @@ export function EngineSection() {
 
 function engineLine(s: ServerSettings, installed: boolean) {
   const running = s.faster_note === "on";
-  if (s.engine === "cuda") return running ? "Swaps use the faster engine until Recast restarts." : "Swaps use CUDA. This is the normal choice.";
-  if (!installed) return "Install the faster engine first. Until then Recast uses CUDA.";
-  if (running) return "Swaps use the faster engine.";
-  if (s.faster_note === "off") return "Applies after Recast restarts.";
-  return "The faster engine could not start. Recast uses CUDA. Check Recast's engine log for details.";
+  const baseProvider = "CUDA when detected at startup, otherwise CPU";
+  if (s.engine === "cuda") return running ? "CUDA is selected; TensorRT RTX may keep running for compatible models until Recast restarts." : "CUDA is selected. CPU is used at startup only if no CUDA device is detected.";
+  if (!installed) return `TensorRT RTX is not installed. Recast uses its base provider (${baseProvider}) until the runtime is installed and Recast restarts.`;
+  if (running) return `Startup summary reports TensorRT RTX active. Status is not per-model; compatible sessions may fall back to ${baseProvider}.`;
+  if (s.faster_note === "off") return "TensorRT RTX is selected and will take effect after Recast restarts.";
+  return `The startup summary reports a TensorRT RTX issue. It is not per-model, so some sessions may still use TensorRT RTX. Other work uses ${baseProvider}. Check Recast's runtime log in its data/logs folder.`;
 }
 
 function EngineFact({ tone, label, line }: { tone: "ok" | "hot" | "bad"; label: string; line: string }) {
@@ -159,12 +175,12 @@ function EngineFact({ tone, label, line }: { tone: "ok" | "hot" | "bad"; label: 
   );
 }
 
-function GpuFact({ gpu, ready }: { gpu: { name: string; memory_used: number; memory_total: number } | null; ready: boolean }) {
+function GpuFact({ gpu, ready, provider }: { gpu: { name: string; memory_used: number; memory_total: number } | null; ready: boolean; provider: string | null }) {
   if (!gpu) {
     return (
       <div className="set-fact">
-        <span className="set-fact-top"><span aria-hidden>🖥️</span> <strong>No graphics card reported</strong></span>
-        <p>{ready ? "Recast has not reported a graphics card. Swaps may run on the processor instead, which is much slower." : "It will show up here once the engine has started."}</p>
+        <span className="set-fact-top"><span aria-hidden>🖥️</span> <strong>{ready && provider === "CPU" ? "Using the processor" : "GPU details unavailable"}</strong></span>
+        <p>{ready && provider === "CPU" ? "No CUDA device was detected when the engine started." : "GPU memory details appear when Recast reports an active CUDA device."}</p>
       </div>
     );
   }
@@ -176,7 +192,7 @@ function GpuFact({ gpu, ready }: { gpu: { name: string; memory_used: number; mem
       <div className="set-meter" role="progressbar" aria-label="Graphics memory in use" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(share * 100)}>
         <span style={{ "--share": share } as CSSProperties} data-high={share > 0.9 || undefined} />
       </div>
-      <p><span className="set-strong">{formatBytes(gpu.memory_used)}</span> of {formatBytes(gpu.memory_total)} in use · {formatBytes(free)} free</p>
+      <p><span className="set-strong">{formatBytes(gpu.memory_used)}</span> of {formatBytes(gpu.memory_total)} in use across the system · {formatBytes(free)} free. Other apps are included.</p>
     </div>
   );
 }

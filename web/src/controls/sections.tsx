@@ -106,13 +106,13 @@ export function FaceSection({ options, catalogue }: SectionProps) {
           options={RESOLUTIONS.map((r) => ({ value: r.value, label: r.label, sub: r.word, hint: r.hint }))}
           onChange={(value) => setOption("resolution", value)}
         />
-        <Caption>How much detail to build into the new face.</Caption>
+        <Caption>{RESOLUTIONS.find((item) => item.value === options.resolution)?.hint ?? "How much detail to build into the new face."}</Caption>
       </div>
 
       <Slider label="Likeness strength" emoji="🎯" value={options.swap_steps} min={1} max={5} step={1}
-        format={(value) => `${value} of 5`} hint="How strongly the likeness is applied, from 1 to 5."
+        format={(value) => `${value} of 5`} hint="Higher values repeat the swap pass more often and take longer."
         onChange={(value) => setOption("swap_steps", value)} />
-      <Caption>How strongly the likeness is applied.</Caption>
+      <Caption>More passes do not guarantee a closer match.</Caption>
 
       <Divider />
 
@@ -135,10 +135,13 @@ export function FaceSection({ options, catalogue }: SectionProps) {
       <div className="ctl-group ctl-toggles">
         <Toggle label="Look for sideways faces" emoji="🔄" checked={options.auto_rotate} hint="Also checks rotated angles to find faces that are tilted or upside down."
           onChange={(value) => setOption("auto_rotate", value)} />
+        <Caption>Checks rotated versions of a frame too. This can find tilted faces, with extra detection work.</Caption>
         <Toggle label="Match the head angle" emoji="🧊" checked={options.match_pose} hint="Warps the source face to fit the angle of the head. Helps with side profiles."
           onChange={(value) => setOption("match_pose", value)} />
+        <Caption>Warps the source to fit the target head angle. A large pose difference can still look less natural.</Caption>
         <Toggle label="Best pose from a face set" emoji="🎞️" checked={options.source_bank} hint="Use the picture of a face set that fits the pose best."
           onChange={(value) => setOption("source_bank", value)} />
+        <Caption>Chooses a matching reference from the selected face set. It needs useful angle variation in that set.</Caption>
       </div>
 
       <Divider />
@@ -257,14 +260,14 @@ export function ExpressionSection({ options }: SectionProps) {
 
 const IMAGE_FORMATS: Tile<SwapOptions["image_format"]>[] = [
   { value: "png", label: "PNG", sub: "lossless", hint: "PNG — keeps every pixel, largest files" },
-  { value: "jpg", label: "JPG", sub: "smaller", hint: "JPG — smaller files, good for photos" },
-  { value: "webp", label: "WebP", sub: "modern", hint: "WebP — small files for the web" },
+  { value: "jpg", label: "JPG", sub: "smaller", hint: "JPG — lossy compression can reduce detail for smaller files" },
+  { value: "webp", label: "WebP", sub: "modern", hint: "WebP can be lossy or lossless; support depends on the app" },
 ];
 
 const VIDEO_FORMATS: Tile<SwapOptions["video_format"]>[] = [
-  { value: "mp4", label: "MP4", sub: "plays anywhere", hint: "MP4 — plays on almost everything" },
-  { value: "mkv", label: "MKV", sub: "flexible", hint: "MKV — flexible container for many encoders" },
-  { value: "webm", label: "WebM", sub: "for the web", hint: "WebM — made for browsers and the web" },
+  { value: "mp4", label: "MP4", sub: "broad support", hint: "MP4 is widely supported; playback still depends on the chosen codec" },
+  { value: "mkv", label: "MKV", sub: "flexible", hint: "MKV supports many codecs; player support varies" },
+  { value: "webm", label: "WebM", sub: "web focused", hint: "WebM is designed for web playback; support varies by player" },
 ];
 
 export function OutputSection({ options, catalogue }: SectionProps) {
@@ -293,7 +296,7 @@ export function OutputSection({ options, catalogue }: SectionProps) {
 
       <div className="ctl-group">
         <Slider label="Quality" emoji="🎚️" value={quality} min={0} max={51} step={1} format={String}
-          hint="Higher keeps more detail and makes bigger files. Best is on the right."
+          hint="Moving right keeps more encoded detail and usually makes larger files. The final size depends on the clip and encoder."
           onChange={(value) => setOption("video_quality", 51 - value)} />
         <div className="ctl-scale" aria-hidden="true"><span>Smaller file</span><span>Best looking</span></div>
       </div>

@@ -15,6 +15,7 @@ export function ConverterProfileDetails({ profile, id, hidden = false }: {
       <section>
         <h4>Estimated size by video length</h4>
         <p>{profile.lengthGuide}</p>
+        <p className="cvt-estimate-note">Planning estimate only. The live estimate uses the selected video and can differ. Resolution, motion, grain, audio, encoder availability, and conversion settings can change the final size.</p>
       </section>
       <section>
         <h4>Downgrades &amp; tradeoffs</h4>

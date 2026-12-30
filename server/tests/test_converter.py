@@ -161,6 +161,15 @@ class ConverterRecipesTest(unittest.TestCase):
         older = build_encoder_args(select_encoder("older", self.caps), hdr, 22, preset="older")
         self.assertEqual(older[older.index("-color_primaries") + 1], "bt709")
 
+    def test_higher_quality_estimate_allows_larger_output_than_auto(self):
+        info = {**self.info, "duration": 60.0, "size_bytes": 1024 ** 3,
+                "width": 1920, "height": 1080, "codec": "h264", "has_audio": True}
+        auto = ConvertRequest(source_kind="target", source_id="clip.mp4", preset="smallest", goal="auto")
+        higher = ConvertRequest(source_kind="target", source_id="clip.mp4", preset="smallest",
+                                goal="max_quality", max_shrink=True)
+        self.assertGreater(estimate(info, higher, self.caps)["estimated_bytes"],
+                           estimate(info, auto, self.caps)["estimated_bytes"])
+
     def test_target_bitrate_reserves_audio_and_container_space(self):
         req = ConvertRequest(source_kind="result", source_id="clip recast 20260101-000000.mp4",
                              goal="target_size", target_mb=1)

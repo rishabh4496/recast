@@ -69,9 +69,9 @@ export function AboutSection() {
       </div>
 
       <div className="set-card set-about">
-        <h3 className="set-h3"><span aria-hidden>🏠</span> Runs only on this computer</h3>
-        <p>Your faces, photos, videos and finished swaps stay in folders on this computer. Recast never uploads them anywhere.</p>
-        <p>The one time Recast goes on the internet is to fetch a model the first time you pick it.</p>
+        <h3 className="set-h3"><span aria-hidden>🏠</span> Local processing</h3>
+        <p>Recast processes your photos and videos on this computer. It does not send them to a Recast or cloud service. If phone access is on, paired phones can reach the folders you share over your network.</p>
+        <p>Internet access is used for app updates and model files. First startup and first video processing can fetch required models automatically; selecting CLIP may also download a separate base model of about 351 MB. The optional TensorRT RTX runtime has its own download and license.</p>
       </div>
 
       <div className="set-card set-about">
@@ -86,12 +86,16 @@ export function AboutSection() {
             <dd>Based on the engine of roop-unleashed.</dd>
           </div>
           <div className="set-row">
-            <dt>InSwapper model</dt>
-            <dd>Its weights are for non-commercial use only.</dd>
+            <dt>Third-party model weights</dt>
+            <dd>Have terms separate from Recast's code. Some are limited to non-commercial research or academic use; check the current terms for each model before using it.</dd>
           </div>
           <div className="set-row">
-            <dt>HyperSwap and AlphaFace models</dt>
-            <dd>For research and personal use only.</dd>
+            <dt>InsightFace models</dt>
+            <dd>Upstream distinguishes its code licence from its model terms. InSwapper licensing requests should go to InsightFace.</dd>
+          </div>
+          <div className="set-row">
+            <dt>TensorRT RTX</dt>
+            <dd>Optional proprietary NVIDIA software with separate terms. Read the <a href="https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/license.html" target="_blank" rel="noreferrer">NVIDIA TensorRT RTX licence</a>.</dd>
           </div>
         </dl>
       </div>

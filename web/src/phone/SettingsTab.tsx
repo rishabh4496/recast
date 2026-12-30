@@ -115,10 +115,11 @@ export function SettingsTab({ me, onDisconnected }: {
           {gpu && (
             <div>
               <dt>Graphics card</dt>
-              <dd>{gpu.name} ({formatBytes(gpu.memory_used)} / {formatBytes(gpu.memory_total)})</dd>
+              <dd>{gpu.name} ({formatBytes(gpu.memory_used)} / {formatBytes(gpu.memory_total)} in use across the system)</dd>
             </div>
           )}
         </dl>
+        <p className="ph-muted ph-small-note">The engine, models, and shared folders are on this computer. This phone sends controls to its Recast session.</p>
       </section>
 
       {me.local && (
@@ -131,16 +132,18 @@ export function SettingsTab({ me, onDisconnected }: {
               const selected = defaultConverter === profile.id;
               const open = openConverterInfo === profile.id;
               return (
-                <article className="ph-converter-card" key={profile.id}>
-                  <button type="button" role="radio" aria-checked={selected} className="ph-converter-choice"
-                    onClick={() => void changeSettings({ converter_profile: profile.id })}>
+                <article className={`ph-converter-card${selected ? " is-selected" : ""}`} key={profile.id}>
+                  <input className="ph-converter-radio" type="radio" name="recast-default-converter-phone"
+                    id={`ph-converter-${profile.id}`} value={profile.id} checked={selected}
+                    onChange={() => void changeSettings({ converter_profile: profile.id })} />
+                  <label htmlFor={`ph-converter-${profile.id}`} className="ph-converter-choice">
                     <span className="cvt-radio-dot" aria-hidden />
                     <span className="ph-converter-copy">
-                      <strong>{profile.shortTitle}{selected && <span className="ph-converter-default">Default</span>}</strong>
+                      <strong>{profile.shortTitle}{selected && <span className="ph-converter-default" aria-hidden="true">Default</span>}</strong>
                       <small>{profile.sizeCut.split(" (")[0]} · {profile.sizeCut.match(/\((.*)\)/)?.[1]}</small>
                       <small>{profile.lengthGuide.split(" (")[0]}</small>
                     </span>
-                  </button>
+                  </label>
                   <button type="button" className="ph-converter-info" aria-label={`Details about Converter ${profile.id.toUpperCase()}`}
                     aria-expanded={open} aria-controls={`ph-settings-converter-info-${profile.id}`}
                     title="Show what this converter achieves and its tradeoffs"
@@ -211,6 +214,7 @@ export function SettingsTab({ me, onDisconnected }: {
           checked={calm}
           onChange={setCalm}
         />
+        <p className="ph-muted ph-small-note">Turns off the animated 3D backdrop and blur effects. It does not change swap quality or processing.</p>
 
         <Toggle
           label="Show tab labels"
@@ -247,6 +251,7 @@ export function SettingsTab({ me, onDisconnected }: {
               ? "In-page messages will let you know when swaps finish."
               : "Get a heads-up when a swap finishes while the tab is in the background."}
         </p>
+        <p className="ph-muted ph-small-note">System notifications can show the target file name outside Recast, depending on your browser and phone settings.</p>
       </section>
 
       {/* Desktop View & Disconnect */}

@@ -288,6 +288,10 @@ def estimate(info: dict, req: ConvertRequest, caps: dict) -> dict:
         estimated_bytes = round(req.target_mb * 1024 * 1024)
     else:
         factor = {"everywhere": 0.20, "smallest": 0.14 if req.max_shrink else 0.16, "older": 0.38}[req.preset]
+        # A higher-quality target normally needs more bits than auto quality.
+        # This remains a planning heuristic; the actual bitrate depends on the clip.
+        if req.goal == "max_quality":
+            factor = max(factor, 0.28)
         if info.get("codec") in {"hevc", "av1", "vp9"}:
             factor *= 1.25
         floor_bps = {"everywhere": 600_000, "smallest": 420_000, "older": 900_000}[req.preset]
@@ -307,7 +311,7 @@ def estimate(info: dict, req: ConvertRequest, caps: dict) -> dict:
             warning = (f"At this length, {req.target_mb:g} MB may look soft on a TV or projector. "
                        "Try a slightly larger target or Auto quality.")
     elif req.preset == "older" and info["is_hdr"]:
-        warning = "Older screens mode uses 8-bit video and may look flatter on HDR clips. Use Plays everywhere to keep HDR."
+        warning = "Older screens mode uses 8-bit video and may look flatter on HDR clips. Use Broad support to keep HDR."
     return {
         "input_bytes": info["size_bytes"], "duration": info["duration"], "width": info["width"],
         "height": info["height"], "fps": info["fps"], "codec": info["codec"], "is_hdr": info["is_hdr"],

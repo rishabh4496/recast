@@ -99,10 +99,11 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
           <div className="cvt-phone-profiles" role="radiogroup" aria-label="Converter profile">
             {CONVERT_PROFILES.map((profile) => {
               const openInfo = openProfileId === profile.id;
+              const selected = preset === profile.settings.preset && goal === profile.settings.goal &&
+                maxShrink === profile.settings.maxShrink && smoothGradients === profile.settings.smoothGradients;
               return (
-                <article className="cvt-phone-profile" key={profile.id}>
-                  <button type="button" role="radio" aria-checked={preset === profile.settings.preset && goal === profile.settings.goal &&
-                    maxShrink === profile.settings.maxShrink && smoothGradients === profile.settings.smoothGradients}
+                <article className={`cvt-phone-profile${selected ? " is-selected" : ""}`} key={profile.id}>
+                  <button type="button" role="radio" aria-checked={selected}
                     className="cvt-phone-profile-choice" onClick={() => applyProfile(profile.id)}>
                     <span className="cvt-radio-dot" aria-hidden />
                     <span><strong>{profile.shortTitle}</strong>
@@ -129,7 +130,7 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
             {PRESETS.map((item) => <button key={item.value} type="button" role="radio" aria-checked={preset === item.value}
               onClick={() => setPreset(item.value)}><strong>{item.title}</strong><small>{item.detail}</small></button>)}
           </div>
-          {preset === "smallest" && <PhoneToggle label="Extra-small mode" hint="Slower, saves about 20% more." checked={maxShrink} onChange={setMaxShrink} />}
+          {preset === "smallest" && <PhoneToggle label="Extra-small mode" hint="Prefers software AV1 when available and may take longer. The quality goal still sets the quality target; size savings vary." checked={maxShrink} onChange={setMaxShrink} />}
         </fieldset>
 
         <fieldset className="cvt-phone-group">
@@ -148,7 +149,7 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
           </div>}
         </fieldset>
 
-        <PhoneToggle label="Clean dark gradients" hint="Gently smooths shadow banding on dark walls and skies." checked={smoothGradients} onChange={setSmoothGradients} />
+        <PhoneToggle label="Smooth noise and gradients" hint="Applies noise and banding reduction across the full frame; fine texture or grain may soften." checked={smoothGradients} onChange={setSmoothGradients} />
 
         <section className="cvt-phone-estimate" aria-labelledby="cvt-phone-estimate-title">
           <div className="cvt-phone-estimate-head"><h3 id="cvt-phone-estimate-title">Live estimate</h3>{estimateLoading && <span>Updating…</span>}</div>

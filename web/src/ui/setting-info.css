@@ -1,0 +1,19 @@
+.setting-info { min-width: 0; max-width: 100%; color: var(--ink); }
+.setting-info > summary {
+  display: grid; place-items: center; width: 44px; height: 44px; padding: 0;
+  list-style: none; border: 1px solid var(--line); border-radius: 50%;
+  background: var(--panel); color: var(--ink); font: 700 14px/1 var(--font-body); cursor: pointer;
+}
+.setting-info > summary::-webkit-details-marker { display: none; }
+.setting-info > summary:hover { border-color: var(--accent); background: var(--raise-2); }
+.setting-info > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.setting-info-body {
+  display: grid; gap: 8px; width: min(100%, 72ch); min-width: 0; margin-top: 8px; padding: 12px;
+  border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--panel);
+  color: var(--ink-2); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere;
+}
+.setting-info-body > strong, .setting-info-body b { color: var(--ink); font-weight: 650; }
+.setting-info-body p { margin: 0; }
+.setting-info-body ul { margin: 3px 0 0; padding-left: 18px; }
+.setting-info-body li + li { margin-top: 3px; }
+.setting-info-note { padding-top: 6px; border-top: 1px solid var(--line); }

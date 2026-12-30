@@ -225,6 +225,7 @@ export function BackupSection() {
         <h2 id="set-h-backup"><span aria-hidden>💾</span> Backup</h2>
         <p>Keep your face sets, presets, settings and projects in one file. Bring that file back here, or on another computer.</p>
       </header>
+      <p className="set-warn" role="note"><span aria-hidden>⚠️</span><span>Backup files are not encrypted. A backup can include face photos and project data; store it somewhere private.</span></p>
 
       <div className="set-block">
         <h3 className="set-h3">Make a backup</h3>

@@ -112,6 +112,7 @@ export function FilesSection() {
             <p id={`${folderId}-hint`} className="set-hint">
               Give the whole path to a folder, like D:\Videos\Recast. It is made if it does not exist yet. Leave the box empty for the standard folder.
             </p>
+            <p className="set-warn" role="note"><span aria-hidden>⚠️</span><span>Choose a local folder outside Recast's data folder; the standard output folder is allowed. UNC network shares are not accepted; a mapped drive may be accepted if Windows exposes it as a local drive. Changing this folder affects new results; existing files stay where they are.</span></p>
             <p className="set-hint">Use Browse to choose a folder, then click Save to keep it for future sessions.</p>
             {pickerOpen && <p className="set-hint" role="status">The folder chooser is open on this computer. Close it to continue.</p>}
             <p className="set-current">

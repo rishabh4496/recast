@@ -54,6 +54,7 @@
   align-items: center;
   gap: 5px;
 }
+.ctl-quick-description { margin: -2px 0 0; color: var(--ink-2); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
 .ctl-quick-label {
   margin-right: auto;
   font: 600 12px/1.2 var(--font-body);
@@ -183,12 +184,14 @@
   font-size: 12px;
   line-height: 1.35;
   color: var(--ink-2);
+  overflow-wrap: anywhere;
 }
 .ctl-hint {
   margin: 0;
   font-size: 12px;
   line-height: 1.35;
   color: var(--ink-2);
+  overflow-wrap: anywhere;
 }
 .ctl-note {
   padding: 6px 9px;
@@ -331,7 +334,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ctl-card-line { flex: 1; font-size: 12px; line-height: 1.3; color: var(--ink-2); }
+.ctl-card-line { flex: 1; min-width: 0; font-size: 12px; line-height: 1.35; color: var(--ink-2); overflow-wrap: anywhere; }
 .ctl-badge {
   display: inline-flex;
   align-items: center;

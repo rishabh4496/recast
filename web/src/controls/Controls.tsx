@@ -85,6 +85,7 @@ function Settings({ options, catalogue }: { options: SwapOptions; catalogue: Cat
             </select>
           )}
         </div>
+        {quick && <p className="ctl-quick-description">{quick.description}</p>}
 
         <div className="ctl-tabs" role="tablist" aria-label="Settings sections" style={{ "--ctl-tab": index } as CSSProperties}>
           <span className="ctl-tab-ind" aria-hidden />

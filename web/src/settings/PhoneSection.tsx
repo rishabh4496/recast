@@ -193,7 +193,7 @@ export function PhoneSection() {
     <section className="set-section phone-section" aria-labelledby="set-h-phone">
       <header className="set-section-head">
         <h2 id="set-h-phone"><span aria-hidden>📱</span> Phone</h2>
-        <p>Connect your own phone to Recast over your home Wi-Fi.</p>
+        <p>Pair a phone with this computer over a trusted private network.</p>
       </header>
 
       <div className="set-block">
@@ -201,7 +201,7 @@ export function PhoneSection() {
         <div className="set-card phone-access-card">
           <Toggle emoji="📱" label="Use Recast on my phone" checked={access?.on ?? false}
             disabled={loading || switching || access?.available === false} onChange={(on) => void switchAccess(on)} />
-          <p className="set-hint">Works only on your own Wi-Fi. Only phones you connect here can get in, and the connection is encrypted.</p>
+          <p className="set-hint">The connection is encrypted and requires pairing. Paired phones can use Recast and browse the folders you share; remove a phone here to revoke its access. Some VPNs also count as private networks.</p>
           {access?.available === false && <p className="set-warn" role="status"><span aria-hidden>⚠️</span><span>Recast needs an update. Stop it, update it, then start it again in Pinokio.</span></p>}
           {access?.error && <p className="set-error" role="alert"><span aria-hidden>⚠️</span><span>{access.error}</span></p>}
           {showWifiHint && access?.on && <p className="set-note phone-wifi-hint" role="status"><span aria-hidden>💡</span><span>Windows may ask whether Python may use the network. Allow it for private networks.</span><Button look="ghost" onClick={() => setShowWifiHint(false)}>Got it</Button></p>}
@@ -295,7 +295,7 @@ export function PhoneSection() {
 
           <div className="set-block">
             <h3 className="set-h3">Folders my phone may see</h3>
-            <p className="set-hint">Phones can look at photos and videos there and swap them, but never change or delete anything.</p>
+            <p className="set-hint">Paired phones can browse photos, videos, and .fsz face-set files in these folders and submit swaps. They cannot change or delete the shared files from Recast.</p>
             {folders.length ? <ul className="phone-folder-list">
               {folders.map((folder) => <li className="phone-folder" key={folder.id}>
                 <div className="phone-folder-info"><code>{folder.path ?? folder.name}</code>{folder.missing && <span className="phone-missing">Missing</span>}</div>

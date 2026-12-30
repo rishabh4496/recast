@@ -256,7 +256,7 @@ export function Convert() {
                     </button>
                   ))}
                 </div>
-                {preset === "smallest" && <Toggle label="Extra-small mode" hint="Slower, saves about 20% more." checked={maxShrink} onChange={setMaxShrink} />}
+                {preset === "smallest" && <Toggle label="Extra-small mode" hint="Prefers software AV1 when available and may take longer. The quality goal still sets the quality target; size savings vary." checked={maxShrink} onChange={setMaxShrink} />}
               </fieldset>
 
               <fieldset className="cvt-control-group">
@@ -271,7 +271,7 @@ export function Convert() {
                 {goal === "target_size" && <TargetSize value={targetMb} onChange={setTargetMb} />}
               </fieldset>
 
-              <Toggle label="Clean dark gradients" hint="Gently smooths shadow banding on dark walls and skies." checked={smoothGradients} onChange={setSmoothGradients} />
+              <Toggle label="Smooth noise and gradients" hint="Applies noise and banding reduction across the full frame; fine texture or grain may soften." checked={smoothGradients} onChange={setSmoothGradients} />
 
               <EstimateSummary estimate={estimate} loading={estimateLoading} error={estimateError} />
               <Button look="solid" className="cvt-start" disabled={!selected || submitting} onClick={() => void submit()}>

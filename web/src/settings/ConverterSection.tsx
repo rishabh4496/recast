@@ -23,16 +23,18 @@ export function ConverterSection() {
             const selected = defaultId === profile.id;
             const open = openId === profile.id;
             return (
-              <article className="set-converter-card" key={profile.id}>
-                <button type="button" role="radio" aria-checked={selected} className="set-converter-choice"
-                  onClick={() => void changeSettings({ converter_profile: profile.id })}>
+              <article className={`set-converter-card${selected ? " is-selected" : ""}`} key={profile.id}>
+                <input className="set-converter-radio" type="radio" name="recast-default-converter-desktop"
+                  id={`set-converter-${profile.id}`} value={profile.id} checked={selected}
+                  onChange={() => void changeSettings({ converter_profile: profile.id })} />
+                <label htmlFor={`set-converter-${profile.id}`} className="set-converter-choice">
                   <span className="cvt-radio-dot" aria-hidden />
                   <span className="set-converter-copy">
-                    <strong>{profile.name}{selected && <span className="set-tag">Default</span>}</strong>
+                    <strong>{profile.name}{selected && <span className="set-tag" aria-hidden="true">Default</span>}</strong>
                     <small>{profile.sizeCut.split(" (")[0]} · {profile.sizeCut.match(/\((.*)\)/)?.[1]}</small>
                     <small>{profile.lengthGuide.split(" (")[0]}</small>
                   </span>
-                </button>
+                </label>
                 <button type="button" className="set-converter-info" aria-label={`Details about Converter ${profile.id.toUpperCase()}`}
                   aria-expanded={open} aria-controls={`set-converter-info-${profile.id}`}
                   title="Show what this converter achieves and its tradeoffs"
