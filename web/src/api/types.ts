@@ -113,6 +113,7 @@ export type Job = {
   batch: string | null; // jobs started together share this name
   kind: "swap" | "draft" | "redo"; // a quick try, or only the bad frames of an earlier result again
   can_resume: boolean; kept: number; // stopped or failed, but can go on after the first `kept` frames
+  can_cancel: boolean; // false after the result handoff starts
   preview_frames: number; // checkpointed video frames available in the live preview
   partial_result: string | null; // full-length video with the processed frames and untouched remainder
   stages?: JobStage[]; // 4-stage render pipeline telemetry; absent for older jobs or images

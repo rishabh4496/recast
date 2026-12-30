@@ -80,8 +80,10 @@ export function Queue() {
             <Button look="solid" emoji="▶️" onClick={goOn}>Go on</Button>
           ) : (running || waitingCount > 0) && (<>
             <Button look="soft" emoji="⏸️" onClick={pauseAfter} title="The running clip finishes first, then the queue waits.">Pause after this clip</Button>
-            <Button look="ghost" emoji="⏹️" onClick={pauseNow}
-              title="The running clip stops at once. It keeps its finished frames and waits first in line.">Pause now</Button>
+            <Button look="ghost" emoji="⏹️" onClick={pauseNow} disabled={running?.can_cancel === false}
+              title={running?.can_cancel === false
+                ? "The running clip is finishing, so it cannot be stopped now."
+                : "The running clip stops at once. It keeps its finished frames and waits first in line."}>Pause now</Button>
           </>)}
           {doneCount > 0 && <Button look="ghost" emoji="🧹" onClick={clearFinished}>Clear finished</Button>}
         </div>
@@ -229,7 +231,9 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             <Button look="ghost" disabled={position < 0 || position >= queueLength - 1} emoji="⬇️" onClick={() => onMove(position + 1)}>Move down</Button>
             <Button look="ghost" emoji="⏹️" onClick={() => void cancelJob(job.id)}>Cancel</Button>
           </>}
-          {job.state === "running" && <Button look="ghost" emoji="⏹️" disabled={finalizing} onClick={() => void cancelJob(job.id)}>{finalizing ? "Saving partial…" : "Cancel clip"}</Button>}
+          {job.state === "running" && <Button look="ghost" emoji="⏹️" disabled={finalizing || job.can_cancel === false} onClick={() => void cancelJob(job.id)}>
+            {finalizing ? "Saving partial…" : job.can_cancel === false ? "Finishing…" : "Cancel clip"}
+          </Button>}
           {resumable && <>
             <Button look="solid" emoji="▶️" onClick={() => void resumeJob(job.id)}>Carry on</Button>
             <Button look="soft" emoji="🔁" onClick={() => void retryJob(job.id)}>Start over</Button>

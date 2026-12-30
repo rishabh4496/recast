@@ -327,6 +327,30 @@ function sessionPage(raw: unknown, sources: Source[], targets: Target[], default
 
 const JOB_PROGRESS_MS = 750;     // Running progress updates (~1.33 Hz; responsive without churning React)
 const JOB_STORE_SYNC_MS = 3000;  // Sync running progress into `useStore().jobs` on Studio (keeps 3D env.progress moving without R3F commit spam)
+const REPEATED_ACTION_WINDOW_MS = 750;
+type RepeatedAction = { promise: Promise<unknown>; settledAt: number | null };
+const repeatedActions = new Map<string, RepeatedAction>();
+
+/** A quick second click should not launch the same render or retry twice. */
+function oncePerClick<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const now = performance.now();
+  const previous = repeatedActions.get(key);
+  if (previous && (previous.settledAt === null || now - previous.settledAt < REPEATED_ACTION_WINDOW_MS)) {
+    return previous.promise as Promise<T>;
+  }
+
+  const entry: RepeatedAction = { promise: Promise.resolve(undefined), settledAt: null };
+  const promise = run().finally(() => {
+    entry.settledAt = performance.now();
+    window.setTimeout(() => {
+      if (repeatedActions.get(key) === entry) repeatedActions.delete(key);
+    }, REPEATED_ACTION_WINDOW_MS);
+  });
+  entry.promise = promise;
+  repeatedActions.set(key, entry);
+  return promise;
+}
+
 const pendingJobs = new Map<string, Job>();
 const emittedJobs = new Map<string, Job>();
 const jobProgressListeners = new Set<() => void>();
@@ -386,6 +410,7 @@ const hasDiscreteJobChange = (before: Job, after: Job) =>
   before.preview_frames !== after.preview_frames ||
   before.partial_result !== after.partial_result ||
   before.can_resume !== after.can_resume ||
+  before.can_cancel !== after.can_cancel ||
   before.total !== after.total ||
   before.batch !== after.batch ||
   before.kind !== after.kind ||
@@ -558,11 +583,19 @@ export const useStore = create<State & Actions>()((set, get) => {
     }
     if (emitted || changed) notifyJobProgress();
   };
-  const updateJob = (job: Job) => {
+  const updateJob = (job: Job, fromResponse = false, fromResume = false) => {
     const jobs = get().jobs;
     const prev = jobs.find((other) => other.id === job.id);
-    if (prev && job.state === "running" && !hasDiscreteJobChange(prev, job)) {
-      const latest = pendingJobs.get(job.id) ?? emittedJobs.get(job.id) ?? prev;
+    const latest = pendingJobs.get(job.id) ?? emittedJobs.get(job.id) ?? prev;
+    if (fromResponse && latest) {
+      const latestFinished = ["done", "cancelled", "error"].includes(latest.state);
+      const canRequeue = fromResume && (latest.state === "cancelled" || latest.state === "error");
+      if ((latestFinished && (job.state === "queued" || job.state === "running") && !canRequeue) ||
+          (latest.state === "running" && job.state === "queued") ||
+          (latest.state === "running" && job.state === "running" &&
+            (latest.done > job.done || (latest.can_cancel === false && job.can_cancel !== false)))) return;
+    }
+    if (prev && latest && job.state === "running" && !hasDiscreteJobChange(prev, job)) {
       if (sameJobProgress(latest, job)) return;
       pendingJobs.set(job.id, job);
       const wait = JOB_PROGRESS_MS - (performance.now() - jobProgressEmittedAt);
@@ -1184,11 +1217,16 @@ export const useStore = create<State & Actions>()((set, get) => {
         const paint = usefulPaint(get().paint[target.id]);
         jobs.push({ ...selectionFor(get(), target.id)!, targets: [{ target_id: target.id, start, end, ...(paint.length ? { paint } : {}) }], ...(batch ? { batch } : {}), ...(draft ? { draft } : {}) });
       }
-      set({ playing: false });
-      try {
-        (await api.startJobs(jobs)).forEach(updateJob);
-        return true;
-      } catch (error) { fail(error); return false; }
+      // The generated batch name may gain a suffix after the first click reaches the server.
+      // Leave it out of the key so the second click still matches the first submission.
+      const key = JSON.stringify([name?.trim() || null, Boolean(draft), jobs.map(({ batch: _batch, ...job }) => job)]);
+      return oncePerClick(`start:${key}`, async () => {
+        set({ playing: false });
+        try {
+          (await api.startJobs(jobs)).forEach((job) => updateJob(job, true));
+          return true;
+        } catch (error) { fail(error); return false; }
+      });
     },
     async startJob(scope) {
       const { targets, targetId } = get();
@@ -1200,23 +1238,33 @@ export const useStore = create<State & Actions>()((set, get) => {
       if (targetId) await get().startBatch([targetId], undefined, true);
     },
     async fullJob(id) {
-      try { updateJob(await api.fullJob(id)); } catch (error) { fail(error); }
+      return oncePerClick(`full:${id}`, async () => {
+        try { updateJob(await api.fullJob(id), true); } catch (error) { fail(error); }
+      });
     },
     async cancelJob(id) {
-      try { updateJob(await api.cancelJob(id)); } catch (error) { fail(error); }
+      return oncePerClick(`cancel:${id}`, async () => {
+        try { updateJob(await api.cancelJob(id), true); } catch (error) { fail(error); }
+      });
     },
     async retryJob(id) {
-      try { updateJob(await api.retryJob(id)); } catch (error) { fail(error); }
+      return oncePerClick(`retry:${id}`, async () => {
+        try { updateJob(await api.retryJob(id), true); } catch (error) { fail(error); }
+      });
     },
     async resumeJob(id) {
-      try { updateJob(await api.resumeJob(id)); } catch (error) { fail(error); }
+      return oncePerClick(`resume:${id}`, async () => {
+        try { updateJob(await api.resumeJob(id), true, true); } catch (error) { fail(error); }
+      });
     },
     setComparing(on) {
       set({ comparing: on });
       if (on) { previewRequest?.abort(); previewRequest = null; clearTimeout(previewTimer); set({ preview: { ...get().preview, loading: false } }); } else touch(0);
     },
     async forgetJob(id) {
-      try { await api.forgetJob(id); } catch (error) { fail(error); }
+      return oncePerClick(`forget:${id}`, async () => {
+        try { await api.forgetJob(id); } catch (error) { fail(error); }
+      });
     },
     async moveJob(id, to) {
       const before = get().queue, order = before.order.filter((other) => other !== id);
@@ -1237,7 +1285,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       try { await api.stopProblems(name); } catch (error) { fail(error); }
     },
     async redoProblems(name, ranges, options) {
-      try { updateJob(await api.redoProblems(name, ranges, options)); return true; } catch (error) { fail(error); return false; }
+      try { updateJob(await api.redoProblems(name, ranges, options), true); return true; } catch (error) { fail(error); return false; }
     },
     async setPaused(paused, now) {
       try { set({ queue: await api.pauseQueue(paused, now) }); } catch (error) { fail(error); }

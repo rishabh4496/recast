@@ -80,7 +80,8 @@ class Job:
                 "total": self.total, "progress": round(self.done / self.total, 4) if self.total else 0,
                 "fps": round(fps, 2), "elapsed": round(elapsed, 1),
                 "seconds_left": None if left is None else round(left, 1),
-                "can_resume": can_resume, "kept": self.kept,
+                "can_resume": can_resume, "can_cancel": self.state not in FINISHED and not self.finishing,
+                "kept": self.kept,
                 "preview_frames": self.preview_frames, "partial_result": self.partial_result,
                 "targets": [target.name for target, *_ in self.items],
                 "items": [{"target_id": t.id, "name": t.name, "kind": t.kind, "start": start, "end": end}
@@ -473,6 +474,8 @@ class JobQueue:
             if job.cancelled:
                 return "cancelled", "Stopped"
             job.finishing = True    # too late to stop: the results are handed out
+            job.message = "Finishing the result"
+        self._tell(job)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         missing = []
         if job.finish:

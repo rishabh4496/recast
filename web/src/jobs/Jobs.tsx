@@ -135,11 +135,12 @@ function Running() {
       </p>
       <div className="job-running-foot">
         <span className="job-status">{status}</span>
-        <Button look="soft" emoji="⏹️" disabled={stopping} onClick={() => void cancelJob(job.id)}>
-          {finalizing ? "Saving partial…" : stopping ? "Stopping" : photos ? "Cancel" : "Stop"}
+        <Button look="soft" emoji="⏹️" disabled={stopping || job.can_cancel === false} onClick={() => void cancelJob(job.id)}>
+          {finalizing ? "Saving partial…" : stopping ? "Stopping" : job.can_cancel === false ? "Finishing…" : photos ? "Cancel" : "Stop"}
         </Button>
       </div>
-      {!photos && <Button look="ghost" onClick={() => void setPaused(true, true)} disabled={stopping}>Pause now</Button>}
+      {!photos && <Button look="ghost" onClick={() => void setPaused(true, true)} disabled={stopping || job.can_cancel === false}
+        title={job.can_cancel === false ? "The running clip is finishing, so it cannot be stopped now." : undefined}>Pause now</Button>}
       <JobPreview job={job} />
     </section>
   );

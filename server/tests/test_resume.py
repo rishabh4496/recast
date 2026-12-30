@@ -40,8 +40,19 @@ class ResumeEngine(FakeEngine):
         self.entered, self.starts = threading.Event(), []
         self.seen_job_data = []
         self.fail_next = False
+        self.hold_stage = None
 
     def run(self, items, output_dir, options, face_sets, target_faces, on_progress, draft=False):
+        if self.hold_stage:
+            for stage in ("scan", "prepass", "swap"):
+                self.on_stage(stage, "running")
+                if stage == self.hold_stage:
+                    self.entered.set()
+                    while not self._cancel.wait(0.01):
+                        pass
+                    self._cancel.clear()
+                    return 0
+                self.on_stage(stage, "done", 1)
         done = 0
         self.seen_job_data.append((face_sets, target_faces, [item[4] for item in items]))
         for path, start, end, fps, paints in items:
@@ -185,6 +196,22 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(done["state"], "done")
         self.assertEqual(self.engine.starts[-1][1], 3)
 
+    def test_stop_during_scan_prepass_and_swap_is_available(self):
+        for stage in ("scan", "prepass", "swap"):
+            with self.subTest(stage=stage):
+                self.engine.hold_stage = stage
+                self.engine.entered.clear()
+                job, _ = self.add_video(name=f"{stage}.avi")
+                self.wait_entered()
+                running = self.client.get(f"/api/jobs/{job['id']}").json()
+                self.assertEqual(running["stage"], stage)
+                self.assertTrue(running["can_cancel"])
+                self.client.post(f"/api/jobs/{job['id']}/cancel")
+                stopped = self.wait_job(self.client, job["id"])
+                self.assertEqual(stopped["state"], "cancelled")
+                self.assertFalse(stopped["can_cancel"])
+        self.engine.hold_stage = None
+
     def test_restart_restores_running_stopped_and_waiting_markers(self):
         self.engine.release.clear()
         running, _ = self.add_video(name="running.avi")
@@ -314,6 +341,9 @@ class ResumeTest(unittest.TestCase):
         with mock.patch.object(jobs, "save_result", slowly):
             job, _ = self.add_video()
             self.assertTrue(saving.wait(3))
+            finishing = self.client.get(f"/api/jobs/{job['id']}").json()
+            self.assertEqual(finishing["stage"], "finalize")
+            self.assertFalse(finishing["can_cancel"])
             self.client.post(f"/api/jobs/{job['id']}/cancel")
             go_on.set()
             info = self.wait_job(self.client, job["id"])

@@ -89,10 +89,10 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
             <Button
               look="soft"
               emoji="⏹️"
-              disabled={running.message === "Stopping" || running.message === "Putting the partial video together"}
+              disabled={running.message === "Stopping" || running.message === "Putting the partial video together" || running.can_cancel === false}
               onClick={() => void cancelJob(running.id)}
             >
-              {running.message === "Putting the partial video together" ? "Saving partial…" : running.message === "Stopping" ? "Stopping…" : "Stop"}
+              {running.message === "Putting the partial video together" ? "Saving partial…" : running.message === "Stopping" ? "Stopping…" : running.can_cancel === false ? "Finishing…" : "Stop"}
             </Button>
           </div>
           <JobPreview job={running} />
@@ -118,7 +118,9 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
               <Button look="soft" emoji="⏸️" onClick={() => void setPaused(true, false)}>
                 Pause after this one
               </Button>
-              <Button look="soft" emoji="⏹️" onClick={() => void setPaused(true, true)}>
+              <Button look="soft" emoji="⏹️" disabled={running?.can_cancel === false}
+                title={running?.can_cancel === false ? "The running clip is finishing, so it cannot be stopped now." : undefined}
+                onClick={() => void setPaused(true, true)}>
                 Pause now
               </Button>
             </div>
