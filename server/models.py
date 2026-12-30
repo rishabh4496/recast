@@ -21,7 +21,8 @@ import roop.model_files as model_files
 TABLES = {"swappers": SWAPPERS, "enhancers": ENHANCERS, "masks": MASKS}
 STANDARD = {("swappers", "hyperswap_zero"), ("enhancers", "gpen_zero"), ("masks", "xseg_zero")}
 MODEL_BYTES = 1024 ** 2
-FAST_STEMS = {"inswapper_128", "xseg", "xseg_2", "GPEN-BFR-256", "GPEN-BFR-512", "GPEN-BFR-1024"}
+FAST_STEMS = {"inswapper_128", "hyperswap_zero_256", "xseg", "xseg_2",
+              "GPEN-BFR-256", "GPEN-BFR-512", "GPEN-BFR-1024"}
 FAST_FILE = re.compile(r"^(.+)\.v(\d+)-([0-9a-f]+)-([0-9a-f]+)\.onnx$")
 BUFFALO_FILES = ("det_10g.onnx", "w600k_r50.onnx", "2d106det.onnx", "1k3d68.onnx")
 
@@ -125,6 +126,12 @@ class Models:
             return _relative(file).replace(os.sep, "/") in entries
 
         fast = [(name, size, mtime) for name, (size, mtime) in entries.items() if name.startswith("fast/")]
+        fast_version = None
+        if fast:
+            fast_module = sys.modules.get("roop.fast_models")
+            if fast_module is None:
+                from roop import fast_models as fast_module
+            fast_version = fast_module._VERSION
         known_parts = set(model_files.URLS)
         known_parts.update(file for table in TABLES.values() for _, files, _ in table.values() for file in files)
         known_parts.add(blend.FILE)
@@ -160,7 +167,8 @@ class Models:
                     continue
                 stem, version, length, changed = match.groups()
                 original = entries.get(f"{stem}.onnx")
-                if original is None or int(version) != 2 or int(length, 16) != original[0] or int(changed, 16) != int(original[1]):
+                if (original is None or int(version) != fast_version or int(length, 16) != original[0]
+                        or int(changed, 16) != int(original[1])):
                     leftovers.append((name, size))
 
         self.snapshot = {"entries": entries, "fast": fast, "leftovers": leftovers, "models": sum(size for size, _ in entries.values())}

@@ -266,6 +266,25 @@ class ModelsTest(unittest.TestCase):
         self.assertFalse((self.models_dir / "hyperswap_1b_256.onnx").exists())
         self.assertFalse((fast / "GPEN-BFR-256.v2-1-1.onnx.part").exists())
 
+    def test_clean_keeps_current_fast_graph_version_and_removes_older_versions(self):
+        from roop import fast_models
+
+        original = self.models_dir / "GPEN-BFR-256.onnx"
+        original.write_bytes(b"original graph")
+        stat = original.stat()
+        fast = self.models_dir / "fast"
+        fast.mkdir(exist_ok=True)
+        tag = f"{stat.st_size:x}-{int(stat.st_mtime):x}"
+        current = fast / f"GPEN-BFR-256.v{fast_models._VERSION}-{tag}.onnx"
+        old = fast / f"GPEN-BFR-256.v{fast_models._VERSION - 1}-{tag}.onnx"
+        current.write_bytes(b"valid current graph")
+        old.write_bytes(b"old graph")
+
+        cleaned = self.client.post("/api/models/clean")
+        self.assertEqual(cleaned.status_code, 200, cleaned.text)
+        self.assertTrue(current.is_file())
+        self.assertFalse(old.exists())
+
     def test_phone_can_read_catalogue_but_not_change_models(self):
         from server.remote import phone_route_allowed
 

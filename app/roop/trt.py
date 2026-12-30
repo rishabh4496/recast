@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -184,7 +185,7 @@ class TensorRTSession:
     def __init__(self, model_path, *, precision="FP32", input_shapes=None,
                  calibration_data=None, cache_dir=None, package_dir=None,
                  modelopt_dir=None,
-                 workspace_bytes=2 << 30, runtime_module="tensorrt",
+                 workspace_bytes=2 << 30, runtime_module="tensorrt", pool_size=2,
                  runtime_cache_path=None):
         self.model_path = Path(model_path).resolve()
         self.precision = precision.upper()
@@ -198,6 +199,7 @@ class TensorRTSession:
         self.package_dir = str(Path(package_dir).resolve()) if package_dir else None
         self.modelopt_dir = str(Path(modelopt_dir).resolve()) if modelopt_dir else None
         self.workspace_bytes = int(workspace_bytes)
+        self.pool_size = max(1, int(pool_size))
         self.runtime_module = runtime_module
         self.runtime_cache_path = Path(runtime_cache_path).resolve() if runtime_cache_path else None
         self._lock = threading.Lock()
@@ -268,10 +270,23 @@ class TensorRTSession:
         if self._context is None:
             raise RuntimeError("TensorRT could not create an execution context")
         self._stream = torch.cuda.Stream(device=0)
+        self._buffer_set = {}
         self._inputs = [self._describe(i) for i in range(self._engine.num_io_tensors)
                         if self._engine.get_tensor_mode(self._engine.get_tensor_name(i)) == trt.TensorIOMode.INPUT]
         self._outputs = [self._describe(i) for i in range(self._engine.num_io_tensors)
                          if self._engine.get_tensor_mode(self._engine.get_tensor_name(i)) == trt.TensorIOMode.OUTPUT]
+        self._closed = False
+        self.supports_concurrent_runs = self.pool_size > 1
+        self._pool_owner = self
+        self._context_pool = queue.Queue(maxsize=self.pool_size)
+        self._pool_condition = threading.Condition()
+        self._active_runs = 0
+        self._closing = False
+        self._pool_workers = [self]
+        for _ in range(self.pool_size - 1):
+            self._pool_workers.append(self.worker_context())
+        for worker in self._pool_workers:
+            self._context_pool.put(worker)
 
     def _prepare_graph(self):
         if self.precision == "FP32":
@@ -496,6 +511,23 @@ class TensorRTSession:
 
     def run_torch(self, output_names, inputs: Mapping[str, "torch.Tensor"]):
         """Zero-host-copy CUDA entry point; inputs and outputs are torch tensors."""
+        owner = self._pool_owner
+        with owner._pool_condition:
+            if owner._closed or owner._closing:
+                raise RuntimeError("TensorRT session is closed")
+            owner._active_runs += 1
+        worker = None
+        try:
+            worker = owner._context_pool.get()
+            return worker._run_torch_exclusive(output_names, inputs)
+        finally:
+            if worker is not None:
+                owner._context_pool.put(worker)
+            with owner._pool_condition:
+                owner._active_runs -= 1
+                owner._pool_condition.notify_all()
+
+    def _run_torch_exclusive(self, output_names, inputs):
         torch = self._torch
         if output_names is None or len(output_names) == 0:
             wanted = [item.name for item in self._outputs]
@@ -535,6 +567,11 @@ class TensorRTSession:
                 if not self._context.set_tensor_address(info.name, tensor.data_ptr()):
                     raise RuntimeError(f"Could not bind output {info.name}")
                 outputs[info.name] = tensor
+            # Keep the tensors associated with this worker until its next
+            # checkout. Each context therefore owns a distinct in-flight
+            # input/output buffer set, and returned outputs retain their own
+            # references for callers that keep them on CUDA.
+            self._buffer_set = {"inputs": dict(inputs), "outputs": outputs}
             caller_stream = torch.cuda.current_stream(device)
             stream = self._stream
             stream.wait_stream(caller_stream)
@@ -589,7 +626,44 @@ class TensorRTSession:
         if worker._context is None:
             raise RuntimeError("TensorRT could not create a worker execution context")
         worker._stream = self._torch.cuda.Stream(device=0)
+        worker._buffer_set = {}
+        worker._pool_owner = getattr(self, "_pool_owner", self)
         return worker
+
+    def close(self):
+        """Synchronize and release this session's per-worker contexts and buffers."""
+        owner = self._pool_owner
+        if owner is not self:
+            return owner.close()
+        if getattr(self, "_closed", False):
+            return
+        with self._pool_condition:
+            if self._closed:
+                return
+            if self._closing:
+                while not self._closed:
+                    self._pool_condition.wait()
+                return
+            self._closing = True
+            while self._active_runs:
+                self._pool_condition.wait()
+        workers = list(self._pool_workers)
+        for worker in workers:
+            with worker._lock:
+                worker._stream.synchronize()
+        while True:
+            try:
+                self._context_pool.get_nowait()
+            except queue.Empty:
+                break
+        self._pool_workers.clear()
+        for worker in workers:
+            worker._buffer_set.clear()
+            worker._context = None
+            worker._stream = None
+        with self._pool_condition:
+            self._closed = True
+            self._pool_condition.notify_all()
 
 
 class _TensorRTBinding:

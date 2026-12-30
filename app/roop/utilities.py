@@ -186,6 +186,32 @@ class LockedSession:
             return self._session.run_with_iobinding(*args, **kwargs)
 
 
+def run_batch(session, output_names, input_feed):
+    """Run a batch, retrying one item at a time when a backend rejects it."""
+    import numpy as np
+
+    try:
+        return session.run(output_names, input_feed)
+    except Exception:
+        arrays = {name: np.asarray(value) for name, value in input_feed.items()}
+        batch = next((value.shape[0] for value in arrays.values() if value.ndim), 1)
+        if batch <= 1:
+            raise
+        outputs = []
+        for index in range(batch):
+            item = {}
+            for name, value in arrays.items():
+                if value.ndim and value.shape[0] == batch:
+                    item[name] = value[index:index + 1]
+                elif value.ndim and value.shape[0] == 1:
+                    item[name] = value
+                else:
+                    item[name] = value
+            outputs.append(session.run(output_names, item))
+        return [np.concatenate([part[index] for part in outputs], axis=0)
+                for index in range(len(outputs[0]))]
+
+
 def create_inference_session(model_path: str, sess_options, providers) -> Any:
     """The faster engine (TensorRT RTX) when it is on and ready for this model; otherwise the session as before."""
     from roop import faster

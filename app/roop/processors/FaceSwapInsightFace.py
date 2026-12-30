@@ -8,7 +8,7 @@ from roop.blend import FILE as HYPERSWAP_ZERO, make_hyperswap_zero
 from roop.fast_models import open_model
 from roop.model_files import URLS, fetch as fetch_files
 from roop.typing import Face
-from roop.utilities import resolve_relative_path
+from roop.utilities import resolve_relative_path, run_batch
 
 # file, download, picture size, (mean, std) of the input picture, of the output picture
 MODELS = {
@@ -82,17 +82,44 @@ class FaceSwapInsightFace():
         tiles = tiles - self.scale_in[0]
         tiles /= self.scale_in[1]
         tiles = tiles.astype(np.float32)
-        # Use the standard run() API rather than io_binding: binding the output
-        # leaves its placement to TensorRT, which cannot be copied back.
-        # The original model files take one tile at a time, the fast ones any number.
-        size = {i.name: i.shape for i in self.session.get_inputs()}["target"][0]
-        if len(tiles) > 1 and isinstance(size, int):
-            result = np.concatenate([self.session.run(None, {"target": tile[None], "source": latent})[0] for tile in tiles])
-        else:
-            result = self.session.run(None, {"target": tiles, "source": np.repeat(latent, len(tiles), axis=0)})[0]
+        feed = {"target": tiles, "source": np.repeat(latent, len(tiles), axis=0)}
+        result = run_batch(self.session, None, feed)[0]
         result = result * self.scale_out[1]
         result += self.scale_out[0]
         return result
+
+
+    def Run_steps(self, source_face: Face, target_face: Face, tiles, steps: int) -> np.ndarray:
+        """Run repeated swaps, keeping intermediate tile tensors on CUDA when supported."""
+        steps = max(1, int(steps))
+        session = self.session
+        if steps == 1 or not callable(getattr(session, 'run_torch', None)):
+            result = np.asarray(tiles, dtype=np.float32)
+            for _ in range(steps):
+                result = np.rint(self.Run(source_face, target_face, result) * 255.0).clip(0, 255) / 255.0
+                result = result.astype(np.float32)
+            return result
+        try:
+            import torch
+
+            latent = np.repeat(self._latent(source_face), len(tiles), axis=0)
+            value = torch.as_tensor(np.ascontiguousarray(tiles), dtype=torch.float32, device='cuda')
+            source = torch.as_tensor(np.ascontiguousarray(latent), dtype=torch.float32, device='cuda')
+            for _ in range(steps):
+                model_input = (value - self.scale_in[0]) / self.scale_in[1]
+                result = session.run_torch(None, {'target': model_input.contiguous(), 'source': source})[0]
+                value = result * self.scale_out[1] + self.scale_out[0]
+                value = torch.round(value * 255.0).clamp(0, 255).div_(255.0)
+            return value.cpu().numpy().astype(np.float32, copy=False)
+        except Exception:
+            # If this backend or device cannot use the torch path, preserve the
+            # same per-step round-and-clamp behaviour through the normal API.
+            self.session = session
+            result = np.asarray(tiles, dtype=np.float32)
+            for _ in range(steps):
+                result = np.rint(self.Run(source_face, target_face, result) * 255.0).clip(0, 255) / 255.0
+                result = result.astype(np.float32)
+            return result
 
 
     def Release(self):

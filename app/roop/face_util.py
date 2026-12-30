@@ -64,16 +64,18 @@ def get_face_analyser() -> Any:
                 'landmark_3d_68': '1k3d68.onnx',
             }
             for name, model in FACE_ANALYSER.models.items():
+                session = model.session
                 if not force_cpu and roop.globals.tensorrt_wanted:
                     path = getattr(model, 'model_file', None) or getattr(model.session, '_model_path', None)
                     if not path:
                         path = resolve_relative_path(f'../models/buffalo_l/{files.get(name, "")}')
                     if path and os.path.isfile(path):
                         try:
-                            model.session = create_inference_session(path, None, roop.globals.execution_providers)
+                            session = create_inference_session(path, None, roop.globals.execution_providers)
                         except Exception as exc:
                             print(f'[face_util] {os.path.basename(path)} stays on CUDA: {exc!r}')
-                model.session = LockedSession(model.session)
+                model.session = (session if getattr(session, 'supports_concurrent_runs', False)
+                                 else LockedSession(session))
             # Places 68 points much more steadily than the detector does its five,
             # also on faces seen from the side, above or below.
             providers = ['CPUExecutionProvider'] if force_cpu else None

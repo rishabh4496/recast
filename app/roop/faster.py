@@ -28,7 +28,8 @@ def session(model_path, providers, make_plain, folder):
     saved = list(sys.path)
     try:
         from roop.trt import TensorRTSession  # Luna's native session; imported only here
-        precision = ("FP32" if os.path.basename(model_path).lower().startswith("inswapper_128")
+        model_name = os.path.basename(model_path).lower()
+        precision = ("FP32" if model_name.startswith(("inswapper_128", "transnetv2"))
                      else getattr(roop.globals, "tensorrt_precision", "MIXED"))
         fast = TensorRTSession(model_path, precision=precision, package_dir=package_dir,
                                cache_dir=os.path.join(package_dir, "cache"), runtime_module=runtime_module,
@@ -62,11 +63,11 @@ def _input_shapes(model_path):
             "source": _profile((1, 512), (4, 512), (16, 512)),
         }
     if ".v" in name and name.startswith("gpen-bfr-256"):
-        return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (1, 256, 256, 3))}
+        return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (4, 256, 256, 3))}
     if ".v" in name and name.startswith("gpen-bfr-1024"):
-        return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (1, 1024, 1024, 3))}
+        return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (4, 1024, 1024, 3))}
     if ".v" in name and name.startswith("gpen-bfr-512"):
-        return {"face": _profile((1, 64, 64, 3), (1, 512, 512, 3), (1, 512, 512, 3))}
+        return {"face": _profile((1, 64, 64, 3), (1, 512, 512, 3), (4, 512, 512, 3))}
     if name.startswith(("hyperswap_1a_256", "alphaface_256")):
         return {
             "target": _profile((1, 3, 256, 256), (1, 3, 256, 256), (16, 3, 256, 256)),
@@ -76,6 +77,11 @@ def _input_shapes(model_path):
         return {"input": _profile((1, 3, 512, 512), (1, 3, 512, 512), (1, 3, 512, 512))}
     if name.startswith("restoreformer_plus_plus"):
         return {"input": _profile((1, 3, 512, 512), (1, 3, 512, 512), (1, 3, 512, 512))}
+    if name.startswith("hyperswap_zero_256") and ".v" in name:
+        return {
+            "source": _profile((1, 512), (4, 512), (4, 512)),
+            "target": _profile((1, 3, 256, 256), (4, 3, 256, 256), (4, 3, 256, 256)),
+        }
     if name.startswith("hyperswap_zero_256"):
         return {
             "source": _profile((1, 512), (1, 512), (1, 512)),
@@ -97,38 +103,66 @@ class _Fallback:
 
     def __init__(self, fast, make_plain):
         self.fast, self.make_plain, self.plain = fast, make_plain, None
+        # The lock protects only the one-time transition and lazy ORT creation.
+        # Pooled TensorRT sessions own one execution context per in-flight call.
         self.lock = threading.RLock()
+        self.supports_concurrent_runs = bool(getattr(fast, "supports_concurrent_runs", False))
+
+    def _fallback(self, failed, exc, operation):
+        global note
+        with self.lock:
+            if failed is not None and self.fast is failed:
+                note = f"stopped: {exc}"
+                print(f"[faster] {operation} failed, using CUDA from now on: {exc!r}")
+                self.fast = None
+                self.supports_concurrent_runs = False
+            if self.plain is None:
+                self.plain = self.make_plain()
+            return self.plain
 
     def run(self, output_names, input_feed):
-        global note
-        with self.lock:
-            if self.fast is not None:
+        fast = self.fast
+        if fast is not None:
+            if self.supports_concurrent_runs:
                 try:
-                    return self.fast.run(output_names, input_feed)
+                    return fast.run(output_names, input_feed)
                 except Exception as exc:
-                    note = f"stopped: {exc}"
-                    print(f"[faster] run failed, using CUDA from now on: {exc!r}")
-                    self.fast = None
-            if self.plain is None:
-                self.plain = self.make_plain()
-            return self.plain.run(output_names, input_feed)
+                    plain = self._fallback(fast, exc, "run")
+                    return plain.run(output_names, input_feed)
+            with self.lock:
+                if self.fast is not None:
+                    try:
+                        return self.fast.run(output_names, input_feed)
+                    except Exception as exc:
+                        plain = self._fallback(self.fast, exc, "run")
+                else:
+                    plain = self.plain or self._fallback(None, "", "run")
+                return plain.run(output_names, input_feed)
+        plain = self._fallback(None, "", "run")
+        return plain.run(output_names, input_feed)
 
     def run_with_iobinding(self, binding, run_options=None):
-        global note
-        with self.lock:
-            if self.fast is not None:
-                try:
-                    return self.fast.run_with_iobinding(binding, run_options)
-                except Exception as exc:
-                    note = f"stopped: {exc}"
-                    print(f"[faster] bound run failed, using CUDA from now on: {exc!r}")
-                    self.fast = None
-            if self.plain is None:
-                self.plain = self.make_plain()
-            if hasattr(binding, "inputs") and hasattr(binding, "outputs"):
-                binding.outputs = self.plain.run(binding.output_names or None, binding.inputs)
-                return None
-            return self.plain.run_with_iobinding(binding, run_options)
+        fast = self.fast
+        if fast is not None and self.supports_concurrent_runs:
+            try:
+                return fast.run_with_iobinding(binding, run_options)
+            except Exception as exc:
+                plain = self._fallback(fast, exc, "bound run")
+        elif fast is not None:
+            with self.lock:
+                if self.fast is not None:
+                    try:
+                        return self.fast.run_with_iobinding(binding, run_options)
+                    except Exception as exc:
+                        plain = self._fallback(self.fast, exc, "bound run")
+                else:
+                    plain = self.plain or self._fallback(None, "", "bound run")
+        else:
+            plain = self._fallback(None, "", "bound run")
+        if hasattr(binding, "inputs") and hasattr(binding, "outputs"):
+            binding.outputs = plain.run(binding.output_names or None, binding.inputs)
+            return None
+        return plain.run_with_iobinding(binding, run_options)
 
     def _active(self):
         with self.lock:

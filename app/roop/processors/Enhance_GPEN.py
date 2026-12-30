@@ -6,7 +6,7 @@ from roop.fast_models import open_model
 from roop.gpen_graph import MIX_AT
 from roop.model_files import URLS, fetch as fetch_files
 from roop.typing import Face, Frame, FaceSet
-from roop.utilities import resolve_relative_path
+from roop.utilities import resolve_relative_path, run_batch
 
 # picture size -> (file, download)
 FILES = {
@@ -49,11 +49,15 @@ class Enhance_GPEN():
 
 
     def Run(self, source_faceset: FaceSet, target_face: Face, temp_frame: Frame) -> Frame:
+        pictures = np.asarray(temp_frame)
+        single = pictures.ndim == 3
         if self.model == 'zero':
-            result = self._zero(temp_frame, temp_frame.shape[0] / scale_of(target_face.matrix))
+            result = self._zero(pictures, pictures.shape[-3] / scale_of(target_face.matrix))
         else:
-            result = self._enhance(temp_frame, MODELS[self.model][0], 'result')
-        return result, result.shape[0] / temp_frame.shape[0]
+            result = self._enhance(pictures, MODELS[self.model][0], 'result')
+        if single and result.ndim == 4:
+            result = result[0]
+        return result, result.shape[-3] / pictures.shape[-3]
 
 
     def _zero(self, face, on_screen):
@@ -64,36 +68,46 @@ class Enhance_GPEN():
         fine = self._enhance(face, 1024, 'detail')
         if large == 1:
             return fine
-        return cv2.addWeighted(fine, large, resized(self._enhance(face, 256, 'detail'), 1024), 1 - large, 0)
+        small = self._enhance(face, 256, 'detail')
+        if fine.ndim == 4:
+            small = np.stack([resized(item, 1024) for item in small])
+            return np.stack([cv2.addWeighted(a, large, b, 1 - large, 0) for a, b in zip(fine, small)])
+        return cv2.addWeighted(fine, large, resized(small, 1024), 1 - large, 0)
 
 
     def _enhance(self, face, size, kind):
         """`result`: the picture GPEN makes. `detail`: the face with only the
         detail from it that is finer than the pixels of the swap."""
         session = self.sessions[size]
-        if face.shape[0] > size:
-            face = resized(face, size)
+        single = face.ndim == 3
+        batch = face[None] if single else face
+        if batch.shape[1] > size or batch.shape[2] > size:
+            batch = np.stack([resized(item, size) for item in batch])
         if session.get_inputs()[0].name == 'face':     # see gpen_graph.py
-            result = session.run([kind], {'face': face[None]})[0][0]
+            result = run_batch(session, [kind], {'face': batch})[0]
             if result.dtype != np.uint8:
                 result = np.rint(result).clip(0, 255).astype(np.uint8)
-            return result
+            return result[0] if single else result
 
-        planes = cv2.dnn.blobFromImage(
-            resized(face, size), scalefactor=1 / 127.5,
+        planes = np.concatenate([cv2.dnn.blobFromImage(
+            resized(item, size), scalefactor=1 / 127.5,
             size=(size, size), mean=(127.5, 127.5, 127.5), swapRB=True,
-            crop=False, ddepth=cv2.CV_32F)
-        planes = session.run(None, {session.get_inputs()[0].name: planes})[0][0]
+            crop=False, ddepth=cv2.CV_32F) for item in batch])
+        planes = run_batch(session, None, {session.get_inputs()[0].name: planes})[0]
         np.add(planes, 1, out=planes)
         np.multiply(planes, 127.5, out=planes)
-        result = cv2.merge((planes[2], planes[1], planes[0]))
+        result = np.stack([cv2.merge((item[2], item[1], item[0])) for item in planes])
         np.clip(result, 0, 255, out=result)
         if kind == 'detail':
-            side = min(face.shape[0], MIX_AT)
-            missing = resized(face, side).astype(np.float32) - resized(result, side)
-            missing = cv2.GaussianBlur(missing, (3, 3), 0.5, borderType=cv2.BORDER_REPLICATE)
-            result = result + cv2.resize(missing, (size, size), interpolation=cv2.INTER_LINEAR)
-        return np.rint(result).clip(0, 255).astype(np.uint8)
+            details = []
+            for original, enhanced in zip(batch, result):
+                side = min(original.shape[0], MIX_AT)
+                missing = resized(original, side).astype(np.float32) - resized(enhanced, side)
+                missing = cv2.GaussianBlur(missing, (3, 3), 0.5, borderType=cv2.BORDER_REPLICATE)
+                details.append(enhanced + cv2.resize(missing, (size, size), interpolation=cv2.INTER_LINEAR))
+            result = np.stack(details)
+        result = np.rint(result).clip(0, 255).astype(np.uint8)
+        return result[0] if single else result
 
 
     def Release(self):

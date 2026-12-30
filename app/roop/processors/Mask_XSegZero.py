@@ -15,7 +15,7 @@ import onnxruntime
 from roop.fast_models import open_model
 from roop.model_files import URLS, fetch as fetch_files
 from roop.typing import Frame
-from roop.utilities import resolve_relative_path
+from roop.utilities import resolve_relative_path, run_batch
 
 FILES = {name: URLS[name] for name in ('xseg.onnx', 'xseg_2.onnx')}
 SOFT = 0.3          # how much of the probability range around one half is a soft edge
@@ -49,17 +49,23 @@ class Mask_XSegZero():
 
     def Run(self, img1, keywords:str) -> Frame:
         """1 where the original stays, 0 where the new face goes (256 x 256 x 1)."""
-        face = cv2.resize(img1, (256, 256)).astype(np.float32)
+        pictures = np.asarray(img1)
+        single = pictures.ndim == 3
+        if single:
+            pictures = pictures[None]
+        face = np.stack([cv2.resize(item, (256, 256)) for item in pictures]).astype(np.float32)
         face /= 255
-        face = face[None]
-        found = [session.run(None, {session.get_inputs()[0].name: face})[0][0] for session in self.sessions]
+        found = []
+        for session in self.sessions:
+            name = session.get_inputs()[0].name
+            found.append(run_batch(session, None, {name: face})[0])
         result = np.mean(found, axis=0)
         result -= 0.5
         result /= SOFT
         result += 0.5
         np.clip(result, 0, 1, out=result)
         np.subtract(1, result, out=result)
-        return result
+        return result[0] if single else result
 
 
     def Release(self):

@@ -92,8 +92,240 @@ def _xseg(model):
     return model  # masks change visibly in 16 bits, and it is quick enough in 32
 
 
+def _symbolic_batch(value, symbol='tiles'):
+    dims = value.type.tensor_type.shape.dim
+    if not dims:
+        return False
+    if dims[0].dim_param:
+        return True
+    if dims[0].dim_value != 1:
+        return False
+    dims[0].ClearField('dim_value')
+    dims[0].dim_param = symbol
+    return True
+
+
+def _constant_array(model, name):
+    from onnx import numpy_helper
+
+    for initializer in model.graph.initializer:
+        if initializer.name == name:
+            return numpy_helper.to_array(initializer)
+    for node in model.graph.node:
+        if node.op_type == 'Constant' and name in node.output:
+            attr = next((a for a in node.attribute if a.name == 'value'), None)
+            if attr is not None:
+                return numpy_helper.to_array(attr.t)
+    return None
+
+
+def _first_shape_value(model, name, seen=None):
+    values = _constant_array(model, name)
+    if values is not None:
+        values = np.asarray(values).reshape(-1)
+        return int(values[0]) if values.size else None
+    seen = set() if seen is None else seen
+    if name in seen:
+        return None
+    seen.add(name)
+    node = next((item for item in model.graph.node if name in item.output), None)
+    if node is None or node.op_type != 'Concat':
+        return None
+    if next((a.i for a in node.attribute if a.name == 'axis'), 0) != 0:
+        return None
+    for part in node.input:
+        value = _first_shape_value(model, part, seen)
+        if value is not None:
+            return value
+    return None
+
+
+def _hyperswap_zero_batch(model):
+    """Widen HyperSwap Zero only when no shape input pins its batch to one.
+
+    That checkpoint contains hand-built shape subgraphs. Keeping its original
+    batch shape is safer than changing a Reshape or ConstantOfShape that was
+    exported with a literal batch size.
+    """
+    import copy
+
+    original = model
+
+    shape_inputs = {
+        'Reshape': (1,), 'ConstantOfShape': (0,), 'Expand': (1,),
+        'Resize': (3,),
+    }
+    for node in model.graph.node:
+        for index in shape_inputs.get(node.op_type, ()):
+            if index >= len(node.input) or not node.input[index]:
+                continue
+            first = _first_shape_value(model, node.input[index])
+            if first == 1:
+                return model
+    inputs = [value for value in model.graph.input if value.name in {'target', 'source'}]
+    outputs = list(model.graph.output)
+    if len(inputs) != 2 or len(outputs) != 1:
+        return model
+    if any(not value.type.tensor_type.shape.dim or
+           (value.type.tensor_type.shape.dim[0].dim_value != 1 and
+            not value.type.tensor_type.shape.dim[0].dim_param) for value in [*inputs, *outputs]):
+        return model
+    model = copy.deepcopy(model)
+    inputs = [value for value in model.graph.input if value.name in {'target', 'source'}]
+    outputs = list(model.graph.output)
+    if not all(_symbolic_batch(value, 'tiles') for value in [*inputs, *outputs]):
+        return model
+    try:
+        import onnx
+        onnx.checker.check_model(model)
+    except Exception:
+        # Returning the untouched static graph is a valid and safe outcome.
+        return original
+    return model
+
+
+def _gpen_batch(model):
+    """Make the lean GPEN graph's batch axis symbolic, including shape tensors."""
+    import onnx
+    from onnx import helper, numpy_helper
+
+    import copy
+
+    original = model
+    model = copy.deepcopy(model)
+    graph = model.graph
+    data_input = next((value for value in graph.input if value.name == 'face'), None)
+    if data_input is None or not _symbolic_batch(data_input, 'faces'):
+        return model
+    for value in graph.output:
+        _symbolic_batch(value, 'faces')
+
+    constants = {item.name: numpy_helper.to_array(item) for item in graph.initializer}
+    makers = {output: node for node in graph.node for output in node.output}
+    try:
+        inferred = onnx.shape_inference.infer_shapes(model)
+    except Exception:
+        return original
+    inferred_values = {value.name: value for value in
+                       [*inferred.graph.input, *inferred.graph.value_info, *inferred.graph.output]}
+
+    def static_shape(name, seen=None):
+        if name in constants:
+            arr = np.asarray(constants[name]).reshape(-1)
+            return arr.astype(np.int64, copy=False) if arr.size else None
+        seen = set() if seen is None else seen
+        if name in seen:
+            return None
+        seen.add(name)
+        node = makers.get(name)
+        if node is None:
+            return None
+        if node.op_type == 'Constant':
+            arr = _constant_array(model, name)
+            return np.asarray(arr).reshape(-1).astype(np.int64, copy=False) if arr is not None else None
+        if node.op_type == 'Concat' and next((a.i for a in node.attribute if a.name == 'axis'), 0) == 0:
+            parts = [static_shape(item, seen) for item in node.input]
+            if any(part is None for part in parts):
+                return None
+            return np.concatenate(parts)
+        return None
+
+    def shape_length(name, seen=None):
+        values = static_shape(name)
+        if values is not None:
+            return len(values)
+        value = inferred_values.get(name)
+        if value is not None and value.type.HasField('tensor_type'):
+            dims = value.type.tensor_type.shape.dim
+            if len(dims) == 1 and dims[0].dim_value > 0:
+                return int(dims[0].dim_value)
+        seen = set() if seen is None else seen
+        if name in seen:
+            return None
+        seen.add(name)
+        node = makers.get(name)
+        if node is None or node.op_type != 'Concat':
+            return None
+        lengths = [shape_length(item, seen) for item in node.input]
+        return sum(lengths) if all(length is not None for length in lengths) else None
+
+    changed = []
+    new_nodes = []
+    for node in graph.node:
+        shape_index = {'Reshape': 1, 'ConstantOfShape': 0, 'Expand': 1, 'Resize': 3}.get(node.op_type)
+        if shape_index is None or shape_index >= len(node.input) or not node.input[shape_index]:
+            changed.append(node)
+            continue
+        old_shape = node.input[shape_index]
+        values = static_shape(old_shape)
+        first = _first_shape_value(model, old_shape)
+        if first is None or first <= 0:
+            changed.append(node)
+            continue
+        rank = shape_length(old_shape)
+        if rank is None or (values is not None and rank != len(values)):
+            # The lean GPEN graph's shape tensors are statically sized. If a
+            # future rewrite introduces a dynamic rank, leave that graph safe.
+            return original
+        data_name = node.input[0] if node.op_type != 'ConstantOfShape' else 'face'
+        if not data_name:
+            changed.append(node)
+            continue
+        stem = f'{node.name or node.output[0]}__batchshape'
+        batch_vector = stem + '_batch'
+        new_nodes.append(helper.make_node('Shape', [data_name], [batch_vector],
+                                          name=stem + '_shape', start=0, end=1))
+        first_vector = batch_vector
+        multiplier = first
+        if multiplier != 1:
+            scalar = stem + '_index'
+            batch_scalar = stem + '_scalar'
+            scale_name = stem + '_scale'
+            scaled = stem + '_scaled'
+            axes_name = stem + '_axes'
+            first_vector = stem + '_first'
+            graph.initializer.extend([
+                numpy_helper.from_array(np.array(0, dtype=np.int64), scalar),
+                numpy_helper.from_array(np.array(multiplier, dtype=np.int64), scale_name),
+                numpy_helper.from_array(np.array([0], dtype=np.int64), axes_name),
+            ])
+            new_nodes.extend([
+                helper.make_node('Gather', [batch_vector, scalar], [batch_scalar], name=stem + '_gather', axis=0),
+                helper.make_node('Mul', [batch_scalar, scale_name], [scaled], name=stem + '_mul'),
+                helper.make_node('Unsqueeze', [scaled, axes_name], [first_vector], name=stem + '_unsqueeze'),
+            ])
+        tail = stem + '_tail'
+        new_nodes.append(helper.make_node(
+            'Gather', [old_shape, stem + '_indices'], [tail], name=stem + '_gather_tail', axis=0))
+        indices = stem + '_indices'
+        graph.initializer.append(numpy_helper.from_array(np.arange(1, rank, dtype=np.int64), indices))
+        updated_shape = stem + '_value'
+        new_nodes.append(helper.make_node('Concat', [first_vector, tail], [updated_shape],
+                                          name=stem + '_concat', axis=0))
+        node.input[shape_index] = updated_shape
+        changed.extend(new_nodes)
+        changed.append(node)
+        new_nodes.clear()
+
+    del graph.node[:]
+    graph.node.extend(changed)
+    try:
+        onnx.checker.check_model(model)
+        # Shape inference catches stale fixed-batch value_info that the checker
+        # alone does not flag, while allowing dimensions to remain symbolic.
+        onnx.shape_inference.infer_shapes(model)
+    except Exception:
+        return original
+    return model
+
+
+def _gpen_rewrite(model):
+    return _gpen_batch(lean_gpen(model))
+
+
 _REWRITES = {'inswapper_128.onnx': _inswapper, 'xseg.onnx': _xseg, 'xseg_2.onnx': _xseg,
-             **{f'GPEN-BFR-{size}.onnx': lean_gpen for size in (256, 512, 1024)}}
+             'hyperswap_zero_256.onnx': _hyperswap_zero_batch,
+             **{f'GPEN-BFR-{size}.onnx': _gpen_rewrite for size in (256, 512, 1024)}}
 
 
 def _fuse_instance_norm(model):
