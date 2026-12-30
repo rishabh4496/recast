@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { api } from "../src/api/client.ts";
-import { clampTargetMb, formatConvertRatio, formatDuration, isVideoFileName, makeConvertRequest } from "../src/convert/helpers.ts";
+import { clampTargetMb, CONVERT_PROFILES, converterProfileById, detectConverterProfile, formatConvertRatio, formatDuration, isVideoFileName, makeConvertRequest } from "../src/convert/helpers.ts";
 
 const root = new URL("../src/", import.meta.url);
 const source = (path) => readFile(new URL(path, root), "utf8");
@@ -57,6 +57,20 @@ test("converter helpers clamp target sizes, format ratios, and recognize video n
     source_kind: "target", source_id: "target-1", preset: "smallest", goal: "target_size", target_mb: 350,
     max_shrink: true, smooth_gradients: true,
   });
+});
+
+test("converter profiles define A as the default and detect the three profile settings", () => {
+  assert.equal(converterProfileById().id, "a");
+  assert.equal(converterProfileById("unknown").id, "a");
+  assert.deepEqual(CONVERT_PROFILES.map((profile) => profile.id), ["a", "b", "c"]);
+  for (const profile of CONVERT_PROFILES) {
+    assert.ok(profile.sizeCut);
+    assert.ok(profile.lengthGuide);
+    assert.ok(profile.achieves.length > 0);
+    assert.ok(profile.downgrades.length > 0);
+    assert.equal(detectConverterProfile(profile.settings.preset, profile.settings.goal,
+      profile.settings.maxShrink, profile.settings.smoothGradients), profile.id);
+  }
 });
 
 test("desktop and phone converter wiring keeps conversion events separate from HDR", async () => {

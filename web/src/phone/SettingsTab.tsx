@@ -1,6 +1,8 @@
 import { useState, type CSSProperties } from "react";
 import { api } from "../api/client";
-import type { Me } from "../api/types";
+import type { ConvertProfileId, Me } from "../api/types";
+import { ConverterProfileDetails } from "../convert/ConverterProfileDetails";
+import { CONVERT_PROFILES } from "../convert/helpers";
 import { formatBytes } from "../settings/format";
 import { useStore } from "../store";
 import { pickTheme } from "../theme/pick";
@@ -27,11 +29,15 @@ export function SettingsTab({ me, onDisconnected }: {
   const engine = useStore((s) => s.engine);
   const gpu = useStore((s) => s.gpu);
   const toast = useStore((s) => s.toast);
+  const settings = useStore((s) => s.settings);
+  const changeSettings = useStore((s) => s.changeSettings);
 
   const [sizeDraft, setSizeDraft] = useState(prefs.textSize);
   const [permission, setPermission] = useState<Permission>(readPermission);
   const [unpairOpen, setUnpairOpen] = useState(false);
   const [unpairing, setUnpairing] = useState(false);
+  const [openConverterInfo, setOpenConverterInfo] = useState<ConvertProfileId | null>(null);
+  const defaultConverter = settings?.converter_profile ?? "a";
 
   const applySize = (value: number) => {
     setSizeDraft(value);
@@ -114,6 +120,38 @@ export function SettingsTab({ me, onDisconnected }: {
           )}
         </dl>
       </section>
+
+      {me.local && (
+        <section className="ph-card ph-settings-stack">
+          <header className="ph-card-head">
+            <h2><span aria-hidden>🗜️</span> Default video converter</h2>
+          </header>
+          <div className="ph-converter-options" role="radiogroup" aria-label="Default video converter">
+            {CONVERT_PROFILES.map((profile) => {
+              const selected = defaultConverter === profile.id;
+              const open = openConverterInfo === profile.id;
+              return (
+                <article className="ph-converter-card" key={profile.id}>
+                  <button type="button" role="radio" aria-checked={selected} className="ph-converter-choice"
+                    onClick={() => void changeSettings({ converter_profile: profile.id })}>
+                    <span className="cvt-radio-dot" aria-hidden />
+                    <span className="ph-converter-copy">
+                      <strong>{profile.shortTitle}{selected && <span className="ph-converter-default">Default</span>}</strong>
+                      <small>{profile.sizeCut.split(" (")[0]} · {profile.sizeCut.match(/\((.*)\)/)?.[1]}</small>
+                      <small>{profile.lengthGuide.split(" (")[0]}</small>
+                    </span>
+                  </button>
+                  <button type="button" className="ph-converter-info" aria-label={`Details about Converter ${profile.id.toUpperCase()}`}
+                    aria-expanded={open} aria-controls={`ph-settings-converter-info-${profile.id}`}
+                    title="Show what this converter achieves and its tradeoffs"
+                    onClick={(event) => { event.stopPropagation(); setOpenConverterInfo(open ? null : profile.id); }}>i</button>
+                  <ConverterProfileDetails profile={profile} id={`ph-settings-converter-info-${profile.id}`} hidden={!open} />
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Theme */}
       <section className="ph-card">

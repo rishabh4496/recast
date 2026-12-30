@@ -22,6 +22,7 @@ from server.converter import (
     select_encoder,
 )
 from server.remote import phone_route_allowed
+from server.settings import AppSettings
 from server.tests.test_api import ApiCase
 
 
@@ -236,6 +237,19 @@ class ConverterRecipesTest(unittest.TestCase):
 
 
 class ConverterApiTest(ApiCase):
+    def test_converter_profile_settings_default_and_validation(self):
+        self.assertEqual(AppSettings().converter_profile, "a")
+        self.assertEqual(AppSettings.model_validate({"threads": 3}).converter_profile, "a")
+        self.assertEqual(self.client.get("/api/settings").json()["converter_profile"], "a")
+
+        for profile in ("a", "b", "c"):
+            response = self.client.patch("/api/settings", json={"converter_profile": profile})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["converter_profile"], profile)
+
+        rejected = self.client.patch("/api/settings", json={"converter_profile": "invalid"})
+        self.assertEqual(rejected.status_code, 422)
+
     def make_target(self, *, height=240, audio=False, name="clip.mp4"):
         folder = Path(self.dir.name) / "synthetic"
         folder.mkdir(exist_ok=True)

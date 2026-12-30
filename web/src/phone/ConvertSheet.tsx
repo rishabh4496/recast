@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
-import type { ConvertEstimate, ConvertGoal, ConvertPreset } from "../api/types";
+import type { ConvertEstimate, ConvertGoal, ConvertPreset, ConvertProfileId } from "../api/types";
 import { formatBytes } from "../settings/format";
 import { useStore } from "../store";
-import { formatConvertRatio, formatDuration, GOALS, makeConvertRequest, PRESETS } from "../convert/helpers";
+import { ConverterProfileDetails } from "../convert/ConverterProfileDetails";
+import { converterProfileById, CONVERT_PROFILES, formatConvertRatio, formatDuration, GOALS, makeConvertRequest, PRESETS } from "../convert/helpers";
 import { Button } from "../ui/ui";
 import { Sheet } from "./Sheet";
 
@@ -17,11 +18,14 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
 }) {
   const startConvert = useStore((state) => state.startConvert);
   const toast = useStore((state) => state.toast);
-  const [preset, setPreset] = useState<ConvertPreset>("everywhere");
-  const [goal, setGoal] = useState<ConvertGoal>("auto");
+  const settings = useStore((state) => state.settings);
+  const savedProfileId = settings?.converter_profile ?? "a";
+  const [preset, setPreset] = useState<ConvertPreset>(() => converterProfileById(savedProfileId).settings.preset);
+  const [goal, setGoal] = useState<ConvertGoal>(() => converterProfileById(savedProfileId).settings.goal);
   const [targetMb, setTargetMb] = useState("200");
-  const [maxShrink, setMaxShrink] = useState(false);
-  const [smoothGradients, setSmoothGradients] = useState(false);
+  const [maxShrink, setMaxShrink] = useState(() => converterProfileById(savedProfileId).settings.maxShrink);
+  const [smoothGradients, setSmoothGradients] = useState(() => converterProfileById(savedProfileId).settings.smoothGradients);
+  const [openProfileId, setOpenProfileId] = useState<ConvertProfileId | null>(null);
   const [estimate, setEstimate] = useState<ConvertEstimate | null>(null);
   const [estimateError, setEstimateError] = useState<string | null>(null);
   const [estimateLoading, setEstimateLoading] = useState(false);
@@ -36,12 +40,22 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
     setEstimateLoading(false);
     setSubmitting(false);
     if (!open) return;
-    setPreset("everywhere");
-    setGoal("auto");
+    const profile = converterProfileById(savedProfileId);
+    setPreset(profile.settings.preset);
+    setGoal(profile.settings.goal);
     setTargetMb("200");
-    setMaxShrink(false);
-    setSmoothGradients(false);
-  }, [open, sourceKind, sourceId]);
+    setMaxShrink(profile.settings.maxShrink);
+    setSmoothGradients(profile.settings.smoothGradients);
+    setOpenProfileId(null);
+  }, [open, sourceKind, sourceId, savedProfileId]);
+
+  const applyProfile = (id: ConvertProfileId) => {
+    const profile = converterProfileById(id);
+    setPreset(profile.settings.preset);
+    setGoal(profile.settings.goal);
+    setMaxShrink(profile.settings.maxShrink);
+    setSmoothGradients(profile.settings.smoothGradients);
+  };
 
   useEffect(() => {
     if (!open || !sourceId) return;
@@ -79,6 +93,35 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
           <strong title={name}>{name}</strong>
           <span>{size && size > 0 ? formatBytes(size) : estimate ? formatBytes(estimate.input_bytes) : "Video size"}</span>
         </div>
+
+        <fieldset className="cvt-phone-group">
+          <legend>Converter profile</legend>
+          <div className="cvt-phone-profiles" role="radiogroup" aria-label="Converter profile">
+            {CONVERT_PROFILES.map((profile) => {
+              const openInfo = openProfileId === profile.id;
+              return (
+                <article className="cvt-phone-profile" key={profile.id}>
+                  <button type="button" role="radio" aria-checked={preset === profile.settings.preset && goal === profile.settings.goal &&
+                    maxShrink === profile.settings.maxShrink && smoothGradients === profile.settings.smoothGradients}
+                    className="cvt-phone-profile-choice" onClick={() => applyProfile(profile.id)}>
+                    <span className="cvt-radio-dot" aria-hidden />
+                    <span><strong>{profile.shortTitle}</strong>
+                      {savedProfileId === profile.id && <small className="cvt-phone-profile-default">Default</small>}
+                      <small>{profile.sizeCut.split(" (")[0]} · {profile.sizeCut.match(/\((.*)\)/)?.[1]}</small>
+                      <small>{profile.lengthGuide.split(" (")[0]}</small>
+                    </span>
+                  </button>
+                  <button type="button" className="cvt-phone-profile-info"
+                    aria-label={`Details about Converter ${profile.id.toUpperCase()}`} aria-expanded={openInfo}
+                    aria-controls={`cvt-phone-profile-info-${profile.id}`}
+                    title="Show what this converter achieves and its tradeoffs"
+                    onClick={(event) => { event.stopPropagation(); setOpenProfileId(openInfo ? null : profile.id); }}>i</button>
+                  <ConverterProfileDetails profile={profile} id={`cvt-phone-profile-info-${profile.id}`} hidden={!openInfo} />
+                </article>
+              );
+            })}
+          </div>
+        </fieldset>
 
         <fieldset className="cvt-phone-group">
           <legend>Where will you watch it?</legend>

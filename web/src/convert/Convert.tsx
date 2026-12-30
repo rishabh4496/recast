@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, fileUrl, frameUrl, resultFrameUrl, resultUrl } from "../api/client";
-import type { ConvertCapabilities, ConvertEstimate, ConvertGoal, ConvertJob, ConvertPreset } from "../api/types";
+import type { ConvertCapabilities, ConvertEstimate, ConvertGoal, ConvertJob, ConvertPreset, ConvertProfileId } from "../api/types";
+import { ConverterProfileDetails } from "./ConverterProfileDetails";
 import { formatBytes } from "../settings/format";
 import { useStore } from "../store";
 import { Icon } from "../ui/Icons";
 import { Button, Panel, Toggle } from "../ui/ui";
-import { formatConvertRatio, formatDuration, GOALS, isVideoFileName, makeConvertRequest, PRESETS, stageLabel, type ConvertSourceRef } from "./helpers";
+import { converterProfileById, detectConverterProfile, formatConvertRatio, formatDuration, GOALS, isVideoFileName, makeConvertRequest, PRESETS, stageLabel, CONVERT_PROFILES, type ConvertSourceRef } from "./helpers";
 import "./convert.css";
 
 type SourceRef = ConvertSourceRef;
@@ -20,15 +21,18 @@ export function Convert() {
   const cancelConvert = useStore((state) => state.cancelConvert);
   const forgetConvert = useStore((state) => state.forgetConvert);
   const toast = useStore((state) => state.toast);
+  const settings = useStore((state) => state.settings);
   const view = useStore((state) => state.view);
   const setPage = useStore((state) => state.setPage);
   const [selected, setSelected] = useState<SourceRef | null>(null);
   const [listTab, setListTab] = useState<"results" | "targets">("results");
-  const [preset, setPreset] = useState<ConvertPreset>("everywhere");
-  const [goal, setGoal] = useState<ConvertGoal>("auto");
+  const savedProfileId = settings?.converter_profile ?? "a";
+  const [preset, setPreset] = useState<ConvertPreset>(() => converterProfileById(savedProfileId).settings.preset);
+  const [goal, setGoal] = useState<ConvertGoal>(() => converterProfileById(savedProfileId).settings.goal);
   const [targetMb, setTargetMb] = useState("200");
-  const [maxShrink, setMaxShrink] = useState(false);
-  const [smoothGradients, setSmoothGradients] = useState(false);
+  const [maxShrink, setMaxShrink] = useState(() => converterProfileById(savedProfileId).settings.maxShrink);
+  const [smoothGradients, setSmoothGradients] = useState(() => converterProfileById(savedProfileId).settings.smoothGradients);
+  const [openProfileId, setOpenProfileId] = useState<ConvertProfileId | null>(null);
   const [estimate, setEstimate] = useState<ConvertEstimate | null>(null);
   const [estimateError, setEstimateError] = useState<string | null>(null);
   const [estimateLoading, setEstimateLoading] = useState(false);
@@ -38,6 +42,22 @@ export function Convert() {
   const [submitting, setSubmitting] = useState(false);
   const fetchedTargetIds = useRef(new Set<string>());
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const profile = converterProfileById(savedProfileId);
+    setPreset(profile.settings.preset);
+    setGoal(profile.settings.goal);
+    setMaxShrink(profile.settings.maxShrink);
+    setSmoothGradients(profile.settings.smoothGradients);
+  }, [savedProfileId]);
+
+  const applyProfile = (id: ConvertProfileId) => {
+    const profile = converterProfileById(id);
+    setPreset(profile.settings.preset);
+    setGoal(profile.settings.goal);
+    setMaxShrink(profile.settings.maxShrink);
+    setSmoothGradients(profile.settings.smoothGradients);
+  };
 
   const videoResults = useMemo(() => [...results].filter((item) => item.kind === "video").sort((a, b) => b.created - a.created), [results]);
   const videoTargets = useMemo(() => targets.filter((item) => item.kind === "video").slice().reverse(), [targets]);
@@ -198,6 +218,33 @@ export function Convert() {
           <aside className="cvt-right">
             <section className="cvt-section cvt-settings" aria-labelledby="cvt-settings-heading">
               <div className="cvt-section-head"><div><h2 id="cvt-settings-heading">Conversion settings</h2><p>Choose where the video will play and how small it should be.</p></div></div>
+              <fieldset className="cvt-control-group">
+                <legend>Converter profile</legend>
+                <div className="cvt-profile-list" role="radiogroup" aria-label="Converter profile">
+                  {CONVERT_PROFILES.map((profile) => {
+                    const open = openProfileId === profile.id;
+                    const active = detectConverterProfile(preset, goal, maxShrink, smoothGradients) === profile.id;
+                    return (
+                      <article className="cvt-profile-card" key={profile.id}>
+                        <button type="button" className="cvt-profile-choice" role="radio" aria-checked={active}
+                          onClick={() => applyProfile(profile.id)}>
+                          <span className="cvt-radio-dot" aria-hidden />
+                          <span><strong>{profile.shortTitle}</strong>
+                            {savedProfileId === profile.id && <small className="cvt-profile-default">Default</small>}
+                            <small>{profile.sizeCut.split(" (")[0]} · {profile.lengthGuide.split(" (")[0]}</small>
+                          </span>
+                        </button>
+                        <button type="button" className="cvt-profile-info"
+                          aria-label={`Details about Converter ${profile.id.toUpperCase()}`} aria-expanded={open}
+                          aria-controls={`cvt-profile-info-${profile.id}`}
+                          title="Show what this converter achieves and its tradeoffs"
+                          onClick={(event) => { event.stopPropagation(); setOpenProfileId(open ? null : profile.id); }}>i</button>
+                        <ConverterProfileDetails profile={profile} id={`cvt-profile-info-${profile.id}`} hidden={!open} />
+                      </article>
+                    );
+                  })}
+                </div>
+              </fieldset>
               <fieldset className="cvt-control-group">
                 <legend>Where will you watch it?</legend>
                 <div className="cvt-preset-list" role="radiogroup" aria-label="Playback preset">

@@ -151,6 +151,7 @@ export type ServerSettings = {
   output_folder: string; // the folder in use, read only
   engine: "cuda" | "tensorrt"; // tensorrt: the optional faster engine, once installed; applies after a restart
   precision: "mixed" | "fp32" | "fp16"; // of the faster engine; applies after a restart
+  converter_profile: ConvertProfileId;
   faster_installed: boolean; // the faster engine files are in place
   faster_busy: boolean; // installing or removing right now
   faster_note: string; // "on", "off", or why the faster engine is not used
@@ -201,6 +202,7 @@ export type Sound = { id: string; name: string; duration: number };
 
 export type ConvertPreset = "everywhere" | "smallest" | "older";
 export type ConvertGoal = "auto" | "max_quality" | "target_size";
+export type ConvertProfileId = "a" | "b" | "c";
 export type ConvertCapabilities = {
   nvenc_av1: boolean;
   nvenc_hevc: boolean;

@@ -51,6 +51,28 @@
 .cvt-settings { display: grid; gap: 12px; }
 .cvt-control-group { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .cvt-control-group legend { padding: 0; margin-bottom: 7px; font: 650 14px/1.2 var(--font-display); }
+.cvt-profile-list { display: grid; gap: 7px; }
+.cvt-profile-card {
+  display: grid; grid-template-columns: minmax(0, 1fr) 38px; align-items: start; gap: 7px;
+  min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise);
+}
+.cvt-profile-card:has(.cvt-profile-choice[aria-checked="true"]) { border-color: var(--accent); background: var(--raise-2); }
+.cvt-profile-choice {
+  display: flex; align-items: flex-start; gap: 9px; min-width: 0; min-height: 48px; padding: 5px 2px;
+  border: 0; background: transparent; color: var(--ink); text-align: left; font: inherit; cursor: pointer;
+}
+.cvt-profile-choice > span:last-child { display: grid; gap: 4px; min-width: 0; }
+.cvt-profile-choice strong { font-size: 13px; line-height: 1.3; }
+.cvt-profile-choice small { color: var(--ink-2); font-size: 12px; line-height: 1.35; }
+.cvt-profile-choice .cvt-radio-dot { margin-top: 1px; }
+.cvt-profile-choice[aria-checked="true"] .cvt-radio-dot { border: 5px solid var(--accent); }
+.cvt-profile-default { justify-self: start; padding: 2px 7px; border-radius: 999px; background: var(--accent); color: var(--accent-ink) !important; font-weight: 700; }
+.cvt-profile-info {
+  display: grid; place-items: center; width: 36px; height: 36px; padding: 0;
+  border: 1px solid var(--line); border-radius: 50%; background: var(--panel); color: var(--ink);
+  font: 700 13px/1 var(--font-body); cursor: pointer;
+}
+.cvt-profile-card > .cvt-profile-details { grid-column: 1 / -1; }
 .cvt-preset-list, .cvt-goal-list { display: grid; gap: 7px; }
 .cvt-preset, .cvt-goal-list button { display: flex; align-items: flex-start; gap: 10px; width: 100%; min-width: 0; min-height: 50px; padding: 9px 10px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); color: var(--ink); text-align: left; cursor: pointer; }
 .cvt-preset[aria-checked="true"], .cvt-goal-list button[aria-checked="true"] { border-color: var(--accent); background: var(--raise-2); }
