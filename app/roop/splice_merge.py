@@ -134,14 +134,20 @@ def encoder_settings(source_path, output_path, preferred_codec: str, *,
     if pix_fmt not in {"yuv420p", "yuvj420p", "yuv420p10le", "yuv422p", "yuv444p"}:
         pix_fmt = "yuv420p"
     tag = None
+    in_band_ps = True
     if suffix in {".mp4", ".mov", ".m4v"}:
-        tag = "avc1" if family == "h264" and apple_safe else "avc3" if family == "h264" else "hvc1"
+        if family == "h264" and apple_safe:
+            tag, in_band_ps = "avc1", False
+        elif family == "h264":
+            tag, in_band_ps = "avc3", True
+        elif family == "hevc":
+            tag, in_band_ps = "hvc1", False
     return EncoderSettings(
         codec=codec, codec_family=family, pix_fmt=pix_fmt,
         width=size[0], height=size[1],
         color_range=stream.get("color_range"), color_space=stream.get("color_space"),
         color_transfer=stream.get("color_transfer"), color_primaries=stream.get("color_primaries"),
-        sample_entry_tag=tag, in_band_ps=True, closed_gop=True,
+        sample_entry_tag=tag, in_band_ps=in_band_ps, closed_gop=True,
         extra_args=(),
     )
 
@@ -163,10 +169,13 @@ def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output
                           copy_ranges=[(s.first, s.end) for s in plan.copy_segments()],
                           encode_ranges=[(s.first, s.end) for s in plan.encode_segments()])
     suffix = output_path.suffix.lower()
-    if encoder.codec_family == "h264" and suffix in {".mp4", ".mov", ".m4v"}:
+    if encoder.codec_family == "h264" and suffix in {".mp4", ".mov", ".m4v"} and plan.mode == "copy":
         matches = _parameter_sets_match(source_path, plan, segment_parts)
-        active_tag = "avc1" if matches is not False else "avc3"
-        encoder = replace(encoder, sample_entry_tag=active_tag)
+        if matches is True and not encoder.in_band_ps:
+            active_tag, in_band = "avc1", False
+        else:
+            active_tag, in_band = "avc3", True
+        encoder = replace(encoder, sample_entry_tag=active_tag, in_band_ps=in_band)
         report.sample_entry = active_tag
     parent = Path(work_dir) if work_dir is not None else output_path.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -211,7 +220,8 @@ def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output
                             value = _part_input(value, folder, segment.first)
                         replacements.append((segment.first, segment.first + count, Path(value)))
                     _legacy_splice_result(source_path, replacements, output_path,
-                                          codec=encoder.codec, quality=quality)
+                                          codec=encoder.codec, quality=quality,
+                                          frame_start=plan.frame_start, frame_end=plan.frame_end)
                     legacy_done = True
                     report.mode = "legacy"
                     report.copied_frames = 0
@@ -310,6 +320,8 @@ def _source_span(kx, first, end):
     start_pts = int(kx.pts[first])
     if end < kx.count:
         end_pts = int(kx.pts[end])
+    elif getattr(kx, "last_duration", None):
+        end_pts = int(kx.pts[-1]) + int(kx.last_duration)
     elif kx.count > 1:
         end_pts = int(kx.pts[-1]) + max(1, int(kx.pts[-1]) - int(kx.pts[-2]))
     else:
@@ -353,9 +365,9 @@ def _segment_duration(kx, first, end):
 def _segment_filter(encoder):
     family = encoder.codec_family
     if family == "h264":
-        return "h264_mp4toannexb,dump_extra=freq=keyframe"
+        return "h264_mp4toannexb,dump_extra=freq=keyframe" if encoder.in_band_ps else "h264_mp4toannexb"
     if family == "hevc":
-        return "hevc_mp4toannexb,dump_extra=freq=keyframe"
+        return "hevc_mp4toannexb,dump_extra=freq=keyframe" if encoder.in_band_ps else "hevc_mp4toannexb"
     return None
 
 
@@ -367,7 +379,7 @@ def _make_encode_piece(source, segment, source_part, destination, kx, encoder, q
         else:
             input_args = ["-i", str(source_part)]
         pts_expression = _lookup_expr([int(kx.pts[number]) for number in range(segment.first, segment.end)])
-        filters = [f"settb=expr=1/{kx.time_base.denominator}", f"setpts={pts_expression}"]
+        filters = [f"settb=expr={kx.time_base.numerator}/{kx.time_base.denominator}", f"setpts={pts_expression}"]
         matrix = {"smpte170m": "bt601", "bt470bg": "bt601"}.get(encoder.color_space, encoder.color_space)
         color_range = {"pc": "full", "tv": "limited"}.get(encoder.color_range, encoder.color_range)
         scale = f"scale={encoder.width}:{encoder.height}"
@@ -396,9 +408,11 @@ def _make_encode_piece(source, segment, source_part, destination, kx, encoder, q
         args += _color_args({"color_range": encoder.color_range, "color_space": encoder.color_space,
                              "color_transfer": encoder.color_transfer, "color_primaries": encoder.color_primaries})
         if encoder.codec_family == "hevc" and not encoder.codec.endswith("_nvenc"):
-            args += ["-x265-params", "open-gop=0:repeat-headers=1"]
+            repeat = 1 if encoder.in_band_ps else 0
+            args += ["-x265-params", f"open-gop=0:repeat-headers={repeat}"]
         elif encoder.codec_family == "h264" and not encoder.codec.endswith("_nvenc"):
-            args += ["-x264-params", "open-gop=0:repeat-headers=1"]
+            repeat = 1 if encoder.in_band_ps else 0
+            args += ["-x264-params", f"open-gop=0:repeat-headers={repeat}"]
         elif encoder.codec.endswith("_nvenc"):
             args += ["-forced-idr", "1"]
         args += ["-force_key_frames", "expr:eq(n,0)", "-f", "nut", str(destination)]

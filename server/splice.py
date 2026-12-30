@@ -131,7 +131,7 @@ def splice_result(old, replacements, output, codec="", quality=14):
     return _legacy_splice_result(old, replacements, output, codec=codec, quality=quality)
 
 
-def _legacy_splice_result(old, replacements, output, codec="", quality=14):
+def _legacy_splice_result(old, replacements, output, codec="", quality=14, frame_start=0, frame_end=None):
     """Writes `output`: the video `old` with other pictures in some places. `replacements` is
     [(first frame, end, video with just these frames)] or, for sparse output,
     [(first frame, end, video, frame numbers represented by its frames)]. The whole video is
@@ -152,16 +152,21 @@ def _legacy_splice_result(old, replacements, output, codec="", quality=14):
     times = real_times(old, frames, fps)
     if times is not None:
         frames, times = len(times), times - times[0]
+    first_frame = max(0, int(frame_start))
+    last_frame = frames if frame_end is None else min(frames, int(frame_end))
+    expected_frames = last_frame - first_frame
+    if expected_frames <= 0:
+        raise RuntimeError("The requested range has no frames")
     fitting = ENCODERS["vp9"] if output.suffix.lower() == ".webm" else ENCODERS.get(found["codec_name"], ENCODERS["h264"])
     codec = usable(codec if codec in fitting else fitting[0], size)
     colours = [part for option, name in (("-color_range", "color_range"), ("-colorspace", "color_space"),
                                          ("-color_trc", "color_transfer"), ("-color_primaries", "color_primaries"))
                if (value := found.get(name)) and value not in ("unknown", "reserved", "gbr") for part in (option, value)]
-    ranges, before = sorted(replacements, key=lambda one: one[0]), 0
+    ranges, before = sorted(replacements, key=lambda one: one[0]), first_frame
     normalized = []
     for replacement in ranges:
         first, end, video, *sparse = replacement
-        if not before <= first < end <= frames:
+        if not before <= first < end <= last_frame:
             raise RuntimeError("The stretches do not fit this video")
         before = end
         positions = None if not sparse else tuple(sparse[0])
@@ -175,7 +180,9 @@ def _legacy_splice_result(old, replacements, output, codec="", quality=14):
         parts = Parts(folder, "joined", lambda path: Writer(path, size, fps, codec, quality, colours))
         reader, other, waiting, active, position = Reader(old, size), None, list(ranges), None, 0
         try:
-            for number in range(frames):
+            for _ in range(first_frame):
+                reader.next()
+            for number in range(first_frame, last_frame):
                 frame = reader.next()
                 if waiting and number == waiting[0][0]:
                     active = waiting.pop(0)
@@ -199,7 +206,7 @@ def _legacy_splice_result(old, replacements, output, codec="", quality=14):
                     one.close()
             parts.close()
         silent = Path(folder, f"silent{'.mp4' if output.suffix.lower() == '.gif' else output.suffix}")
-        spans = parts.join(run_ffmpeg, str(silent), fps)
+        spans = parts.join(run_ffmpeg, str(silent), fps, first_frame)
         if output.suffix.lower() == ".gif":
             create_gif_from_video(str(silent), str(output), target_fps=fps)
         elif not restore_audio(str(silent), str(old), spans, str(output)):
@@ -207,6 +214,6 @@ def _legacy_splice_result(old, replacements, output, codec="", quality=14):
         if not output.is_file():
             raise RuntimeError("ffmpeg could not put the video together")
         made = len(_frame_times(str(output), output.stat().st_mtime_ns))
-        if made != frames and output.suffix.lower() != ".gif":
+        if made != expected_frames and output.suffix.lower() != ".gif":
             output.unlink()
-            raise RuntimeError(f"The new video has {made} frames instead of {frames}")
+            raise RuntimeError(f"The new video has {made} frames instead of {expected_frames}")

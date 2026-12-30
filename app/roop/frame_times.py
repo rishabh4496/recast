@@ -28,6 +28,7 @@ class KeyIndex:
     keys: np.ndarray       # display indices of packets with flag K
     safe: np.ndarray       # subset of keys that are closed-GOP safe cut points
     count: int             # decodable frames (D-flagged packets excluded)
+    last_duration: int | None = None  # positive duration of the final display packet in time_base ticks
 
 
 def key_index(path) -> KeyIndex | None:
@@ -51,7 +52,7 @@ def key_index(path) -> KeyIndex | None:
 @lru_cache(maxsize=64)
 def _key_index(path, _changed):
     args = ["ffprobe", "-v", "error", *_INPUT_OPTIONS, "-select_streams", "V:0",
-            "-show_entries", "packet=pts,dts,flags:stream=time_base", "-of", "json", path]
+            "-show_entries", "packet=pts,dts,duration,flags:stream=time_base", "-of", "json", path]
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=120,
                                 check=False, **NO_WINDOW)
@@ -64,7 +65,7 @@ def _key_index(path, _changed):
         time_base = Fraction(str(streams[0].get("time_base", "0/1")))
         if time_base <= 0:
             return None
-        decode_pts, decode_keys = [], []
+        decode_pts, decode_keys, decode_durs = [], [], []
         for packet in data.get("packets") or ():
             flags = str(packet.get("flags") or "")
             if "D" in flags:
@@ -77,6 +78,12 @@ def _key_index(path, _changed):
             except (TypeError, ValueError):
                 continue
             decode_keys.append("K" in flags)
+            dur = packet.get("duration")
+            try:
+                dur_int = int(dur) if dur not in (None, "N/A") else None
+            except (TypeError, ValueError):
+                dur_int = None
+            decode_durs.append(dur_int if dur_int and dur_int > 0 else None)
     except (OSError, subprocess.SubprocessError, ValueError, ZeroDivisionError, TypeError):
         return None
     if not decode_pts:
@@ -98,11 +105,12 @@ def _key_index(path, _changed):
     decode_to_display = np.empty(len(order), dtype=np.int64)
     decode_to_display[order] = np.arange(len(order), dtype=np.int64)
     display_pts = pts_decode[order].copy()
+    last_duration = decode_durs[int(order[-1])]
     keys = np.asarray([decode_to_display[i] for i in key_positions], dtype=np.int64)
     safe = np.asarray([decode_to_display[i] for i in decode_safe], dtype=np.int64)
     for array in (display_pts, keys, safe):
         array.flags.writeable = False
-    return KeyIndex(display_pts, time_base, keys, safe, len(display_pts))
+    return KeyIndex(display_pts, time_base, keys, safe, len(display_pts), last_duration)
 
 
 def _ffprobe(path, *what):

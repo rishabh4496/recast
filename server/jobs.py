@@ -22,21 +22,27 @@ def _v2_splice(folder, target, options):
     """Load a persisted v2 plan and any available segment checkpoints."""
     from roop.frame_times import key_index
     from roop.parts import Parts
-    from roop.splice_merge import encoder_settings
+    from roop.splice_merge import EncoderSettings, encoder_settings
     from roop.splice_plan import Plan
 
     root = Path(folder) / "parts" / target.path.stem
     path = root / "plan.json"
     try:
         data = json.loads(path.read_text("utf-8"))
-        if int(data.get("version", 0)) != 2:
+        if not isinstance(data, dict) or int(data.get("version", 0)) != 2:
             return None
-        plan = Plan.from_json(data)
+        plan_payload = data.get("plan") if isinstance(data.get("plan"), dict) else data
+        plan = Plan.from_json(plan_payload)
+        if not plan.segments:
+            return None
         kx = key_index(target.path)
         if kx is None:
             return None
-        encoder = encoder_settings(target.path, f"out.{options.video_format}", options.video_codec,
-                                   quality=options.video_quality, draft=False, apple_safe=options.apple_safe)
+        if isinstance(data.get("encoder"), dict):
+            encoder = EncoderSettings.from_json(data["encoder"])
+        else:
+            encoder = encoder_settings(target.path, f"out.{options.video_format}", options.video_codec,
+                                       quality=options.video_quality, draft=False, apple_safe=options.apple_safe)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return None
     parts_by_start = {}

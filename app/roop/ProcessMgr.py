@@ -865,12 +865,14 @@ class ProcessMgr():
                 or source_video.lower().endswith((".gif", ".webp"))):
             return None
         mode_setting = getattr(self.options, "splice_mode", getattr(roop.globals, "splice_mode", "auto"))
+        apple_safe = bool(getattr(self.options, "apple_safe", getattr(roop.globals, "apple_safe", False)))
         try:
             mode, reason = splice_plan.compatibility(
                 source_video, target_video, roop.globals.video_encoder,
                 draft=bool(roop.globals.draft), splice_mode=mode_setting,
                 no_face_action=roop.globals.no_face_action,
-                skip_faceless=bool(getattr(roop.globals, "skip_faceless", False)))
+                skip_faceless=bool(getattr(roop.globals, "skip_faceless", False)),
+                apple_safe=apple_safe)
         except NotImplementedError:
             return None
         if mode not in ("copy", "transcode"):
@@ -887,7 +889,8 @@ class ProcessMgr():
         try:
             encoder = splice_merge.encoder_settings(
                 source_video, target_video, roop.globals.video_encoder,
-                quality=roop.globals.video_quality, draft=bool(roop.globals.draft))
+                quality=roop.globals.video_quality, draft=bool(roop.globals.draft),
+                apple_safe=apple_safe)
         except NotImplementedError:
             encoder = None
 
@@ -895,6 +898,8 @@ class ProcessMgr():
         saved_valid = False
         try:
             saved = json.loads(plan_path.read_text("utf-8"))
+            if not isinstance(saved, dict):
+                raise ValueError("plan.json must be an object")
             valid = (saved.get("version") == 2 and saved.get("source") == source_info
                      and saved.get("frame_start") == frame_start and saved.get("frame_end") == frame_end
                      and saved.get("mode") == mode)
@@ -1065,6 +1070,7 @@ class ProcessMgr():
             self.gate = None
             for child in root.glob("seg-*"):
                 shutil.rmtree(child, ignore_errors=True)
+            (root / "plan.json").unlink(missing_ok=True)
             self._write_segment_state(root, 0)
             return False
         self.last_splice_report = report
@@ -1714,9 +1720,12 @@ class ProcessMgr():
             if p.type == 'swap':
                 tiles = self.implode_pixel_boost(aligned_for_swap, model_output_size, subsample_total)
                 tiles = tiles[..., ::-1].transpose(0, 3, 1, 2).astype(np.float32) / 255.0
-                for _ in range(0, self.options.num_swap_steps):
-                    tiles = np.rint(p.Run(inputface, target_face, tiles) * 255.0).clip(0, 255) / 255.0
-                    tiles = tiles.astype(np.float32)
+                if self.options.num_swap_steps > 1 and callable(getattr(p, 'Run_steps', None)):
+                    tiles = p.Run_steps(inputface, target_face, tiles, self.options.num_swap_steps)
+                else:
+                    for _ in range(0, self.options.num_swap_steps):
+                        tiles = np.rint(p.Run(inputface, target_face, tiles) * 255.0).clip(0, 255) / 255.0
+                        tiles = tiles.astype(np.float32)
                 tiles = np.rint(tiles * 255.0).astype(np.uint8).transpose(0, 2, 3, 1)[..., ::-1]
                 fake_frame = self.explode_pixel_boost(tiles, model_output_size, subsample_total, subsample_size)
                 # ── Defrontalize after swap (Option 2) ────────────────────────

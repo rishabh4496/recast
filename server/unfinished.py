@@ -126,6 +126,8 @@ def frame_counts(job, folder):
         kept += count
         try:
             plan = json.loads((folder / "parts" / target.path.stem / "plan.json").read_text("utf-8"))
+            if not isinstance(plan, dict):
+                plan = {}
         except (OSError, ValueError, TypeError):
             plan = {}
         if state.get("version") == 2 or plan.get("version") == 2:

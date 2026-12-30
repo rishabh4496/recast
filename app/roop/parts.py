@@ -75,7 +75,7 @@ class Parts:
 
     @property
     def done(self):
-        return self.state["done"]
+        return bool(self.state.get("done", False))
 
     def dropped(self):
         """Numbers of the frames that were left out, from 0."""
@@ -213,11 +213,15 @@ class Parts:
                 pieces.append((part["file"], lengths[here][kept[here]]))
         if not pieces:
             return []
+        root = self.folder.resolve()
+        for file, _ in pieces:
+            listed = (self.folder / file).resolve()
+            if listed != root and root not in listed.parents:
+                raise RuntimeError("a joined part is outside its job folder")
         if uneven:
             pieces = [(self._retime(run_ffmpeg, file, shown, fps), shown) for file, shown in pieces]
         # with the exact lengths: files round them, and hundreds of parts would put the sound out of step
         names = []
-        root = self.folder.resolve()
         for file, shown in pieces:
             listed = (self.folder / file).resolve()
             if listed != root and root not in listed.parents:

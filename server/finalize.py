@@ -334,11 +334,15 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         changed = []
         if source_video:  # nothing to compare with otherwise
             for key in _COLOR_FIELDS:
+                src_val = source_video.get(key)
+                out_val = output_video.get(key)
                 if splice is not None and splice_summary and splice_summary.get("mode") == "copy":
-                    if output_video.get(key) != source_video.get(key):
+                    if out_val != src_val:
                         changed.append(key)
-                elif source_video.get(key) and output_video.get(key) not in (source_video.get(key), "bt709", "tv"):
-                    changed.append(key)
+                elif src_val:
+                    legacy_allowed = {src_val, "tv"} if key == "color_range" else {src_val, "bt709"}
+                    if out_val not in legacy_allowed:
+                        changed.append(key)
         checks["colour_tags"] = not changed
         if changed:
             warnings.append("colour tags differ from source: " + ", ".join(changed))
@@ -455,18 +459,46 @@ def _check_copy_hashes(source, output, start, splice):
     source_rows.sort(key=lambda row: row["pts"])
     output_rows.sort(key=lambda row: row["pts"])
     ranges = splice.get("copy_ranges") or []
+    copied_keys = []
     for first, end in ranges:
         for source_index in range(int(first), int(end)):
             source_row = source_rows[source_index]
-            # Parameter sets are intentionally added to copied random-access packets.
-            if source_row["key"]:
-                continue
             output_index = source_index - start
             if not 0 <= output_index < len(output_rows):
                 return False
+            # Parameter sets are intentionally added to copied random-access packets,
+            # so verify copied keyframes via decoded framemd5 below instead of raw packet bytes.
+            if source_row["key"]:
+                copied_keys.append((source_index, output_index))
+                continue
             if source_row.get("hash") != output_rows[output_index].get("hash"):
                 return False
+    if copied_keys:
+        src_indices = [pair[0] for pair in copied_keys]
+        out_indices = [pair[1] for pair in copied_keys]
+        if _framemd5_indices(source, src_indices) != _framemd5_indices(output, out_indices):
+            return False
     return True
+
+
+def _framemd5_indices(path, indices):
+    if not indices:
+        return []
+    hashes = []
+    # Chunk select expressions to stay well below Windows's 32 KiB CreateProcess limit on long videos.
+    chunk_size = 150
+    for start_idx in range(0, len(indices), chunk_size):
+        chunk = indices[start_idx:start_idx + chunk_size]
+        selection = "+".join(f"eq(n\\,{int(i)})" for i in chunk)
+        command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", *_INPUT_OPTIONS,
+                   "-i", str(path), "-map", "0:v:0", "-an", "-vf", f"select='{selection}'",
+                   "-vsync", "0", "-f", "framemd5", "-"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False, **NO_WINDOW)
+        if result.returncode:
+            raise ValueError((result.stderr or "framemd5 keyframe decode failed").strip())
+        hashes.extend(line.rsplit(",", 1)[-1].strip() for line in result.stdout.splitlines()
+                      if line and not line.startswith("#"))
+    return hashes
 
 
 def _framemd5(path, first, end):
