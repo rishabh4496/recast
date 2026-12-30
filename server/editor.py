@@ -326,7 +326,8 @@ class Editor:
         self._tell(job)
 
     def uses(self, target):
-        return any(job.state in ("queued", "running") and target.id in job.targets for job in list(self.jobs.values()))
+        with self.lock:
+            return any(job.state in ("queued", "running") and target.id in job.targets for job in self.jobs.values())
 
     def close(self):
         for job in list(self.jobs.values()):

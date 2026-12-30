@@ -48,6 +48,24 @@ RESULT_EXTENSIONS = "|".join(re.escape(ext[1:]) for ext in sorted(media.IMAGES |
 RESULT_NAME = re.compile(rf".+ (recast|draft|edited|partial recast) \d{{8}}-\d{{6}}( \(\d+\))?\.(?:{RESULT_EXTENSIONS})", re.I)
 
 
+class _HeldFileResponse(FileResponse):
+    def __init__(self, *args, on_close, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+        self._released = False
+
+    def _release(self):
+        if not self._released:
+            self._released = True
+            self._on_close()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release()
+
+
 def is_local(host):
     """Only pages served from this computer may use the API. Without this check
     any website open in the browser could send requests to it."""
@@ -776,8 +794,12 @@ def create_app(engine=None, data_dir=None):
     @app.get("/api/targets/{target_id}/file")
     def target_file(target_id: str):
         target = hold_target(target_id)
-        return FileResponse(target.path, media_type=mimetypes.guess_type(target.path.name)[0],
-                            background=BackgroundTask(release_target, target_id))
+        try:
+            return _HeldFileResponse(target.path, media_type=mimetypes.guess_type(target.path.name)[0],
+                                     on_close=lambda: release_target(target_id))
+        except Exception:
+            release_target(target_id)
+            raise
 
     @app.get("/api/targets/{target_id}/times")
     def target_times(target_id: str):
@@ -949,9 +971,17 @@ def create_app(engine=None, data_dir=None):
             engine.release_ticket(ticket)
             release_target(body.target_id)
 
+    def find_job(job_id: str):
+        with app.state.jobs.lock:
+            if job_id not in app.state.jobs.jobs:
+                raise HTTPException(404, "This job does not exist any more")
+            return app.state.jobs.jobs[job_id]
+
     @app.get("/api/jobs")
     def list_jobs():
-        return [job.info() for job in app.state.jobs.jobs.values()]
+        with app.state.jobs.lock:
+            current = tuple(app.state.jobs.jobs.values())
+        return [job.info() for job in current]
 
     def make_job(request: JobRequest):
         face_sets, faces = choose(request)
@@ -1003,13 +1033,13 @@ def create_app(engine=None, data_dir=None):
     @app.post("/api/jobs/{job_id}/retry", status_code=202)
     def retry_job(job_id: str):
         """The same job again, with the settings it had."""
-        old = find(app.state.jobs.jobs, job_id, "job")
+        old = find_job(job_id)
         return start_again(old, old.kind)
 
     @app.post("/api/jobs/{job_id}/full", status_code=202)
     def full_job(job_id: str):
         """What was tried as a draft, now for real."""
-        old = find(app.state.jobs.jobs, job_id, "job")
+        old = find_job(job_id)
         if old.kind != "draft":
             raise HTTPException(409, "This job is not a draft")
         return start_again(old, "swap")
@@ -1042,23 +1072,23 @@ def create_app(engine=None, data_dir=None):
     @app.post("/api/jobs/{job_id}/resume", status_code=202)
     def resume_job(job_id: str):
         engine.require_ready()
-        job = find(app.state.jobs.jobs, job_id, "job")
+        job = find_job(job_id)
         if not app.state.jobs.resume(job) and not (job.resuming or job.state in ("queued", "running")):  # a second click is fine
             raise HTTPException(409, "This job cannot go on, because its saved files are missing")
         return job.info()
 
     @app.delete("/api/jobs/{job_id}", status_code=204)
     def forget_job(job_id: str):
-        if not app.state.jobs.forget(find(app.state.jobs.jobs, job_id, "job")):
+        if not app.state.jobs.forget(find_job(job_id)):
             raise HTTPException(409, "Stop this job first")
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
-        return find(app.state.jobs.jobs, job_id, "job").info()
+        return find_job(job_id).info()
 
     @app.get("/api/jobs/{job_id}/preview")
     def job_preview(job_id: str, v: Annotated[int, Query(ge=0)] = 0):
-        job = find(app.state.jobs.jobs, job_id, "job")
+        job = find_job(job_id)
         path = app.state.jobs.preview_path(job, v)
         if not path or not path.is_file():
             raise HTTPException(404, "A completed video segment is not available yet")
@@ -1067,7 +1097,7 @@ def create_app(engine=None, data_dir=None):
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):
-        job = find(app.state.jobs.jobs, job_id, "job")
+        job = find_job(job_id)
         app.state.jobs.cancel(job)
         return job.info()
 
@@ -1149,30 +1179,36 @@ def create_app(engine=None, data_dir=None):
         """Music or speech to put under a video. A video file gives its sound."""
         if len(files) > MAX_EDITOR_SOUNDS:
             raise HTTPException(413, f"Add no more than {MAX_EDITOR_SOUNDS} sound files at once")
-        added = []
+        staged = []
         total = 0
-        for upload in files:
-            stem, ext = media.clean_name(upload.filename)
-            if ext not in SOUND_EXTENSIONS:
-                raise HTTPException(415, f"{stem}{ext} is not a supported sound file")
-            remaining = MAX_SOUNDS_BYTES - total
-            if remaining <= 0:
-                raise HTTPException(413, "The sound files are too large")
-            try:
-                file_id, name, path = store(upload, min(MAX_SOUND_BYTES, remaining))
-            except MediaError as exc:
-                if " is too large" in str(exc):
-                    raise HTTPException(413, "The sound files are too large") from None
-                raise
-            total += path.stat().st_size
-            info = probe(str(path))
-            if not info["audio"] or info["duration"] <= 0:
+        try:
+            for upload in files:
+                stem, ext = media.clean_name(upload.filename)
+                if ext not in SOUND_EXTENSIONS:
+                    raise HTTPException(415, f"{stem}{ext} is not a supported sound file")
+                remaining = MAX_SOUNDS_BYTES - total
+                if remaining <= 0:
+                    raise HTTPException(413, "The sound files are too large")
+                try:
+                    file_id, name, path = store(upload, min(MAX_SOUND_BYTES, remaining))
+                except MediaError as exc:
+                    if " is too large" in str(exc):
+                        raise HTTPException(413, "The sound files are too large") from None
+                    raise
+                total += path.stat().st_size
+                info = probe(str(path))
+                if not info["audio"] or info["duration"] <= 0:
+                    shutil.rmtree(path.parent, ignore_errors=True)
+                    raise MediaError(f"{name} has no sound that can be read")
+                staged.append((file_id, name, path, round(info["duration"], 2)))
+        except Exception:
+            for _, _, path, _ in staged:
                 shutil.rmtree(path.parent, ignore_errors=True)
-                raise MediaError(f"{name} has no sound that can be read")
-            with table_lock:
+            raise
+        with table_lock:
+            for file_id, name, path, _ in staged:
                 sounds[file_id] = (name, path)
-            added.append({"id": file_id, "name": name, "duration": round(info["duration"], 2)})
-        return added
+        return [{"id": file_id, "name": name, "duration": duration} for file_id, name, _, duration in staged]
 
     @app.get("/api/editor/sounds/{sound_id}/file")
     def sound_file(sound_id: str):
@@ -1206,11 +1242,16 @@ def create_app(engine=None, data_dir=None):
 
     @app.get("/api/edits")
     def list_edits():
-        return [job.info() for job in list(app.state.editor.jobs.values())]
+        with app.state.editor.lock:
+            current = tuple(app.state.editor.jobs.values())
+        return [job.info() for job in current]
 
     @app.post("/api/edits/{edit_id}/cancel")
     def cancel_edit(edit_id: str):
-        job = find(app.state.editor.jobs, edit_id, "edit")
+        with app.state.editor.lock:
+            if edit_id not in app.state.editor.jobs:
+                raise HTTPException(404, "This edit does not exist any more")
+            job = app.state.editor.jobs[edit_id]
         app.state.editor.cancel(job)
         return job.info()
 
@@ -1296,9 +1337,10 @@ def create_app(engine=None, data_dir=None):
     @app.post("/api/facesets/{key}/faces")
     def add_faceset_face(key: str, found: FoundFace):
         """Adds a face that /api/targets/{id}/faces has found in a photo or video."""
-        target = find(targets, found.target_id, "file")
-        face, _, frame = find(target.faces, found.face_id, "face")
-        facesets.add(faceset(key), [crop_face(target.frame(frame), face, 0.5)])
+        with using_target(found.target_id) as target:
+            face, _, frame = find(target.faces, found.face_id, "face")
+            crop = crop_face(target.frame(frame), face, 0.5)
+        facesets.add(faceset(key), [crop])
         return facesets.info(key)
 
     def _capture_faceset_angles(key: str, request: CaptureAngles):
@@ -1308,62 +1350,62 @@ def create_app(engine=None, data_dir=None):
 
         engine.require_ready()
         set_key = faceset(key)
-        target = find(targets, request.target_id, "file")
-        if target.kind != "video" or target.frames < 2:
-            raise HTTPException(422, "Choose a video with more than one frame")
-        seed, _, seed_frame = find(target.faces, request.face_id, "face")
-        identified = identify([(seed, None)], target.people)
-        if not identified:
-            raise HTTPException(422, "Recast could not identify the selected face")
-        person = identified[0]
-
-        # A single decoder and a smaller sample keep this responsive even on longer clips.
-        sample_count = min(47, max(1, request.max_frames - 1), target.frames)
-        frames = set(int(value) for value in np.linspace(0, target.frames - 1, sample_count))
-        frames.add(seed_frame)
-        frames = sorted(frames)[:request.max_frames]
-        if seed_frame not in frames:
-            frames[-1] = seed_frame
-            frames.sort()
-
         from .quality import measure, view_of
         best = {}
         views = ("front", "left", "right", "up", "down")
         scanned = 0
         timed_out, broken = False, None
         deadline = time.monotonic() + 35
-        for number, picture in target.frames_at(frames):
-            if scanned and time.monotonic() >= deadline:
-                timed_out = True
-                break
-            scanned += 1
-            try:
-                found = engine.find_faces(picture)
-            except EngineBusy:
-                raise
-            except EngineError as exc:
-                broken = exc    # one bad frame must not end the scan
-                continue
-            if not found:
-                continue
-            people = identify(found, target.people)
-            for (face, _), found_person in zip(found, people):
-                if found_person != person:
-                    continue
+        with using_target(request.target_id) as target:
+            if target.kind != "video" or target.frames < 2:
+                raise HTTPException(422, "Choose a video with more than one frame")
+            seed, _, seed_frame = find(target.faces, request.face_id, "face")
+            identified = identify([(seed, None)], target.people)
+            if not identified:
+                raise HTTPException(422, "Recast could not identify the selected face")
+            person = identified[0]
+
+            # A single decoder and a smaller sample keep this responsive even on longer clips.
+            sample_count = min(47, max(1, request.max_frames - 1), target.frames)
+            frames = set(int(value) for value in np.linspace(0, target.frames - 1, sample_count))
+            frames.add(seed_frame)
+            frames = sorted(frames)[:request.max_frames]
+            if seed_frame not in frames:
+                frames[-1] = seed_frame
+                frames.sort()
+
+            for number, picture in target.frames_at(frames):
+                if scanned and time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                scanned += 1
                 try:
-                    quality = measure(picture, face)
-                    crop = crop_face(picture, face, 0.5) if quality is not None else None
-                except (cv2.error, IndexError, TypeError, ValueError):
+                    found = engine.find_faces(picture)
+                except EngineBusy:
+                    raise
+                except EngineError as exc:
+                    broken = exc    # one bad frame must not end the scan
                     continue
-                if quality is None or crop is None or not crop.size:
+                if not found:
                     continue
-                view = view_of(quality["yaw"], quality["pitch"])
-                # Prefer clear, well-lit, large samples and retain only the best crop in each view.
-                score = quality["sharp"] * quality["light"] * quality["size"]
-                if view not in best or score > best[view][0]:
-                    best[view] = (score, crop)
-            if len(best) == len(views) and all(best[view][0] >= 0.58 for view in views):
-                break
+                people = identify(found, target.people)
+                for (face, _), found_person in zip(found, people):
+                    if found_person != person:
+                        continue
+                    try:
+                        quality = measure(picture, face)
+                        crop = crop_face(picture, face, 0.5) if quality is not None else None
+                    except (cv2.error, IndexError, TypeError, ValueError):
+                        continue
+                    if quality is None or crop is None or not crop.size:
+                        continue
+                    view = view_of(quality["yaw"], quality["pitch"])
+                    # Prefer clear, well-lit, large samples and retain only the best crop in each view.
+                    score = quality["sharp"] * quality["light"] * quality["size"]
+                    if view not in best or score > best[view][0]:
+                        best[view] = (score, crop)
+                if len(best) == len(views) and all(best[view][0] >= 0.58 for view in views):
+                    break
 
         if not best:
             if broken:

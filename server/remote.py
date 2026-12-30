@@ -712,7 +712,7 @@ class PhoneAccess:
         if not is_live:
             self._misses.setdefault(address, []).append(time.monotonic())
             raise HTTPException(410, "That pairing code has expired. Make a new code in Settings → Phone.")
-        if len(entered) != 8 or not is_live:
+        if len(entered) != 8:
             entered = "????????"
         actual = pairing["code"]
         matches = hmac.compare_digest(entered.encode("ascii", "replace"), actual.encode("ascii"))
@@ -773,6 +773,8 @@ def add_routes(ctx):
     @ctx.app.post("/api/phone/pair")
     async def pair(body: PairRequest, request: Request, response: Response):
         token, device = service.pair(body.code, body.name, request.scope)
+        if isinstance(request.scope.get("recast.device"), dict):
+            await service.gate.revoke(device["id"], asyncio.current_task())
         response.set_cookie(COOKIE, token, max_age=10 * 365 * 24 * 60 * 60, httponly=True,
                             secure=True, samesite="strict", path="/")
         return {"token": token, "device": device}

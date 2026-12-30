@@ -615,14 +615,20 @@ class Engine:
                           cancelled=None):
         from roop.ProcessOptions import ProcessOptions
         self._apply(options, face_sets, target_faces)
-        return self.core.live_swap(frame, ProcessOptions(
-            self.core.get_processing_plugins(self._mask(options), SWAPPERS[options.swapper][0]), options.max_face_distance,
-            options.enhancer_blend, MODES[options.mode], 0, options.mask_text,
-            options.swap_steps, options.resolution, options.restore_mouth,
-            use_3d_recon=options.match_pose, use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0],
-            inner_mouth_blend=options.inner_mouth_blend,
-            expression_strength=options.expression_strength, expression_preset=self._expression(options),
-            match_light=options.match_light), paints, number, stage_timings, cancelled=cancelled)
+        try:
+            return self.core.live_swap(frame, ProcessOptions(
+                self.core.get_processing_plugins(self._mask(options), SWAPPERS[options.swapper][0]), options.max_face_distance,
+                options.enhancer_blend, MODES[options.mode], 0, options.mask_text,
+                options.swap_steps, options.resolution, options.restore_mouth,
+                use_3d_recon=options.match_pose, use_source_bank=options.source_bank, swap_model=SWAPPERS[options.swapper][0],
+                inner_mouth_blend=options.inner_mouth_blend,
+                expression_strength=options.expression_strength, expression_preset=self._expression(options),
+                match_light=options.match_light), paints, number, stage_timings, cancelled=cancelled)
+        except RuntimeError as exc:
+            if "Face detection failed" in str(exc):
+                logging.getLogger(__name__).error("Face detection failed during preview: %s", exc)
+                raise EngineError("Face detection failed. Try again.") from None
+            raise
 
     def preview(self, frame, options: SwapOptions, face_sets, target_faces, paints=(), number=0, stage_timings=None,
                 cancelled=None):

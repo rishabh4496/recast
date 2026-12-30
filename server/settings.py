@@ -3,7 +3,7 @@ import json
 import os
 import threading
 import uuid
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, ValidationInfo, field_validator
@@ -25,14 +25,17 @@ class AppSettings(BaseModel):
     @classmethod
     def full_path(cls, value, info: ValidationInfo):
         value = value.strip().strip('"')
-        if value.startswith(("\\\\", "//")):
+        if value.replace("/", "\\").startswith("\\\\") or PureWindowsPath(value).drive.startswith("\\\\"):
             raise ValueError("Network folders cannot be used for results")
         if value and not Path(value).is_absolute():
             raise ValueError("Give the whole folder path, for example D:\\Videos\\Recast")
         data = (info.context or {}).get("data")
         if value and data:
-            root = Path(data).resolve()
-            output = Path(value).resolve()
+            try:
+                root = Path(data).resolve()
+                output = Path(value).resolve()
+            except OSError as exc:
+                raise ValueError("Choose a valid local folder for results") from exc
             try:
                 inside = output.relative_to(root)
             except ValueError:

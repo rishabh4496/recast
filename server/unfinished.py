@@ -9,6 +9,7 @@ without a good one is an unfinished copy and gets removed.
 import json
 import os
 import pickle
+import re
 import shutil
 import traceback
 from pathlib import Path, PureWindowsPath
@@ -17,6 +18,7 @@ from .media import Target
 from .options import SwapOptions
 
 JOB_FILE, FACES_FILE = "job.json", "faces.pkl"
+JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 TARGET = ("id", "name", "kind", "width", "height", "frames", "fps", "has_audio", "hdr")
 
 
@@ -134,6 +136,9 @@ def kept_frames(job, folder):
 def _restore(folder):
     from .jobs import Job
     info = json.loads((folder / JOB_FILE).read_text("utf-8"))
+    job_id = info["id"]
+    if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id) or job_id != folder.name:
+        raise ValueError("Saved job id is not valid")
     items = []
     for item in info["items"]:
         name = item["file"]

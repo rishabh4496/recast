@@ -6,6 +6,9 @@ import roop.utilities as util
 
 from typing import List
 
+_SAFE_DEMUXERS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
+_INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _SAFE_DEMUXERS]
+
 def run_ffmpeg(args: List[str]) -> bool:
     commands = ['ffmpeg', '-hide_banner', '-hwaccel', 'auto', '-y', '-loglevel', roop.globals.log_level]
     commands.extend(args)
@@ -57,13 +60,13 @@ def create_gif_from_video(video_path: str, gif_path: str, target_fps: float = No
     else:
         scale = f'-1:{height}'
 
-    run_ffmpeg(['-i', video_path, '-vf', f'fps={fps},scale={scale}:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse', '-loop', '0', gif_path])
+    run_ffmpeg([*_INPUT_OPTIONS, '-i', video_path, '-vf', f'fps={fps},scale={scale}:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse', '-loop', '0', gif_path])
 
 
 def _probe(video: str, what: str, streams: str = '') -> list:
     """The values that ffprobe finds, as text."""
     try:
-        found = subprocess.run(['ffprobe', '-v', 'error', *(['-select_streams', streams] if streams else []), '-show_entries', what,
+        found = subprocess.run(['ffprobe', '-v', 'error', *_INPUT_OPTIONS, *(['-select_streams', streams] if streams else []), '-show_entries', what,
                                 '-of', 'default=nw=1:nk=1', video], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                creationflags=0x08000000 if os.name == 'nt' else 0)
         return found.stdout.decode(errors='replace').split()
@@ -84,7 +87,7 @@ def _cut_sound(video: str, track: int, spans: list, file) -> list:
     options that read it. Empty if the track cannot be read."""
     begin = spans[0][0]
     decoder = subprocess.Popen(
-        ['ffmpeg', '-v', 'error', '-ss', f'{begin:.6f}', '-i', video, '-t', f'{spans[-1][1] - begin:.6f}', '-map', f'0:a:{track}',
+        ['ffmpeg', '-v', 'error', *_INPUT_OPTIONS, '-ss', f'{begin:.6f}', '-i', video, '-t', f'{spans[-1][1] - begin:.6f}', '-map', f'0:a:{track}',
          '-af', 'aresample=async=1:first_pts=0', '-c:a', 'pcm_s16le', '-f', 'wav', '-'],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=0x08000000 if os.name == 'nt' else 0)
     with decoder:
@@ -138,7 +141,7 @@ def restore_audio(silent_video: str, original_video: str, spans: list, final_vid
     begin, end = spans[0]
 
     def mux(tracks, *codec):
-        return run_ffmpeg(['-i', silent_video, '-ss', f'{begin:.6f}', '-to', f'{end:.6f}', '-i', original_video,
+        return run_ffmpeg([*_INPUT_OPTIONS, '-i', silent_video, *_INPUT_OPTIONS, '-ss', f'{begin:.6f}', '-to', f'{end:.6f}', '-i', original_video,
                            '-map', '0:v:0', '-map', tracks, *codec, *length, final_video])
     # Not every container can hold every audio format, so convert it if copying fails.
     # Phones add tracks that nothing else can read. Then the first one has to do.
@@ -163,7 +166,7 @@ def _restore_cut_audio(silent_video, original_video, spans, length, final_video)
                 kept = len(maps) // 4
                 maps += ['-map', f'{kept + 2}:a:0', f'-map_metadata:s:a:{kept}', f'1:s:a:{track}']
                 sounds += sound
-        return run_ffmpeg(['-i', silent_video, '-i', original_video, *sounds, '-map', '0:v:0', *maps, '-map_metadata', '0',
+        return run_ffmpeg([*_INPUT_OPTIONS, '-i', silent_video, *_INPUT_OPTIONS, '-i', original_video, *sounds, '-map', '0:v:0', *maps, '-map_metadata', '0',
                            '-c:v', 'copy', '-c:a', _sound_codec(final_video), *length, final_video])
     finally:
         for path in paths:

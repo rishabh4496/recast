@@ -591,10 +591,11 @@ def _open(ctx, folder, info):
             ctx.sources.update((source.id, source) for source in source_rows)
             ctx.targets.clear()
             ctx.targets.update((target.id, target) for target in restored)
-            for target_id, target in current.items():
-                if target_id not in wanted and not _used(ctx, target):
-                    target.close()
-                    shutil.rmtree(target.path.parent, ignore_errors=True)
+            stale = [target for target_id, target in current.items()
+                     if target_id not in wanted and not _used(ctx, target)]
+        for target in stale:
+            target.close()
+            shutil.rmtree(target.path.parent, ignore_errors=True)
         return {"sources": [source.info() for source in source_rows], "targets": [target.info() for target in restored],
                 "state": info["state"], "name": info["name"], "id": info["id"]}
     except Exception:
@@ -716,8 +717,8 @@ def add_routes(ctx):
             current = list(ctx.targets.values())
             ctx.sources.clear()
             ctx.targets.clear()
-            for target in current:
-                if not _used(ctx, target):
-                    target.close()
-                    shutil.rmtree(target.path.parent, ignore_errors=True)
+            stale = [target for target in current if not _used(ctx, target)]
+        for target in stale:
+            target.close()
+            shutil.rmtree(target.path.parent, ignore_errors=True)
         return {"sources": [], "targets": []}

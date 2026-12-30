@@ -13,11 +13,14 @@ import cv2
 import numpy as np
 
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
+_SAFE_DEMUXERS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
+_INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _SAFE_DEMUXERS]
 
 
 def _ffprobe(path, *what):
     try:
-        return subprocess.run(["ffprobe", "-v", "error", "-select_streams", "V:0", *what, path], capture_output=True, **NO_WINDOW).stdout
+        return subprocess.run(["ffprobe", "-v", "error", *_INPUT_OPTIONS, "-select_streams", "V:0", *what, path],
+                              capture_output=True, **NO_WINDOW).stdout
     except OSError:
         return b""
 

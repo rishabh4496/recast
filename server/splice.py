@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from . import engine    # noqa: F401  puts the folder of roop on the path
+from .media import INPUT_OPTIONS
 from roop.ffmpeg_writer import quality_args, usable
 from roop.frame_times import _frame_times, real_times
 from roop.parts import Parts
@@ -22,7 +23,7 @@ NOTHING = np.zeros(1, np.uint8)     # nobody goes on with these parts, so there 
 def _details(path):
     """Size, codec and colours of the picture."""
     try:
-        answer = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
+        answer = subprocess.run(["ffprobe", "-v", "error", *INPUT_OPTIONS, "-select_streams", "V:0", "-show_entries",
                                  "stream=width,height,codec_name,color_range,color_space,color_transfer,color_primaries",
                                  "-of", "json", str(path)], capture_output=True, timeout=60, **NO_WINDOW)
         return json.loads(answer.stdout)["streams"][0]
@@ -35,7 +36,7 @@ class Reader:
     def __init__(self, path, size):
         self.name, self.bytes = Path(path).name, size[0] * size[1] * 3 // 2
         self.process = subprocess.Popen(
-            ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:V:0", "-fps_mode", "passthrough", "-vf", f"scale={size[0]}:{size[1]}",
+            ["ffmpeg", "-v", "error", *INPUT_OPTIONS, "-i", str(path), "-map", "0:V:0", "-fps_mode", "passthrough", "-vf", f"scale={size[0]}:{size[1]}",
              "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=self.bytes, **NO_WINDOW)
 
     def next(self):

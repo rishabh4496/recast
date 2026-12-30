@@ -50,7 +50,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertIn("connect-src 'self' 'none'", remote._page_csp("127.0.0.1:8600; script-src *"))
 
     def test_output_folder_rejects_unc_and_data_internals_but_allows_output(self):
-        for path in (r"\\server\share", "//server/share", r"\\?\UNC\server\share"):
+        for path in (r"\\server\share", "//server/share", r"\/server\share", r"/\server\share", r"\\?\UNC\server\share"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 AppSettings(output_dir=path)
         with tempfile.TemporaryDirectory() as folder:
@@ -130,6 +130,39 @@ class BoundaryTests(unittest.TestCase):
         self.assertIn("-protocol_whitelist", captured[0])
         self.assertIn("-format_whitelist", captured[0])
 
+    def test_finalize_splice_and_roop_ffprobe_calls_restrict_demuxers(self):
+        from server import finalize, splice
+        from roop import frame_times, util_ffmpeg
+        with patch.object(finalize.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="{}", stderr="")) as run:
+            finalize._probe("clip.mp4")
+            self.assertIn("-format_whitelist", run.call_args.args[0])
+            finalize._tail_decode("clip.mp4")
+            self.assertIn("-format_whitelist", run.call_args.args[0])
+        with patch.object(splice.subprocess, "run", return_value=SimpleNamespace(stdout=b'{"streams":[{}]}')) as run:
+            splice._details("clip.mp4")
+            self.assertIn("-format_whitelist", run.call_args.args[0])
+        with patch.object(frame_times.subprocess, "run", return_value=SimpleNamespace(stdout=b"")) as run:
+            frame_times._ffprobe("clip.mp4", "-show_entries", "packet=pts_time")
+            self.assertIn("-format_whitelist", run.call_args.args[0])
+        with patch.object(util_ffmpeg.subprocess, "run", return_value=SimpleNamespace(stdout=b"")) as run:
+            util_ffmpeg._probe("clip.mp4", "format=start_time")
+            self.assertIn("-format_whitelist", run.call_args.args[0])
+
+    def test_preview_detector_runtime_error_maps_to_engine_error(self):
+        from server.engine import EngineError
+        from server.options import SwapOptions
+        engine = Engine()
+        engine._apply = lambda *args: None
+        engine.core = SimpleNamespace(
+            get_processing_plugins=lambda *args: [],
+            live_swap=lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("[ProcessMgr] Face detection failed; aborted")),
+        )
+        with self.assertLogs("server.engine", level="ERROR") as log:
+            with self.assertRaises(EngineError) as caught:
+                engine._preview_unlocked(None, SwapOptions(), [], [])
+        self.assertEqual(str(caught.exception), "Face detection failed. Try again.")
+        self.assertIn("Face detection failed", "\n".join(log.output))
+
     def test_runtime_messages_do_not_expose_tracebacks_or_developer_instructions(self):
         engine = Engine()
         with self.assertLogs("server.engine", level="ERROR") as log, \
@@ -192,6 +225,24 @@ class ApiRegressionTests(ApiCase):
         self.assertIn("attachment", response.headers["content-disposition"])
         self.assertEqual(response.headers.get("x-content-type-options"), "nosniff")
         self.assertEqual(response.headers["content-security-policy"], "sandbox")
+
+    def test_sound_upload_stages_atomically_on_partial_failure(self):
+        uploads = Path(self.dir.name, "uploads")
+        before = set(uploads.iterdir()) if uploads.is_dir() else set()
+        with patch.object(app_module, "probe", return_value={"audio": True, "duration": 0.1}):
+            response = self.client.post("/api/editor/sounds", files=[
+                ("files", ("good.wav", self.wav())),
+                ("files", ("bad.svg", b"<svg>", "image/svg+xml")),
+            ])
+        self.assertEqual(response.status_code, 415)
+        after = set(uploads.iterdir()) if uploads.is_dir() else set()
+        self.assertEqual(after, before)
+
+    def test_target_file_range_416_releases_target_hold(self):
+        target = self.upload("targets").json()[0]
+        response = self.client.get(f"/api/targets/{target['id']}/file", headers={"Range": "bytes=999999999-"})
+        self.assertEqual(response.status_code, 416)
+        self.assertEqual(self.client.delete(f"/api/targets/{target['id']}").status_code, 204)
 
     def test_result_suffix_is_limited_and_api_files_are_nosniff(self):
         target = self.upload("targets").json()[0]
@@ -330,6 +381,25 @@ class UnfinishedPathTests(unittest.TestCase):
             }
             from server.options import SwapOptions
             info["options"] = SwapOptions().model_dump(mode="json")
+            (job / unfinished.JOB_FILE).write_text(json.dumps(info), "utf-8")
+            with self.assertRaises(ValueError):
+                unfinished._restore(job)
+
+    def test_restored_job_id_must_match_hex_folder_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            job = work / ("a" * 32)
+            inputs = job / "inputs"
+            inputs.mkdir(parents=True)
+            (inputs / "clip.png").write_bytes(b"png")
+            from server.options import SwapOptions
+            info = {
+                "id": "b" * 32, "created": time.time(), "batch": "", "kind": "swap", "message": "Stopped",
+                "options": SwapOptions().model_dump(mode="json"),
+                "items": [{"file": "clip.png", "id": "c" * 32, "name": "clip.png", "kind": "image",
+                           "width": 10, "height": 10, "frames": 1, "fps": 25, "has_audio": False,
+                           "hdr": False, "start": 0, "end": 1}],
+            }
             (job / unfinished.JOB_FILE).write_text(json.dumps(info), "utf-8")
             with self.assertRaises(ValueError):
                 unfinished._restore(job)

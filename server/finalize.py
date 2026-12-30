@@ -15,6 +15,8 @@ from pathlib import Path
 
 
 NO_WINDOW = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+_SAFE_DEMUXERS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
+_INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _SAFE_DEMUXERS]
 _UNSET = {"", "unknown", "unspecified", "reserved", "n/a", "na", "none"}
 _COLOR_FIELDS = ("color_range", "color_space", "color_transfer", "color_primaries")
 _SHORT_COUNT_SECONDS = 120.0
@@ -62,7 +64,7 @@ def _probe(path, count_frames=False, timeout=60):
         "format=duration:stream=codec_type,width,height,duration,nb_frames,nb_read_frames,avg_frame_rate,"
         "r_frame_rate,color_range,color_space,color_transfer,color_primaries:stream_side_data=rotation:stream_tags=rotate"
     )
-    args = ["ffprobe", "-v", "error"]
+    args = ["ffprobe", "-v", "error", *_INPUT_OPTIONS]
     if count_frames:
         args.append("-count_frames")
     args += ["-show_entries", entries, "-of", "json", str(path)]
@@ -117,7 +119,7 @@ def _sha256(path):
 
 
 def _tail_decode(path, full=False, timeout=120):
-    command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror"]
+    command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror", *_INPUT_OPTIONS]
     if not full:
         command += ["-sseof", "-2"]
     command += ["-i", str(path), "-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-f", "null", "-"]
