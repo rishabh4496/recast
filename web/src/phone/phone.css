@@ -254,7 +254,6 @@
 }
 
 .ph-wide-btn { width: 100%; min-height: 48px; }
-.ph-root .btn-solid { min-height: 48px; }
 .ph-btn-danger { background: var(--bad) !important; color: var(--accent-ink) !important; }
 .ph-btn-outline-danger { border-color: var(--bad) !important; color: var(--bad) !important; }
 
@@ -524,6 +523,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 44px; min-width: 44px; pad
 
 /* Larger touch targets for shared ui.tsx controls on phones */
 .ph-root .btn { min-height: 44px; }
+.ph-root .btn-solid, .ph-root .ph-wide-btn { min-height: 48px; }
 .ph-root .segmented button { min-height: 44px; font-size: 12px; padding: 0 8px; }
 .ph-root .toggle { min-height: 48px; font-size: 14px; }
 .ph-root input[type="range"] { height: 44px; }
@@ -1038,7 +1038,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 44px; min-width: 44px; pad
 .cvt-phone-estimate > .cvt-phone-ratio { color: var(--ok); font-weight: 700; }
 .cvt-phone-estimate > small, .cvt-phone-estimate-note { color: var(--ink-2); font-size: 12px; line-height: 1.4; }
 .cvt-phone-estimate > .cvt-phone-warning { display: block; padding: 9px; border-radius: var(--radius-s); background: var(--hot); color: var(--hot-ink); line-height: 1.4; }
-.cvt-phone-start { min-height: 48px; font-size: 14px; }
+.ph-root .cvt-phone-start { min-height: 48px; font-size: 14px; }
 .cvt-phone-content :is(button, input):focus-visible, .ph-convert-cancel:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 @media (max-width: 360px) {
