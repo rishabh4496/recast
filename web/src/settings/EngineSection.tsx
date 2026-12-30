@@ -19,7 +19,7 @@ export function EngineSection() {
     : engine.state === "ready" ? (settings?.engine === "tensorrt"
       ? settings.faster_note === "on"
         ? "TensorRT RTX is active on the NVIDIA CUDA GPU."
-        : `TensorRT RTX is not active; swaps use CUDA. ${settings.faster_note === "off" ? "Restart Recast to apply it." : "The faster engine could not start. Check Recast's engine log for details."}`
+        : `TensorRT RTX is not active; swaps use CUDA. ${!settings.faster_installed ? "Install the faster engine first." : settings.faster_note === "off" ? "Restart Recast to apply it." : "The faster engine could not start. Check Recast's engine log for details."}`
       : engine.provider ? `Swaps run on ${engine.provider}.` : "Ready for swaps.")
     : engine.message || "Loading the models.";
 

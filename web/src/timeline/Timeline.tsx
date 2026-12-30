@@ -391,6 +391,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     if (draggingRef.current !== "none") return;
     if ((event.target as HTMLElement).closest(".tl-trim-handle, .tl-face-pin")) return;
     event.preventDefault();
+    measureGeometry();
     event.currentTarget.setPointerCapture(event.pointerId);
     activePointerIdRef.current = event.pointerId;
     draggingRef.current = "scrub";
@@ -438,6 +439,7 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
     if (event.button !== 0 || draggingRef.current !== "none") return;
     event.preventDefault();
     event.stopPropagation();
+    measureGeometry();
     event.currentTarget.setPointerCapture(event.pointerId);
     activePointerIdRef.current = event.pointerId;
     draggingRef.current = edge;

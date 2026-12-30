@@ -463,6 +463,7 @@ const catalogueDiffers = (catalogue: Catalogue | null, data: ModelsState) =>
   });
 
 export const useStore = create<State & Actions>()((set, get) => {
+  let findFacesActive = 0;
   const fail = (error: unknown) => {
     if (error instanceof DOMException && error.name === "AbortError") return;
     get().toast(error instanceof Error ? error.message : String(error), "error");
@@ -852,6 +853,12 @@ export const useStore = create<State & Actions>()((set, get) => {
           load().catch(fail);
         },
         (connected) => set({ connected }),
+        () => {
+          set({ connected: false });
+          if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+            window.dispatchEvent(new Event("recast-unauthorized"));
+          }
+        },
       );
       const poll = () => {
         if (!document.hidden && get().connected) api.status().then(({ engine, gpu }) => set({ engine, gpu })).catch(() => {});
@@ -1074,10 +1081,12 @@ export const useStore = create<State & Actions>()((set, get) => {
     async findFaces() {
       const { targetId, frame } = get();
       if (!targetId) return;
+      findFacesActive += 1;
       set({ findingFaces: true });
       try {
         const found = await api.findFaces(targetId, frame);
         const current = get();
+        if (!current.targets.some((target) => target.id === targetId)) return;
         const kept = (current.people[targetId] ?? []).filter((face) => current.assignments[face.id]);
         set({
           people: { ...current.people, [targetId]: [...kept, ...found] },
@@ -1087,7 +1096,10 @@ export const useStore = create<State & Actions>()((set, get) => {
           if (found.length) get().setOption("mode", "selected");
           else get().toast("No faces in this frame. Try another one 👀");
         }
-      } catch (error) { fail(error); } finally { set({ findingFaces: false }); }
+      } catch (error) { fail(error); } finally {
+        findFacesActive = Math.max(0, findFacesActive - 1);
+        if (findFacesActive === 0) set({ findingFaces: false });
+      }
     },
     assign(faceId, sourceId) {
       const { [faceId]: _, ...rest } = get().assignments;

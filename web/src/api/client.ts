@@ -17,7 +17,7 @@ export class ApiError extends Error {
 }
 
 export function readableApiError(status: number, detail: unknown): string {
-  if (status === 422) return "Please check your input and try again.";
+  if (status === 422 && Array.isArray(detail)) return "Please check your input and try again.";
   if (status >= 500) return "Recast hit a problem while handling that request. Try again.";
   const message = typeof detail === "string" ? detail : Array.isArray(detail) ? detail[0]?.msg : null;
   return typeof message === "string" ? message : `Something went wrong (${status})`;
@@ -94,7 +94,8 @@ export const api = {
       } catch { /* older servers may omit or return an invalid timing header */ }
     }
     const rawSeconds = response.headers.get("X-Swap-Seconds");
-    return { blob: await response.blob(), seconds: rawSeconds === null ? undefined : Number(rawSeconds), timings };
+    const parsedSeconds = rawSeconds?.trim() ? Number(rawSeconds) : Number.NaN;
+    return { blob: await response.blob(), seconds: Number.isFinite(parsedSeconds) ? parsedSeconds : undefined, timings };
   },
   jobs: () => get<Job[]>("/api/jobs"),
   /** All of the jobs are added, or none. */

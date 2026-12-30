@@ -34,6 +34,16 @@ test("preview leaves missing swap timing unknown", async () => {
   }
 });
 
+test("HTTP 422 string detail is preserved while validation arrays use a readable fallback", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ detail: "Add a source face first" }), { status: 422 });
+  try {
+    await assert.rejects(api.status(), (error) => error instanceof ApiError && error.message === "Add a source face first");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("HTTP 422 errors use a readable fallback instead of raw validation details", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({ detail: [{ msg: "value_error: password=secret" }] }), { status: 422 });
@@ -149,6 +159,10 @@ test("face detection merges current assignments and does not change another targ
   const originalFindFaces = api.findFaces;
   let finish;
   useStore.setState({
+    targets: [
+      { id: "first", name: "first.png", kind: "image", width: 64, height: 48, frames: 1, fps: 1, duration: 0 },
+      { id: "second", name: "second.png", kind: "image", width: 64, height: 48, frames: 1, fps: 1, duration: 0 },
+    ],
     targetId: "first", frame: 3, findingFaces: false,
     shared: { options: { mode: "all" }, sourceId: null }, setups: {},
     people: { first: [{ id: "kept", person: "A", box: [0, 0, 1, 1], score: 1, thumb: "", to_face: [0, 0, 0, 0, 0, 0] }] },

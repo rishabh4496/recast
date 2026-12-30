@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { frameUrl } from "../api/client";
 
 const DEFAULT_WIDTH = 160;
@@ -255,6 +255,8 @@ export function useThumb(
   const f = frame !== null ? normalizeFrame(frame) : null;
   const w = normalizeWidth(opts?.width);
   const priority = opts?.priority ?? -1000;
+  const priorityRef = useRef(priority);
+  priorityRef.current = priority;
   const key = targetId !== null && f !== null ? thumbKey(targetId, f, w) : null;
   const cached = targetId !== null && f !== null ? getCachedThumb(targetId, f, w) : null;
   const [result, setResult] = useState<{ key: string; url: string | null } | null>(null);
@@ -267,14 +269,14 @@ export function useThumb(
     }
     return requestThumb(targetId, f, {
       width: w,
-      priority,
+      priority: priorityRef.current,
       onLoad: (url) => setResult({ key, url }),
     });
-  }, [targetId, f, w, priority, key, cached]);
+  }, [targetId, f, w, key, cached]);
 
   if (key === null) return { url: null, loading: false };
   if (cached !== null) return { url: cached, loading: false };
-  if (result !== null && result.key === key) return { url: result.url, loading: false };
+  if (result !== null && result.key === key && result.url === null) return { url: null, loading: false };
   if (isFailed(key)) return { url: null, loading: false };
   return { url: null, loading: true };
 }

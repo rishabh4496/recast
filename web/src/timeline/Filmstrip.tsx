@@ -1,6 +1,6 @@
-import { useMemo, useState, type JSX } from "react";
+import { useEffect, useMemo, useState, type JSX } from "react";
 import { useStore } from "../store";
-import { useThumb } from "./thumbs";
+import { pruneTargetThumbs, useThumb } from "./thumbs";
 import { buildFilmstripLayout, clamp, type TimelineView } from "./view";
 
 // Only two sizes, so that dragging the timeline taller does not load every size in between.
@@ -57,6 +57,9 @@ export function Filmstrip({ targetId, aspect, view }: FilmstripProps): JSX.Eleme
   const width = thumbWidth(film);
   const desiredTileWidth = clamp(Math.round(film * clamp(aspect || 16 / 9, 0.75, 2.2)), 68, film * 2.4);
   const layout = useMemo(() => buildFilmstripLayout(view, desiredTileWidth), [view, desiredTileWidth]);
+  useEffect(() => {
+    pruneTargetThumbs(targetId, new Set(layout.slots.map((slot) => slot.frame)));
+  }, [targetId, layout]);
   const halfW = Math.max(1, view.width * 0.5);
   const viewCenter = view.start + view.span * 0.5;
   const playhead = useStore.getState().frame;

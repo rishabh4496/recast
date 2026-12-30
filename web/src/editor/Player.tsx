@@ -52,7 +52,7 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
     if (!loop && time >= sound.duration) return music.pause();
     const wanted = loop ? time % sound.duration : time;
     if (Math.abs(music.currentTime - wanted) > 0.25 && Math.abs(music.currentTime - wanted) < sound.duration - 0.25) music.currentTime = wanted;
-    if (music.paused) music.play().then(() => { musicFailure = false; }, (error: DOMException) => {
+    if (music.paused && !musicFailure) music.play().then(() => { musicFailure = false; }, (error: DOMException) => {
       if (error.name === "AbortError" || music.dataset.id !== sound.id || musicFailure) return;
       musicFailure = true;
       useStore.getState().toast("The soundtrack could not be played. Check the sound file and try again.", "error");
@@ -78,6 +78,7 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
   };
   const halt = () => {
     run++;
+    musicFailure = false;
     for (const video of videos) video.pause();
     music.pause();
   };

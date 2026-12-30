@@ -1,4 +1,4 @@
-import { ApiError } from "../api/client";
+import { ApiError, readableApiError } from "../api/client";
 
 /** Sent on the window when an upload is refused because this phone is not paired (any more). */
 export const UNAUTHORIZED_EVENT = "recast-unauthorized";
@@ -47,12 +47,7 @@ export function uploadWithProgress<T>(
       }
       if (xhr.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
       const detail = parsed && typeof parsed === "object" && "detail" in parsed ? (parsed as { detail: unknown }).detail : null;
-      const message = typeof detail === "string"
-        ? detail
-        : Array.isArray(detail) && typeof detail[0]?.msg === "string"
-          ? detail[0].msg
-          : `Something went wrong (${xhr.status})`;
-      reject(new ApiError(message, xhr.status));
+      reject(new ApiError(readableApiError(xhr.status, detail), xhr.status));
     };
 
     xhr.onerror = () => {

@@ -14,10 +14,20 @@ const isCrisp = (viewport: Viewport) => viewport.view.zoom >= 3;
 /** Width of the picture area: two pictures and a gap when they are side by side. */
 export const planeWidth = (target: Target, mode: Mode) => (mode === "side" ? target.width * 2.03 : target.width);
 
+const STILL_BUCKETS = [640, 1280, 1920, 2560, 4096];
+function stillWidth(target: Target | null, boxWidth: number, zoom: number): number {
+  if (!target) return 0;
+  const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+  const display = Math.ceil((boxWidth > 1 ? boxWidth : target.width) * Math.max(1, zoom) * dpr);
+  if (display >= target.width) return 0;
+  const bucket = STILL_BUCKETS.find((step) => step >= display) ?? 4096;
+  return bucket >= target.width ? 0 : Math.max(16, Math.min(4096, bucket));
+}
+
 /** The original frame, once decoded. Each new frame aborts the previous request so scrubbing stays live. */
 export function useStill(target: Target | null, viewport: Viewport): Still | null {
   const frame = useStore((s) => (s.playing ? -1 : s.frame));
-  const width = useView(viewport, (view) => target ? Math.min(target.width, Math.ceil((view.box.width > 1 ? view.box.width : target.width) / view.view.zoom)) : 1);
+  const width = useView(viewport, (view) => stillWidth(target, view.box.width, view.view.zoom));
   const [still, setStill] = useState<Still | null>(null);
   const current = useRef<Still | null>(null);
   const failedKey = useRef<string | null>(null);
@@ -38,7 +48,7 @@ export function useStill(target: Target | null, viewport: Viewport): Still | nul
     let pendingUrl: string | null = null;
     const load = async () => {
       try {
-        const response = await fetch(frameUrl(target.id, frame, width), { signal: controller.signal });
+        const response = await fetch(frameUrl(target.id, frame, width > 0 ? width : undefined), { signal: controller.signal });
         if (!response.ok) throw new Error(`Frame request failed (${response.status})`);
         pendingUrl = URL.createObjectURL(await response.blob());
         const image = new Image();
@@ -120,7 +130,7 @@ function Swap({ targetId, hidden, clip }: { targetId: string; hidden: boolean; c
   useEffect(() => {
     setShown((old) => preview.url === old.top ? old : { top: preview.url, under: preview.key === old.key ? old.top : null, key: preview.key });
   }, [preview.url, preview.key]);
-  if (!current || !shown.top) return null;
+  if (!current || !shown.top || shown.key !== preview.key) return null;
   return (
     <div className={`stage-swap${preview.loading ? " is-old" : ""}`} style={{ clipPath: clip, opacity: hidden ? 0 : undefined } as CSSProperties}>
       {shown.under && <img src={shown.under} alt="" draggable={false} />}
