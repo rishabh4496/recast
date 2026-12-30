@@ -54,6 +54,12 @@ def get_video_frame(video_path: str, frame_number: int = 0) -> Optional[Frame]:
         if video_path != current_video_path:
             release_video()
             current_capture = Video(video_path)
+            if not current_capture.isOpened():
+                current_capture.release()
+                current_capture = None
+                current_video_path = None
+                current_frame_total = 0
+                return None
             current_video_path = video_path
             current_frame_total = current_capture.get(cv2.CAP_PROP_FRAME_COUNT)
 

@@ -383,16 +383,17 @@ class TensorRTSession:
             for dim in value.type.tensor_type.shape.dim:
                 dims.append(dim.dim_value if dim.dim_value > 0 else None)
             requested = self.input_shapes.get(value.name)
-            if isinstance(requested, Mapping):
+            # A profile cannot widen a dimension that the ONNX graph fixed.
+            if not any(x is None for x in dims):
+                exact = tuple(dims)
+                profile = {key: exact for key in ("min", "opt", "max")}
+            elif isinstance(requested, Mapping):
                 try:
                     profile = {key: tuple(map(int, requested[key])) for key in ("min", "opt", "max")}
                 except (KeyError, TypeError) as exc:
                     raise ValueError(f"{value.name} profile needs min, opt, and max shapes") from exc
             elif requested is not None:
                 exact = tuple(map(int, requested))
-                profile = {key: exact for key in ("min", "opt", "max")}
-            elif not any(x is None for x in dims):
-                exact = tuple(dims)
                 profile = {key: exact for key in ("min", "opt", "max")}
             else:
                 raise ValueError(f"Dynamic input {value.name} needs an entry in input_shapes")

@@ -18,27 +18,31 @@ SCANNER_FILE = 'scrfd_34g_gnkps.onnx'
 FACE_ANALYSER = None
 THREAD_LOCK_ANALYSER = threading.Lock()
 _current_det_thresh = None
+_current_force_cpu = None
 
 
 def release_face_analyser():
-    global FACE_ANALYSER
+    global FACE_ANALYSER, _current_force_cpu
     with THREAD_LOCK_ANALYSER:
         if FACE_ANALYSER is not None:
             del FACE_ANALYSER
             FACE_ANALYSER = None
+        _current_force_cpu = None
 
 
 def get_face_analyser() -> Any:
-    global FACE_ANALYSER, _current_det_thresh
+    global FACE_ANALYSER, _current_det_thresh, _current_force_cpu
 
     with THREAD_LOCK_ANALYSER:
         desired_thresh = getattr(roop.globals, 'det_score_threshold', 0.5)
+        force_cpu = bool(getattr(getattr(roop.globals, 'CFG', None), 'force_cpu', False))
         if (FACE_ANALYSER is None
-                or roop.globals.g_current_face_analysis != roop.globals.g_desired_face_analysis):
+                or roop.globals.g_current_face_analysis != roop.globals.g_desired_face_analysis
+                or force_cpu != _current_force_cpu):
             model_path = resolve_relative_path('..')
             allowed_modules = roop.globals.g_desired_face_analysis
             roop.globals.g_current_face_analysis = roop.globals.g_desired_face_analysis
-            if roop.globals.CFG.force_cpu:
+            if force_cpu:
                 print("Forcing CPU for Face Analysis")
                 FACE_ANALYSER = insightface.app.FaceAnalysis(
                     name="buffalo_l",
@@ -60,7 +64,7 @@ def get_face_analyser() -> Any:
                 'landmark_3d_68': '1k3d68.onnx',
             }
             for name, model in FACE_ANALYSER.models.items():
-                if not roop.globals.CFG.force_cpu and roop.globals.tensorrt_wanted:
+                if not force_cpu and roop.globals.tensorrt_wanted:
                     path = getattr(model, 'model_file', None) or getattr(model.session, '_model_path', None)
                     if not path:
                         path = resolve_relative_path(f'../models/buffalo_l/{files.get(name, "")}')
@@ -72,7 +76,7 @@ def get_face_analyser() -> Any:
                 model.session = LockedSession(model.session)
             # Places 68 points much more steadily than the detector does its five,
             # also on faces seen from the side, above or below.
-            providers = ['CPUExecutionProvider'] if roop.globals.CFG.force_cpu else None
+            providers = ['CPUExecutionProvider'] if force_cpu else None
             FACE_ANALYSER.landmarker = None
             if os.path.isfile(resolve_relative_path('../models/hrffa.onnx')):
                 FACE_ANALYSER.landmarker = open_model('hrffa.onnx', providers=providers)
@@ -83,6 +87,7 @@ def get_face_analyser() -> Any:
                     FACE_ANALYSER.scanner = SCRFD(session=open_model(SCANNER_FILE, providers=providers))
                 except Exception as exc:    # faces are still found without it, only fewer
                     print(f'[face_util] {SCANNER_FILE} cannot be used: {exc!r}')
+            _current_force_cpu = force_cpu
 
         # InsightFace keeps the active detector threshold on both FaceAnalysis
         # and its SCRFD model. Updating those fields changes postprocessing only;

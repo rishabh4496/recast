@@ -30,7 +30,7 @@ import roop.globals
 import roop.utilities as util
 import roop.util_ffmpeg as ffmpeg
 from roop.ProcessEntry import ProcessEntry
-from roop.ProcessMgr import ProcessMgr
+from roop.ProcessMgr import ProcessMgr, _gpu_turn
 from roop.ProcessOptions import ProcessOptions
 from roop.parts import Parts
 from roop.capturer import get_video_frame_total
@@ -256,17 +256,18 @@ def live_swap(frame, options, paints=(), number=0, stage_timings=None, cancelled
         return frame
 
     with _preview_lock:
-        if _preview_process_mgr is None:
-            _preview_process_mgr = ProcessMgr(None)
+        with _gpu_turn():
+            if _preview_process_mgr is None:
+                _preview_process_mgr = ProcessMgr(None)
 
-        _preview_process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
-        _preview_process_mgr._preview_stage_timings = stage_timings
-        _preview_process_mgr._preview_cancelled = cancelled
-        try:
-            newframe = _preview_process_mgr.process_frame(frame, paints=paints, number=number)
-        finally:
-            _preview_process_mgr._preview_stage_timings = None
-            _preview_process_mgr._preview_cancelled = None
+            _preview_process_mgr.initialize(roop.globals.INPUT_FACESETS, roop.globals.TARGET_FACES, options)
+            _preview_process_mgr._preview_stage_timings = stage_timings
+            _preview_process_mgr._preview_cancelled = cancelled
+            try:
+                newframe = _preview_process_mgr.process_frame(frame, paints=paints, number=number)
+            finally:
+                _preview_process_mgr._preview_stage_timings = None
+                _preview_process_mgr._preview_cancelled = None
     if newframe is None:
         return frame
     return newframe

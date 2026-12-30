@@ -35,6 +35,7 @@ from queue import Full, Queue
 # corrupt its CUDA context (error 999). Whole frames take turns there. Plain
 # CUDA only needs one run at a time per model, see utilities.LockedSession.
 _gpu_lock = Lock()
+_PROCESS = psutil.Process(os.getpid())
 SCAN_SHARE = 0.8    # Stage 1 takes less certain hits too: missing a face costs more than a swap too many
 RENDER_DECODE_THREADS = 4  # bounded FFmpeg readers leave CPU for face workers and benchmark faster than its full-core default
 
@@ -42,6 +43,18 @@ RENDER_DECODE_THREADS = 4  # bounded FFmpeg readers leave CPU for face workers a
 def _gpu_turn():
     names = [p[0] if isinstance(p, tuple) else p for p in roop.globals.execution_providers]
     return _gpu_lock if 'TensorrtExecutionProvider' in names else nullcontext()
+
+
+def _with_posed_embedding(source_face, posed_face):
+    """Copy the posed face's available embeddings onto the original face data."""
+    import copy
+
+    result = copy.copy(source_face)
+    for name in ('embedding', 'normed_embedding'):
+        value = getattr(posed_face, name, None)
+        if value is not None:
+            setattr(result, name, value)
+    return result
 
 
 from tqdm import tqdm
@@ -219,14 +232,14 @@ def draft_size(width, height):
     return tuple(max(2, 2 * round(side * scale / 2)) for side in (width, height))
 
 
-def create_queue(temp_frame_paths: List[str]) -> Queue[str]:
-    queue: Queue[str] = Queue()
-    for frame_path in temp_frame_paths:
-        queue.put(frame_path)
+def create_queue(temp_frame_paths: List[str]) -> Queue:
+    queue: Queue = Queue()
+    for index, frame_path in enumerate(temp_frame_paths):
+        queue.put((index, frame_path))
     return queue
 
 
-def pick_queue(queue: Queue[str], queue_per_future: int) -> List[str]:
+def pick_queue(queue: Queue, queue_per_future: int) -> list:
     queues = []
     for _ in range(queue_per_future):
         if not queue.empty():
@@ -423,11 +436,28 @@ class ProcessMgr():
 
 
     def process_frames(self, source_files: List[str], target_files: List[str], current_files, update: Callable[[], None], paints) -> None:
-        for f in current_files:
+        path_indices = {}
+        for index, path in enumerate(source_files):
+            path_indices.setdefault(path, deque()).append(index)
+        for item in current_files:
             if not roop.globals.processing:
                 return
-            temp_frame = cv2.imdecode(np.fromfile(f, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if temp_frame is not None:
+            if isinstance(item, tuple):
+                i, f = item
+            else:
+                f = item
+                i = path_indices[f].popleft()
+            decode_error = None
+            try:
+                temp_frame = cv2.imdecode(np.fromfile(f, dtype=np.uint8), cv2.IMREAD_COLOR)
+            except Exception as exc:
+                temp_frame, decode_error = None, exc
+            if temp_frame is None:
+                detail = f': {decode_error!r}' if decode_error else ''
+                print(f'[ProcessMgr] Could not decode image {f!r}{detail}')
+                with self.lock:
+                    self.num_failed_frames += 1
+            else:
                 try:
                     with _gpu_turn():
                         resimg = self.process_frame(temp_frame, paints=paints.get(f, ()))
@@ -438,19 +468,27 @@ class ProcessMgr():
                     err_str = str(exc)
                     if 'CUDA' in err_str or 'cuda' in err_str or 'onnxruntime' in err_str.lower():
                         print(f'[ProcessMgr] GPU error on {f} — writing original frame: {err_str[:200]}')
-                        self.num_failed_frames += 1
+                        with self.lock:
+                            self.num_failed_frames += 1
                         resimg = temp_frame   # fall back to unmodified frame
                     else:
                         raise   # non-GPU errors propagate normally
                 if resimg is None:
                     # Frame skipped (SKIP_FRAME action) — record index so audio
                     # can be trimmed to match the shorter output video.
-                    i = source_files.index(f)
                     with self.lock:
                         self.skipped_frame_indices.append(i)
                 else:
-                    i = source_files.index(f)
-                    cv2.imwrite(target_files[i], resimg)
+                    write_error = None
+                    try:
+                        written = cv2.imwrite(target_files[i], resimg)
+                    except Exception as exc:
+                        written, write_error = False, exc
+                    if not written:
+                        detail = f': {write_error!r}' if write_error else ''
+                        print(f'[ProcessMgr] Could not write image {target_files[i]!r}{detail}')
+                        with self.lock:
+                            self.num_failed_frames += 1
             if update:
                 update()
 
@@ -923,8 +961,7 @@ class ProcessMgr():
 
 
     def update_progress(self, progress: Any = None) -> None:
-        process = psutil.Process(os.getpid())
-        memory_usage = process.memory_info().rss / 1024 / 1024 / 1024
+        memory_usage = _PROCESS.memory_info().rss / 1024 / 1024 / 1024
         progress.set_postfix({
             'memory_usage': '{:.2f}'.format(memory_usage).zfill(5) + 'GB',
             'execution_threads': self.num_threads
@@ -1002,8 +1039,11 @@ class ProcessMgr():
 
     def find_faces(self, frame, skip=(), side_by_side=map):
         lenient = roop.globals.no_face_action == eNoFaceAction.RETRY_ROTATED
-        return get_all_faces_auto(frame, lenient=lenient, skip=skip, side_by_side=side_by_side,
-                                  cancelled=self._preview_cancelled) or []
+        faces = get_all_faces_auto(frame, lenient=lenient, skip=skip, side_by_side=side_by_side,
+                                   cancelled=self._preview_cancelled)
+        if faces is None:
+            raise RuntimeError('[ProcessMgr] Face detection failed; the frame could not be classified')
+        return faces
 
 
     def swap_faces(self, frame, paints=(), number=0):
@@ -1303,10 +1343,7 @@ class ProcessMgr():
                     if (posed_face is not None
                             and hasattr(posed_face, 'normed_embedding')
                             and posed_face.normed_embedding is not None):
-                        import copy
-                        posed_input = copy.copy(inputface)
-                        posed_input.normed_embedding = posed_face.normed_embedding
-                        inputface = posed_input
+                        inputface = _with_posed_embedding(inputface, posed_face)
             except Exception as e:
                 print(f"[ProcessMgr] Pose-aware embedding failed: {e}")
 

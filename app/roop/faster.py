@@ -28,7 +28,8 @@ def session(model_path, providers, make_plain, folder):
     saved = list(sys.path)
     try:
         from roop.trt import TensorRTSession  # Luna's native session; imported only here
-        precision = getattr(roop.globals, "tensorrt_precision", "MIXED")
+        precision = ("FP32" if os.path.basename(model_path).lower().startswith("inswapper_128")
+                     else getattr(roop.globals, "tensorrt_precision", "MIXED"))
         fast = TensorRTSession(model_path, precision=precision, package_dir=package_dir,
                                cache_dir=os.path.join(package_dir, "cache"), runtime_module=runtime_module,
                                input_shapes=_input_shapes(model_path))
@@ -57,13 +58,29 @@ def _input_shapes(model_path):
         return {"data": _profile((1, 3, 192, 192), (1, 3, 192, 192), (4, 3, 192, 192))}
     if "inswapper_128" in name:
         return {
-            "target": _profile((1, 3, 128, 128), (2, 3, 128, 128), (4, 3, 128, 128)),
-            "source": _profile((1, 512), (2, 512), (4, 512)),
+            "target": _profile((1, 3, 128, 128), (4, 3, 128, 128), (16, 3, 128, 128)),
+            "source": _profile((1, 512), (4, 512), (16, 512)),
         }
     if name.startswith("gpen-bfr-256"):
         return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (1, 256, 256, 3))}
     if name.startswith("gpen-bfr-1024"):
         return {"face": _profile((1, 64, 64, 3), (1, 256, 256, 3), (1, 1024, 1024, 3))}
+    if name.startswith("gpen-bfr-512"):
+        return {"face": _profile((1, 64, 64, 3), (1, 512, 512, 3), (1, 512, 512, 3))}
+    if name.startswith(("hyperswap_1a_256", "alphaface_256")):
+        return {
+            "target": _profile((1, 3, 256, 256), (1, 3, 256, 256), (16, 3, 256, 256)),
+            "source": _profile((1, 512), (1, 512), (16, 512)),
+        }
+    if name.startswith("gfpganv1.4"):
+        return {"input": _profile((1, 3, 512, 512), (1, 3, 512, 512), (1, 3, 512, 512))}
+    if name.startswith("codeformerv0.1"):
+        return {
+            "input": _profile((1, 3, 512, 512), (1, 3, 512, 512), (1, 3, 512, 512)),
+            "weight": _profile((1,), (1,), (1,)),
+        }
+    if name.startswith("restoreformer_plus_plus"):
+        return {"input": _profile((1, 3, 512, 512), (1, 3, 512, 512), (1, 3, 512, 512))}
     if name.startswith("hyperswap_zero_256"):
         return {
             "source": _profile((1, 512), (1, 512), (1, 512)),

@@ -32,7 +32,10 @@ _BUILD_LOCK = threading.Lock()
 def open_model(name: str, sess_options=None, providers=None):
     """Session for models/<name>, the fast version if this computer can use it."""
     original = resolve_relative_path(f'../models/{name}')
-    providers = [_quick_start(p) for p in providers or roop.globals.execution_providers]
+    if getattr(getattr(roop.globals, 'CFG', None), 'force_cpu', False):
+        providers = ['CPUExecutionProvider']
+    else:
+        providers = [_quick_start(p) for p in providers or roop.globals.execution_providers]
     if name in _REWRITES and _only_cuda(providers):
         try:
             return create_inference_session(_fast_file(original, name), sess_options, providers)

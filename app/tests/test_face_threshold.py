@@ -70,6 +70,7 @@ class FaceThresholdUpdates(unittest.TestCase):
             "g_desired_face_analysis", "tensorrt_wanted")}
         self.analyser = face_util.FACE_ANALYSER
         self.cached_threshold = face_util._current_det_thresh
+        self.cached_force_cpu = face_util._current_force_cpu
         face_util.FACE_ANALYSER = None
         face_util._current_det_thresh = None
         g.CFG = SimpleNamespace(force_cpu=False)
@@ -83,6 +84,7 @@ class FaceThresholdUpdates(unittest.TestCase):
     def tearDown(self):
         face_util.FACE_ANALYSER = self.analyser
         face_util._current_det_thresh = self.cached_threshold
+        face_util._current_force_cpu = self.cached_force_cpu
         for name, value in self.globals.items():
             setattr(g, name, value)
 

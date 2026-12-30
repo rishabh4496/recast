@@ -189,6 +189,8 @@ class LockedSession:
 def create_inference_session(model_path: str, sess_options, providers) -> Any:
     """The faster engine (TensorRT RTX) when it is on and ready for this model; otherwise the session as before."""
     from roop import faster
+    if getattr(getattr(roop.globals, 'CFG', None), 'force_cpu', False):
+        providers = ['CPUExecutionProvider']
     folder = resolve_relative_path('../optional/tensorrt-rtx')
     return faster.session(model_path, providers, lambda: _plain_session(model_path, sess_options, providers), folder)
 
@@ -229,6 +231,9 @@ def get_device() -> str:
     import onnxruntime as ort
     available_providers = ort.get_available_providers()
     print("Available ONNX providers in get_device:", available_providers)  # Debug print
+
+    if getattr(getattr(roop.globals, 'CFG', None), 'force_cpu', False):
+        return 'cpu'
 
     if len(roop.globals.execution_providers) < 1:
         if 'CUDAExecutionProvider' in available_providers:

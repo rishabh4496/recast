@@ -17,7 +17,7 @@ class Mask_Clip2Seg():
     plugin_options:dict = None
     model_clip = None
 
-    processorname = 'clip2seg'
+    processorname = 'mask_clip2seg'
     type = 'mask'
 
 
@@ -38,8 +38,10 @@ class Mask_Clip2Seg():
 
 
     def Run(self, img1, keywords:str) -> Frame:
-        if keywords is None or len(keywords) < 1 or img1 is None:
-            return img1
+        if img1 is None:
+            return None
+        if keywords is None or not keywords.strip():
+            return np.ones(img1.shape[:2], dtype=np.float32)
 
         orig_h, orig_w = img1.shape[:2]
         mask_blur = 5
