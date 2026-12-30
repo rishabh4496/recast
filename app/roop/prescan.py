@@ -8,6 +8,7 @@ next one. A frame is left out only when the samples on both sides of it, in its
 own shot, found nobody. When in doubt a frame stays in.
 """
 from dataclasses import dataclass, field
+from bisect import bisect_left, bisect_right
 import numpy as np
 
 from roop import shots
@@ -76,6 +77,113 @@ def ranges_of(mask):
     return [(int(a), int(b)) for a, b in zip(edges[::2], edges[1::2])]
 
 
+class _IncrementalMask:
+    """Build the stable prefix without reprocessing the scan history.
+
+    A published prefix is at least ``stride + PAD + SHORT_GAP`` behind the
+    newest known frame.  Only that newly stable slice and enough nearby
+    context to close short gaps can affect its answer.
+    """
+
+    def __init__(self, total):
+        self.mask = np.zeros(total, dtype=bool)
+        self.samples = []
+        self.values = []
+        self.starts = []
+        self._cut_cursor = 0
+        self.told = 0
+
+    def add(self, number, value):
+        self.samples.append(number)
+        self.values.append(bool(value))
+
+    def update(self, cuts, count, sure):
+        if sure <= self.told:
+            return self.mask[:self.told].copy()
+        raw_starts = getattr(cuts, "_starts", None)
+        if raw_starts is None:
+            starts = cuts.starts()
+            self.starts = starts
+            self._cut_cursor = len(starts)
+        else:
+            self.starts.extend(raw_starts[self._cut_cursor:])
+            self._cut_cursor = len(raw_starts)
+
+        context_first = max(0, self.told - SHORT_GAP)
+        context_end = min(count, sure + SHORT_GAP)
+        cut_first = max(0, bisect_right(self.starts, context_first) - 1)
+        cut_end = min(len(self.starts), bisect_right(self.starts, context_end) + 1)
+        local = _active_mask_window(self.samples, self.values, self.starts[cut_first:cut_end],
+                                    count, context_first, context_end)
+        lo = self.told - context_first
+        hi = sure - context_first
+        self.mask[self.told:sure] = local[lo:hi]
+        self.told = sure
+        return self.mask[:sure].copy()
+
+
+def _active_mask_window(samples, values, cuts, total, first, end):
+    """Compute ``active_mask`` over a local window using its nearest samples.
+
+    Unlike calling ``active_mask`` on a growing prefix, this visits only the
+    samples whose intervals can touch the requested window.  Shot edges stay
+    absolute so a window boundary never acts like a fake cut.
+    """
+    first = max(0, int(first))
+    end = min(int(total), int(end))
+    if end <= first:
+        return np.zeros(0, dtype=bool)
+    out = np.zeros(end - first, dtype=bool)
+
+    def mark(mark_first, mark_end):
+        mark_first = max(first, int(mark_first))
+        mark_end = min(end, int(mark_end))
+        if mark_first < mark_end:
+            out[mark_first - first:mark_end - first] = True
+
+    edges = [0, *(c for c in cuts if 0 < c < total), total]
+    for shot_first, shot_end in zip(edges, edges[1:]):
+        a, b = max(first, shot_first), min(end, shot_end)
+        if a >= b:
+            continue
+        left = bisect_left(samples, shot_first)
+        right = bisect_left(samples, shot_end)
+        if left == right:
+            out[a - first:b - first] = True
+            continue
+
+        first_sample, last_sample = samples[left], samples[right - 1]
+        if values[left]:
+            mark_first, mark_end = shot_first, first_sample + 1 + PAD
+            mark(mark_first, mark_end)
+
+        # One sample before the window is enough to cover the interval that
+        # enters it; one after the window closes the interval that leaves it.
+        pair_first = max(left, bisect_left(samples, a) - 1)
+        pair_end = min(right - 1, bisect_left(samples, b))
+        for index in range(pair_first, pair_end):
+            sample_a, sample_b = samples[index], samples[index + 1]
+            hit_a, hit_b = values[index], values[index + 1]
+            if hit_a or hit_b:
+                mark_first = sample_a - (PAD if hit_a else 0)
+                mark_end = sample_b + 1 + (PAD if hit_b else 0)
+                mark_first = max(shot_first, mark_first)
+                mark_end = min(shot_end, mark_end)
+                if mark_first < mark_end:
+                    mark(mark_first, mark_end)
+
+        if b == shot_end and values[right - 1]:
+            mark_first = max(shot_first, last_sample - PAD)
+            mark(mark_first, shot_end)
+
+        # A short inactive gap is filled independently inside each shot.
+        shot_part_first, shot_part_end = a - first, b - first
+        for gap_first, gap_end in ranges_of(~out[shot_part_first:shot_part_end]):
+            if gap_end - gap_first < SHORT_GAP:
+                out[shot_part_first + gap_first:shot_part_first + gap_end] = True
+    return out
+
+
 def scan(frames, has_face, total, fps, stopped=lambda: False, progress=None, cuts=None, decided=None):
     """Read `frames` (pictures in order). Returns (mask of the frames to swap,
     first frames of the shots), or None if stopped. `has_face(picture)` answers
@@ -84,27 +192,31 @@ def scan(frames, has_face, total, fps, stopped=lambda: False, progress=None, cut
     stride = stride_of(fps)
     margin = stride + PAD + SHORT_GAP      # what comes later can still change this much
     cuts = cuts or shots.Cuts()
-    seen, last, told, count, due = {}, None, 0, 0, 0
+    seen, last, count, due = {}, None, 0, 0
+    incremental = _IncrementalMask(total)
+    last_decided_frame = -250
     for number, picture in enumerate(frames):
         if stopped():
             return None
         cuts.add(shots.small(picture))
         if number >= due:
             seen[number] = bool(has_face(picture))
+            incremental.add(number, seen[number])
             due = number + (stride if seen[number] else min(stride, EMPTY_STRIDE))
         last, count = picture, number + 1
         if number % 10 == 0:
             if progress:
                 progress(number, max(total, count))
-            if decided:
+            if decided and number - last_decided_frame >= 250:
                 sure = min(cuts.known, max(seen)) - margin
-                if sure >= told + 10:
-                    decided(active_mask(seen, cuts.starts(), count)[:sure])
-                    told = sure
+                if sure > incremental.told:
+                    decided(incremental.update(cuts, count, sure))
+                    last_decided_frame = number
     if not count:
         return np.zeros(0, dtype=bool), []
     if count - 1 not in seen:
         seen[count - 1] = bool(has_face(last))
+        incremental.add(count - 1, seen[count - 1])
     cuts.finish()
     mask = active_mask(seen, cuts.starts(), count)
     if decided:
@@ -119,4 +231,31 @@ def scan_video(path, frame_start: int, frame_end: int, fps: float, has_face,
                stopped=lambda: False, progress=None, cuts=None,
                decided=None) -> ScanResult | None:
     """Fast Stage 1 scan directly from *path* returning a :class:`ScanResult`."""
-    raise NotImplementedError("Implemented by WS-A")
+    from roop.scan_source import small_frames
+
+    if frame_end < frame_start:
+        raise ValueError("frame_end must be greater than or equal to frame_start")
+    seen = {}
+    current = [-1]
+    source = small_frames(path, frame_start, frame_end, long_side=long_side, hw=hw)
+
+    def tracked_frames():
+        for current[0], frame in enumerate(source):
+            yield frame
+
+    def tracked_detector(frame):
+        value = bool(has_face(frame))
+        seen[current[0]] = value
+        return value
+
+    try:
+        result = scan(tracked_frames(), tracked_detector, frame_end - frame_start, fps,
+                      stopped=stopped, progress=progress, cuts=cuts, decided=decided)
+    finally:
+        close = getattr(source, "close", None)
+        if close:
+            close()
+    if result is None:
+        return None
+    mask, cut_starts = result
+    return ScanResult(mask=mask, cuts=cut_starts, seen=seen)

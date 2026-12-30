@@ -39,7 +39,6 @@ def _model():
     if _session is not None and _session_force_cpu != force_cpu:
         _session = None
     if _session is None:
-        import onnxruntime
         folder = resolve_relative_path('../models')
         path = os.path.join(folder, 'transnetv2.onnx')
         if not os.path.isfile(path):
@@ -47,9 +46,9 @@ def _model():
         with open(path, 'rb') as file:
             if hashlib.sha256(file.read()).hexdigest() != SHA256:
                 raise RuntimeError(f'{path} is damaged, delete it to download it again')
-        available = onnxruntime.get_available_providers()
-        wanted = ['CPUExecutionProvider'] if force_cpu else [p for p in ('CUDAExecutionProvider', 'CPUExecutionProvider') if p in available]
-        _session = onnxruntime.InferenceSession(path, providers=wanted)
+        from roop import utilities
+        wanted = ['CPUExecutionProvider'] if force_cpu else roop.globals.execution_providers
+        _session = utilities.create_inference_session(path, None, wanted)
         _session_force_cpu = force_cpu
     return _session
 
@@ -68,6 +67,7 @@ class Cuts:
 
     def __init__(self, model=None, turn=nullcontext):
         self.model = model
+        self._load_model = model is None
         self.turn = turn        # held while the graphics card is used, see ProcessMgr._gpu_turn
         self.held, self.likely = [], []     # thumbnails of the next windows, one number per frame
         self.count = 0
@@ -96,9 +96,20 @@ class Cuts:
 
     def _window(self):
         stack = np.asarray(self.held[:WINDOW], np.float32)[None]
-        with self.turn():
-            model = self.model = self.model or _model()
-            single = model.run(None, {model.get_inputs()[0].name: stack})[0]
+        if self._load_model and self.model is None:
+            try:
+                self.model = _model()
+            except Exception:
+                # Shot cuts are an optional precision improvement. If an
+                # installation has no model (or the backend cannot load it),
+                # keep one conservative shot instead of failing the scan.
+                self._load_model = False
+        model = self.model
+        if model is None:
+            single = np.zeros((1, WINDOW, 1), dtype=np.float32)
+        else:
+            with self.turn():
+                single = model.run(None, {model.get_inputs()[0].name: stack})[0]
         del self.held[:STEP]
         for value in np.ravel(single)[EDGE:EDGE + STEP]:
             number = len(self.likely)

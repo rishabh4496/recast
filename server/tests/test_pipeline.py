@@ -96,7 +96,10 @@ class ScanTest(unittest.TestCase):
         frames = clip((100, 40, True), (170, 140, False), (13, 40, True), (90, 140, False), (60, 40, True))
         told = []
         mask, _ = self.scan(frames, decided=told.append)
-        self.assertGreater(len(told), 5)
+        # Stage 1 now publishes at most about once per 250 input frames, plus
+        # the mandatory full-mask flush at finish.
+        self.assertGreater(len(told), 0)
+        self.assertLessEqual(len(told), 3)
         for part in told:
             np.testing.assert_array_equal(part, mask[:len(part)])
 
