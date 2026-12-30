@@ -239,6 +239,7 @@
 
 [data-calm] .mod-progress-shimmer::after { display: none; }
 [data-calm] .mod-progress-endless { left: 0; width: 100%; opacity: 0.65; }
+[data-calm] .mod-progress-waiting { animation: none; opacity: 0.65; }
 
 /* Narrow screens including 320px */
 @container page (max-width: 480px) {

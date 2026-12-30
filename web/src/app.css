@@ -6,7 +6,7 @@ button { font-family: inherit; }
 ::selection { background: var(--accent); color: var(--accent-ink); }
 * { scrollbar-width: thin; scrollbar-color: var(--raise-2) transparent; }
 .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-[data-calm] *, [data-calm] *::before, [data-calm] *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+[data-calm] *, [data-calm] *::before, [data-calm] *::after { animation-duration: 0.01ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
 
 .scene { position: fixed; inset: 0; z-index: 0; pointer-events: none; }
 /* The top bar, the side panels and the pages follow the text size; the stage and the timeline measure in real pixels. */
@@ -59,8 +59,8 @@ button { font-family: inherit; }
 .engine-starting i, .engine-busy i { background: var(--hot); animation: beat 1.1s ease-in-out infinite; }
 .engine-error { color: var(--bad); } .engine-error i { background: var(--bad); }
 @keyframes beat { 50% { transform: scale(1.7); opacity: 0.45; } }
-/* Keep the busy indicator clear but still during long render work. */
-:root[data-rendering] .engine-busy i { animation: none; }
+/* Keep the busy indicator clear but still during long render work or Lite mode. */
+:root:is([data-rendering], [data-calm]) :is(.engine-starting, .engine-busy) i { animation: none; }
 .gpu { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-2); }
 .gpu meter { width: 84px; height: 7px; border: 0; border-radius: 7px; background: var(--raise-2); overflow: hidden; }
 .gpu meter::-webkit-meter-bar { background: var(--raise-2); border: 0; border-radius: 7px; height: 7px; }
@@ -78,6 +78,7 @@ button { font-family: inherit; }
 .pages b { min-width: 18px; padding: 3px 5px; border-radius: 9px; background: var(--hot); color: var(--hot-ink); font: 700 12px/1 var(--font-mono); }
 
 .menu { position: relative; }
+.lite-toggle { flex: none; }
 .menu-panel { position: absolute; right: 0; top: calc(100% + 10px); width: min(360px, calc(100vw - 24px)); max-height: calc(100vh / var(--text, 1) - 90px); overflow-y: auto; padding: 10px; perspective: 700px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); backdrop-filter: blur(28px); }
 .menu-wide { width: min(640px, calc(100vw - 24px)); }
 .menu-note { color: var(--ink-2); font-size: 12px; }
@@ -104,7 +105,7 @@ button { font-family: inherit; }
 .shell:not([data-room~="1900"]) :is(.gpu-name, .gpu meter) { display: none; }
 .shell:not([data-room~="1600"]) .build span { display: none; }
 .shell:not([data-room~="1500"]) .engine-ready span, .shell[data-room~="1180"]:not([data-room~="1600"]) :is(.engine-ready, .engine-busy) span,
-.shell:not([data-room~="1400"]) .menu .menu-label { display: none; }
+.shell:not([data-room~="1600"]) .menu .menu-label { display: none; }
 .shell:not([data-room~="1800"]) .gpu { display: none; }
 @media (max-width: 1000px) {
   body { overflow: auto; }
@@ -114,7 +115,7 @@ button { font-family: inherit; }
   .zone-right > .ctl-panel { min-height: 520px; } .jobs-box { max-height: none; }
 }
 .shell:not([data-room~="1280"]) {
-  .topbar { flex-wrap: wrap; gap: 6px; } .brand { margin-right: auto; } .topbar .menu > .btn { padding: 0 11px; }
+  .topbar { flex-wrap: wrap; gap: 6px; } .brand { margin-right: auto; } .topbar .menu > .btn, .topbar .lite-toggle { padding: 0 11px; }
   .pages { order: 9; width: 100%; } .pages button { flex: 1; justify-content: center; }
   .menu { position: static; } .menu-panel { left: 0; right: 0; width: auto; }
 }

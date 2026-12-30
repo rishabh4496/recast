@@ -36,8 +36,8 @@ export function EffectCards() {
       </div>
       <div className="cards-more">
         <Slider emoji="🐇" label="Speed" value={prefs.effectSpeed} min={0.25} max={2} step={0.05} format={times} disabled={calm} onChange={(effectSpeed) => setPrefs({ effectSpeed })} />
-        <Slider emoji="💡" label="Strength" value={prefs.effectStrength} min={0.25} max={2} step={0.05} format={times} onChange={(effectStrength) => setPrefs({ effectStrength })} />
-        <Toggle emoji="🧘" label="Calm: hold everything still" checked={calm} onChange={setCalm} />
+        <Slider emoji="💡" label="Strength" value={prefs.effectStrength} min={0.25} max={2} step={0.05} format={times} disabled={calm} onChange={(effectStrength) => setPrefs({ effectStrength })} />
+        <Toggle emoji="🧘" label="Lite mode: turn animations off" checked={calm} onChange={setCalm} />
       </div>
     </>
   );

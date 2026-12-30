@@ -23,7 +23,7 @@ export function LookSection() {
       </div>
       <div className="set-block">
         <h3 className="set-h3">Animation</h3>
-        <p className="set-hint">The living scene behind the glass. Speed and strength matter while it moves.</p>
+        <p className="set-hint">The living scene behind the glass. Turned off while Lite mode is on.</p>
         <EffectCards />
       </div>
       <div className="set-block">

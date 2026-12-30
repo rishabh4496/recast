@@ -31,9 +31,26 @@ export function TopBar() {
       <EngineStatus />
       <GpuMeter />
       <LayoutMenu />
+      <LiteToggle />
       <Menu emoji={effect.emoji} label={effect.name} hint="Choose the animation" wide>{() => <EffectCards />}</Menu>
       <Menu emoji={theme.emoji} label={theme.name} hint="Choose the theme" wide>{() => <ThemeCards />}</Menu>
     </header>
+  );
+}
+
+function LiteToggle() {
+  const calm = useStore((s) => s.calm), setCalm = useStore((s) => s.setCalm);
+  return (
+    <button
+      type="button"
+      className={`btn ${calm ? "btn-solid" : "btn-soft"} lite-toggle`}
+      aria-pressed={calm}
+      title={calm ? "Lite mode is on: animations and the 3D background are off. Click to turn them back on." : "Lite mode: turn animations and the 3D background off"}
+      onClick={() => setCalm(!calm)}
+    >
+      <span className="btn-emoji" aria-hidden>🧘</span>
+      <span>Lite mode</span>
+    </button>
   );
 }
 

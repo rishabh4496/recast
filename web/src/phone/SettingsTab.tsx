@@ -167,7 +167,7 @@ export function SettingsTab({ me, onDisconnected }: {
         )}
 
         <Toggle
-          label="Calm mode"
+          label="Lite mode"
           emoji="🧘"
           checked={calm}
           onChange={setCalm}

@@ -1,4 +1,4 @@
-import { AnimatePresence, motion, MotionConfig } from "motion/react";
+import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
 import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { Batch } from "./batch/Batch";
 import { Countdown } from "./batch/Countdown";
@@ -29,11 +29,12 @@ export function App() {
     window.addEventListener("keydown", save);
     return () => window.removeEventListener("keydown", save);
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = themeId;
     root.toggleAttribute("data-calm", calm);
     root.toggleAttribute("data-labels", labels);
+    MotionGlobalConfig.skipAnimations = calm;
   }, [themeId, calm, labels]);
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -41,8 +42,8 @@ export function App() {
     return () => root.removeAttribute("data-rendering");
   }, [rendering]);
   return (
-    <MotionConfig reducedMotion={calm ? "always" : "never"}>
-      <Backdrop><Suspense><Scene stage={stage} /></Suspense></Backdrop>
+    <MotionConfig reducedMotion={calm ? "always" : "never"} skipAnimations={calm}>
+      {!calm && <Backdrop><Suspense><Scene stage={stage} /></Suspense></Backdrop>}
       <div className="shell" data-room={[1900, 1800, 1600, 1500, 1400, 1280, 1180, 980, 640].filter((width) => room > width).join(" ")} style={{ "--text": textSize } as CSSProperties}>
         <TopBar />
         {page === "studio" ? <Studio stage={stage} /> : (
