@@ -26,7 +26,7 @@ from python_multipart.multipart import parse_options_header
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
-from . import ROOT, VERSION, backup, commit, data_folder, files, hdr, media, models, night, problems, projects, quality, remote
+from . import ROOT, VERSION, backup, commit, converter, data_folder, files, hdr, media, models, night, problems, projects, quality, remote
 from .context import Context
 from .editor import MADE, Edit, Editor, FrameRequest, change_picture, probe, write_picture
 from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
@@ -45,7 +45,7 @@ MAX_SOUNDS_BYTES = 250 * 1024 * 1024
 SOUND_EXTENSIONS = {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"} | (media.VIDEOS - {".gif"})
 # Only files with a name that Recast gave them are results; the output folder may hold other things.
 RESULT_EXTENSIONS = "|".join(re.escape(ext[1:]) for ext in sorted(media.IMAGES | media.VIDEOS))
-RESULT_NAME = re.compile(rf".+ (recast|draft|edited|partial recast) \d{{8}}-\d{{6}}( \(\d+\))?\.(?:{RESULT_EXTENSIONS})", re.I)
+RESULT_NAME = re.compile(rf".+ (recast|draft|edited|partial recast|compressed) \d{{8}}-\d{{6}}( \(\d+\))?\.(?:{RESULT_EXTENSIONS})", re.I)
 
 
 class _HeldFileResponse(FileResponse):
@@ -784,7 +784,7 @@ def create_app(engine=None, data_dir=None):
     def delete_target(target_id: str):
         with keep:
             target = find(targets, target_id, "file")
-            if target_users.get(target_id) or app.state.jobs.uses(target) or app.state.editor.uses(target):
+            if ctx.target_in_use(target) or app.state.jobs.uses(target) or app.state.editor.uses(target):
                 raise HTTPException(409, "A job is still using this file")
             with table_lock:
                 targets.pop(target_id, None)
@@ -1617,9 +1617,10 @@ def create_app(engine=None, data_dir=None):
                   sources_from_file, result_path, open_result)
     ctx.keep = keep
     ctx.table_lock = table_lock
-    ctx.target_in_use = lambda target: bool(target_users.get(target.id, 0))
+    ctx.target_in_use = lambda target: bool(target_users.get(target.id, 0) or
+                                            (getattr(app.state, "converter", None) and app.state.converter.uses(target)))
     app.state.context = ctx     # for terminal.py
-    for module in (quality, problems, night, files, remote, models, projects, backup):
+    for module in (quality, problems, night, files, remote, models, projects, backup, converter):
         module.add_routes(ctx)
 
     dist = ROOT / "web" / "dist"
