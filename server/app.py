@@ -1234,7 +1234,7 @@ def create_app(engine=None, data_dir=None):
                 break
             scanned += 1
             try:
-                found, _ = engine.find_faces(picture)
+                found = engine.find_faces(picture)
             except EngineBusy:
                 raise
             except EngineError:
