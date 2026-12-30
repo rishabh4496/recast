@@ -97,12 +97,26 @@ class _IncrementalMask:
         self.samples.append(number)
         self.values.append(bool(value))
 
+    def _ensure_capacity(self, needed):
+        if needed <= len(self.mask):
+            return
+        grown = np.zeros(max(needed, len(self.mask) * 2, 1), dtype=bool)
+        if len(self.mask):
+            grown[:len(self.mask)] = self.mask
+        self.mask = grown
+
+    def _view(self, size):
+        view = self.mask[:size].view()
+        view.setflags(write=False)
+        return view
+
     def update(self, cuts, count, sure):
         if sure <= self.told:
-            return self.mask[:self.told].copy()
+            return self._view(self.told)
+        self._ensure_capacity(sure)
         raw_starts = getattr(cuts, "_starts", None)
         if raw_starts is None:
-            starts = cuts.starts()
+            starts = sorted(set(cuts.starts()))
             self.starts = starts
             self._cut_cursor = len(starts)
         else:
@@ -119,7 +133,7 @@ class _IncrementalMask:
         hi = sure - context_first
         self.mask[self.told:sure] = local[lo:hi]
         self.told = sure
-        return self.mask[:sure].copy()
+        return self._view(sure)
 
 
 def _active_mask_window(samples, values, cuts, total, first, end):
@@ -157,10 +171,9 @@ def _active_mask_window(samples, values, cuts, total, first, end):
             mark_first, mark_end = shot_first, first_sample + 1 + PAD
             mark(mark_first, mark_end)
 
-        # One sample before the window is enough to cover the interval that
-        # enters it; one after the window closes the interval that leaves it.
-        pair_first = max(left, bisect_left(samples, a) - 1)
-        pair_end = min(right - 1, bisect_left(samples, b))
+        # Include every adjacent sample pair whose ±PAD reach can touch [a, b).
+        pair_first = max(left, bisect_left(samples, a - PAD) - 1)
+        pair_end = min(right - 1, bisect_left(samples, b + PAD))
         for index in range(pair_first, pair_end):
             sample_a, sample_b = samples[index], samples[index + 1]
             hit_a, hit_b = values[index], values[index + 1]
@@ -172,15 +185,14 @@ def _active_mask_window(samples, values, cuts, total, first, end):
                 if mark_first < mark_end:
                     mark(mark_first, mark_end)
 
-        if b == shot_end and values[right - 1]:
+        if values[right - 1]:
             mark_first = max(shot_first, last_sample - PAD)
             mark(mark_first, shot_end)
 
-        # A short inactive gap is filled independently inside each shot.
-        shot_part_first, shot_part_end = a - first, b - first
-        for gap_first, gap_end in ranges_of(~out[shot_part_first:shot_part_end]):
-            if gap_end - gap_first < SHORT_GAP:
-                out[shot_part_first + gap_first:shot_part_first + gap_end] = True
+    # Match active_mask(): short inactive gaps are filled once across the whole mask.
+    for gap_first, gap_end in ranges_of(~out):
+        if gap_end - gap_first < SHORT_GAP:
+            out[gap_first:gap_end] = True
     return out
 
 

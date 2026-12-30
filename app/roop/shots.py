@@ -6,6 +6,7 @@ motion and flashes, which a difference between two pictures does not.
 ONNX export: huggingface.co/edgetools/transnetv2
 """
 import hashlib
+import logging
 import os
 from contextlib import nullcontext
 
@@ -47,7 +48,12 @@ def _model():
             if hashlib.sha256(file.read()).hexdigest() != SHA256:
                 raise RuntimeError(f'{path} is damaged, delete it to download it again')
         from roop import utilities
-        wanted = ['CPUExecutionProvider'] if force_cpu else roop.globals.execution_providers
+        if force_cpu:
+            wanted = ['CPUExecutionProvider']
+        else:
+            wanted = [p for p in roop.globals.execution_providers if p in ('CUDAExecutionProvider', 'CPUExecutionProvider')]
+            if 'CPUExecutionProvider' not in wanted:
+                wanted.append('CPUExecutionProvider')
         _session = utilities.create_inference_session(path, None, wanted)
         _session_force_cpu = force_cpu
     return _session
@@ -97,13 +103,12 @@ class Cuts:
     def _window(self):
         stack = np.asarray(self.held[:WINDOW], np.float32)[None]
         if self._load_model and self.model is None:
-            try:
-                self.model = _model()
-            except Exception:
-                # Shot cuts are an optional precision improvement. If an
-                # installation has no model (or the backend cannot load it),
-                # keep one conservative shot instead of failing the scan.
-                self._load_model = False
+            with self.turn():
+                try:
+                    self.model = _model()
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("TransNetV2 disabled for this scan: %s", exc)
+                    self._load_model = False
         model = self.model
         if model is None:
             single = np.zeros((1, WINDOW, 1), dtype=np.float32)

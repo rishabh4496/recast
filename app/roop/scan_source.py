@@ -11,7 +11,7 @@ from roop import frame_times
 
 
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
-_FORMATS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
+_FORMATS = frame_times._SAFE_DEMUXERS
 
 
 def _source_size(path):
@@ -51,8 +51,27 @@ def _seek_seconds(path, start):
         return None
     times = frame_times.real_times(str(path), count, fps)
     if times is not None and start < len(times):
-        return max(0.0, float(times[start]))
+        return max(0.0, float(times[start] - times[0]))
     return start / fps
+
+
+def _is_rotated(path):
+    """True when display-matrix rotation metadata is non-zero (scale_cuda does not auto-rotate)."""
+    try:
+        raw = frame_times._ffprobe(
+            str(path),
+            "-show_entries", "stream_side_data=rotation:stream_tags=rotate",
+            "-of", "default=nw=1:nk=1",
+        )
+        for token in raw.decode("utf-8", errors="ignore").split():
+            try:
+                if abs(int(float(token))) % 360 != 0:
+                    return True
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return False
 
 
 def _command(path, remaining, dimensions, seek, use_cuda):
@@ -79,6 +98,16 @@ def _command(path, remaining, dimensions, seek, use_cuda):
 def _stop_process(process):
     if process is None:
         return
+    if process.stdout is not None:
+        try:
+            process.stdout.close()
+        except OSError:
+            pass
+    if process.stderr is not None:
+        try:
+            process.stderr.close()
+        except OSError:
+            pass
     try:
         if process.poll() is None:
             process.terminate()
@@ -89,17 +118,6 @@ def _stop_process(process):
             process.wait(timeout=2)
     except (OSError, ProcessLookupError):
         pass
-    finally:
-        if process.stdout is not None:
-            try:
-                process.stdout.close()
-            except OSError:
-                pass
-        if process.stderr is not None:
-            try:
-                process.stderr.close()
-            except OSError:
-                pass
 
 
 def _opencv_remainder(path, start, end, dimensions):
@@ -144,7 +162,7 @@ def small_frames(path, start, end, long_side=960, hw="auto"):
 
     attempts = []
     hw = str(hw or "auto").lower()
-    if hw != "cpu":
+    if hw != "cpu" and not _is_rotated(path):
         attempts.append(True)
     attempts.append(False)
 
@@ -152,6 +170,8 @@ def small_frames(path, start, end, long_side=960, hw="auto"):
         if emitted >= expected:
             break
         seek = _seek_seconds(path, start + emitted) if emitted else seek_base
+        if start + emitted > 0 and seek is None:
+            break
         process = None
         try:
             process = subprocess.Popen(
@@ -170,8 +190,11 @@ def small_frames(path, start, end, long_side=960, hw="auto"):
                 emitted += 1
                 yield frame
             if emitted == expected:
-                # All requested frames were delivered. Reap the child even
-                # if the demuxer reports a late close error after the data.
+                # Close stdout before waiting so FFmpeg never blocks flushing trailing data.
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
                 try:
                     process.wait(timeout=10)
                 except subprocess.TimeoutExpired:

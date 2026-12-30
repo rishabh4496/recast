@@ -131,15 +131,44 @@ class PrescanFastTest(unittest.TestCase):
     def test_100k_sparse_scan_stays_under_ten_seconds(self):
         count = 100_000
         frame = np.zeros((54, 96, 3), np.uint8)
+        published = []
         start = time.perf_counter()
         mask, _ = prescan.scan(
             (frame for _ in range(count)), lambda _frame: False, count, 24,
-            cuts=FixedCuts(),
+            cuts=FixedCuts(), decided=lambda prefix: published.append(len(prefix)),
         )
         elapsed = time.perf_counter() - start
         self.assertEqual(mask.size, count)
         self.assertFalse(mask.any())
+        self.assertGreater(len(published), 100)
         self.assertLess(elapsed, 10.0, f"100k-frame synthetic scan took {elapsed:.2f}s")
+
+    def test_incremental_decided_matches_final_across_pad_and_cross_shot_gaps(self):
+        # Exact regression cases for PAD reach into context window, cross-shot SHORT_GAP, and count > total.
+        cases = [
+            (280, 8, [], lambda n: n in (250, 266)),
+            (200, 12, [109, 159, 173], lambda n: n in (161, 162, 163)),
+            (50, 10, [25], lambda n: n in (5, 35)),
+        ]
+        for count, fps, cut_list, detector in cases:
+            with self.subTest(count=count, fps=fps, cuts=cut_list):
+                prefixes = []
+                frame_ids = [np.full((4, 4, 3), i % 251, np.uint8) for i in range(count)]
+                idx = [-1]
+
+                def feed():
+                    for i, pic in enumerate(frame_ids):
+                        idx[0] = i
+                        yield pic
+
+                total_hint = 10 if count == 50 else count  # exercise count > total capacity growth
+                final, _ = prescan.scan(
+                    feed(), lambda _pic: detector(idx[0]), total_hint, fps,
+                    cuts=FixedCuts(cut_list), decided=lambda p: prefixes.append(p.copy()),
+                )
+                self.assertTrue(prefixes)
+                for prefix in prefixes:
+                    np.testing.assert_array_equal(prefix, final[:len(prefix)])
 
     def test_scan_video_returns_scan_result_and_seen_samples(self):
         frame = np.zeros((54, 96, 3), np.uint8)
@@ -248,6 +277,11 @@ class SmallFramesTest(unittest.TestCase):
         self.assertEqual(len(frames), 20)
         self.assertTrue(all(frame.shape == (90, 160, 3) for frame in frames))
         self.assertEqual(seek.call_args.args[1], 14)
+
+    def test_seek_seconds_uses_relative_vfr_offset(self):
+        times = np.array([1.5, 1.54, 1.58, 1.9], dtype=np.float64)
+        with mock.patch.object(frame_times, "real_times", return_value=times):
+            self.assertAlmostEqual(scan_source._seek_seconds(self.path, 3), 0.4, places=6)
 
 
 class ShotSessionTest(unittest.TestCase):
