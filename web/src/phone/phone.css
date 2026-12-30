@@ -56,14 +56,47 @@
 }
 .ph-brand span { font-size: 20px; }
 
+.ph-topbar-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ph-lite-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 40px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--raise);
+  color: var(--ink-2);
+  font: 650 11px/1 var(--font-body);
+  cursor: pointer;
+}
+.ph-lite-toggle[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.ph-lite-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ph-lite-toggle-icon { font-size: 15px; }
+
 .ph-computer-label {
+  flex: none;
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 55%;
+  max-width: min(36vw, 220px);
 }
 
 /* Connection lost bar */

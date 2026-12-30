@@ -16,7 +16,7 @@ export async function resolve(specifier, context, nextResolve) {
 }
 
 export async function load(url, context, nextLoad) {
-  if (url.endsWith(".ts")) {
+  if (url.endsWith(".ts") || url.endsWith(".tsx")) {
     const source = await readFile(fileURLToPath(url), "utf8");
     const transformed = await transformWithOxc(source, fileURLToPath(url), { target: "es2022" });
     return {
@@ -24,6 +24,9 @@ export async function load(url, context, nextLoad) {
       shortCircuit: true,
       source: transformed.code,
     };
+  }
+  if (url.endsWith(".css")) {
+    return { format: "module", shortCircuit: true, source: "" };
   }
   return nextLoad(url, context);
 }

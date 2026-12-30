@@ -56,7 +56,7 @@ class ConnectActivity : AppCompatActivity() {
                 if (info == null) {
                     showError(getString(R.string.err_invalid_qr))
                 } else {
-                    pairWithComputer(info.origin, info.code, info.fingerprintHex)
+                    pairWithComputer(info.origin, info.code, info.fingerprintHex, PairingEntryPoint.QR_SCAN)
                 }
             }
             ScanActivity.RESULT_MANUAL -> showManualMode()
@@ -124,7 +124,7 @@ class ConnectActivity : AppCompatActivity() {
             val origin = pendingManualOrigin ?: return@setOnClickListener
             val code = pendingManualCode ?: return@setOnClickListener
             val fp = pendingManualFp ?: return@setOnClickListener
-            pairWithComputer(origin, code, fp)
+            pairWithComputer(origin, code, fp, PairingEntryPoint.MANUAL)
         }
         findViewById<Button>(R.id.rejectButton).setOnClickListener {
             pendingManualOrigin = null
@@ -227,7 +227,10 @@ class ConnectActivity : AppCompatActivity() {
             try {
                 // Verify the server at the new address presents the SAME pinned certificate.
                 val client = RecastHttpClient(newOrigin, current.fingerprintHex, current.token)
-                client.fetchMe()
+                val me = client.fetchMe()
+                if (!me.belongsTo(current)) {
+                    throw HttpStatusException(401, null)
+                }
                 store.updateOrigin(newOrigin)
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
@@ -259,7 +262,12 @@ class ConnectActivity : AppCompatActivity() {
         }
     }
 
-    private fun pairWithComputer(origin: Origin, code: String, fingerprintHex: String) {
+    private fun pairWithComputer(
+        origin: Origin,
+        code: String,
+        fingerprintHex: String,
+        entryPoint: PairingEntryPoint
+    ) {
         setBusy(getString(R.string.connect_connecting))
         val deviceName = buildDeviceName()
         io.execute {
@@ -282,7 +290,7 @@ class ConnectActivity : AppCompatActivity() {
             } catch (e: HttpStatusException) {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    showScanMode()
+                    showPairingRetryDestination(pairingRetryDestination(entryPoint))
                     val msg = if (e.statusCode == 400 || e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 404) {
                         e.detail ?: getString(R.string.err_bad_code)
                     } else {
@@ -293,16 +301,23 @@ class ConnectActivity : AppCompatActivity() {
             } catch (_: SSLException) {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    showScanMode()
+                    showPairingRetryDestination(pairingRetryDestination(entryPoint))
                     showError(getString(R.string.err_pin_mismatch))
                 }
             } catch (_: Exception) {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    showScanMode()
+                    showPairingRetryDestination(pairingRetryDestination(entryPoint))
                     showError(getString(R.string.err_unreachable))
                 }
             }
+        }
+    }
+
+    private fun showPairingRetryDestination(destination: PairingRetryDestination) {
+        when (destination) {
+            PairingRetryDestination.SCANNER -> showScanMode()
+            PairingRetryDestination.MANUAL_ENTRY -> showManualMode()
         }
     }
 

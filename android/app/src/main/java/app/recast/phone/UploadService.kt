@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat
 import java.io.FileInputStream
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import javax.net.ssl.SSLException
@@ -26,7 +27,7 @@ import javax.net.ssl.SSLException
 class UploadService : Service() {
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var store: SecureStore
-    @Volatile private var timedOut = false
+    private val runGates = ConcurrentHashMap<Int, UploadRunGate>()
 
     override fun onCreate() {
         super.onCreate()
@@ -35,7 +36,6 @@ class UploadService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        timedOut = false
         val initial = NotificationCompat.Builder(this, Notifications.CHANNEL_UPLOADS)
             .setSmallIcon(R.drawable.ic_stat_recast)
             .setContentTitle(getString(R.string.share_sending_title))
@@ -52,16 +52,26 @@ class UploadService : Service() {
 
         val usePendingFiles = intent?.getBooleanExtra(EXTRA_PENDING_FILES, false) == true
         val uris = if (usePendingFiles) emptyList() else extractUris(intent)
+        val gate = UploadRunGate()
+        runGates[startId] = gate
 
         worker.execute {
-            runUpload(uris, usePendingFiles, startId)
+            runUpload(uris, usePendingFiles, startId, gate)
         }
 
         return START_NOT_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        timedOut = true
+        val gate = runGates[startId]
+        if (gate?.claimTerminal() == true) {
+            val message = getString(R.string.notif_upload_timeout_body)
+            UploadTimeoutReport.send(
+                message = message,
+                notifyFailure = ::notifyFailure,
+                emitDone = { success, error -> emitDone(success, error) }
+            )
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }
@@ -73,12 +83,39 @@ class UploadService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun runUpload(uris: List<Uri>, usePendingFiles: Boolean, startId: Int) {
+    private fun runUpload(uris: List<Uri>, usePendingFiles: Boolean, startId: Int, gate: UploadRunGate) {
+        runUploadTask(
+            task = { runUploadAttempt(uris, usePendingFiles, gate) },
+            onFailure = { e ->
+                if (gate.claimTerminal()) {
+                    val msg = when (e) {
+                        is HttpStatusException -> if (e.statusCode == 401 || e.statusCode == 403) {
+                            getString(R.string.err_auth_expired)
+                        } else {
+                            e.detail ?: getString(R.string.notif_upload_failed)
+                        }
+                        is SSLException -> getString(R.string.err_pin_mismatch)
+                        is SecurityException, is SharedFileReadException -> getString(R.string.share_copy_failed)
+                        else -> getString(R.string.err_unreachable)
+                    }
+                    notifyFailure(msg)
+                    emitDone(false, msg)
+                }
+            },
+            finish = {
+                runGates.remove(startId, gate)
+                finishService(startId)
+            }
+        )
+    }
+
+    private fun runUploadAttempt(uris: List<Uri>, usePendingFiles: Boolean, gate: UploadRunGate) {
         val config = store.loadConnection()
         if (config == null) {
-            notifyFailure(getString(R.string.err_auth_expired))
-            emitDone(false, getString(R.string.err_auth_expired))
-            finishService(startId)
+            if (gate.claimTerminal()) {
+                notifyFailure(getString(R.string.err_auth_expired))
+                emitDone(false, getString(R.string.err_auth_expired))
+            }
             return
         }
 
@@ -98,32 +135,31 @@ class UploadService : Service() {
         }
 
         if (parts.isEmpty()) {
-            emitDone(false, getString(R.string.share_no_files))
-            finishService(startId)
+            if (gate.claimTerminal()) emitDone(false, getString(R.string.share_no_files))
             return
         }
 
-        try {
-            val client = RecastHttpClient(config.origin, config.fingerprintHex, config.token)
-            client.uploadTargets(parts) { index, count, fileName, sent, total ->
-                if (timedOut) return@uploadTargets
-                val title = getString(R.string.notif_uploading, index + 1, count)
-                val builder = NotificationCompat.Builder(this, Notifications.CHANNEL_UPLOADS)
-                    .setSmallIcon(R.drawable.ic_stat_recast)
-                    .setContentTitle(title)
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                if (total > 0) {
-                    val pct = ((sent * 100L) / total).toInt().coerceIn(0, 100)
-                    builder.setContentText(getString(R.string.notif_uploading_file, fileName, pct))
-                    builder.setProgress(100, pct, false)
-                } else {
-                    builder.setContentText(getString(R.string.notif_uploading_file_unknown, fileName))
-                    builder.setProgress(0, 0, true)
-                }
-                Notifications.notifyIfAllowed(this, Notifications.ID_UPLOAD, builder)
+        val client = RecastHttpClient(config.origin, config.fingerprintHex, config.token)
+        client.uploadTargets(parts) { index, count, fileName, sent, total ->
+            if (gate.isFinished()) return@uploadTargets
+            val title = getString(R.string.notif_uploading, index + 1, count)
+            val builder = NotificationCompat.Builder(this, Notifications.CHANNEL_UPLOADS)
+                .setSmallIcon(R.drawable.ic_stat_recast)
+                .setContentTitle(title)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+            if (total > 0) {
+                val pct = ((sent * 100L) / total).toInt().coerceIn(0, 100)
+                builder.setContentText(getString(R.string.notif_uploading_file, fileName, pct))
+                builder.setProgress(100, pct, false)
+            } else {
+                builder.setContentText(getString(R.string.notif_uploading_file_unknown, fileName))
+                builder.setProgress(0, 0, true)
             }
+            Notifications.notifyIfAllowed(this, Notifications.ID_UPLOAD, builder)
+        }
 
+        if (gate.claimTerminal()) {
             if (usePendingFiles) {
                 store.clearPendingSharedFiles()
             }
@@ -141,24 +177,6 @@ class UploadService : Service() {
                 .setContentIntent(Notifications.openMainIntent(this, openResults = false))
             Notifications.notifyIfAllowed(this, Notifications.ID_UPLOAD_DONE, doneBuilder)
             emitDone(true, null)
-        } catch (e: HttpStatusException) {
-            val msg = if (e.statusCode == 401 || e.statusCode == 403) {
-                getString(R.string.err_auth_expired)
-            } else {
-                e.detail ?: getString(R.string.notif_upload_failed)
-            }
-            notifyFailure(msg)
-            emitDone(false, msg)
-        } catch (_: SSLException) {
-            val msg = getString(R.string.err_pin_mismatch)
-            notifyFailure(msg)
-            emitDone(false, msg)
-        } catch (_: Exception) {
-            val msg = getString(R.string.err_unreachable)
-            notifyFailure(msg)
-            emitDone(false, msg)
-        } finally {
-            finishService(startId)
         }
     }
 
@@ -192,7 +210,7 @@ class UploadService : Service() {
             }
         }
 
-        val mime = guessMime(name.orEmpty(), contentResolver.getType(uri))
+        val mime = guessMime(name.orEmpty(), safeProviderMimeType { contentResolver.getType(uri) })
         val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.let { ".$it" }.orEmpty()
         val finalName = Pinning.sanitizeFileName(name, "recast_${System.currentTimeMillis()}$ext")
 

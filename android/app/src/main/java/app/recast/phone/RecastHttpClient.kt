@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
@@ -14,7 +15,10 @@ import javax.net.ssl.HttpsURLConnection
 
 data class PairResult(val token: String, val deviceId: String, val deviceName: String)
 
-data class MeResult(val local: Boolean, val deviceId: String?, val deviceName: String?, val computer: String)
+data class MeResult(val local: Boolean, val deviceId: String?, val deviceName: String?, val computer: String) {
+    fun belongsTo(config: ConnectionConfig): Boolean =
+        !local && !deviceId.isNullOrBlank() && deviceId == config.deviceId
+}
 
 data class JobSummary(
     val id: String,
@@ -201,9 +205,14 @@ class RecastHttpClient(
                     var sent = 0L
                     onProgress(i, parts.size, part.fileName, 0L, part.sizeBytes)
                     var lastNotifyMs = 0L
-                    part.openStream().use { input ->
+                    val input = try {
+                        part.openStream()
+                    } catch (e: IOException) {
+                        throw SharedFileReadException(e)
+                    }
+                    input.use { source ->
                         while (true) {
-                            val read = input.read(buffer)
+                            val read = readSharedFileChunk(source, buffer)
                             if (read <= 0) break
                             out.write(buffer, 0, read)
                             sent += read

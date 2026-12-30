@@ -831,7 +831,7 @@ class MainActivity : AppCompatActivity() {
         } catch (error: Exception) {
             AlertDialog.Builder(this)
                 .setTitle("Could not open Android installer")
-                .setMessage(error.message ?: "Try opening the downloaded APK from your Downloads folder.")
+                .setMessage(packageInstallerFailureMessage(error.message))
                 .setPositiveButton("Close", null)
                 .show()
         }

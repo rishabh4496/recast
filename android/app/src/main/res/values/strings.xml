@@ -70,7 +70,20 @@
     <string name="share_sending_title">Sending to Recast…</string>
     <string name="share_no_files">No photos or videos were found to send.</string>
     <string name="share_saved_for_later">Connect to your computer first. Your files are kept and will send right after.</string>
+    <string name="share_partially_saved_for_later">Saved %1$d of %2$d files. Connect to send the saved files; share the rest again.</string>
     <string name="share_copy_failed">Could not read one of the shared files.</string>
+    <string name="share_confirm_title">Send to Recast?</string>
+    <string name="share_save_title">Save for later?</string>
+    <string name="share_send">Send</string>
+    <string name="share_save_for_later">Save for later</string>
+    <plurals name="share_confirm_connected">
+        <item quantity="one">Send this file to the paired Recast computer?</item>
+        <item quantity="other">Send these %d files to the paired Recast computer?</item>
+    </plurals>
+    <plurals name="share_confirm_pending">
+        <item quantity="one">Save this file on this phone and send it after connecting?</item>
+        <item quantity="other">Save these %d files on this phone and send them after connecting?</item>
+    </plurals>
 
     <!-- Notifications -->
     <string name="channel_downloads">Downloads</string>
@@ -93,6 +106,7 @@
     <string name="notif_upload_done_many">Sent %1$d files to Recast</string>
     <string name="notif_upload_done_tap">Tap to open Recast</string>
     <string name="notif_upload_failed">Could not send files</string>
+    <string name="notif_upload_timeout_body">Android stopped this upload after its background transfer time limit. Try sharing the file again.</string>
 
     <string name="notif_job_running_one">Working on 1 job…</string>
     <string name="notif_job_running_many">Working on %1$d jobs…</string>

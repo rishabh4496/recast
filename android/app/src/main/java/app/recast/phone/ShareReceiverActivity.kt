@@ -9,9 +9,8 @@ import android.provider.OpenableColumns
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.Executors
 
@@ -68,23 +67,49 @@ class ShareReceiverActivity : AppCompatActivity() {
             return
         }
 
-        if (!store.isConnected()) {
-            saveForLaterAndOpenConnect(uris)
-            return
-        }
-
-        pendingUris = uris
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !Notifications.hasNotificationPermission(this)) {
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            proceedWithUris(uris)
-        }
+        requestShareConfirmation(uris)
     }
 
     override fun onDestroy() {
         UploadService.removeListener(uploadListener)
         io.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun requestShareConfirmation(uris: List<Uri>) {
+        val connected = store.isConnected()
+        val gate = ShareApprovalGate {
+            if (!connected) {
+                saveForLaterAndOpenConnect(uris)
+            } else {
+                pendingUris = uris
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !Notifications.hasNotificationPermission(this)) {
+                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    proceedWithUris(uris)
+                }
+            }
+        }
+        val message = if (connected) {
+            resources.getQuantityString(R.plurals.share_confirm_connected, uris.size, uris.size)
+        } else {
+            resources.getQuantityString(R.plurals.share_confirm_pending, uris.size, uris.size)
+        }
+        val positiveLabel = if (connected) R.string.share_send else R.string.share_save_for_later
+
+        AlertDialog.Builder(this)
+            .setTitle(if (connected) R.string.share_confirm_title else R.string.share_save_title)
+            .setMessage(message)
+            .setPositiveButton(positiveLabel) { _, _ -> gate.approve() }
+            .setNegativeButton(android.R.string.cancel) { _, _ ->
+                gate.cancel()
+                finish()
+            }
+            .setOnCancelListener {
+                gate.cancel()
+                finish()
+            }
+            .show()
     }
 
     private fun proceedWithUris(uris: List<Uri>) {
@@ -104,15 +129,13 @@ class ShareReceiverActivity : AppCompatActivity() {
         io.execute {
             val dir = store.pendingShareDir()
             var copiedCount = 0
-            for (uri in uris.take(MAX_SAVED - (dir.list()?.size ?: 0).coerceAtMost(MAX_SAVED))) {
-                var unfinished: File? = null
+            val availableSlots = (MAX_SAVED - store.getPendingSharedFiles().size).coerceAtLeast(0)
+            for (uri in uris.take(availableSlots)) {
                 try {
                     val originalName = queryDisplayName(uri) ?: "shared_${System.currentTimeMillis()}"
                     val safeName = Pinning.sanitizeFileName(originalName, "shared_${System.currentTimeMillis()}")
-                    val dest = uniqueFile(dir, safeName)
-                    unfinished = dest
                     contentResolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(dest).use { output ->
+                        PendingShareFiles.copyAtomically(dir, safeName) { output ->
                             val buf = ByteArray(RecastHttpClient.BUFFER_SIZE)
                             while (true) {
                                 val read = input.read(buf)
@@ -120,21 +143,19 @@ class ShareReceiverActivity : AppCompatActivity() {
                                 if (dir.usableSpace < KEEP_FREE) throw IOException("The phone is almost full")
                                 output.write(buf, 0, read)
                             }
-                            output.flush()
                         }
-                    } ?: continue
-                    unfinished = null
-                    copiedCount++
+                    }?.let { copiedCount++ }
                 } catch (_: Exception) {
-                    unfinished?.delete()
+                    // Atomic copies remove temporary files on ordinary failures. A process-killed
+                    // copy remains hidden and is reaped later by PendingShareFiles.
                 }
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                val msg = if (copiedCount > 0) {
-                    getString(R.string.share_saved_for_later)
-                } else {
-                    getString(R.string.share_copy_failed)
+                val msg = when {
+                    copiedCount == 0 -> getString(R.string.share_copy_failed)
+                    allSharedFilesCopied(copiedCount, uris.size) -> getString(R.string.share_saved_for_later)
+                    else -> getString(R.string.share_partially_saved_for_later, copiedCount, uris.size)
                 }
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 startActivity(Intent(this, ConnectActivity::class.java).apply {
@@ -168,7 +189,12 @@ class ShareReceiverActivity : AppCompatActivity() {
                 list?.forEach { if (it != null) result.add(it) }
             }
         }
-        return result.filter { it.scheme == "content" }     // never a path, which could point into this app
+        intent.clipData?.let { clip ->
+            for (index in 0 until clip.itemCount) {
+                clip.getItemAt(index).uri?.let(result::add)
+            }
+        }
+        return result.filter { it.scheme == "content" }.distinct()     // never a path, which could point into this app
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -186,16 +212,4 @@ class ShareReceiverActivity : AppCompatActivity() {
         }
     }
 
-    private fun uniqueFile(dir: File, name: String): File {
-        val candidate = File(dir, name)
-        if (!candidate.exists()) return candidate
-        val base = name.substringBeforeLast('.', name)
-        val ext = name.substringAfterLast('.', "").let { if (it.isNotEmpty() && it != name) ".$it" else "" }
-        var n = 2
-        while (true) {
-            val next = File(dir, "${base}_$n$ext")
-            if (!next.exists()) return next
-            n++
-        }
-    }
 }

@@ -154,6 +154,7 @@ export function SettingsTab({ me, onDisconnected }: {
             max={1.3}
             step={0.05}
             value={sizeDraft}
+            aria-valuetext={`${Math.round(sizeDraft * 100)}%`}
             style={{ "--fill": `${((sizeDraft - 0.85) / (1.3 - 0.85)) * 100}%` } as CSSProperties}
             onChange={(e) => setSizeDraft(Number(e.target.value))}
             onPointerUp={() => applySize(sizeDraft)}

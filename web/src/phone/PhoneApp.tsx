@@ -7,6 +7,7 @@ import { Countdown } from "../batch/Countdown";
 import { bridge, reportDisconnected, reportWorking } from "./bridge";
 import { FilesTab } from "./FilesTab";
 import { PairScreen, takePairHash, type PairSeed } from "./PairScreen";
+import { PhoneLiteToggle } from "./PhoneLiteToggle";
 import "./phone.css";
 import { QueueTab } from "./QueueTab";
 import { ResultsTab } from "./ResultsTab";
@@ -43,6 +44,7 @@ export function PhoneApp() {
 
   const themeId = useStore((s) => s.themeId);
   const calm = useStore((s) => s.calm);
+  const setCalm = useStore((s) => s.setCalm);
   const labels = useStore((s) => s.prefs.labels);
   const textSize = useStore((s) => s.prefs.textSize);
   const connected = useStore((s) => s.connected);
@@ -214,7 +216,10 @@ export function PhoneApp() {
               <span aria-hidden>🎭</span>
               <strong>Recast</strong>
             </div>
-            <span className="ph-computer-label">{auth.me.computer}</span>
+            <div className="ph-topbar-actions">
+              <PhoneLiteToggle enabled={calm} onChange={setCalm} />
+              <span className="ph-computer-label">{auth.me.computer}</span>
+            </div>
           </header>
 
           {!connected && everConnected.current && (

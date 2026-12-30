@@ -110,9 +110,7 @@ class SecureStore(context: Context) {
     fun pendingShareDir(): File = File(appContext.filesDir, "pending_share").apply { mkdirs() }
 
     fun getPendingSharedFiles(): List<File> {
-        val dir = File(appContext.filesDir, "pending_share")
-        if (!dir.exists()) return emptyList()
-        return dir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }.orEmpty()
+        return PendingShareFiles.readyFiles(File(appContext.filesDir, "pending_share"))
     }
 
     fun clearPendingSharedFiles() {

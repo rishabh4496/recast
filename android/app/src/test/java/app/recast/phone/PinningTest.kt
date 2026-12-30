@@ -86,6 +86,22 @@ class PinningTest {
     }
 
     @Test
+    fun addressUpdateRequiresTheSamePairedDevice() {
+        val config = ConnectionConfig(
+            origin = Origin("192.168.1.5", 8601),
+            fingerprintHex = validFp,
+            token = "token",
+            deviceId = "device-1",
+            deviceName = "Phone"
+        )
+
+        assertTrue(MeResult(false, "device-1", "Phone", "Computer").belongsTo(config))
+        assertFalse(MeResult(false, null, null, "Computer").belongsTo(config))
+        assertFalse(MeResult(false, "device-2", "Other phone", "Computer").belongsTo(config))
+        assertFalse(MeResult(true, null, null, "Computer").belongsTo(config))
+    }
+
+    @Test
     fun resolveSameOriginUrl_handlesRelativeAndBlocksExternal() {
         val origin = Origin("192.168.1.5", 8601)
         assertEquals(
