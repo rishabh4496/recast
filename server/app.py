@@ -1235,14 +1235,20 @@ def create_app(engine=None, data_dir=None):
         best = {}
         views = ("front", "left", "right", "up", "down")
         scanned = 0
-        timed_out = False
+        timed_out, broken = False, None
         deadline = time.monotonic() + 35
         for number, picture in target.frames_at(frames):
             if scanned and time.monotonic() >= deadline:
                 timed_out = True
                 break
             scanned += 1
-            found = engine.find_faces(picture)
+            try:
+                found = engine.find_faces(picture)
+            except EngineBusy:
+                raise
+            except EngineError as exc:
+                broken = exc    # one bad frame must not end the scan
+                continue
             if not found:
                 continue
             people = identify(found, target.people)
@@ -1265,6 +1271,8 @@ def create_app(engine=None, data_dir=None):
                 break
 
         if not best:
+            if broken:
+                raise broken
             raise HTTPException(422, "Recast could not find the selected person in the sampled frames. Try another clear part of the video.")
         chosen = [best[view][1] for view in views if view in best]
         try:
