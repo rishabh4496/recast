@@ -1,6 +1,7 @@
 """Stage 1: find the stretches of a video without a face to swap.
 
-Every frame is read once. A detector looks at a sample every quarter second.
+Every frame is read once. A detector looks at a sample every quarter second, and
+every third frame while nobody is there.
 TransNetV2 (roop/shots.py) then says
 where the shots begin, so that what was seen in one shot says nothing about the
 next one. A frame is left out only when the samples on both sides of it, in its
@@ -12,6 +13,7 @@ from roop import shots
 
 STRIDE_SECONDS = 0.25   # samples are this far apart,
 STRIDE_MAX = 8          # but never more frames than this
+EMPTY_STRIDE = 3        # closer while nobody is there: a face the tracker would keep lasts 3 frames
 PAD = 4                 # frames swapped beyond what the samples ask for
 SHORT_GAP = 6           # a shorter stretch without faces is not worth leaving out
 
@@ -56,13 +58,14 @@ def scan(frames, has_face, total, fps, stopped=lambda: False, progress=None, cut
     stride = stride_of(fps)
     margin = stride + PAD + SHORT_GAP      # what comes later can still change this much
     cuts = cuts or shots.Cuts()
-    seen, last, told, count = {}, None, 0, 0
+    seen, last, told, count, due = {}, None, 0, 0, 0
     for number, picture in enumerate(frames):
         if stopped():
             return None
         cuts.add(shots.small(picture))
-        if number % stride == 0:
+        if number >= due:
             seen[number] = bool(has_face(picture))
+            due = number + (stride if seen[number] else min(stride, EMPTY_STRIDE))
         last, count = picture, number + 1
         if number % 10 == 0:
             if progress:

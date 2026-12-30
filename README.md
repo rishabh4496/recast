@@ -167,7 +167,7 @@ without a single false find in 100 pictures without a face. Faces under 36 pixel
 
 ### How a video is rendered
 
-1. **Scan.** A face detector looks at a frame every quarter second, and [TransNetV2](https://github.com/soCzech/TransNetV2) (MIT) finds where the shots begin. Stretches with nobody in them are written through as they are. Turn this off with **Skip stretches without a face**.
+1. **Scan.** A face detector looks at a frame every quarter second (every third frame while nobody is there), and [TransNetV2](https://github.com/soCzech/TransNetV2) (MIT) finds where the shots begin. Stretches with nobody in them are written through as they are. Turn this off with **Skip stretches without a face**.
 2. **Prepass.** Faces are found and followed a little ahead of the swap, so who a person is has been decided before their frames are swapped.
 3. **Swap.**
 4. **Finalize.** The finished video is checked (frame count, length, size, sound, last seconds decode) before it is saved. A video that fails is not handed out, and the job can be carried on.

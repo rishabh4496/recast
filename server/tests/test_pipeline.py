@@ -84,6 +84,14 @@ class ScanTest(unittest.TestCase):
         mask, _ = self.scan(clip((97, 40, False), (4, 140, True), (99, 40, False)))
         self.assertTrue(mask[97:101].all())
 
+    def test_a_three_frame_appearance_is_never_missed(self):
+        for start in range(40, 56):
+            frames = clip((120, 40, False))
+            for frame in frames[start:start + 3]:
+                frame[0, 0, 2] = 1
+            mask, _ = self.scan(frames)
+            self.assertTrue(mask[start:start + 3].all(), start)
+
     def test_what_is_decided_early_matches_the_end(self):
         frames = clip((100, 40, True), (170, 140, False), (13, 40, True), (90, 140, False), (60, 40, True))
         told = []
