@@ -1,5 +1,5 @@
 import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
-import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Batch } from "./batch/Batch";
 import { Countdown } from "./batch/Countdown";
 import { Compare } from "./compare/Compare";
@@ -16,10 +16,16 @@ const Scene = lazy(() => import("./scene/Scene").then((module) => ({ default: mo
 
 export function App() {
   const themeId = useStore((s) => s.themeId), calm = useStore((s) => s.calm), page = useStore((s) => s.page);
+  const [connectionRejected, setConnectionRejected] = useState(false);
   const rendering = useStore((s) => s.jobs.some((job) => job.state === "running"));
   const labels = useStore((s) => s.prefs.labels), textSize = useStore((s) => s.prefs.textSize);
   const room = useWindowSize().width / textSize;
   const stage = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const rejected = () => setConnectionRejected(true);
+    window.addEventListener("recast-unauthorized", rejected);
+    return () => window.removeEventListener("recast-unauthorized", rejected);
+  }, []);
   useEffect(() => useStore.getState().init(), []);
   useEffect(() => {
     const save = (event: KeyboardEvent) => {
@@ -47,6 +53,7 @@ export function App() {
       {!calm && <Backdrop><Suspense><Scene stage={stage} /></Suspense></Backdrop>}
       <div className="shell" data-room={[2000, 1900, 1800, 1600, 1500, 1400, 1280, 1180, 980, 640].filter((width) => room > width).join(" ")} style={{ "--text": textSize } as CSSProperties}>
         <TopBar />
+        {connectionRejected && <p className="connection-rejected" role="alert">This browser address is not authorized by Recast. Open Recast through Pinokio on this computer.</p>}
         {page === "studio" ? <Studio stage={stage} /> : (
           <motion.main key={page} className="page" ref={stage} initial={{ opacity: 0, y: 26, rotateX: -5 }} animate={{ opacity: 1, y: 0, rotateX: 0 }}
             transition={{ duration: 0.4, ease: [0.2, 0.9, 0.25, 1] }}>

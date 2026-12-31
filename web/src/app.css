@@ -68,6 +68,7 @@ button { font-family: inherit; }
 .engine i { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); }
 .engine-starting i, .engine-busy i { background: var(--hot); animation: beat 1.1s ease-in-out infinite; }
 .engine-error { color: var(--bad); } .engine-error i { background: var(--bad); }
+.connection-rejected { flex: none; padding: 8px 12px; border: 1px solid var(--bad); border-radius: var(--radius-s); background: color-mix(in srgb, var(--bad) 10%, var(--panel)); color: var(--ink); font-size: 12px; }
 @keyframes beat { 50% { transform: scale(1.7); opacity: 0.45; } }
 /* Keep the busy indicator clear but still during long render work or Lite mode. */
 :root:is([data-rendering], [data-calm]) :is(.engine-starting, .engine-busy) i { animation: none; }
