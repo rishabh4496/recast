@@ -56,6 +56,8 @@ def _populate_bundle(root: Path) -> None:
         "bin/ffprobe.exe",
         "web/dist/index.html",
         "web/dist/recast.apk",
+        "app/settings.py",
+        "app/LICENSE",
         "app/optional/tensorrt-rtx/.recast-setup-tensorrt.json",
         "app/optional/tensorrt-rtx/tensorrt_rtx_bindings/tensorrt_rtx.cp312-win_amd64.pyd",
     ):

@@ -95,6 +95,8 @@ def audit_bundle(bundle_dir: str | Path) -> list[str]:
         "bin/ffprobe.exe",
         "web/dist/index.html",
         "web/dist/recast.apk",
+        "app/settings.py",
+        "app/LICENSE",
         "app/optional/tensorrt-rtx/.recast-setup-tensorrt.json",
     )
     for relative in expected_files:

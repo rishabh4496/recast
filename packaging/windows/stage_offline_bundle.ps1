@@ -219,6 +219,8 @@ foreach ($relativeTree in @("app\roop", "app\clip", "app\models")) {
 }
 Copy-RequiredTree (Join-Path $RepoRoot "app\roop") (Join-Path $RecastRoot "app\roop")
 Copy-RequiredTree (Join-Path $RepoRoot "app\clip") (Join-Path $RecastRoot "app\clip")
+Copy-RequiredFile (Join-Path $RepoRoot "app\settings.py") (Join-Path $RecastRoot "app\settings.py")
+Copy-RequiredFile (Join-Path $RepoRoot "app\LICENSE") (Join-Path $RecastRoot "app\LICENSE")
 $modelsSource = Join-Path $AssetsRoot "app\models"
 $modelsTarget = Join-Path $RecastRoot "app\models"
 $tierOneModels = @(
@@ -369,14 +371,18 @@ $oldPythonNoUserSite = $env:PYTHONNOUSERSITE
 $oldPythonPath = $env:PYTHONPATH
 $oldPythonHome = $env:PYTHONHOME
 $oldPythonDontWriteBytecode = $env:PYTHONDONTWRITEBYTECODE
+$oldNoAlbumentations = $env:NO_ALBUMENTATIONS_UPDATE
 try {
     $env:PYTHONNOUSERSITE = "1"
     $env:PYTHONDONTWRITEBYTECODE = "1"
+    $env:NO_ALBUMENTATIONS_UPDATE = "1"
     Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
     Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
     $verificationOutput = $verifyCode | & $RuntimePython -B - $RecastRoot $trtTarget
     $verificationExitCode = $LASTEXITCODE
 } finally {
+    if ($null -eq $oldNoAlbumentations) { Remove-Item Env:NO_ALBUMENTATIONS_UPDATE -ErrorAction SilentlyContinue }
+    else { $env:NO_ALBUMENTATIONS_UPDATE = $oldNoAlbumentations }
     if ($null -eq $oldPythonNoUserSite) { Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue }
     else { $env:PYTHONNOUSERSITE = $oldPythonNoUserSite }
     if ($null -eq $oldPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
