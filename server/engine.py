@@ -202,9 +202,13 @@ class Engine:
         self._cancel.clear()
         try:
             # Establish process-wide library caps before core initializes ORT models.
-            from roop.utilities import configure_cpu_threads, disable_windows_eco_qos
-            configure_cpu_threads()
-            disable_windows_eco_qos()
+            try:
+                import roop.utilities as _util
+            except ImportError:
+                _util = None
+            if _util is not None:
+                getattr(_util, "configure_cpu_threads", lambda: None)()
+                getattr(_util, "disable_windows_eco_qos", lambda: None)()
             with self.lock:
                 self.runtime_settings = {
                     "engine_choice": self.engine_choice,
