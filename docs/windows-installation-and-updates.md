@@ -2,7 +2,7 @@
 
 ## Installer choices
 
-The Windows setup package contains the Recast app and its bundled Python, GPU, and media runtime. The default setup omits AI model weights so the download is smaller. During setup, choose a persistent model folder and any optional packs to queue after the app starts. Recast downloads the standard models it needs on first launch; skipped optional models remain available in **Settings → Models**.
+The Windows setup package contains the Recast app and its bundled Python, GPU, and media runtime. It omits AI model weights, but the v0.4.5 installer data totals about 2.84 GiB across the EXE and two `.bin` parts because it includes PyTorch, CUDA, and media dependencies. During setup, choose a persistent model folder and any optional packs to queue after the app starts. Recast downloads the standard models it needs on first launch; skipped optional models remain available in **Settings → Models**.
 
 The model location is saved separately for the Windows account that installs Recast. The default is under `%LOCALAPPDATA%\Recast\data\models`, outside the application files. Choose a writable drive with room for the models you use. Changing the folder during an upgrade does not move weights from the old folder; use **Settings → Models** to download them to the new location. If you choose a folder inside the program folder, Windows setup may remove it when the app is uninstalled.
 
@@ -24,20 +24,18 @@ An exact-base patch is offered only when its complete installer set is at most 6
 
 ## Release build
 
-Build a small installer (without bundled model weights) and a portable offline archive from a verified staged app:
+Build a model-light installer and portable offline archive from a verified staged app:
 
 ```powershell
-.
-packaging\windows\build_release_artifacts.ps1 `
-  -StageDir F:\Recast-stage-verified-0.4.4 `
+.\packaging\windows\build_release_artifacts.ps1 `
+  -StageDir F:\Recast-stage-verified-0.4.5 `
   -MyAppVersion 0.4.5
 ```
 
 To create an exact-base patch, use both verified stage folders:
 
 ```powershell
-.
-packaging\windows\build_patch_artifacts.ps1 `
+.\packaging\windows\build_patch_artifacts.ps1 `
   -BaseStageDir F:\Recast-stage-verified-0.4.4 `
   -TargetStageDir F:\Recast\packaging\out `
   -BaseVersion 0.4.4 `
