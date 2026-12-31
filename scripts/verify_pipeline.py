@@ -471,6 +471,7 @@ class ResourceMonitor:
         self._clock = clock or time.monotonic
         self._wall_clock = wall_clock or time.time
         self.lock = threading.Lock()
+        self._sample_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.latest = {
             "gpu": None,
@@ -530,69 +531,70 @@ class ResourceMonitor:
         return rss, tree, cpu_times
 
     def sample(self, record: bool = True):
-        now_mono = float(self._clock())
-        now_epoch = float(self._wall_clock())
-        gpu_mib, gpu_util, gpu_mem_util, gpu_power = self._read_gpu()
-        rss, tree, current_cpu_s = self._read_process_tree()
-        try:
-            sys_cpu_raw = self._sys_cpu_fn(interval=None)
-        except TypeError:
-            sys_cpu_raw = self._sys_cpu_fn()
-        except Exception:
-            sys_cpu_raw = None
+        with self._sample_lock:
+            gpu_mib, gpu_util, gpu_mem_util, gpu_power = self._read_gpu()
+            now_mono = float(self._clock())
+            now_epoch = float(self._wall_clock())
+            rss, tree, current_cpu_s = self._read_process_tree()
+            try:
+                sys_cpu_raw = self._sys_cpu_fn(interval=None)
+            except TypeError:
+                sys_cpu_raw = self._sys_cpu_fn()
+            except Exception:
+                sys_cpu_raw = None
 
-        with self.lock:
-            if not self._sys_cpu_primed:
-                self._sys_cpu_primed = True
-                sys_cpu_pct = None
-            else:
-                sys_cpu_pct = _parse_float(sys_cpu_raw)
+            with self.lock:
+                if not self._sys_cpu_primed:
+                    self._sys_cpu_primed = True
+                    sys_cpu_pct = None
+                else:
+                    sys_cpu_pct = _parse_float(sys_cpu_raw)
 
-            proc_cpu_pct: float | None = None
-            if self._prev_proc_cpu_s is not None and self._last_cpu_wall is not None:
-                dt = now_mono - self._last_cpu_wall
-                if dt > 1e-6:
-                    delta_cpu = 0.0
-                    for key, total_s in current_cpu_s.items():
-                        if key in self._prev_proc_cpu_s:
-                            delta_cpu += max(0.0, total_s - self._prev_proc_cpu_s[key])
-                        else:
-                            created = key[1]
-                            if created > 0.0 and self._last_wall_epoch is not None and created >= self._last_wall_epoch - 0.05:
-                                delta_cpu += max(0.0, total_s)
-                    proc_cpu_pct = (delta_cpu / dt) * 100.0
+                proc_cpu_pct: float | None = None
+                if self._prev_proc_cpu_s is not None and self._last_cpu_wall is not None:
+                    dt = now_mono - self._last_cpu_wall
+                    if dt > 1e-6:
+                        delta_cpu = 0.0
+                        for key, total_s in current_cpu_s.items():
+                            if key in self._prev_proc_cpu_s:
+                                delta_cpu += max(0.0, total_s - self._prev_proc_cpu_s[key])
+                            else:
+                                created = key[1]
+                                if created > 0.0 and self._last_wall_epoch is not None and created >= self._last_wall_epoch - 0.05:
+                                    delta_cpu += max(0.0, total_s)
+                        proc_cpu_pct = (delta_cpu / dt) * 100.0
 
-            self._prev_proc_cpu_s = current_cpu_s
-            self._last_cpu_wall = now_mono
-            self._last_wall_epoch = now_epoch
+                self._prev_proc_cpu_s = current_cpu_s
+                self._last_cpu_wall = now_mono
+                self._last_wall_epoch = now_epoch
 
-            self.latest = {
-                "gpu": gpu_mib,
-                "gpu_util_pct": gpu_util,
-                "gpu_mem_util_pct": gpu_mem_util,
-                "gpu_power_w": gpu_power,
-                "sys_cpu_pct": sys_cpu_pct,
-                "proc_cpu_pct": proc_cpu_pct,
-                "rss": rss,
-                "tree": tree,
-            }
-            if gpu_mib is not None:
-                self.gpu_peak = gpu_mib if self.gpu_peak is None else max(self.gpu_peak, gpu_mib)
-            self.rss_peak = rss if self.rss_peak is None else max(self.rss_peak, rss)
-            self.tree_peak = tree if self.tree_peak is None else max(self.tree_peak, tree)
-            if record and self._window_active:
-                t_s = 0.0 if self._window_start_t is None else max(0.0, now_mono - self._window_start_t)
-                self._window_samples.append({
-                    "t_s": round(t_s, 3),
-                    "gpu_used_mib": gpu_mib,
-                    "gpu_util_pct": None if gpu_util is None else round(gpu_util, 1),
-                    "gpu_mem_util_pct": None if gpu_mem_util is None else round(gpu_mem_util, 1),
-                    "gpu_power_w": None if gpu_power is None else round(gpu_power, 2),
-                    "sys_cpu_pct": None if sys_cpu_pct is None else round(sys_cpu_pct, 1),
-                    "proc_cpu_pct": None if proc_cpu_pct is None else round(proc_cpu_pct, 1),
-                    "process_rss_mib": round(rss, 1),
-                    "process_tree_rss_mib": round(tree, 1),
-                })
+                self.latest = {
+                    "gpu": gpu_mib,
+                    "gpu_util_pct": gpu_util,
+                    "gpu_mem_util_pct": gpu_mem_util,
+                    "gpu_power_w": gpu_power,
+                    "sys_cpu_pct": sys_cpu_pct,
+                    "proc_cpu_pct": proc_cpu_pct,
+                    "rss": rss,
+                    "tree": tree,
+                }
+                if gpu_mib is not None:
+                    self.gpu_peak = gpu_mib if self.gpu_peak is None else max(self.gpu_peak, gpu_mib)
+                self.rss_peak = rss if self.rss_peak is None else max(self.rss_peak, rss)
+                self.tree_peak = tree if self.tree_peak is None else max(self.tree_peak, tree)
+                if record and self._window_active:
+                    t_s = 0.0 if self._window_start_t is None else max(0.0, now_mono - self._window_start_t)
+                    self._window_samples.append({
+                        "t_s": round(t_s, 3),
+                        "gpu_used_mib": gpu_mib,
+                        "gpu_util_pct": None if gpu_util is None else round(gpu_util, 1),
+                        "gpu_mem_util_pct": None if gpu_mem_util is None else round(gpu_mem_util, 1),
+                        "gpu_power_w": None if gpu_power is None else round(gpu_power, 2),
+                        "sys_cpu_pct": None if sys_cpu_pct is None else round(sys_cpu_pct, 1),
+                        "proc_cpu_pct": None if proc_cpu_pct is None else round(proc_cpu_pct, 1),
+                        "process_rss_mib": round(rss, 1),
+                        "process_tree_rss_mib": round(tree, 1),
+                    })
 
     def _loop(self):
         while not self.stop_event.is_set():

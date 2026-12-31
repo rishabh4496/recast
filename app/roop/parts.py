@@ -125,7 +125,11 @@ class Parts:
         self.count, self.dropped_now, self.times_now = 0, [], []
 
         def finish():
-            code = writer.close() if writer else 0
+            try:
+                code = writer.close() if writer else 0
+            except Exception:
+                self.broken = True
+                raise
             if self.broken:
                 return      # there would be a hole before this one
             self.broken = True

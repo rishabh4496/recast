@@ -150,9 +150,8 @@ class FFMPEG_VideoWriter:
             '-r', str(fps),
             '-an',
         ]
-        if codec in NVENC_SIDES:
+        if codec.endswith('_nvenc'):
             cmd.extend(['-filter_threads', '2'])
-        # `-fflags nobuffer` drops the first rawvideo frames on some FFmpeg builds.
         cmd.extend(['-i', '-'])
 
         if audiofile is not None:
@@ -218,10 +217,10 @@ class FFMPEG_VideoWriter:
                 filters.append('setparams=' + ':'.join(params))
             cmd.extend(['-vf', ','.join(filters)])
 
-        if codec in NVENC_SIDES:
-            cmd.extend(['-threads', '2'])
-        elif threads is not None:
+        if threads is not None:
             cmd.extend(["-threads", str(threads)])
+        elif codec.endswith('_nvenc'):
+            cmd.extend(['-threads', '2'])
 
         cmd.extend(['-pix_fmt', encoder_settings.pix_fmt if encoder_settings is not None else 'yuv420p'])
         if encoder_settings is not None:
@@ -254,6 +253,8 @@ class FFMPEG_VideoWriter:
         self._writer_error = None
         self._writer_error_lock = threading.Lock()
         self._stderr_parts = []
+        self._stderr_bytes = 0
+        self._stderr_lock = threading.Lock()
         self._stderr_thread = None
         if self.proc.stderr is not None:
             self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
@@ -265,15 +266,22 @@ class FFMPEG_VideoWriter:
     def _drain_stderr(self):
         stream = self.proc.stderr
         read = getattr(stream, 'read1', stream.read)
+        limit = 65536
         while True:
             chunk = read(4096)
             if not chunk:
                 return
-            self._stderr_parts.append(chunk)
+            with self._stderr_lock:
+                self._stderr_parts.append(chunk)
+                self._stderr_bytes += len(chunk)
+                while self._stderr_bytes > limit and len(self._stderr_parts) > 1:
+                    dropped = self._stderr_parts.pop(0)
+                    self._stderr_bytes -= len(dropped)
 
 
     def _stderr_output(self):
-        return b''.join(self._stderr_parts)
+        with self._stderr_lock:
+            return b''.join(self._stderr_parts)
 
 
     def _get_writer_error(self):
@@ -352,15 +360,35 @@ class FFMPEG_VideoWriter:
         if self.proc is None:
             raise ValueError('Cannot write a frame after the FFmpeg writer is closed')
         frame = memoryview(np.ascontiguousarray(img_array)).cast('B')
-        self._frames.put(frame)
+        while True:
+            try:
+                self._frames.put(frame, timeout=0.5)
+                break
+            except queue.Full:
+                self._raise_writer_error()
+                if self.proc.poll() is not None:
+                    self._raise_writer_error()
+                    raise BrokenPipeError(f'FFmpeg exited unexpectedly (code {self.proc.returncode})')
         self._raise_writer_error()
 
     def close(self):
         """Finish the file and return ffmpeg's exit code."""
         return_code = 0
         if self.proc:
-            self._frames.put(_STOP_WRITER)
-            self._writer_thread.join()
+            while self._writer_thread.is_alive():
+                try:
+                    self._frames.put(_STOP_WRITER, timeout=0.5)
+                    break
+                except queue.Full:
+                    if self.proc.poll() is not None:
+                        break
+            self._writer_thread.join(timeout=30.0)
+            if self._writer_thread.is_alive():
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+                self._writer_thread.join(timeout=5.0)
             try:
                 self.proc.stdin.flush()
             except OSError as error:
@@ -371,7 +399,7 @@ class FFMPEG_VideoWriter:
                 self._store_writer_error(error)
             return_code = self.proc.wait()
             if self._stderr_thread is not None:
-                self._stderr_thread.join()
+                self._stderr_thread.join(timeout=5.0)
             if self.proc.stderr is not None:
                 self.proc.stderr.close()
 

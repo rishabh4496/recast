@@ -126,8 +126,10 @@ class StageTimer:
             if canonical not in self._totals:
                 self._totals[canonical] = 0.0
             if state == "running":
+                if canonical == "swap" and self._states.get(canonical) in ("done", "failed", "skipped"):
+                    return
                 self._open.setdefault(canonical, now)
-                self._states.setdefault(canonical, "running")
+                self._states[canonical] = "running"
             elif state in ("done", "failed", "skipped"):
                 started = self._open.pop(canonical, None)
                 if started is not None:
@@ -202,6 +204,7 @@ def analyze_vram_trend(samples: list[dict], leak_threshold_mib: float = VRAM_LEA
             "leak_suspected": False,
         }
 
+    points.sort(key=lambda item: item[0])
     values = [v for _, v in points]
     n = len(values)
     start_mib = values[0]
@@ -226,10 +229,9 @@ def analyze_vram_trend(samples: list[dict], leak_threshold_mib: float = VRAM_LEA
     slope = _linear_slope_per_minute(points)
 
     # Initial lazy allocations between start and mid are normal warmup.
-    # Flag a suspected leak only when VRAM keeps rising materially past the midpoint.
+    # Require >= 3 samples (distinct early/mid/late thirds) and sustained median growth past the midpoint.
     leak_suspected = bool(
-        (mid_to_end > leak_threshold_mib and start_to_end > leak_threshold_mib)
-        or (mid_to_late_med > leak_threshold_mib and early_to_late > leak_threshold_mib)
+        n >= 3 and mid_to_late_med > leak_threshold_mib and early_to_late > leak_threshold_mib
     )
 
     return {
@@ -378,7 +380,12 @@ def run_soak(args: argparse.Namespace) -> int:
     cache_before = snapshot(cache_source) if cache_source.is_dir() else None
     models_before = snapshot(assets / MODELS_REL)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    work = Path(tempfile.mkdtemp(prefix=f"recast-bench-soak-{stamp}-")).resolve()
+    # Keep temp root short on Windows so 197-char TRT cache .plan paths stay under MAX_PATH (260).
+    short_base = Path(assets.anchor) if os.name == "nt" and assets.anchor else Path(tempfile.gettempdir())
+    try:
+        work = Path(tempfile.mkdtemp(prefix="rs-", dir=str(short_base))).resolve()
+    except OSError:
+        work = Path(tempfile.mkdtemp(prefix="rs-")).resolve()
 
     print(f"Soak benchmark: video={video} face={face} engine={args.engine} "
           f"threads={args.threads} splice={args.splice}", flush=True)
@@ -391,7 +398,7 @@ def run_soak(args: argparse.Namespace) -> int:
         link = link_models(code, assets)
         if args.engine == "tensorrt":
             print("Copying TensorRT runtime to temp work dir (original cache will not be modified)...", flush=True)
-            copy_runtime(assets / TRT_REL, work / "trt_package")
+            copy_runtime(assets / TRT_REL, work / "trt")
 
         import cv2
 
@@ -400,7 +407,8 @@ def run_soak(args: argparse.Namespace) -> int:
         sys.path.insert(0, str(code / "server"))
         os.environ["NO_ALBUMENTATIONS_UPDATE"] = "1"
         os.environ["RECAST_DATA"] = str(work / "data")
-        os.environ["RECAST_TRT_PACKAGE_DIR"] = str(work / "trt_package")
+        if args.engine == "tensorrt":
+            os.environ["RECAST_TRT_PACKAGE_DIR"] = str(work / "trt")
         (work / "data").mkdir(parents=True, exist_ok=True)
         output_dir = work / "output"
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -515,6 +523,8 @@ def run_soak(args: argparse.Namespace) -> int:
             unlink_error = str(exc)
         if not args.keep_work:
             shutil.rmtree(work, ignore_errors=True)
+            if work.exists():
+                print(f"Warning: could not fully delete temp work dir: {work}", file=sys.stderr, flush=True)
 
     cache_after = snapshot(cache_source) if cache_source.is_dir() else None
     models_after = snapshot(assets / MODELS_REL)
