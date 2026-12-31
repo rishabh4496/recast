@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Recast</title>
+    <style>
+      :root { color-scheme: dark; font-family: Inter, "Segoe UI", sans-serif; background: #0b0d12; color: #e8eaf0; }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-width: 480px; min-height: 100vh; display: grid; place-items: center; background: #0b0d12; }
+      .shell { width: min(520px, calc(100vw - 48px)); text-align: center; }
+      .mark { width: 68px; height: 68px; margin: 0 auto 27px; border-radius: 19px; display: grid; place-items: center; background: #171b25; box-shadow: 0 14px 45px #0007; }
+      .mark span { color: #aaa0ff; font-size: 42px; font-weight: 750; letter-spacing: -.08em; line-height: 1; }
+      h1 { margin: 0; font-size: 24px; font-weight: 650; letter-spacing: -.035em; }
+      #status { margin: 11px 0 0; color: #9aa1b1; font-size: 14px; }
+      .track { overflow: hidden; height: 3px; margin: 31px auto 0; width: 240px; border-radius: 4px; background: #202531; }
+      .pulse { height: 100%; width: 35%; border-radius: inherit; background: #8b7cff; animation: travel 1.5s ease-in-out infinite; }
+      @keyframes travel { 0% { transform: translateX(-110%); } 100% { transform: translateX(320%); } }
+      #elapsed { margin-top: 14px; color: #626a79; font-size: 12px; font-variant-numeric: tabular-nums; }
+      .error { text-align: left; padding: 28px; border: 1px solid #3b2630; border-radius: 12px; background: #14151c; }
+      .error h1 { color: #ffb8bd; font-size: 20px; }
+      .error p { color: #b4b8c3; line-height: 1.55; }
+      pre { max-height: 310px; overflow: auto; padding: 14px; border-radius: 8px; background: #090a0e; color: #d4d7df; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 Consolas, monospace; }
+      .hint { color: #858c9a; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <main class="shell" id="shell">
+      <div class="mark" aria-hidden="true"><span>R</span></div>
+      <h1>Starting Recast Engine...</h1>
+      <p id="status">Preparing the offline runtime</p>
+      <div class="track"><div class="pulse"></div></div>
+      <div id="elapsed">00:00 elapsed</div>
+    </main>
+    <script>
+      const startedAt = Date.now();
+      const elapsed = document.getElementById('elapsed');
+      const status = document.getElementById('status');
+      setInterval(() => {
+        const seconds = Math.floor((Date.now() - startedAt) / 1000);
+        elapsed.textContent = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')} elapsed`;
+      }, 1000);
+      window.setStartupStatus = (message) => { status.textContent = message; };
+      window.showStartupError = (message, log) => {
+        const shell = document.getElementById('shell');
+        shell.className = 'shell error';
+        shell.replaceChildren();
+        const title = document.createElement('h1');
+        title.textContent = 'Recast could not start';
+        const detail = document.createElement('p');
+        detail.textContent = message;
+        const output = document.createElement('pre');
+        output.textContent = log || 'No backend log output was captured.';
+        const hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.textContent = 'Close this window and check the desktop-backend.log file in the Recast data folder.';
+        shell.append(title, detail, output, hint);
+      };
+    </script>
+  </body>
+</html>
