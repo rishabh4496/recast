@@ -26,13 +26,25 @@ Three independent review passes covered backend behavior, frontend behavior, and
 - Updated the CUDA dependency pair to PyTorch 2.13.0 / torchvision 0.28.0 with CUDA 12.6, checked the exact installed build, pinned ONNX 1.22.0, and constrained `ml-dtypes` to preserve the engine’s NumPy 1.x stack.
 - Validated persisted paint strokes before use and improved keyboard focus containment and dismissal for phone dialogs and the result viewer.
 - Made Pinokio updates use fast-forward-only pulls and invalidate setup readiness before an update, with restoration of the prior marker when the pull fails.
+- Migrated normal installs to Python 3.12 while retaining Python 3.10 only for an existing installation's update step. Added a locally built CPython 3.12 InsightFace wheel, runtime-specific dependency markers, an ABI-aware TensorRT check, and a Pinokio readiness marker that requires the new runtime.
+- Changed Pinokio's reinstall action to recreate only `app/env`; models and user files remain in `app/models` and `data`.
+- Extracted cross-volume detection into a helper so Windows drive behavior can be tested without redirecting Python's global temporary-directory paths. Made the active-download cancellation test hold the transfer until the stop request is observed.
+
+## Python 3.12 migration verification
+
+- Built `app/vendor/insightface-0.7.3-cp312-cp312-win_amd64.whl` from InsightFace 0.7.3 source and installed it in a disposable Python 3.12.10 environment. SHA-256: `7809cedd153cc94a1d2313949ef419fb9212ceec538e99679906e130d36b02c8`.
+- Verified imports for InsightFace 0.7.3, PyTorch 2.13.0+cu126, torchvision 0.28.0+cu126, ONNX 1.22.0, ONNX Runtime 1.19.0, Pillow 13.0.0, and filelock 4.6.1. PyTorch reported CUDA available; ONNX Runtime listed TensorRT, CUDA, and CPU providers.
+- Downloaded the pinned TensorRT RTX packages for Windows CPython 3.12 into a disposable folder, installed and imported the native bindings, and confirmed Recast's TensorRT readiness check accepted the CPython 3.12 extension.
+- Setup/TensorRT unit tests: **32 passed on Python 3.10 and 32 passed on Python 3.12**.
+- `pip check`: no broken requirements. `pip-audit`: one finding, Pillow 13.0.0 `CVE-2026-137940`, which requires an ImageMath integer divide or modulo against `-1` on mode-I image values. Recast has no `ImageMath` calls. The pinned CUDA PyTorch packages are not available to pip-audit on PyPI and were skipped by that tool.
+- The Python 3.12 migration was verified in a disposable environment. The already-installed Pinokio app was not replaced or restarted; its existing Python 3.10 environment remains until the new source is pulled and **Install** is run.
 
 ## Verification
 
-- Server suite: **540 tests passed** (192.493 seconds).
-- Engine suite: **229 tests passed** (72.888 seconds).
-- Web suite: **60 tests passed**; production build completed.
-- `pip check`: no broken requirements.
+- Server suite on Python 3.12: **544 tests run, 543 passed, 1 skipped** (175.534 seconds).
+- Engine suite on Python 3.12: **229 tests passed**.
+- Web suite: **60 tests passed**; TypeScript check and production build completed.
+- `pip check` in the disposable Python 3.12 environment: no broken requirements.
 - CUDA/model runtime imports passed with `torch 2.13.0+cu126`, `torchvision 0.28.0+cu126`, `onnx 1.22.0`, `ml-dtypes 0.5.4`, and `numpy 1.26.4`.
 - `git diff --check` and JavaScript syntax checks for the Pinokio scripts passed.
 - `npm audit`: zero known web dependency vulnerabilities.
@@ -40,7 +52,7 @@ Three independent review passes covered backend behavior, frontend behavior, and
 
 ## Remaining risks and limits
 
-- `pip-audit` reports **87 known advisory records** in the installed Python environment: 44 for `filelock 4.1.0` and 43 for `Pillow 12.3.0`. They remain unresolved in this change because the runtime is still tied to Python 3.10 and the bundled InsightFace wheel is CPython 3.10-specific. Python 3.10 reached end of security support on 2026-10-01; upgrading Python and replacing/rebuilding that wheel is a required follow-up before claiming a clean Python security posture. Pillow 13 no longer supports Python 3.10. See the [Python release status](https://devguide.python.org/versions/), [Pillow Python support table](https://pillow.readthedocs.io/en/stable/installation/python-support.html), and [filelock 4.3.0 metadata](https://pypi.org/project/filelock/4.3.0/).
+- Python 3.10 reached end of security support on 2026-10-01. It remains supported by setup only so an old install can complete its update and expose the Python 3.12 **Install** action. Pillow 13 requires Python 3.11 or newer. The Python 3.12 environment has the single Pillow ImageMath advisory described above; the Pillow 13.1 fix was not available at audit time. See the [Python release status](https://devguide.python.org/versions/), [Pillow Python support table](https://pillow.readthedocs.io/en/stable/installation/python-support.html), [Pillow advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9), and [Pillow release notes](https://pillow.readthedocs.io/en/latest/releasenotes/).
 - A short benchmark measured roughly **24.2–24.9 frames/second** on this machine; straight-line extrapolation to 55,348 frames is about **37–38 minutes**. This is not an end-to-end guarantee and does not reproduce the user’s reported 67-minute run. Scan/pre-pass, model startup, encode/finalize, output verification, and disk publication can add time. The installed Pinokio backend was older than the audited source and did not expose the audit timing endpoint, so the exact stage breakdown for that historical run could not be recovered.
 - The live UI check used the installed older backend because the current source backend was not running. It verifies current frontend rendering, but not a current-source, real-media, full-pipeline integration run. A 50,000-frame GPU job was not started: the existing Pinokio process was already using the GPU, and starting another heavy job would interfere with it.
 - The visual pass checked the Studio and Settings pages. It was not an exhaustive automated click-through of every control or a cross-device accessibility certification.

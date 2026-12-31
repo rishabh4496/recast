@@ -1,8 +1,7 @@
 # What the swap engine (roop/) needs, without the legacy Gradio UI.
 # PyTorch comes first and from its own index (NVIDIA, CUDA 12.6):
 #   pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu126
-# On Windows, install the vendored wheel next (PyPI has none for insightface 0.7.3):
-#   pip install vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl -r requirements-engine.txt
+# On Windows, install the vendored wheel for the active Python ABI next.
 numpy>=1.26,<2.0
 opencv-python==4.9.0.80
 setuptools>=84.1.0
@@ -15,7 +14,10 @@ albucore==0.0.16
 psutil==5.9.6
 tqdm==4.66.4
 PyYAML
-Pillow
+Pillow>=13,<14; python_version >= "3.11"
+Pillow<13; python_version < "3.11"
+filelock>=4.3.0; python_version >= "3.11"
+filelock<4.3.0; python_version < "3.11"
 scipy
 scikit-image
 ftfy

@@ -32,14 +32,18 @@ class CollectingScreen(QuietScreen):
         self.lines.append(f"  {step}   {line}")
 
 
-def fake_install(target):
+def fake_install(target, runtime_version=None):
     """Write the dist-info folders pip would leave behind for the pinned packages."""
+    runtime_version = tuple((runtime_version or setup.sys.version_info)[:2])
     for requirement in setup.TENSORRT_PACKAGES:
         name, _, version = requirement.partition("==")
         version = version or "1.0"
         info = Path(target) / f"{re.sub(r'[-.]+', '_', name)}-{version}.dist-info"
         info.mkdir(parents=True, exist_ok=True)
         (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8")
+    bindings = Path(target) / "tensorrt_rtx_bindings"
+    bindings.mkdir(parents=True, exist_ok=True)
+    (bindings / f"tensorrt_rtx.cp{runtime_version[0]}{runtime_version[1]}-win_amd64.pyd").write_bytes(b"binding")
 
 
 class TensorRTTests(SetupFixture):
@@ -83,8 +87,9 @@ class TensorRTTests(SetupFixture):
         self.assertIn("tensorrt-rtx-cu12-libs==1.8.2.18", setup.TENSORRT_PACKAGES)
 
     def test_satisfied_needs_every_pinned_package_at_its_version(self):
-        fake_install(self.target())
-        self.assertTrue(setup.tensorrt_satisfied(self.target()))
+        fake_install(self.target(), (3, 10))
+        self.assertTrue(setup.tensorrt_satisfied(self.target(), (3, 10)))
+        self.assertFalse(setup.tensorrt_satisfied(self.target(), (3, 12)))
         shutil.rmtree(self.target() / "tensorrt_rtx_cu12_libs-1.8.2.18.dist-info")
         self.assertFalse(setup.tensorrt_satisfied(self.target()))
         shutil.rmtree(self.target())

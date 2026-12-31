@@ -20,8 +20,10 @@ from server.tests.test_api import ApiCase
 
 
 def websocket_connect(*args, **options):
-    """This client reads and writes with two threads. With Python 3.10 its first message gets lost in
-    about one of 150 encrypted connections, so it has to try again. Browsers and phones do not do that."""
+    """Retry rare first-message loss in the threaded, encrypted in-process test client.
+
+    Browsers and phones use their own WebSocket implementations and do not call this helper.
+    """
     for _ in range(3):
         try:
             return connect(*args, **{**options, "open_timeout": 2})

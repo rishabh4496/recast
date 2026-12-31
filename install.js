@@ -12,10 +12,18 @@ module.exports = {
       next: null
     },
     {
+      // Pinokio activates an existing venv even when venv_python changes.
+      // Rebuild only the package environment; models and user data are separate.
+      method: "fs.rm",
+      params: {
+        path: "app/env"
+      }
+    },
+    {
       method: "shell.run",
       params: {
         venv: "app/env",
-        venv_python: "3.10",  // the insightface wheel in app/vendor is made for Python 3.10
+        venv_python: "3.12",  // Python 3.12 is supported; the matching InsightFace wheel is vendored
         message: "python -m server.setup --all"
       }
     }

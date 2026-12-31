@@ -35,10 +35,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         try:
             if "slow" in self.path:
-                for start in range(0, len(body), 1024 * 1024):
-                    self.wfile.write(body[start:start + 1024 * 1024])
-                    self.wfile.flush()
-                    time.sleep(0.2)
+                self.wfile.write(body[:1024 * 1024])
+                self.wfile.flush()
+                entered = getattr(self.server, "slow_entered", None)
+                release = getattr(self.server, "slow_release", None)
+                if entered is not None and release is not None:
+                    entered.set()
+                    release.wait(10)
+                self.wfile.write(body[1024 * 1024:])
+                self.wfile.flush()
             else:
                 self.wfile.write(body)
         except OSError:
@@ -218,17 +223,28 @@ class ModelsTest(unittest.TestCase):
             self.wait_for(lambda: self.manager.active_key is None)
 
     def test_active_download_can_be_stopped(self):
-        with mock.patch.dict(model_files.URLS, {"GFPGANv1.4.onnx": self.base + "/slow"}):
-            self.client.post("/api/models/enhancers/gfpgan/download")
-            self.wait_for(lambda: self.manager.active_key == ("enhancers", "gfpgan"))
-            stopped = self.client.delete("/api/models/enhancers/gfpgan/download")
-            self.assertEqual(stopped.status_code, 200)
-            status = self.manager.downloads.get(("enhancers", "gfpgan"))
-            self.assertTrue(status["stop"].is_set(), status)
-            self.wait_for(lambda: ("enhancers", "gfpgan") not in self.manager.downloads, seconds=8)
-            states = [next(row["download"] for row in event["models"]["models"] if row["id"] == "gfpgan")
-                      for event in self.events if event.get("type") == "models"]
-            self.assertFalse((self.models_dir / "GFPGANv1.4.onnx").exists(), (self.manager.errors, states))
+        entered, release = threading.Event(), threading.Event()
+        self.http.slow_entered = entered
+        self.http.slow_release = release
+        try:
+            with mock.patch.dict(model_files.URLS, {"GFPGANv1.4.onnx": self.base + "/slow"}):
+                self.client.post("/api/models/enhancers/gfpgan/download")
+                self.assertTrue(entered.wait(3), "download did not reach the held response")
+                self.wait_for(lambda: self.manager.active_key == ("enhancers", "gfpgan"))
+                stopped = self.client.delete("/api/models/enhancers/gfpgan/download")
+                self.assertEqual(stopped.status_code, 200)
+                status = self.manager.downloads.get(("enhancers", "gfpgan"))
+                self.assertIsNotNone(status, "download ended before the held response was released")
+                self.assertTrue(status["stop"].is_set(), status)
+                release.set()
+                self.wait_for(lambda: ("enhancers", "gfpgan") not in self.manager.downloads, seconds=8)
+                states = [next(row["download"] for row in event["models"]["models"] if row["id"] == "gfpgan")
+                          for event in self.events if event.get("type") == "models"]
+                self.assertFalse((self.models_dir / "GFPGANv1.4.onnx").exists(), (self.manager.errors, states))
+        finally:
+            release.set()
+            del self.http.slow_entered
+            del self.http.slow_release
 
     def test_hyperswap_zero_reports_its_build_step(self):
         entered, release = threading.Event(), threading.Event()

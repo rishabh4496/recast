@@ -18,7 +18,20 @@ NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 TORCH_LINE = "torch==2.13.0 torchvision==0.28.0"
 TORCH_INDEX = "https://download.pytorch.org/whl/cu126"
 TORCH_MINIMUM_FREE = 12 * 1024 ** 3  # the 2.6 GB wheel needs room for unpacking and installation
-INSIGHTFACE_WHEEL = "app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl"
+INSIGHTFACE_WHEELS = {
+    (3, 10): "app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl",
+    (3, 12): "app/vendor/insightface-0.7.3-cp312-cp312-win_amd64.whl",
+}
+
+
+def insightface_wheel(version=None):
+    """Return the vendored wheel for this interpreter, or None when unsupported."""
+    if version is None:
+        version = sys.version_info[:2]
+    return INSIGHTFACE_WHEELS.get(tuple(version[:2]))
+
+
+RUNTIME_MARKER = ".recast-python312.json"
 # The optional faster engine (TensorRT RTX). Its own folder, so app/env and its onnxruntime are never touched.
 TENSORRT_STEP = "TensorRT RTX"
 TENSORRT_DIR = "app/optional/tensorrt-rtx"
@@ -293,15 +306,39 @@ def _requirement_satisfied(installed, specifiers):
     return True
 
 
-def requirement_lines(root):
-    """Read package names and bounds from the two requirements files."""
+def _marker_applies(marker, runtime_version):
+    match = re.fullmatch(
+        r"python_version\s*(==|!=|<=|>=|<|>)\s*['\"](\d+\.\d+)['\"]",
+        marker.strip(),
+    )
+    if not match:
+        raise ValueError(f"Unsupported Python requirement marker: {marker}")
+    current = tuple(runtime_version[:2])
+    wanted = tuple(int(part) for part in match.group(2).split("."))
+    operator = match.group(1)
+    return {
+        "==": current == wanted,
+        "!=": current != wanted,
+        "<": current < wanted,
+        "<=": current <= wanted,
+        ">": current > wanted,
+        ">=": current >= wanted,
+    }[operator]
+
+
+def requirement_lines(root, runtime_version=None):
+    """Read active package names and bounds from the two requirements files."""
+    runtime_version = tuple((runtime_version or sys.version_info)[:2])
     requirements = []
     for name in ("app/requirements-engine.txt", "server/requirements.txt"):
         for line in (Path(root) / name).read_text(encoding="utf-8").splitlines():
             line = line.split("#", 1)[0].strip()
             if not line:
                 continue
-            match = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^]]+\])?\s*(.*)$", line)
+            requirement, has_marker, marker = line.partition(";")
+            if has_marker and not _marker_applies(marker, runtime_version):
+                continue
+            match = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^]]+\])?\s*(.*)$", requirement)
             if match:
                 requirements.append((match.group(1), match.group(2).strip()))
     return requirements
@@ -315,7 +352,8 @@ def python_packages_satisfy(root, kind):
         # Setup installs these exact CUDA 12.6 wheels. A CPU wheel or another
         # CUDA build has the same public version but cannot satisfy this step.
         return torch == "2.13.0+cu126" and torchvision == "0.28.0+cu126"
-    if not (Path(root) / INSIGHTFACE_WHEEL).is_file():
+    wheel = insightface_wheel()
+    if not wheel or not (Path(root) / wheel).is_file():
         return False
     for name, specifiers in requirement_lines(root):
         installed = package_version(name)
@@ -369,10 +407,15 @@ def _canonical(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def tensorrt_satisfied(target):
+def tensorrt_satisfied(target, runtime_version=None):
     """True when every optional package is in the folder, at its pinned version."""
     if not Path(target).is_dir():
         return False
+    if os.name == "nt":
+        major, minor = tuple((runtime_version or sys.version_info)[:2])
+        extension = Path(target) / "tensorrt_rtx_bindings" / f"tensorrt_rtx.cp{major}{minor}-win_amd64.pyd"
+        if not extension.is_file():
+            return False
     found = {}
     for dist in importlib.metadata.distributions(path=[str(target)]):
         found[_canonical(dist.metadata["Name"] or "")] = dist.version
@@ -396,6 +439,20 @@ def remove_tensorrt(root):
         return 1
     print(f"✔ {TENSORRT_STEP} removed", flush=True)
     return 0
+
+
+def write_runtime_marker(root, runtime_version=None):
+    """Mark only a successfully configured Python 3.12 environment as launchable."""
+    path = Path(root) / "app/env" / RUNTIME_MARKER
+    version = tuple((runtime_version or sys.version_info)[:2])
+    if version != (3, 12):
+        path.unlink(missing_ok=True)
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps({"python": "3.12"}, separators=(",", ":")), encoding="utf-8")
+    os.replace(temporary, path)
+    return True
 
 
 class Setup:
@@ -484,13 +541,16 @@ class Setup:
 
     def _steps(self):
         version = python_version()
+        wheel = insightface_wheel()
+        if not wheel:
+            raise SetupFailure("Recast setup supports Python 3.10 for migration and Python 3.12 for normal use.")
         web = self.root / "web"
         env = self.root / "app/env"
         models = self.root / "app/models"
         node_ver = self._node_version()
         page_package_inputs = ["web/package-lock.json", "web/package.json"]
         build_files = build_inputs(self.root)
-        py_fingerprint = fingerprint(self.root, [INSIGHTFACE_WHEEL, "app/requirements-engine.txt", "server/requirements.txt"], (version,))
+        py_fingerprint = fingerprint(self.root, [wheel, "app/requirements-engine.txt", "server/requirements.txt"], (version,))
         return [
             Step(
                 "PyTorch",
@@ -509,7 +569,7 @@ class Setup:
                 env,
                 2 * 1024 ** 3,
                 lambda: python_packages_satisfy(self.root, "packages"),
-                lambda: self._commands("Python packages", [(pip_install() + [INSIGHTFACE_WHEEL, "-r", "app/requirements-engine.txt", "-r", "server/requirements.txt"], self.root)]),
+                lambda: self._commands("Python packages", [(pip_install() + [wheel, "-r", "app/requirements-engine.txt", "-r", "server/requirements.txt"], self.root)]),
                 lambda: python_packages_satisfy(self.root, "packages"),
             ),
             Step(
@@ -600,6 +660,8 @@ class Setup:
         try:
             self._rotate_log()
             state_path = self.root / "app/env/.recast-setup-state.json"
+            runtime_path = self.root / "app/env" / RUNTIME_MARKER
+            runtime_path.unlink(missing_ok=True)
             previous_state_path = state_path.with_name(".recast-setup-state.previous.json")
             try:
                 old_state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -635,6 +697,7 @@ class Setup:
             temporary = state_path.with_name(state_path.name + ".tmp")
             temporary.write_text(json.dumps({"revision": revision}, separators=(",", ":")), encoding="utf-8", newline="\n")
             os.replace(temporary, state_path)
+            write_runtime_marker(self.root)
             self.screen.end(True, time.monotonic() - started)
             return 0
         except KeyboardInterrupt:

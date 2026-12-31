@@ -794,6 +794,18 @@ def open_target(target_id, name, path: Path, publish=None, workspace=None):
     return target
 
 
+def paths_are_on_different_volumes(source: Path, folder: Path) -> bool:
+    """Return whether moving ``source`` into ``folder`` needs a copy."""
+    source_drive = os.path.splitdrive(os.path.abspath(source))[0].lower()
+    folder_drive = os.path.splitdrive(os.path.abspath(folder))[0].lower()
+    if source_drive and folder_drive and source_drive != folder_drive:
+        return True
+    try:
+        return os.stat(Path(source).parent).st_dev != os.stat(folder).st_dev
+    except OSError:
+        return False
+
+
 def save_result(source: Path, folder: Path, name: str, promote=None, before_publish=None):
     """Move a finished file to `folder` as `name`, never replacing another one."""
     source = Path(source)
@@ -854,14 +866,7 @@ def save_result(source: Path, folder: Path, name: str, promote=None, before_publ
 
     # Drive letters catch Windows cross-volume paths even where st_dev is not
     # useful. st_dev also catches mount points and works on POSIX filesystems.
-    source_drive = os.path.splitdrive(os.path.abspath(source))[0].lower()
-    folder_drive = os.path.splitdrive(os.path.abspath(folder))[0].lower()
-    different_volume = bool(source_drive and folder_drive and source_drive != folder_drive)
-    if not different_volume:
-        try:
-            different_volume = os.stat(source.parent).st_dev != os.stat(folder).st_dev
-        except OSError:
-            pass
+    different_volume = paths_are_on_different_volumes(source, folder)
 
     stem, ext = os.path.splitext(name)
     for number in range(1, 10000):

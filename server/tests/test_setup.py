@@ -35,7 +35,7 @@ class SetupFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
-        self.write("app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl", b"wheel")
+        self.write(setup.insightface_wheel(), b"wheel")
         self.write("app/requirements-engine.txt", "numpy>=1.26,<2.0\ninsightface==0.7.3\n")
         self.write("server/requirements.txt", "fastapi==1.2.3\n")
         self.write("app/roop/core.py", "core = 1\n")
@@ -91,6 +91,36 @@ class FingerprintTests(SetupFixture):
         second = self.runner()._steps()
         self.assertEqual(first[0].fingerprint, second[0].fingerprint)
         self.assertNotEqual(first[1].fingerprint, second[1].fingerprint)
+
+    def test_insightface_wheel_selection_follows_supported_python_abis(self):
+        self.assertEqual(setup.insightface_wheel((3, 10)),
+                         "app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl")
+        self.assertEqual(setup.insightface_wheel((3, 12)),
+                         "app/vendor/insightface-0.7.3-cp312-cp312-win_amd64.whl")
+        self.assertIsNone(setup.insightface_wheel((3, 11)))
+        self.assertIsNone(setup.insightface_wheel((3, 13)))
+
+    def test_requirement_markers_choose_python_compatible_security_versions(self):
+        self.write("app/requirements-engine.txt", (
+            'Pillow>=13,<14; python_version >= "3.11"\n'
+            'Pillow<13; python_version < "3.11"\n'
+            'filelock>=4.3.0; python_version >= "3.11"\n'
+            'filelock<4.3.0; python_version < "3.11"\n'
+        ))
+        self.write("server/requirements.txt", "")
+        self.assertEqual(setup.requirement_lines(self.root, (3, 10)),
+                         [("Pillow", "<13"), ("filelock", "<4.3.0")])
+        self.assertEqual(setup.requirement_lines(self.root, (3, 12)),
+                         [("Pillow", ">=13,<14"), ("filelock", ">=4.3.0")])
+        with self.assertRaisesRegex(ValueError, "Unsupported Python requirement marker"):
+            setup._marker_applies("sys_platform == 'win32'", (3, 12))
+
+    def test_python_312_runtime_marker_is_only_written_for_python_312(self):
+        self.assertTrue(setup.write_runtime_marker(self.root, (3, 12)))
+        marker = self.root / "app/env" / setup.RUNTIME_MARKER
+        self.assertTrue(marker.is_file())
+        self.assertFalse(setup.write_runtime_marker(self.root, (3, 10)))
+        self.assertFalse(marker.exists())
 
     def test_torch_cuda_local_versions_match_the_pinned_releases(self):
         versions = {"torch": "2.13.0+cu126", "torchvision": "0.28.0+cu126"}
@@ -337,6 +367,7 @@ class RunTests(SetupFixture):
 
     def test_failed_setup_invalidates_readiness_after_recording_old_revision(self):
         state_path = self.write("app/env/.recast-setup-state.json", json.dumps({"revision": "old"}))
+        setup.write_runtime_marker(self.root, (3, 12))
         runner = self.runner()
         seen_revisions = []
         with mock.patch.object(runner, "_revision", return_value="new"), \
@@ -348,6 +379,7 @@ class RunTests(SetupFixture):
 
         self.assertEqual(result, 1)
         self.assertFalse(state_path.exists())
+        self.assertFalse((self.root / "app/env" / setup.RUNTIME_MARKER).exists())
         self.assertEqual(seen_revisions, [("old", "new")])
 
     def test_failed_setup_reads_previous_revision_after_pinokio_clears_readiness(self):

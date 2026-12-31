@@ -39,14 +39,16 @@ Set `RECAST_TERMINAL=plain` for simple lines instead. Everything that is left ou
 
 ### By hand
 
-Needs Python 3.10, Node 22 or newer, and ffmpeg.
+Needs Python 3.12, Node 22 or newer, and ffmpeg.
 
 ```bash
-python -m venv app/env
+py -3.12 -m venv app/env
 app\env\Scripts\activate
 python -m server.setup
 python -m server
 ```
+
+If `app/env` exists from an older install, remove that environment before creating it. The Pinokio Install action does this automatically; results, face sets, settings and downloaded models are kept.
 
 `python -m server.setup` installs only what is missing or changed, so run it again after every `git pull`. With `--all` it
 repairs everything.

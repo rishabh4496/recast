@@ -5,7 +5,7 @@ module.exports = {
       // Keep the last good revision for setup, and hide Start before touching source.
       // The conditional also resumes safely after an earlier interrupted update.
       venv: "app/env",
-      venv_python: "3.10",
+      venv_python: "3.12",
       message: "python -c \"from pathlib import Path; p=Path('app/env/.recast-setup-state.json'); q=p.with_name('.recast-setup-state.previous.json'); p.is_file() and (q.unlink(missing_ok=True), p.replace(q))\""
     }
   }, {
@@ -18,7 +18,7 @@ module.exports = {
     method: "shell.run",
     params: {
       venv: "app/env",
-      venv_python: "3.10",
+      venv_python: "3.12",
       message: "python -m server.setup"
     }
   }]

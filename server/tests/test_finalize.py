@@ -12,7 +12,7 @@ from unittest import mock
 
 import server.finalize as finalize
 from server.finalize import promote, verify_output
-from server.media import save_result
+from server.media import paths_are_on_different_volumes, save_result
 from server.jobs import Job, JobQueue
 from server.options import SwapOptions
 
@@ -302,22 +302,14 @@ class SaveResultTest(unittest.TestCase):
         self.temp.cleanup()
 
     def test_windows_drive_letters_select_copy_even_when_device_ids_match(self):
-        original_abspath = os.path.abspath
         original_replace = os.replace
         promotions = []
-
-        def abspath(path):
-            if Path(path) == self.source:
-                return r"F:\jobs\source.mp4"
-            if Path(path) == self.target_folder:
-                return r"G:\results"
-            return original_abspath(path)
 
         def replace(temporary, target):
             promotions.append((Path(temporary), Path(target)))
             return original_replace(temporary, target)
 
-        with mock.patch("server.media.os.path.abspath", side_effect=abspath), \
+        with mock.patch("server.media.paths_are_on_different_volumes", return_value=True), \
                 mock.patch("server.media.os.replace", side_effect=replace):
             result = save_result(self.source, self.target_folder, "result.mp4")
 
@@ -328,6 +320,21 @@ class SaveResultTest(unittest.TestCase):
         self.assertNotEqual(temporary, self.source)
         self.assertEqual(temporary.parent, self.target_folder)
         self.assertEqual(target, result)
+
+    def test_windows_drive_letters_override_equal_device_ids(self):
+        original_abspath = os.path.abspath
+
+        def abspath(path):
+            if Path(path) == self.source:
+                return r"F:\jobs\source.mp4"
+            if Path(path) == self.target_folder:
+                return r"G:\results"
+            return original_abspath(path)
+
+        same_device = mock.Mock(st_dev=1)
+        with mock.patch("server.media.os.path.abspath", side_effect=abspath), \
+                mock.patch("server.media.os.stat", return_value=same_device):
+            self.assertTrue(paths_are_on_different_volumes(self.source, self.target_folder))
 
     def test_default_publish_falls_back_to_copy_after_sharing_violation(self):
         original_replace = os.replace
