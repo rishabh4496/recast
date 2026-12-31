@@ -523,9 +523,9 @@ def folder_size(folder):
 
 def create_app(engine=None, data_dir=None):
     # App modules also call FFmpeg by its bare command name, including editor paths.
-    from roop.utilities import ensure_bundled_ffmpeg_on_path
+    import roop.utilities as _roop_util
 
-    ensure_bundled_ffmpeg_on_path()
+    getattr(_roop_util, "ensure_bundled_ffmpeg_on_path", lambda: None)()
     engine = engine or Engine()
     data = Path(data_dir) if data_dir else data_folder()
     uploads, work = data / "uploads", data / "jobs"
