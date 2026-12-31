@@ -133,7 +133,8 @@
 .bat-batch-progress-top strong { font: 650 13px/1.2 var(--font-display); }
 .bat-batch-progress-top span, .bat-batch-progress > p { color: var(--ink-2); font-size: 12px; }
 .bat-progress-track { height: 7px; overflow: hidden; border-radius: 99px; background: var(--raise-2); }
-.bat-progress-track > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .25s var(--ease); }
+.bat-progress-track > span { display: block; width: 100%; height: 100%; border-radius: inherit; background: var(--accent); transform: scaleX(0); transform-origin: left center; transition: transform .25s var(--ease); }
+:root:is([data-rendering], [data-calm]) .bat-progress-track > span { transition: none; }
 .bat-job-groups { display: grid; gap: 10px; padding: 0 10px 12px; }
 .bat-job-group { display: grid; gap: 5px; min-width: 0; }
 .bat-job-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-inline: 3px; }

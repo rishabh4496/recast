@@ -34,6 +34,7 @@ from .editor import MADE, Edit, Editor, FrameRequest, change_picture, probe, wri
 from .engine import Engine, EngineBusy, EngineError, crop_face, read_image
 from .facesets import MAX_FSZ_BYTES, Facesets, clean_tags, read_about
 from .jobs import Job, JobQueue
+from .meters import GB, Meters
 from .media import MediaError
 from .options import MODELS_DIR, SwapOptions, catalogue
 from .faster import Faster
@@ -623,6 +624,7 @@ def create_app(engine=None, data_dir=None):
         capture_jobs.close()
 
     app = FastAPI(title="Recast", lifespan=lifespan, docs_url="/api/docs", redoc_url=None, openapi_url="/api/openapi.json")
+    app.state.meters = Meters(data / "output")
     app.add_middleware(LocalOnly)
 
     @app.exception_handler(MediaError)
@@ -734,9 +736,18 @@ def create_app(engine=None, data_dir=None):
     def status():
         info = {"engine": engine_info(), "gpu": None}
         if engine.state == "ready" and engine.provider == "CUDA":
-            import torch
-            free, total = torch.cuda.mem_get_info()
-            info["gpu"] = {"name": torch.cuda.get_device_name(), "memory_used": total - free, "memory_total": total}
+            meters = getattr(app.state, "meters", None)
+            readings = meters.read() if meters is not None else {}
+            used, total = readings.get("vram_used"), readings.get("vram_total")
+            if used is not None and total is not None:
+                info["gpu"] = {
+                    "name": readings.get("gpu_name") or "NVIDIA GPU",
+                    "memory_used": int(used * GB), "memory_total": int(total * GB),
+                }
+            else:
+                import torch
+                free, total = torch.cuda.mem_get_info()
+                info["gpu"] = {"name": torch.cuda.get_device_name(), "memory_used": total - free, "memory_total": total}
         return info
 
     @app.get("/api/options")

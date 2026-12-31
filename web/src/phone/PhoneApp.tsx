@@ -51,6 +51,7 @@ export function PhoneApp() {
   const textSize = useStore((s) => s.prefs.textSize);
   const connected = useStore((s) => s.connected);
   const workingCount = useStore((s) => s.jobs.filter((j) => j.state === "running" || j.state === "queued").length);
+  const rendering = useStore((s) => s.jobs.some((job) => job.state === "running"));
   const resultsCount = useStore((s) => s.results.length);
   const toasts = useStore((s) => s.toasts);
   const dismissToast = useStore((s) => s.dismissToast);
@@ -184,6 +185,12 @@ export function PhoneApp() {
     }
     bridge()?.theme?.(getComputedStyle(root).colorScheme.includes("dark"));
   }, [themeId, calm, labels]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.toggleAttribute("data-rendering", rendering);
+    return () => root.removeAttribute("data-rendering");
+  }, [rendering]);
 
   // Scroll back to top smoothly when switching tabs.
   const goTab = (next: TabId) => {

@@ -59,6 +59,7 @@
 .stage-status p { font-size: 12px; font-weight: 600; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .stage-timing { display: block; margin-top: 3px; color: var(--ink-2); font-size: 10px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .is-busy { display: inline-block; animation: stage-wand 0.7s ease-in-out infinite alternate; } @keyframes stage-wand { from { transform: rotate(-18deg); } to { transform: rotate(22deg) scale(1.15); } }
+:root[data-rendering] .is-busy { animation: none; }
 .stage-result-facts { justify-self: end; } .stage-danger.btn { color: var(--bad); }
 .stage-result-name { min-width: 0; padding: 0 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .stage-bar .btn { min-height: 34px; text-decoration: none; }

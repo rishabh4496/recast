@@ -49,6 +49,7 @@ export function isJobStale(lastUpdateAt: number, now = Date.now()): boolean {
 export function useJobStale(job: Pick<Job, "id" | "state" | "message" | "done" | "stage"> | null): boolean {
   const lastUpdateAt = useRef(Date.now());
   const [now, setNow] = useState(Date.now());
+  const [visible, setVisible] = useState(() => !document.hidden);
   const activity = job ? `${job.id}\0${job.state}\0${job.message}\0${job.done}\0${job.stage ?? ""}` : "";
 
   useEffect(() => {
@@ -56,9 +57,16 @@ export function useJobStale(job: Pick<Job, "id" | "state" | "message" | "done" |
     setNow(lastUpdateAt.current);
   }, [activity]);
   useEffect(() => {
+    const updateVisibility = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", updateVisibility);
+    return () => document.removeEventListener("visibilitychange", updateVisibility);
+  }, []);
+  useEffect(() => {
+    setNow(Date.now());
+    if (!visible || job?.state !== "running") return;
     const timer = window.setInterval(() => setNow(Date.now()), 5_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [job?.state, visible]);
 
   return job?.state === "running" && isJobStale(lastUpdateAt.current, now);
 }

@@ -418,7 +418,7 @@ const sameJobReport = (a: Job["report"], b: Job["report"]) => {
 const hasDiscreteJobChange = (before: Job, after: Job) =>
   before.state !== after.state ||
   before.message !== after.message ||
-  before.preview_frames !== after.preview_frames ||
+  (before.preview_frames === 0 && after.preview_frames > 0) ||
   before.partial_result !== after.partial_result ||
   before.can_resume !== after.can_resume ||
   before.can_cancel !== after.can_cancel ||

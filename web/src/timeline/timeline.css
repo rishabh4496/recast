@@ -518,6 +518,8 @@
   animation: tl-shimmer 1.3s ease-in-out infinite;
 }
 
+:root[data-rendering] .tl-strip-shimmer { animation: none; }
+
 @keyframes tl-shimmer {
   from {
     transform: translateX(-100%);

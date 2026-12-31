@@ -119,7 +119,7 @@ export function Queue() {
               : formatSwapTimeLeft(etaSeconds, waitingFrames ? "Swap work estimate is being worked out" : "Waiting to start")}</span>
           </div>
           <div className="bat-progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
-            <span style={{ width: `${progress * 100}%` }} />
+            <span style={{ transform: `scaleX(${progress})` }} />
           </div>
           <p>{Math.round(doneFrames).toLocaleString()} of {totalFrames.toLocaleString()} frames across {activeGroup.jobs.length} {activeGroup.jobs.length === 1 ? "clip" : "clips"}</p>
         </section>
@@ -216,7 +216,7 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
         {job.state === "running" ? (
           <>
             <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(job.progress * 100)}>
-              <span style={{ width: `${Math.min(100, Math.max(0, job.progress * 100))}%` }} />
+              <span style={{ transform: `scaleX(${Math.min(1, Math.max(0, job.progress))})` }} />
             </div>
             <StageSteps stages={job.stages} current={job.stage} />
             <p className="bat-job-meta">{finalizing ? finalizingStatus(job) : `${Math.round(job.progress * 100)}% · ${job.done.toLocaleString()} of ${job.total.toLocaleString()} ${unit}${job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}`}</p>
@@ -228,7 +228,7 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
         ) : resumable ? (
           <>
             <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
-              <span style={{ width: `${percent}%` }} />
+              <span style={{ transform: `scaleX(${percent / 100})` }} />
             </div>
             <p className="bat-job-meta">{job.kept > 0 ? `${job.kept.toLocaleString()} of ${job.total.toLocaleString()} ${unit} done` : "Nothing finished yet"}</p>
             <StageSteps stages={job.stages} current={job.stage} />

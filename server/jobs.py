@@ -73,6 +73,8 @@ def _failure_message(exc, can_resume=True):
     return "This job could not be completed. Try again."
 
 FINISHED = {"done", "cancelled", "error"}
+PROGRESS_PUBLISH_SECONDS = 0.6
+FRAME_COUNTS_SECONDS = 3.0
 
 
 def _v2_splice(folder, target, options=None, *, join_dir=None, load_parts=True):
@@ -187,6 +189,7 @@ class Job:
     stages: Stages = field(default_factory=Stages, repr=False)
     pausing: bool = False  # stopped to pause the queue: it waits again at the front
     again: Callable | None = field(default=None, repr=False)  # makes this job anew, for one with files of its own
+    frame_counts_at: float | None = field(default=None, repr=False)
 
     @property
     def lasts(self):
@@ -310,7 +313,7 @@ class JobQueue:
                 self.waiting.remove(job)
                 folder = job.folder or self.work_dir / job.id
                 job.folder = folder
-                job.kept, job.preview_frames = frame_counts(job, folder)
+                self._frame_counts(job, folder, force=True)
                 job.state, job.message, job.finished = "cancelled", "Stopped", time.time()
                 if job.lasts and job.kept:
                     job.finishing = finish_queued = True
@@ -380,6 +383,16 @@ class JobQueue:
         self.publish({"type": "job", "job": job.info()})
         if self.on_change:
             self.on_change()
+
+    @staticmethod
+    def _frame_counts(job, folder, force=False):
+        """Refresh checkpoint JSON at most every three seconds during a run."""
+        now = time.monotonic()
+        if not force and job.frame_counts_at is not None and now - job.frame_counts_at < FRAME_COUNTS_SECONDS:
+            return job.kept, job.preview_frames
+        job.kept, job.preview_frames = frame_counts(job, folder)
+        job.frame_counts_at = now
+        return job.kept, job.preview_frames
 
     def _save_audit(self, job):
         callback = self.on_terminal
@@ -585,7 +598,7 @@ class JobQueue:
                 active = job.stages.current()
                 if active:
                     job.stages.set(active, "failed", detail=message)
-            kept, preview = frame_counts(job, folder) if job.has_video else (0, 0)
+            kept, preview = self._frame_counts(job, folder, force=True) if job.has_video else (0, 0)
             with self.lock:
                 if job.cancelled:
                     state, message = "cancelled", "Interrupted" if job.shutting_down else "Stopped"
@@ -675,15 +688,21 @@ class JobQueue:
         folder.mkdir(parents=True, exist_ok=True)
         job.report = {}
         job.stages = Stages(job.has_video)
-        last_told = 0
+        last_progress_published = [None]
+
+        def tell_progress():
+            now = time.monotonic()
+            last = last_progress_published[0]
+            if last is not None and now - last < PROGRESS_PUBLISH_SECONDS:
+                return
+            last_progress_published[0] = now
+            self._tell(job)
 
         def stage(name, state, progress=None, detail="", stats=None, done=None, total=None):
-            changed = job.stages.set(name, state, progress, detail, stats, done=done, total=total)
+            job.stages.set(name, state, progress, detail, stats, done=done, total=total)
             if state == "running":
                 job.stages.set_preparing("")
-            if changed or time.monotonic() - told[0] > 0.1:
-                told[0] = time.monotonic()
-                self._tell(job)
+            tell_progress()
 
         def preparing(text):
             job.message = str(text or "Preparing models")
@@ -697,10 +716,7 @@ class JobQueue:
                     metrics.get("active_step"), metrics.get("model_names"),
                 )
 
-        told = [0]
-
         def progress(done):
-            nonlocal last_told
             job.done = min(max(done, job.start_done), job.total)
             if job.done > job.start_done:
                 job.first_frame = job.first_frame or time.time()
@@ -711,12 +727,9 @@ class JobQueue:
                 job.stages.set("swap", "running", job.done / max(1, job.total),
                                f"Swapped {job.done:,} / {job.total:,} frames ({max(0, job.total - job.done):,} left)",
                                done=job.done, total=job.total, baseline=job.start_done)
+                job.kept, job.preview_frames = self._frame_counts(job, folder)
             self._record_job_metrics(job)
-            if time.monotonic() - last_told > 0.1:
-                last_told = time.monotonic()
-                if job.has_video:
-                    job.kept, job.preview_frames = frame_counts(job, folder)
-                self._tell(job)
+            tell_progress()
 
         # A video that is done but has no file was handed out just before the computer went off.
         handed_out = {target.id for target, *_ in job.items if is_done(target, folder) and not result_of(target, folder)}
@@ -727,6 +740,7 @@ class JobQueue:
         self.engine.on_status = preparing
         self.engine.on_metrics = metrics_changed
         preparing("Preparing selected swap models")
+        last_progress_published[0] = time.monotonic()
         try:
             failed = self.engine.run([(t.path, start, end, t.fps, paints) for t, start, end, paints in job.items], folder,
                                      job.options, job.face_sets, job.target_faces, progress, draft=job.kind == "draft")

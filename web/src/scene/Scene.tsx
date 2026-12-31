@@ -4,7 +4,7 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type RefObject } from "react";
 import * as THREE from "three";
 import type { EffectId } from "../effects/effects";
-import { useRunningJob, useStore } from "../store";
+import { useStore } from "../store";
 import { themes } from "../theme/themes";
 import type { EffectProps, SceneEnv } from "./shared";
 
@@ -61,8 +61,9 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
   const effectStrength = useStore((s) => s.prefs.effectStrength);
   const hasMedia = useStore((s) => s.targetId !== null || s.viewing !== null);
   const waiting = useStore((s) => s.preview.loading || s.scrubbing || s.findingFaces || s.uploading !== null);
-  const job = useRunningJob();
-  const { size, viewport, gl, invalidate } = useThree();
+  const busy = useStore((s) => s.jobs.some((job) => job.state === "running"));
+  const { size, viewport, gl, invalidate, advance } = useThree();
+  const busyFramePainted = useRef(false);
 
   const look = useMemo(() => themes.find((theme) => theme.id === themeId)!.scene, [themeId]);
   const envRef = useRef<SceneEnv>(makeEnv(look));
@@ -80,15 +81,15 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
   // Sync discrete state into env synchronously so calm frames render accurately on demand.
   const syncEnv = useCallback(() => {
     const env = envRef.current;
-    const running = job !== null;
-    const quiet = hasMedia && !running;
+    const running = busy ? useStore.getState().jobs.find((job) => job.state === "running") : null;
+    const quiet = hasMedia && !busy;
     env.look = look;
     env.accent.set(look.accent);
     env.hot.set(look.hot);
     env.blending = look.additive ? THREE.AdditiveBlending : THREE.NormalBlending;
     env.calm = calm;
-    env.running = running;
-    env.progress = job ? job.progress : 0;
+    env.running = busy;
+    env.progress = running?.progress ?? 0;
     env.waiting = waiting;
     env.quiet = quiet;
     env.speed = effectSpeed;
@@ -117,7 +118,18 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
       env.stage.height = viewport.height * 0.7;
       env.stage.scale = Math.min(viewport.height, viewport.width * 1.15) / 23;
     }
-  }, [look, calm, hasMedia, waiting, job, effectSpeed, effectStrength, viewport, size, gl, stage]);
+  }, [look, calm, hasMedia, waiting, busy, effectSpeed, effectStrength, viewport, size, gl, stage]);
+
+  // A running render gets one manually advanced frame to paint its initial state. Later invalidations
+  // are ignored until the job ends, leaving the engine alone with the graphics card.
+  const paint = useCallback(() => {
+    if (busy) {
+      if (!busyFramePainted.current) advance(performance.now(), false);
+      return;
+    }
+    busyFramePainted.current = false;
+    invalidate();
+  }, [busy, advance, invalidate]);
 
   // Switch active effect without dropping the previous one until the new lazy chunk mounts.
   useEffect(() => {
@@ -149,20 +161,25 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
         .map((slot) => slot.key === key ? { ...slot, role: "in", ready: true } : { ...slot, role: "out" });
     });
     setVersion((v) => v + 1);
-    invalidate();
-  }, [calm, invalidate]);
+    paint();
+  }, [calm, paint]);
 
   // Re-sync and force a redraw whenever visual inputs change (vital for calm / demand mode).
   useEffect(() => {
     syncEnv();
     setVersion((v) => v + 1);
-    invalidate();
-    const raf = requestAnimationFrame(() => invalidate());
+    paint();
+    if (busy) return;
+    const raf = requestAnimationFrame(paint);
     return () => cancelAnimationFrame(raf);
-  }, [syncEnv, invalidate, effectId]);
+  }, [syncEnv, paint, busy, effectId]);
 
   useFrame((_, delta) => {
     syncEnv();
+    if (busy) {
+      busyFramePainted.current = true;
+      return;
+    }
     const env = envRef.current;
     const rawStep = calm ? 0 : Math.min(delta, 0.05);
     env.rawStep = rawStep;
@@ -228,7 +245,7 @@ function SlowFrames({ rate }: { rate: number }) {
 export function Scene({ stage }: { stage: RefObject<HTMLElement | null> }) {
   const calm = useStore((s) => s.calm);
   const previewBusy = useStore((s) => s.preview.loading || s.scrubbing);
-  const busy = useRunningJob() !== null; // leave the graphics card to the engine
+  const busy = useStore((s) => s.jobs.some((job) => job.state === "running")); // leave the graphics card to the engine
   const working = useStore((s) => s.targetId !== null || s.viewing !== null) || busy;
   const [hidden, setHidden] = useState(document.hidden);
   useEffect(() => {
@@ -248,7 +265,7 @@ export function Scene({ stage }: { stage: RefObject<HTMLElement | null> }) {
     <div className="scene" aria-hidden>
       <Canvas
         dpr={busy ? 1 : [1, 1.5]}
-        frameloop={hidden ? "never" : "demand"}
+        frameloop={hidden || busy ? "never" : "demand"}
         camera={{ position: [0, 0, 30], fov: 40 }}
         gl={{ antialias: false, powerPreference: "low-power" }}
       >

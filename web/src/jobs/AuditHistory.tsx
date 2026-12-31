@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api } from "../api/client";
 import type { JobState, SwapAudit } from "../api/types";
 import { useStore } from "../store";
@@ -266,11 +266,24 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
 export function AuditHistory({ compact = false }: { compact?: boolean }) {
   const titleId = useId();
   const jobs = useStore((s) => s.jobs);
+  const running = jobs.some((job) => job.state === "running");
   const [records, setRecords] = useState<SwapAudit[]>([]);
   const [loading, setLoading] = useState(true);
   const [problem, setProblem] = useState("");
   const [finishedIds, setFinishedIds] = useState<string[]>(() => session.finished);
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => session.expanded);
+  const [visible, setVisible] = useState(() => !document.hidden);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    const updateVisibility = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", updateVisibility);
+    return () => {
+      mounted.current = false;
+      document.removeEventListener("visibilitychange", updateVisibility);
+    };
+  }, []);
 
   // Jobs that finish during this page visit. Their audits are opened and a refresh is asked for.
   useEffect(() => {
@@ -281,28 +294,35 @@ export function AuditHistory({ compact = false }: { compact?: boolean }) {
     setFinishedIds(session.finished);
   }, [jobs]);
 
-  // Load on arrival, every 10 seconds, and again shortly after each finish, in case the server saves late.
-  useEffect(() => {
-    let alive = true;
-    const refresh = () => api.swapAudits(25).then((value) => {
-      if (!alive) return;
+  const refresh = useCallback(() => api.swapAudits(25).then((value) => {
+      if (!mounted.current) return;
       setRecords(value);
       setProblem("");
       setLoading(false);
     }).catch((error: unknown) => {
-      if (!alive) return;
+      if (!mounted.current) return;
       setProblem(error instanceof Error ? error.message : String(error));
       setLoading(false);
-    });
-    void refresh();
+    }), []);
+
+  // Refresh on arrival and when returning to the foreground.
+  useEffect(() => {
+    if (visible) void refresh();
+  }, [refresh, visible]);
+
+  // The idle backstop stays off during renders and while hidden.
+  useEffect(() => {
+    if (!visible || running) return;
     const timer = window.setInterval(() => void refresh(), 10_000);
-    const soon = finishedIds.length ? window.setTimeout(() => void refresh(), 1500) : undefined;
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-      if (soon !== undefined) window.clearTimeout(soon);
-    };
-  }, [finishedIds.length]);
+    return () => window.clearInterval(timer);
+  }, [refresh, running, visible]);
+
+  // A terminal job transition asks for a fresh audit in case the server saves slightly later.
+  useEffect(() => {
+    if (!visible || !finishedIds.length) return;
+    const soon = window.setTimeout(() => void refresh(), 1500);
+    return () => window.clearTimeout(soon);
+  }, [finishedIds.length, refresh, visible]);
 
   const latest = useMemo(() => newestFinished(records, finishedIds), [records, finishedIds]);
   const latestId = latest?.id ?? null;
