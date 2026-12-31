@@ -95,7 +95,9 @@ class Store:
         try:
             settings_path = folder / "settings.json"
             found = read_json(settings_path, {})
-            if settings_path.is_file() and isinstance(found, dict) and "engine" not in found and tensorrt_ready():
+            # Fresh installs and older settings without an engine choice use the
+            # bundled faster engine when it is ready. Explicit saved choices stay.
+            if isinstance(found, dict) and "engine" not in found and tensorrt_ready():
                 found = {**found, "engine": "tensorrt"}
             # a file of before: its 2 threads were the default then, and are not now
             if isinstance(found, dict) and "version" not in found and found.get("threads") == 2:

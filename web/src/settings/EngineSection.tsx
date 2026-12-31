@@ -108,10 +108,10 @@ export function EngineSection() {
           <div className="set-card set-stack">
             <Segmented label="Processing engine" value={settings.engine} onChange={chooseEngine} options={[
               { value: "cuda", label: "CUDA", emoji: "🟢", hint: "Uses CUDA when an NVIDIA device is detected at startup; CPU is selected if no CUDA device is available." },
-              { value: "tensorrt", label: "TensorRT RTX", emoji: "⚡", hint: "Optional runtime for compatible ONNX models on supported NVIDIA RTX hardware." },
+              { value: "tensorrt", label: "TensorRT RTX", emoji: "⚡", hint: "Selected by default when installed; accelerates compatible ONNX models on supported NVIDIA RTX hardware." },
             ]} />
             <p className="set-hint" role="status">{engineLine(settings, installed)}</p>
-            <SettingInfo label="Processing engine" what="CUDA is the usual GPU path. TensorRT RTX is an optional runtime for compatible ONNX models; unsupported models use the base provider selected at startup (CUDA when detected, otherwise CPU)."
+            <SettingInfo label="Processing engine" what="TensorRT RTX is selected by default on first run when its package is ready. CUDA remains available; unsupported models use the base provider selected at startup (CUDA when detected, otherwise CPU)."
               benefits={["TensorRT RTX may improve throughput for some compatible models."]}
               tradeoffs={["Setup needs 1 GB free, and compiled model caches can use several more GB. First use can take longer while a model engine is built.", "This Recast build's default portable targets do not include RTX 20-series (Turing) GPUs.", "CLIP and DMDNet use separate PyTorch paths, not TensorRT RTX."]}
               note={<span>Compatibility depends on GPU generation and driver. Check NVIDIA's <a href="https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/getting-started/support-matrix.html" target="_blank" rel="noreferrer">TensorRT RTX support matrix</a>.</span>} />

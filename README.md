@@ -236,12 +236,11 @@ It costs next to no time and hardly changes the likeness; 0% turns it off.
 
 Models that are not part of the default settings are downloaded when they are first used.
 
-## Faster engine (TensorRT), optional
+## TensorRT RTX engine
 
-On an NVIDIA RTX card, Recast can run its models with TensorRT RTX instead of CUDA.
+On first launch, Recast selects TensorRT RTX when its package is ready. The Windows release includes the package. Saved engine choices are kept, and you can choose CUDA under **Settings**, **Engine** at any time. Compatible ONNX models can use TensorRT RTX on supported NVIDIA RTX hardware; unsupported models keep using the base provider.
 
-1. Open **Settings**, **Engine**, and press **Install faster engine**. It downloads about 0.2 GB from the official package index into `app/optional`, under NVIDIA's licence.
-2. Choose **TensorRT RTX** under *Processing engine* and restart Recast. The first start takes longer, because every model is prepared for your card once.
+Development builds without the package can install it from **Settings**, **Engine**. The first TensorRT start takes longer because Recast prepares model engines for the card and writes them to its data cache.
 
 Precision: **Mixed** (the default) uses half precision where the picture stays nearly the same, **FP32** keeps full precision, **FP16** uses half precision nearly everywhere.
 
