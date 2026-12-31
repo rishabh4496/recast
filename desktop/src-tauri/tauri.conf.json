@@ -17,8 +17,9 @@
         "minHeight": 640,
         "center": true,
         "resizable": true,
+        "dragDropEnabled": false,
         "backgroundColor": [11, 13, 18, 255],
-        "userAgent": "Mozilla/5.0 RecastDesktop/0.4.4"
+        "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0 RecastDesktop/0.4.4"
       }
     ],
     "security": {

@@ -5,7 +5,9 @@ mod launcher;
 
 use launcher::AppState;
 use std::sync::{Arc, Mutex};
+use tauri::webview::PageLoadEvent;
 use tauri::{Manager, RunEvent};
+use url::Url;
 
 fn main() {
     let (state, startup_receiver) = AppState::new();
@@ -13,6 +15,17 @@ fn main() {
 
     tauri::Builder::default()
         .manage(state)
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), PageLoadEvent::Finished) && is_splash_url(payload.url()) {
+                let scripts = webview
+                    .app_handle()
+                    .state::<AppState>()
+                    .splash_replay_scripts();
+                for script in scripts {
+                    let _ = webview.eval(&script);
+                }
+            }
+        })
         .setup(move |app| {
             let startup_receiver = receiver
                 .lock()
@@ -30,4 +43,10 @@ fn main() {
                 app.state::<AppState>().shutdown();
             }
         });
+}
+
+fn is_splash_url(url: &Url) -> bool {
+    let is_splash_origin = (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
+        || (url.scheme() == "tauri" && url.host_str() == Some("localhost"));
+    is_splash_origin && matches!(url.path(), "/" | "/index.html")
 }
