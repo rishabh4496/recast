@@ -6,6 +6,7 @@ import subprocess
 
 import cv2
 import numpy as np
+from roop.utilities import ffmpeg_executable
 
 from roop import frame_times
 
@@ -77,7 +78,7 @@ def _is_rotated(path):
 def _command(path, remaining, dimensions, seek, use_cuda):
     width, height = dimensions
     args = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+        ffmpeg_executable("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin",
         "-protocol_whitelist", "file,pipe", "-format_whitelist", _FORMATS,
     ]
     if use_cuda:

@@ -9,6 +9,9 @@ from PIL import Image
 from torchvision.transforms import Compose, Resize, CenterCrop, ToTensor, Normalize
 from tqdm import tqdm
 
+from roop.downloads import OfflineModeError, is_offline_mode
+from roop.utilities import models_dir
+
 from .model import build_model
 from .simple_tokenizer import SimpleTokenizer as _Tokenizer
 
@@ -36,6 +39,24 @@ _MODELS = {
 }
 
 
+def _default_download_root(model_filename: str = "ViT-B-16.pt") -> str:
+    override = os.environ.get("RECAST_CLIP_CACHE_DIR")
+    if override:
+        return os.path.abspath(override)
+    bundled = os.path.join(models_dir(), "CLIP")
+    if os.path.isfile(os.path.join(bundled, model_filename)) or is_offline_mode():
+        return bundled
+    return os.path.expanduser("~/.cache/clip")
+
+
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as model_file:
+        for chunk in iter(lambda: model_file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _download(url: str, root: str):
     os.makedirs(root, exist_ok=True)
     filename = os.path.basename(url)
@@ -47,10 +68,13 @@ def _download(url: str, root: str):
         raise RuntimeError(f"{download_target} exists and is not a regular file")
 
     if os.path.isfile(download_target):
-        if hashlib.sha256(open(download_target, "rb").read()).hexdigest() == expected_sha256:
+        if _file_sha256(download_target) == expected_sha256:
             return download_target
         else:
             warnings.warn(f"{download_target} exists, but the SHA256 checksum does not match; re-downloading the file")
+
+    if is_offline_mode():
+        raise OfflineModeError(f"Offline mode: CLIP model is missing or has an invalid checksum: {download_target}")
 
     with urllib.request.urlopen(url) as source, open(download_target, "wb") as output:
         with tqdm(total=int(source.info().get("Content-Length")), ncols=80, unit='iB', unit_scale=True, unit_divisor=1024) as loop:
@@ -62,7 +86,7 @@ def _download(url: str, root: str):
                 output.write(buffer)
                 loop.update(len(buffer))
 
-    if hashlib.sha256(open(download_target, "rb").read()).hexdigest() != expected_sha256:
+    if _file_sha256(download_target) != expected_sha256:
         raise RuntimeError("Model has been downloaded but the SHA256 checksum does not not match")
 
     return download_target
@@ -113,7 +137,7 @@ def load(name: str, device: Union[str, torch.device] = "cuda" if torch.cuda.is_a
         A torchvision transform that converts a PIL image into a tensor that the returned model can take as its input
     """
     if name in _MODELS:
-        model_path = _download(_MODELS[name], download_root or os.path.expanduser("~/.cache/clip"))
+        model_path = _download(_MODELS[name], download_root or _default_download_root(os.path.basename(_MODELS[name])))
     elif os.path.isfile(name):
         model_path = name
     else:

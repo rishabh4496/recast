@@ -71,7 +71,7 @@ def path_for(file, folder=None):
     """Resolve a known model filename without allowing it to leave the model folder."""
     if file not in URLS:
         raise KeyError(f'Unknown model file: {file}')
-    root = os.path.abspath(folder or MODELS_DIR)
+    root = os.path.abspath(folder or os.environ.get("RECAST_MODELS_DIR") or MODELS_DIR)
     path = os.path.abspath(os.path.join(root, file))
     if os.path.commonpath((root, path)) != root:
         raise ValueError('Model files must stay inside the models folder')

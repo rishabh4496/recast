@@ -10,7 +10,7 @@ _SAFE_DEMUXERS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
 _INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _SAFE_DEMUXERS]
 
 def run_ffmpeg(args: List[str], copy: bool = False) -> bool:
-    commands = ['ffmpeg', '-hide_banner']
+    commands = [util.ffmpeg_executable('ffmpeg'), '-hide_banner']
     if not copy:
         commands.extend(['-hwaccel', 'auto'])
     commands.extend(['-y', '-loglevel', roop.globals.log_level])
@@ -69,7 +69,7 @@ def create_gif_from_video(video_path: str, gif_path: str, target_fps: float = No
 def _probe(video: str, what: str, streams: str = '') -> list:
     """The values that ffprobe finds, as text."""
     try:
-        found = subprocess.run(['ffprobe', '-v', 'error', *_INPUT_OPTIONS, *(['-select_streams', streams] if streams else []), '-show_entries', what,
+        found = subprocess.run([util.ffmpeg_executable('ffprobe'), '-v', 'error', *_INPUT_OPTIONS, *(['-select_streams', streams] if streams else []), '-show_entries', what,
                                 '-of', 'default=nw=1:nk=1', video], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                creationflags=0x08000000 if os.name == 'nt' else 0)
         return found.stdout.decode(errors='replace').split()
@@ -90,7 +90,7 @@ def _cut_sound(video: str, track: int, spans: list, file) -> list:
     options that read it. Empty if the track cannot be read."""
     begin = spans[0][0]
     decoder = subprocess.Popen(
-        ['ffmpeg', '-v', 'error', *_INPUT_OPTIONS, '-ss', f'{begin:.6f}', '-i', video, '-t', f'{spans[-1][1] - begin:.6f}', '-map', f'0:a:{track}',
+        [util.ffmpeg_executable('ffmpeg'), '-v', 'error', *_INPUT_OPTIONS, '-ss', f'{begin:.6f}', '-i', video, '-t', f'{spans[-1][1] - begin:.6f}', '-map', f'0:a:{track}',
          '-af', 'aresample=async=1:first_pts=0', '-c:a', 'pcm_s16le', '-f', 'wav', '-'],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=0x08000000 if os.name == 'nt' else 0)
     with decoder:

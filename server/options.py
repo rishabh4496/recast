@@ -45,6 +45,30 @@ CODECS = {
 }
 
 
+def get_models_dir() -> str:
+    """Return the current model folder, honoring runtime overrides and test patches."""
+    return os.path.abspath(os.environ.get("RECAST_MODELS_DIR") or MODELS_DIR)
+
+
+def _truthy_environment(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def get_clip_cache_dir(models_dir=None) -> str:
+    """Resolve the cache that the CLIP loader will use for its model weights."""
+    override = os.environ.get("RECAST_CLIP_CACHE_DIR")
+    if override:
+        return os.path.abspath(override)
+    bundled = os.path.join(os.fspath(models_dir or get_models_dir()), "CLIP")
+    if os.path.isfile(os.path.join(bundled, "ViT-B-16.pt")) or _truthy_environment("RECAST_OFFLINE"):
+        return bundled
+    return os.path.expanduser("~/.cache/clip")
+
+
+def _clip_weights_required() -> bool:
+    return bool(os.environ.get("RECAST_CLIP_CACHE_DIR")) or _truthy_environment("RECAST_OFFLINE")
+
+
 class SwapOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -112,8 +136,14 @@ class SwapOptions(BaseModel):
 
 def catalogue():
     def models(table):
-        return [{"id": key, "installed": all(os.path.isfile(os.path.join(MODELS_DIR, f)) for f in files),
-                 "download_mb": size} for key, (_, files, size) in table.items()]
+        root = get_models_dir()
+        answer = []
+        for key, (_, files, size) in table.items():
+            installed = all(os.path.isfile(os.path.join(root, f)) for f in files)
+            if table is MASKS and key == "clip" and installed and _clip_weights_required():
+                installed = os.path.isfile(os.path.join(get_clip_cache_dir(root), "ViT-B-16.pt"))
+            answer.append({"id": key, "installed": installed, "download_mb": size})
+        return answer
     return {
         "defaults": SwapOptions().model_dump(),
         "schema": SwapOptions.model_json_schema()["properties"],

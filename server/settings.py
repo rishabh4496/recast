@@ -75,7 +75,8 @@ def read_json(path: Path, fallback):
 def tensorrt_ready() -> bool:
     """Return whether this checkout has a completed TensorRT RTX install."""
     root = Path(__file__).resolve().parent.parent
-    target = root / "app" / "optional" / "tensorrt-rtx"
+    package_dir = os.environ.get("RECAST_TRT_PACKAGE_DIR")
+    target = Path(os.path.abspath(package_dir)) if package_dir else root / "app" / "optional" / "tensorrt-rtx"
     try:
         from .setup import tensorrt_satisfied
         return tensorrt_satisfied(target)

@@ -61,9 +61,36 @@ class FaceSwapInsightFace():
         """A small weight inside inswapper_128.onnx. Parsing the full ~550MB file
         for it is slow, so it is kept in a file of its own."""
         cache_path = resolve_relative_path('../models/inswapper_128_emap.npy')
-        if not os.path.exists(cache_path):
-            np.save(cache_path, onnx.numpy_helper.to_array(onnx.load(model_path).graph.initializer[-1]))
-        return np.load(cache_path)
+        if os.path.isfile(cache_path):
+            return np.load(cache_path)
+        matrix = onnx.numpy_helper.to_array(onnx.load(model_path).graph.initializer[-1])
+
+        def save_cache(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            unfinished = path + '.part'
+            try:
+                with open(unfinished, 'wb') as cache_file:
+                    np.save(cache_file, matrix)
+                os.replace(unfinished, path)
+            except BaseException:
+                if os.path.exists(unfinished):
+                    os.remove(unfinished)
+                raise
+
+        try:
+            save_cache(cache_path)
+            return np.load(cache_path)
+        except OSError:
+            from roop.fast_models import _fast_models_dir
+
+            fallback = os.path.join(_fast_models_dir(), 'inswapper_128_emap.npy')
+            if os.path.isfile(fallback):
+                return np.load(fallback)
+            try:
+                save_cache(fallback)
+                return np.load(fallback)
+            except OSError:
+                return matrix
 
 
     def _latent(self, source_face):

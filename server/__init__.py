@@ -13,6 +13,10 @@ VERSION = "0.4.4"
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def is_standalone() -> bool:
+    return os.environ.get("RECAST_STANDALONE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def commit():
     """The commit this copy is on: short name, title and time. None when git cannot tell."""
     try:

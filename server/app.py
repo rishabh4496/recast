@@ -26,7 +26,7 @@ from python_multipart.multipart import parse_options_header
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
-from . import ROOT, VERSION, backup, commit, converter, data_folder, files, hdr, media, models, night, problems, projects, quality, remote
+from . import ROOT, VERSION, backup, commit, converter, data_folder, files, hdr, is_standalone, media, models, night, problems, projects, quality, remote
 from .audit import AuditStore
 from .context import Context
 from .captures import CaptureJobs
@@ -36,7 +36,7 @@ from .facesets import MAX_FSZ_BYTES, Facesets, clean_tags, read_about
 from .jobs import Job, JobQueue
 from .meters import GB, Meters
 from .media import MediaError
-from .options import MODELS_DIR, SwapOptions, catalogue
+from .options import SwapOptions, catalogue, get_models_dir
 from .faster import Faster
 from .settings import PresetData, Store
 from .unfinished import load, restore_all
@@ -522,6 +522,10 @@ def folder_size(folder):
 
 
 def create_app(engine=None, data_dir=None):
+    # App modules also call FFmpeg by its bare command name, including editor paths.
+    from roop.utilities import ensure_bundled_ffmpeg_on_path
+
+    ensure_bundled_ffmpeg_on_path()
     engine = engine or Engine()
     data = Path(data_dir) if data_dir else data_folder()
     uploads, work = data / "uploads", data / "jobs"
@@ -665,7 +669,10 @@ def create_app(engine=None, data_dir=None):
             release_target(target_id)
 
     def engine_info():
-        return {"state": engine.state, "message": engine.message, "provider": engine.provider}
+        from roop.downloads import is_offline_mode
+
+        return {"state": engine.state, "message": engine.message, "provider": engine.provider,
+                "standalone": is_standalone(), "offline": is_offline_mode()}
 
     def store(upload: UploadFile, max_bytes=None):
         """Save an upload under a name of our own; its real name is only a label."""
@@ -749,6 +756,11 @@ def create_app(engine=None, data_dir=None):
                 free, total = torch.cuda.mem_get_info()
                 info["gpu"] = {"name": torch.cuda.get_device_name(), "memory_used": total - free, "memory_total": total}
         return info
+
+    @app.get("/api/desktop/health")
+    def desktop_health():
+        return {"ok": True, "version": VERSION, "engine_state": engine.state,
+                "standalone": is_standalone(), "pid": os.getpid()}
 
     @app.get("/api/options")
     def options():
@@ -1855,11 +1867,11 @@ def create_app(engine=None, data_dir=None):
         results = result_files()
         return {"results": {"count": len(results), "bytes": sum(path.stat().st_size for path in results)},
                 "uploads": folder_size(uploads), "facesets": {**folder_size(data / "facesets"), "count": len(facesets.sets)},
-                "models": folder_size(MODELS_DIR), "free": shutil.disk_usage(data).free}
+                "models": folder_size(get_models_dir()), "free": shutil.disk_usage(data).free}
 
     @app.post("/api/open/{what}", status_code=204)
     def open_folder(what: Literal["results", "facesets", "models"]):
-        folder = {"results": saved.output, "facesets": data / "facesets", "models": Path(MODELS_DIR)}[what]
+        folder = {"results": saved.output, "facesets": data / "facesets", "models": Path(get_models_dir())}[what]
         if not hasattr(os, "startfile"):
             raise HTTPException(501, f"Open this folder yourself: {folder}")
         os.startfile(folder)

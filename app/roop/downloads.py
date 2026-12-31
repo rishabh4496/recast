@@ -13,6 +13,14 @@ class DownloadStopped(Exception):
     """A listener asked the current download to stop."""
 
 
+class OfflineModeError(OSError):
+    """A requested model is missing while network access is disabled."""
+
+
+def is_offline_mode() -> bool:
+    return os.environ.get("RECAST_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 download_listeners = []
 _download_locks = {}
 _download_locks_guard = threading.Lock()
@@ -53,6 +61,8 @@ def _download_file(url: str, destination: str) -> None:
     with _download_lock(destination):
         if os.path.isfile(destination):
             return
+        if is_offline_mode():
+            raise OfflineModeError(f"Offline mode: cannot download {os.path.basename(destination)}")
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         with _active_downloads_lock:
             _active_downloads.add(destination)

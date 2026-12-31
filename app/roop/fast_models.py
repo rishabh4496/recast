@@ -22,11 +22,38 @@ import numpy as np
 import onnxruntime
 import roop.globals
 from roop.gpen_graph import lean_gpen
-from roop.utilities import create_inference_session, resolve_relative_path
+from roop.utilities import create_inference_session, models_dir, resolve_relative_path
 
 # Raise this when a rewrite below changes, so old files are built again.
 _VERSION = 4
 _BUILD_LOCK = threading.Lock()
+
+
+def _data_fast_models_path() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    data = os.environ.get("RECAST_DATA") or os.path.join(root, "data")
+    return os.path.abspath(os.path.join(data, "fast_models"))
+
+
+def _data_fast_models_dir() -> str:
+    fallback = _data_fast_models_path()
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
+
+
+def _fast_models_dir(models_root=None) -> str:
+    """Return a writable cache folder, keeping generated graphs out of read-only installs."""
+    override = os.environ.get("RECAST_FAST_MODELS_DIR")
+    if override:
+        return os.path.abspath(override)
+    folder = os.path.join(os.path.abspath(models_root or models_dir()), "fast")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        if not os.access(folder, os.W_OK):
+            raise PermissionError(f"Fast model folder is not writable: {folder}")
+        return os.path.abspath(folder)
+    except OSError:
+        return _data_fast_models_dir()
 
 
 def open_model(name: str, sess_options=None, providers=None):
@@ -60,22 +87,39 @@ def _only_cuda(providers) -> bool:
 
 def _fast_file(original: str, name: str) -> str:
     info = os.stat(original)
-    folder = resolve_relative_path('../models/fast')
+    folder = _fast_models_dir()
     stem = os.path.splitext(name)[0]
-    # The size and date make a replaced model file count as a new one.
-    path = os.path.join(folder, f'{stem}.v{_VERSION}-{info.st_size:x}-{int(info.st_mtime):x}.onnx')
     with _BUILD_LOCK:
-        if not os.path.isfile(path):
-            import onnx
-            print(f'[fast_models] Preparing a faster {name}, this happens once...')
-            os.makedirs(folder, exist_ok=True)
-            for old in os.listdir(folder):
-                if old.startswith(f'{stem}.v'):
-                    os.remove(os.path.join(folder, old))
-            unfinished = path + '.part'
-            onnx.save(_REWRITES[name](onnx.load(original)), unfinished)
-            os.replace(unfinished, path)
-    return path
+        folders = [folder]
+        if not os.environ.get("RECAST_FAST_MODELS_DIR"):
+            fallback = _data_fast_models_path()
+            if os.path.abspath(fallback) != os.path.abspath(folder):
+                folders.append(fallback)
+        last_error = None
+        for cache_folder in folders:
+            # The size and date make a replaced model file count as a new one.
+            path = os.path.join(cache_folder, f'{stem}.v{_VERSION}-{info.st_size:x}-{int(info.st_mtime):x}.onnx')
+            if os.path.isfile(path):
+                return path
+            try:
+                import onnx
+                print(f'[fast_models] Preparing a faster {name}, this happens once...')
+                os.makedirs(cache_folder, exist_ok=True)
+                for old in os.listdir(cache_folder):
+                    if old.startswith(f'{stem}.v'):
+                        os.remove(os.path.join(cache_folder, old))
+                unfinished = path + '.part'
+                try:
+                    onnx.save(_REWRITES[name](onnx.load(original)), unfinished)
+                    os.replace(unfinished, path)
+                except BaseException:
+                    if os.path.exists(unfinished):
+                        os.remove(unfinished)
+                    raise
+                return path
+            except OSError as exc:
+                last_error = exc
+        raise last_error
 
 
 # ── graph rewrites ───────────────────────────────────────────────────────────

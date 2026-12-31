@@ -1,6 +1,7 @@
 import mimetypes
 import os
 import platform
+import shutil
 import ssl
 import threading
 import time
@@ -209,7 +210,69 @@ def is_video(video_path: str) -> bool:
     return False
 
 
+_APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ROOT_DIR = os.path.dirname(_APP_DIR)
+
+
+def models_dir() -> str:
+    """The model folder, relocated by the standalone launcher when configured."""
+    return os.path.abspath(os.environ.get("RECAST_MODELS_DIR") or os.path.join(_APP_DIR, "models"))
+
+
+def trt_package_dir() -> str:
+    """The TensorRT RTX package folder, relocated by standalone installs."""
+    return os.path.abspath(os.environ.get("RECAST_TRT_PACKAGE_DIR") or
+                           os.path.join(_APP_DIR, "optional", "tensorrt-rtx"))
+
+
+def _executable_names(name: str):
+    name = os.path.basename(name)
+    if os.name == "nt" and not name.lower().endswith(".exe"):
+        return (name + ".exe", name)
+    return (name,)
+
+
+def ffmpeg_executable(name: str = "ffmpeg") -> str:
+    """Find a bundled FFmpeg tool before consulting the system PATH."""
+    candidates = _executable_names(name)
+    folders = [os.environ.get("RECAST_FFMPEG_DIR"), os.path.join(_ROOT_DIR, "bin")]
+    for folder in folders:
+        if not folder:
+            continue
+        for candidate in candidates:
+            path = os.path.abspath(os.path.join(folder, candidate))
+            if os.path.isfile(path):
+                return path
+    return shutil.which(name) or name
+
+
+def ensure_bundled_ffmpeg_on_path():
+    """Make bundled FFmpeg discoverable by code that invokes its bare command name."""
+    folder = os.environ.get("RECAST_FFMPEG_DIR")
+    if not folder:
+        bundled = os.path.join(_ROOT_DIR, "bin")
+        if not any(os.path.isfile(os.path.join(bundled, name))
+                   for name in ("ffmpeg", "ffmpeg.exe")):
+            return None
+        folder = bundled
+    folder = os.path.abspath(folder)
+    path = os.environ.get("PATH", "")
+    parts = path.split(os.pathsep) if path else []
+    normalized = os.path.normcase(os.path.normpath(folder))
+    if not any(os.path.normcase(os.path.normpath(part)) == normalized for part in parts if part):
+        os.environ["PATH"] = folder + (os.pathsep + path if path else "")
+    return folder
+
+
 def resolve_relative_path(path: str) -> str:
+    normalized = path.replace("\\", "/")
+    if normalized == "../models" or normalized.startswith("../models/"):
+        remainder = normalized[len("../models"):].lstrip("/")
+        return os.path.abspath(os.path.join(models_dir(), remainder))
+    package = "../optional/tensorrt-rtx"
+    if normalized == package or normalized.startswith(package + "/"):
+        remainder = normalized[len(package):].lstrip("/")
+        return os.path.abspath(os.path.join(trt_package_dir(), remainder))
     return os.path.abspath(os.path.join(os.path.dirname(__file__), path))
 
 

@@ -20,6 +20,7 @@ import threading
 from typing import TYPE_CHECKING
 
 import numpy as np
+from roop.utilities import ffmpeg_executable
 
 if TYPE_CHECKING:
     from .splice_merge import EncoderSettings
@@ -28,7 +29,7 @@ PIPE = -1
 STDOUT = -2
 DEVNULL = -3
 
-FFMPEG_BINARY = "ffmpeg"
+FFMPEG_BINARY = ffmpeg_executable("ffmpeg")
 
 def quality_args(codec, quality, size=None):
     """NVIDIA's encoders silently ignore -crf; their equivalent is -cq.

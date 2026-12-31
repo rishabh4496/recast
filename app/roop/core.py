@@ -199,6 +199,8 @@ def pre_check() -> bool:
     if sys.version_info < (3, 9):
         update_status('Python version is not supported - please upgrade to 3.9 or higher.')
         return False
+
+    util.ensure_bundled_ffmpeg_on_path()
     
     # Only what the default settings need. Every other model is downloaded
     # when it is used for the first time, see roop/processors/.

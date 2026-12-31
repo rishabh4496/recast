@@ -13,6 +13,25 @@ import roop.globals
 note = "off"
 
 
+def trt_cache_dir(package_dir: str) -> str:
+    """Choose TensorRT's writable runtime cache, outside a read-only app bundle if needed."""
+    override = os.environ.get("RECAST_TRT_CACHE_DIR")
+    if override:
+        return os.path.abspath(override)
+    cache = os.path.join(package_dir, "cache")
+    try:
+        os.makedirs(cache, exist_ok=True)
+        if not os.access(cache, os.W_OK):
+            raise PermissionError(f"TensorRT cache is not writable: {cache}")
+        return os.path.abspath(cache)
+    except OSError:
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        data = os.environ.get("RECAST_DATA") or os.path.join(root, "data")
+        fallback = os.path.join(data, "trt-cache")
+        os.makedirs(fallback, exist_ok=True)
+        return os.path.abspath(fallback)
+
+
 def session(model_path, providers, make_plain, folder):
     """The session for one model: a faster one when it is ready, else make_plain()."""
     global note
@@ -35,7 +54,8 @@ def session(model_path, providers, make_plain, folder):
         precision = ("FP32" if model_name.startswith("inswapper_128")
                      else getattr(roop.globals, "tensorrt_precision", "MIXED"))
         pool_size = _pool_size(model_name)
-        cache_dir = os.path.join(package_dir, "cache")
+        cache_dir = trt_cache_dir(package_dir)
+        os.makedirs(cache_dir, exist_ok=True)
         stem = os.path.splitext(os.path.basename(model_path))[0]
         runtime_cache_path = os.path.join(cache_dir, f"{stem}.{precision.lower()}.rcache")
         fast = TensorRTSession(model_path, precision=precision, package_dir=package_dir,

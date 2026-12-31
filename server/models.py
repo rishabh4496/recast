@@ -12,6 +12,7 @@ from fastapi import HTTPException, Request
 
 # The engine adds app/ to the import path for its processor modules.
 from . import engine as engine_module
+from . import options as options_module
 from .options import ENHANCERS, MASKS, MODELS_DIR, SWAPPERS
 
 import roop.blend as blend
@@ -39,8 +40,9 @@ def _relative(file):
 
 
 class Models:
-    def __init__(self, ctx, models_dir=MODELS_DIR):
-        self.ctx, self.models_dir = ctx, Path(models_dir)
+    def __init__(self, ctx, models_dir=None):
+        self.ctx = ctx
+        self._models_dir_override = Path(models_dir) if models_dir is not None else None
         self.lock = threading.RLock()
         self.condition = threading.Condition(self.lock)
         self.waiting = deque()
@@ -55,6 +57,27 @@ class Models:
         self.snapshot = None
         self.download_listener = self._download_event
         self.build_listener = self._build_event
+
+    @property
+    def models_dir(self):
+        if self._models_dir_override is not None:
+            return self._models_dir_override
+        return Path(options_module.get_models_dir())
+
+    @models_dir.setter
+    def models_dir(self, value):
+        self._models_dir_override = Path(value)
+
+    def _fast_models_dir(self):
+        """Use the app's selected fast cache, including a writable relocated fallback."""
+        if self._models_dir_override is not None:
+            return self.models_dir / "fast"
+        try:
+            from roop.fast_models import _fast_models_dir
+
+            return Path(_fast_models_dir(self.models_dir))
+        except OSError:
+            return self.models_dir / "fast"
 
     def start(self):
         with self.condition:
@@ -97,7 +120,10 @@ class Models:
         kind, model_id = key
         if key == ("swappers", "hyperswap_zero"):
             return (self.models_dir / blend.FILE).is_file()
-        return all(path.is_file() for path in self._paths(key))
+        installed = all(path.is_file() for path in self._paths(key))
+        if key == ("masks", "clip") and installed and options_module._clip_weights_required():
+            installed = (Path(options_module.get_clip_cache_dir(self.models_dir)) / "ViT-B-16.pt").is_file()
+        return installed
 
     def _estimate(self, key):
         if self._installed(key):
@@ -125,6 +151,21 @@ class Models:
         def exists(file):
             return _relative(file).replace(os.sep, "/") in entries
 
+        fast_dir = self._fast_models_dir()
+        local_fast = root / "fast"
+        if fast_dir != local_fast and fast_dir.is_dir():
+            try:
+                for folder, _, files in os.walk(fast_dir):
+                    for filename in files:
+                        path = Path(folder, filename)
+                        try:
+                            stat = path.stat()
+                            name = (Path("fast") / path.relative_to(fast_dir)).as_posix()
+                            entries[name] = (stat.st_size, stat.st_mtime)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
         fast = [(name, size, mtime) for name, (size, mtime) in entries.items() if name.startswith("fast/")]
         fast_module = sys.modules.get("roop.fast_models")
         fast_version = None
@@ -461,7 +502,7 @@ class Models:
                 for target in targets:
                     self._remove(target)
                     stem = target.stem
-                    fast = self.models_dir / "fast"
+                    fast = self._fast_models_dir()
                     if fast.is_dir():
                         for copy in fast.glob(f"{stem}.v*.onnx"):
                             if FAST_FILE.fullmatch(copy.name):
@@ -494,7 +535,12 @@ class Models:
                     held.append(lock)
             snapshot = self._disk(force=True, held_locks=held)
             for name, _ in snapshot["leftovers"]:
-                self._remove(self.models_dir / Path(name))
+                target = Path(name)
+                if target.parts and target.parts[0] == "fast":
+                    target = self._fast_models_dir() / Path(*target.parts[1:])
+                else:
+                    target = self.models_dir / target
+                self._remove(target)
             self.snapshot_time = 0
             self._publish()
             return self.info(force=True)
