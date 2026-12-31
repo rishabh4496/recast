@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Result, Target } from "../api/types";
+import { isStandaloneMode, runtimeCopy } from "../standalone-copy";
 import { currentSelection, type Trim, useJobProgress, useStore, useTarget } from "../store";
 import { Button, Panel } from "../ui/ui";
 import { finalizingStatus, formatSwapTimeLeft, isFinalizingJob, newestUnfinishedFailure, useJobStale } from "./job-status";
@@ -114,6 +115,7 @@ function Running() {
   const job = useJobProgress(jobId);
   const stale = useJobStale(job);
   const connected = useStore((s) => s.connected);
+  const copy = runtimeCopy(useStore((s) => isStandaloneMode(s.engine)));
   const targets = useStore((s) => s.targets);
   const cancelJob = useStore((s) => s.cancelJob);
   const setPaused = useStore((s) => s.setPaused);
@@ -152,9 +154,9 @@ function Running() {
         </Button>
       </div>
       {!connected ? (
-        <p className="job-stale is-offline" role="status">Connection to Recast was lost. This is the last reported progress; the job may still be running in Pinokio.</p>
+        <p className="job-stale is-offline" role="status">{copy.connectionLost}</p>
       ) : stale ? (
-        <p className="job-stale" role="status">No job update has arrived for two minutes. Model loading or finalization can take longer; check Pinokio before stopping it.</p>
+        <p className="job-stale" role="status">{copy.jobStale}</p>
       ) : null}
       {!photos && <Button look="ghost" onClick={() => void setPaused(true, true)} disabled={stopping || Boolean(queueActionPending) || job.can_cancel === false}
         title={job.can_cancel === false ? "The running clip is finishing, so it cannot be stopped now." : "Stops this clip and pauses the queue. It can continue later from its saved frames."}>

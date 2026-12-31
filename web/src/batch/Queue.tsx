@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job } from "../api/types";
+import { isStandaloneMode, runtimeCopy } from "../standalone-copy";
 import { useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
 import { isVideoFileName } from "../convert/helpers";
@@ -23,6 +24,7 @@ export function Queue() {
   const jobs = useStore((s) => s.jobs);
   const queue = useStore((s) => s.queue);
   const connected = useStore((s) => s.connected);
+  const copy = runtimeCopy(useStore((s) => isStandaloneMode(s.engine)));
   const queueActionPending = useStore((s) => s.queueActionPending);
   const moveJob = useStore((s) => s.moveJob);
   const setPaused = useStore((s) => s.setPaused);
@@ -106,9 +108,9 @@ export function Queue() {
       {!queue.paused && running && <p className="bat-pause-help">After this clip: the running clip finishes first. Now: it stops at once, keeps its finished frames and goes on later.</p>}
       {(queue.paused || queueActionPending) && <p className="bat-pause-note" role="status">{pauseNote}</p>}
       {running && !connected ? (
-        <p className="bat-job-stale is-offline" role="status">Connection to Recast was lost. This is the last reported progress; the job may still be running in Pinokio.</p>
+        <p className="bat-job-stale is-offline" role="status">{copy.connectionLost}</p>
       ) : running && stale ? (
-        <p className="bat-job-stale" role="status">No job update has arrived for two minutes. Model loading or finalization can take longer; check Pinokio before stopping it.</p>
+        <p className="bat-job-stale" role="status">{copy.jobStale}</p>
       ) : null}
       <Overnight />
       {activeGroup && (

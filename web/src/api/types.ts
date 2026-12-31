@@ -1,5 +1,5 @@
 // Mirrors server/app.py and server/options.py.
-export type EngineInfo = { state: "starting" | "ready" | "error"; message: string; provider: string | null };
+export type EngineInfo = { state: "starting" | "ready" | "error"; message: string; provider: string | null; standalone?: boolean; offline?: boolean };
 export type Gpu = { name: string; memory_used: number; memory_total: number }; // bytes
 export type Status = { engine: EngineInfo; gpu: Gpu | null };
 
