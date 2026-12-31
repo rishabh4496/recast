@@ -15,6 +15,18 @@ class SettingsPerfTests(unittest.TestCase):
         self.assertEqual(AppSettings().engine, "cuda")
         self.assertEqual(AppSettings().threads, 3)
 
+    def test_fresh_settings_choose_ready_tensorrt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch("server.settings.tensorrt_ready", return_value=True):
+                settings = Store(Path(folder)).settings
+        self.assertEqual(settings.engine, "tensorrt")
+
+    def test_fresh_settings_keep_cuda_when_tensorrt_is_not_ready(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch("server.settings.tensorrt_ready", return_value=False):
+                settings = Store(Path(folder)).settings
+        self.assertEqual(settings.engine, "cuda")
+
     def test_legacy_settings_choose_ready_tensorrt(self):
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "settings.json").write_text(json.dumps({"threads": 4}), encoding="utf-8")
