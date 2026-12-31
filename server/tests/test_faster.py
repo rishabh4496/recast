@@ -15,7 +15,7 @@ from unittest import mock
 from pydantic import ValidationError
 
 from server.faster import Faster
-from server.settings import AppSettings
+from server.settings import AppSettings, tensorrt_ready
 from server.tests.test_api import ApiCase
 
 FASTER_FILE = Path(__file__).resolve().parent.parent.parent / "app/roop/faster.py"
@@ -201,7 +201,7 @@ class FasterRoutesTest(ApiCase):
     def test_settings_report_the_faster_engine(self):
         with mock.patch.object(Faster, "installed", return_value=False):    # it may really be installed here
             info = self.client.get("/api/settings").json()
-        self.assertEqual(info["engine"], "cuda")
+        self.assertEqual(info["engine"], "tensorrt" if tensorrt_ready() else "cuda")
         self.assertFalse(info["faster_installed"])
         self.assertFalse(info["faster_busy"])
         self.assertEqual(info["faster_note"], "off")

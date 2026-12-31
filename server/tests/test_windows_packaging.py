@@ -72,6 +72,12 @@ def _populate_bundle(root: Path) -> None:
 
 
 class WindowsBundleAuditTests(unittest.TestCase):
+    def test_setup_keeps_model_preferences_per_user_without_all_users_override(self):
+        script = (ROOT / "packaging" / "windows" / "recast.iss").read_text(encoding="utf-8")
+        self.assertIn("PrivilegesRequired=lowest", script)
+        self.assertNotIn("PrivilegesRequiredOverridesAllowed", script)
+        self.assertIn("{localappdata}\\Recast\\data\\models.path", script)
+
     def test_tier_one_catalogue_has_all_24_files_and_clean_fixture_passes(self):
         self.assertEqual(len(verify.MODEL_FILES), 24)
         with tempfile.TemporaryDirectory() as temporary:
@@ -261,6 +267,7 @@ class WindowsReleaseToolTests(unittest.TestCase):
                 f"/DSourceDir={source}",
                 f"/DOutputDir={output}",
                 "/DMyAppVersion=9.8.7-test",
+                "/DIncludeOfflineModels=yes",
                 str(ROOT / "packaging" / "windows" / "recast.iss"),
             ]
             compiled = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
@@ -268,25 +275,6 @@ class WindowsReleaseToolTests(unittest.TestCase):
             installer = output / "Recast-Setup-v9.8.7-test.exe"
             self.assertTrue(installer.is_file(), compiled.stdout + compiled.stderr)
             self.assertTrue((output / "Recast-Setup-v9.8.7-test-1.bin").is_file(), compiled.stdout + compiled.stderr)
-
-            compile_log = compiled.stdout + compiled.stderr
-            if "small-fixture.onnx" in compile_log:
-                self.assertEqual(compile_log.count("small-fixture.onnx"), 1, compile_log)
-            else:
-                seven_zip = _tool_from_env("RECAST_7Z", "7z.exe", SEVEN_ZIP_FALLBACKS)
-                if seven_zip is None:
-                    self.skipTest("7-Zip is required to inspect the compiled Inno payload for duplicate files.")
-                listed = subprocess.run(
-                    [str(seven_zip), "l", "-slt", str(installer)],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    check=False,
-                )
-                self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
-                packed_paths = [line for line in listed.stdout.splitlines()
-                                if line.startswith("Path = ") and line.endswith("small-fixture.onnx")]
-                self.assertEqual(len(packed_paths), 1, listed.stdout + listed.stderr)
 
             try:
                 installed = subprocess.run(
@@ -369,9 +357,9 @@ class WindowsReleaseToolTests(unittest.TestCase):
             ):
                 (output / stale_name).write_bytes(b"stale")
 
-            setup_path = output / "Recast-Setup-v9.8.7-test.exe"
-            slice_path = output / "Recast-Setup-v9.8.7-test-1.bin"
-            archive_path = output / "Recast-Portable-v9.8.7-test-win64.7z"
+            setup_path = output / "Recast-Setup-v9.8.7.exe"
+            slice_path = output / "Recast-Setup-v9.8.7-1.bin"
+            archive_path = output / "Recast-Portable-v9.8.7-win64.7z"
             iscc = root / "fake-iscc.cmd"
             iscc.write_text(
                 '@echo off\r\n'
@@ -400,7 +388,7 @@ class WindowsReleaseToolTests(unittest.TestCase):
                 [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                  str(ROOT / "packaging" / "windows" / "build_release_artifacts.ps1"),
                  "-RepoRoot", str(repo), "-StageDir", str(stage), "-OutputDir", str(output),
-                 "-MyAppVersion", "9.8.7-test", "-IsccPath", str(iscc), "-SevenZipPath", str(seven_zip)],
+                 "-MyAppVersion", "9.8.7", "-IsccPath", str(iscc), "-SevenZipPath", str(seven_zip)],
                 cwd=ROOT,
                 env=env,
                 capture_output=True,

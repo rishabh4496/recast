@@ -239,6 +239,16 @@ export type BackupOutcome = { added: string[]; replaced: string[]; skipped: stri
 export type BackupResult = { parts: Partial<Record<BackupPart, BackupOutcome>>; notes: string[] };
 export type Commit = { hash: string; date: string; title: string };
 export type About = { version: string; commit: Commit | null; python: string; torch: string | null; onnxruntime: string | null; provider: string | null };
+export type UpdateOffer = {
+  available: true; version: string; method: "patch" | "full"; size: number;
+  release_url: string; notes: string;
+};
+export type UpdateStatus = {
+  configured: boolean;
+  current_version: string;
+  update: UpdateOffer | null;
+  download: { state: "idle" | "downloading" | "ready" | "error"; done: number; total: number; filename: string | null; message: string | null };
+};
 
 /** A stretch of a file in an edit. Order: turn (clockwise), mirror and flip, crop (shares of the turned picture), speed. */
 export type EditPart = {

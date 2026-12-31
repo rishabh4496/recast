@@ -1,6 +1,7 @@
 """Recast's HTTP and WebSocket API. Everything lives under /api."""
 import asyncio
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -40,6 +41,7 @@ from .options import SwapOptions, catalogue, get_models_dir
 from .faster import Faster
 from .settings import PresetData, Store
 from .unfinished import load, restore_all
+from .updates import UpdateError, UpdateManager
 
 MAX_PICTURE = 100 * 1024 * 1024
 MAX_EDITOR_SOUNDS = 20
@@ -516,9 +518,30 @@ class CaptureAngles(FoundFace):
     max_frames: Annotated[int, Field(ge=5, le=48)] = 24
 
 
+class UpdateToken(BaseModel):
+    token: Annotated[str, Field(min_length=20, max_length=500)]
+
+
 def folder_size(folder):
     files = [f.stat().st_size for f in Path(folder).rglob("*") if f.is_file()] if Path(folder).is_dir() else []
     return {"count": len(files), "bytes": sum(files)}
+
+
+INITIAL_MODEL_PACKS = {
+    "swappers/inswapper": ("swappers", "inswapper"),
+    "swappers/alphaface": ("swappers", "alphaface"),
+    "enhancers/gfpgan": ("enhancers", "gfpgan"),
+    "enhancers/codeformer": ("enhancers", "codeformer"),
+    "enhancers/restoreformer": ("enhancers", "restoreformer"),
+    "enhancers/dmdnet": ("enhancers", "dmdnet"),
+    "masks/clip": ("masks", "clip"),
+}
+
+
+def parse_initial_model_picks(value):
+    """Accept only optional model packs the Windows installer exposes."""
+    return [INITIAL_MODEL_PACKS[item.strip()] for item in value.split(",")
+            if item.strip() in INITIAL_MODEL_PACKS]
 
 
 def create_app(engine=None, data_dir=None):
@@ -531,6 +554,8 @@ def create_app(engine=None, data_dir=None):
     uploads, work = data / "uploads", data / "jobs"
     saved, facesets = Store(data), Facesets(data / "facesets", engine)
     audit_store = AuditStore(data / "job-audits")
+    portable_mode = os.environ.get("RECAST_PORTABLE", "").strip().lower() in {"1", "true", "yes", "on"}
+    updates = UpdateManager(data, VERSION, allow_patch=not portable_mode)
     installer = Faster()
     hub, sources, targets, sounds = Hub(), {}, {}, {}
     capture_jobs = CaptureJobs()
@@ -617,6 +642,16 @@ def create_app(engine=None, data_dir=None):
                 engine.start()
             except Exception:
                 traceback.print_exc()
+            # The installer writes only explicitly selected optional model
+            # packs here. Download them after the startup model check so the
+            # user-selected packs cannot race the default engine bootstrap.
+            manager = getattr(app.state, "models", None)
+            if manager is not None:
+                for key in parse_initial_model_picks(os.environ.get("RECAST_INITIAL_MODEL_PICKS", "")):
+                    try:
+                        manager.enqueue(key)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Could not queue selected model pack %s", key)
             hub.publish({"type": "engine", "engine": engine_info()})
         threading.Thread(target=start, name="engine-start", daemon=True).start()
         yield
@@ -1887,6 +1922,53 @@ def create_app(engine=None, data_dir=None):
                 return None
         return {"version": VERSION, "commit": running_commit, "python": sys.version.split()[0], "torch": version("torch"),
                 "onnxruntime": version("onnxruntime-gpu") or version("onnxruntime"), "provider": engine.provider}
+
+    @app.get("/api/updates")
+    def update_status():
+        try:
+            return updates.status()
+        except UpdateError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/updates/token")
+    def update_token(body: UpdateToken):
+        try:
+            return updates.save_token(body.token)
+        except UpdateError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete("/api/updates/token")
+    def delete_update_token():
+        try:
+            return updates.delete_token()
+        except UpdateError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/updates/check")
+    def check_updates():
+        try:
+            return updates.check()
+        except UpdateError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+    @app.post("/api/updates/download")
+    def download_update():
+        try:
+            return updates.start_download()
+        except UpdateError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/updates/install")
+    def install_update():
+        if not engine.lock.acquire(blocking=False):
+            raise HTTPException(409, "Finish the current swap before installing a Recast update.")
+        try:
+            try:
+                return updates.launch_installer()
+            except UpdateError as exc:
+                raise HTTPException(409, str(exc)) from exc
+        finally:
+            engine.lock.release()
 
     # ── live events ──────────────────────────────────────────────────────────
     @app.websocket("/api/events")

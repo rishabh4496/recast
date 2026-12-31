@@ -3,9 +3,10 @@ param(
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$StageDir = "",
     [string]$OutputDir = "",
-    [string]$MyAppVersion = "0.4.4",
+    [string]$MyAppVersion = "0.4.5",
     [string]$IsccPath = "",
-    [string]$SevenZipPath = ""
+    [string]$SevenZipPath = "",
+    [switch]$IncludeOfflineModels
 )
 
 Set-StrictMode -Version Latest
@@ -16,11 +17,21 @@ if (-not $OutputDir) { $OutputDir = Join-Path $RepoRoot "packaging\dist-win" }
 $StageDir = [IO.Path]::GetFullPath($StageDir)
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
 $SourceDir = Join-Path $StageDir "Recast"
+$CoreSourceWorkspace = Join-Path ([IO.Path]::GetPathRoot($RepoRoot)) ("rcb-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+$CoreInstallerSourceDir = Join-Path $CoreSourceWorkspace "Recast"
 $InstallerScript = Join-Path $PSScriptRoot "recast.iss"
 $maxReleaseBytes = [long]2000000000
 $localAppData = [Environment]::GetFolderPath("LocalApplicationData")
 $programFiles = [Environment]::GetFolderPath("ProgramFiles")
 $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+
+function Get-RelativePath([string]$Base, [string]$Path) {
+    $baseFull = [IO.Path]::GetFullPath($Base).TrimEnd('\') + '\'
+    $pathFull = [IO.Path]::GetFullPath($Path)
+    $baseUri = New-Object System.Uri($baseFull)
+    $pathUri = New-Object System.Uri($pathFull)
+    return [Uri]::UnescapeDataString($baseUri.MakeRelativeUri($pathUri).ToString()).Replace('/', '\')
+}
 
 if (-not $IsccPath) {
     $isccCommand = Get-Command ISCC.exe -ErrorAction SilentlyContinue
@@ -57,6 +68,36 @@ Get-ChildItem -LiteralPath $OutputDir -File | Where-Object {
     $_.Name -in @("SHA256SUMS.txt", "RELEASE_MANIFEST.json")
 } | Remove-Item -Force
 
+$InstallerSourceDir = $SourceDir
+if (-not $IncludeOfflineModels) {
+    New-Item -ItemType Directory -Force -Path $CoreInstallerSourceDir | Out-Null
+    foreach ($file in Get-ChildItem -LiteralPath $SourceDir -File -Recurse -Force) {
+        $relative = Get-RelativePath $SourceDir $file.FullName
+        if ($relative -match '^app[\\/]models([\\/]|$)') { continue }
+        if ($relative -match '(^|[\\/])__pycache__([\\/]|$)' -or $relative -match '[.]pyc$') { continue }
+        $destination = Join-Path $CoreInstallerSourceDir $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        try {
+            New-Item -ItemType HardLink -Path $destination -Target $file.FullName -ErrorAction Stop | Out-Null
+        } catch {
+            Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
+        }
+    }
+    $InstallerSourceDir = $CoreInstallerSourceDir
+    $modelDirectory = Join-Path $InstallerSourceDir "app\models"
+    if (Test-Path -LiteralPath $modelDirectory) {
+        $includedModelFiles = @(Get-ChildItem -LiteralPath $modelDirectory -File -Recurse -Force)
+        if ($includedModelFiles.Count -gt 0) {
+            throw "Compact installer source unexpectedly contains $($includedModelFiles.Count) model files."
+        }
+    }
+    $cacheDirectories = @(Get-ChildItem -LiteralPath $InstallerSourceDir -Directory -Recurse -Force -Filter "__pycache__")
+    $bytecodeFiles = @(Get-ChildItem -LiteralPath $InstallerSourceDir -File -Recurse -Force -Filter "*.pyc")
+    if ($cacheDirectories.Count -gt 0 -or $bytecodeFiles.Count -gt 0) {
+        throw "Compact installer source contains Python bytecode ($($cacheDirectories.Count) cache folders, $($bytecodeFiles.Count) files)."
+    }
+}
+
 $portableMarker = Join-Path $SourceDir "portable.marker"
 # Ensure prior smoke tests never leave machine-specific bytecode in the release artifacts.
 Get-ChildItem -LiteralPath $SourceDir -Directory -Recurse -Force -Filter "__pycache__" -ErrorAction SilentlyContinue |
@@ -75,13 +116,17 @@ if (Test-Path -LiteralPath $portableMarker) {
 }
 
 $isccArgs = @(
-    "/DSourceDir=$SourceDir",
+    "/DSourceDir=$InstallerSourceDir",
     "/DOutputDir=$OutputDir",
     "/DMyAppVersion=$MyAppVersion",
+    "/DIncludeOfflineModels=$(if ($IncludeOfflineModels) { 'yes' } else { 'no' })",
     $InstallerScript
 )
 & $IsccPath @isccArgs
 if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
+if (-not $IncludeOfflineModels) {
+    Remove-Item -LiteralPath $CoreSourceWorkspace -Recurse -Force
+}
 
 $portableArchive = Join-Path $OutputDir "Recast-Portable-v$MyAppVersion-win64.7z"
 try {
@@ -107,7 +152,10 @@ foreach ($metadataName in @("SHA256SUMS.txt", "RELEASE_MANIFEST.json")) {
     $metadataPath = Join-Path $OutputDir $metadataName
     if (Test-Path -LiteralPath $metadataPath) { Remove-Item -LiteralPath $metadataPath -Force }
 }
-$releaseFiles = @(Get-ChildItem -LiteralPath $OutputDir -File | Sort-Object Name)
+$releaseNamePattern = '^Recast-(?:Setup-v\d+(?:\.\d+){1,3}(?:-\d+)?\.(?:exe|bin)|Patch-v\d+(?:\.\d+){1,3}-from-v\d+(?:\.\d+){1,3}(?:-\d+)?\.(?:exe|bin)|Portable-v\d+(?:\.\d+){1,3}-win64\.7z\.\d{3})$'
+$releaseFiles = @(Get-ChildItem -LiteralPath $OutputDir -File | Where-Object {
+    $_.Name -eq "recast.apk" -or $_.Name -match $releaseNamePattern
+} | Sort-Object Name)
 if (-not $releaseFiles) { throw "No release artifacts were produced in $OutputDir." }
 foreach ($file in $releaseFiles) {
     if ($file.Length -ge $maxReleaseBytes) {
@@ -142,4 +190,4 @@ foreach ($file in Get-ChildItem -LiteralPath $OutputDir -File) {
         throw "Release asset $($file.Name) is $($file.Length) bytes; each asset must be strictly smaller than $maxReleaseBytes bytes."
     }
 }
-Write-Host "Release artifacts and checksums written to $OutputDir"
+Write-Host "Core installer (no bundled model weights), portable offline bundle, and checksums written to $OutputDir"

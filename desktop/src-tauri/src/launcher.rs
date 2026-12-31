@@ -39,8 +39,10 @@ pub struct RuntimePaths {
     pub install_root: PathBuf,
     pub python: PathBuf,
     pub data_dir: PathBuf,
+    pub models_dir: PathBuf,
     pub trt_cache_dir: PathBuf,
     pub fast_models_dir: PathBuf,
+    pub portable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -187,6 +189,7 @@ pub fn resolve_runtime_paths(
             .join("Recast")
     };
     let data_dir = base.join("data");
+    let models_dir = resolve_models_dir(install_root, &data_dir, portable)?;
     let trt_cache_dir = data_dir.join("trt-cache");
     let fast_models_dir = data_dir.join("fast_models");
 
@@ -194,9 +197,73 @@ pub fn resolve_runtime_paths(
         install_root: install_root.to_path_buf(),
         python,
         data_dir,
+        models_dir,
         trt_cache_dir,
         fast_models_dir,
+        portable,
     })
+}
+
+/// Reads the installer's durable model location. Older installed bundles used
+/// `{install_root}/app/models`; preserve that folder on upgrade when it has
+/// files. New installs keep models in LocalAppData so uninstalling/upgrading
+/// the application cannot remove user-downloaded weights.
+fn resolve_models_dir(install_root: &Path, data_dir: &Path, portable: bool) -> io::Result<PathBuf> {
+    for configured in [data_dir.join("models.path"), install_root.join("models.path")] {
+        if !configured.is_file() {
+            continue;
+        }
+        let value = fs::read_to_string(&configured)?;
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("model storage path is empty in {}", configured.display()),
+            ));
+        }
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("model storage path is not absolute in {}", configured.display()),
+            ));
+        }
+        return Ok(path);
+    }
+
+    let legacy = install_root.join("app").join("models");
+    let legacy_has_models = legacy.is_dir()
+        && fs::read_dir(&legacy)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+    if portable || legacy_has_models {
+        Ok(legacy)
+    } else {
+        Ok(data_dir.join("models"))
+    }
+}
+
+fn read_initial_model_picks(data_dir: &Path) -> io::Result<Vec<String>> {
+    const ALLOWED: &[&str] = &[
+        "swappers/inswapper",
+        "swappers/alphaface",
+        "enhancers/gfpgan",
+        "enhancers/codeformer",
+        "enhancers/restoreformer",
+        "enhancers/dmdnet",
+        "masks/clip",
+    ];
+    let path = data_dir.join("initial-model-picks.txt");
+    let Ok(contents) = fs::read_to_string(path) else {
+        return Ok(Vec::new());
+    };
+    let picks = contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| ALLOWED.contains(line))
+        .map(str::to_owned)
+        .collect();
+    Ok(picks)
 }
 
 fn current_runtime_paths() -> io::Result<RuntimePaths> {
@@ -206,7 +273,15 @@ fn current_runtime_paths() -> io::Result<RuntimePaths> {
     let portable_override = std::env::var("RECAST_PORTABLE")
         .map(|value| truthy(&value))
         .unwrap_or(false);
-    resolve_runtime_paths(&root, local_app_data.as_deref(), portable_override)
+    let mut paths = resolve_runtime_paths(&root, local_app_data.as_deref(), portable_override)?;
+    // An explicit process-level override remains useful for development and
+    // support diagnostics; normal installed builds use the installer file.
+    if let Some(override_path) = std::env::var_os("RECAST_MODELS_DIR") {
+        if !override_path.is_empty() {
+            paths.models_dir = PathBuf::from(override_path);
+        }
+    }
+    Ok(paths)
 }
 
 fn ensure_writable_paths(paths: &RuntimePaths) -> io::Result<()> {
@@ -230,7 +305,10 @@ where
         "RECAST_OFFLINE",
     ];
     let mut environment = HashMap::new();
-    let mut allow_online = false;
+    let mut allow_online = paths
+        .install_root
+        .join("allow-model-downloads.marker")
+        .is_file();
     for (key, value) in inherited {
         let normalized = key.to_string_lossy().to_ascii_uppercase();
         if normalized == "RECAST_ALLOW_ONLINE" {
@@ -245,10 +323,18 @@ where
     set_env(&mut environment, "PYTHONNOUSERSITE", "1");
     set_env(&mut environment, "PYTHONUTF8", "1");
     set_env(&mut environment, "RECAST_STANDALONE", "1");
+    set_env(
+        &mut environment,
+        "RECAST_PORTABLE",
+        if paths.portable { "1" } else { "0" },
+    );
     set_env(&mut environment, "RECAST_TERMINAL", "plain");
     set_env(&mut environment, "NO_ALBUMENTATIONS_UPDATE", "1");
     set_env(&mut environment, "HF_HUB_OFFLINE", "1");
     set_env(&mut environment, "TRANSFORMERS_OFFLINE", "1");
+    if let Ok(picks) = read_initial_model_picks(&paths.data_dir) {
+        set_env(&mut environment, "RECAST_INITIAL_MODEL_PICKS", picks.join(","));
+    }
     if !allow_online {
         set_env(&mut environment, "RECAST_OFFLINE", "1");
     }
@@ -256,7 +342,7 @@ where
     set_env(
         &mut environment,
         "RECAST_MODELS_DIR",
-        root.join("app").join("models").as_os_str(),
+        paths.models_dir.as_os_str(),
     );
     set_env(
         &mut environment,
@@ -266,7 +352,7 @@ where
     set_env(
         &mut environment,
         "RECAST_CLIP_CACHE_DIR",
-        root.join("app").join("models").join("CLIP").as_os_str(),
+        paths.models_dir.join("CLIP").as_os_str(),
     );
     set_env(
         &mut environment,
@@ -381,7 +467,7 @@ fn get_http_response(port: u16, path: &str, timeout: Duration) -> Option<HttpRes
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 RecastDesktop/0.4.4\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 RecastDesktop/0.4.5\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = Vec::new();
@@ -1018,7 +1104,7 @@ fn bring_existing_window_forward(preferred_pid: Option<u32>) -> bool {
 mod tests {
     use super::{
         build_child_environment, find_free_port, instance_mutex_name, probe_backend,
-        resolve_install_root, resolve_runtime_paths, truthy,
+        read_initial_model_picks, resolve_install_root, resolve_runtime_paths, truthy,
     };
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
@@ -1068,7 +1154,9 @@ mod tests {
         let installed =
             resolve_runtime_paths(root.path(), Some(local.path()), false).expect("installed paths");
         assert_eq!(installed.python, python);
+        assert!(!installed.portable);
         assert_eq!(installed.data_dir, local.path().join("Recast/data"));
+        assert_eq!(installed.models_dir, local.path().join("Recast/data/models"));
         assert_eq!(
             installed.trt_cache_dir,
             local.path().join("Recast/data/trt-cache")
@@ -1082,6 +1170,8 @@ mod tests {
         let portable =
             resolve_runtime_paths(root.path(), Some(local.path()), false).expect("portable paths");
         assert_eq!(portable.data_dir, root.path().join("data"));
+        assert!(portable.portable);
+        assert_eq!(portable.models_dir, root.path().join("app/models"));
         assert_eq!(portable.trt_cache_dir, root.path().join("data/trt-cache"));
         assert_eq!(
             portable.fast_models_dir,
@@ -1092,6 +1182,77 @@ mod tests {
         let forced_portable =
             resolve_runtime_paths(root.path(), None, true).expect("RECAST_PORTABLE paths");
         assert_eq!(forced_portable.data_dir, root.path().join("data"));
+    }
+
+    #[test]
+    fn installer_model_location_is_absolute_and_survives_upgrade_path_resolution() {
+        let root = tempdir().expect("install root");
+        let local = tempdir().expect("local app data");
+        let paths = test_runtime_paths(root.path(), local.path(), false);
+        assert_eq!(paths.models_dir, local.path().join("Recast/data/models"));
+
+        let selected = tempdir().expect("selected model folder");
+        fs::write(
+            root.path().join("models.path"),
+            format!("{}\r\n", selected.path().display()),
+        )
+        .expect("installer writes selected location");
+
+        let per_user = tempdir().expect("per-user selected model folder");
+        fs::create_dir_all(local.path().join("Recast/data")).expect("per-user app data");
+        fs::write(
+            local.path().join("Recast/data/models.path"),
+            format!("{}\r\n", per_user.path().display()),
+        )
+        .expect("installer writes per-user location");
+        let user_paths = resolve_runtime_paths(root.path(), Some(local.path()), false)
+            .expect("per-user model location remains selected");
+        assert_eq!(user_paths.models_dir, per_user.path());
+
+        fs::remove_file(local.path().join("Recast/data/models.path"))
+            .expect("remove per-user config to test legacy app config");
+        let upgraded = resolve_runtime_paths(root.path(), Some(local.path()), false)
+            .expect("legacy app-root model location remains supported");
+        assert_eq!(upgraded.models_dir, selected.path());
+
+        fs::write(root.path().join("models.path"), "relative\\models\n")
+            .expect("write invalid relative location");
+        assert_eq!(
+            resolve_runtime_paths(root.path(), Some(local.path()), false)
+                .expect_err("relative model paths must be rejected")
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn upgrades_without_installer_config_preserve_legacy_model_folder() {
+        let root = tempdir().expect("install root");
+        let local = tempdir().expect("local app data");
+        let python = root.path().join("runtime/python/python.exe");
+        fs::create_dir_all(python.parent().unwrap()).expect("runtime folder");
+        fs::write(&python, "").expect("runtime fixture");
+        let legacy_model = root.path().join("app/models/buffalo_l/det_10g.onnx");
+        fs::create_dir_all(legacy_model.parent().unwrap()).expect("legacy model folder");
+        fs::write(&legacy_model, b"existing model").expect("legacy model fixture");
+
+        let paths = resolve_runtime_paths(root.path(), Some(local.path()), false)
+            .expect("legacy install path");
+        assert_eq!(paths.models_dir, root.path().join("app/models"));
+    }
+
+    #[test]
+    fn initial_model_picks_only_accept_known_optional_model_ids() {
+        let data = tempdir().expect("data folder");
+        fs::write(
+            data.path().join("initial-model-picks.txt"),
+            "swappers/inswapper\n../outside\nenhancers/dmdnet\nunknown/model\n",
+        )
+        .expect("write selections");
+        assert_eq!(
+            read_initial_model_picks(data.path()).expect("read picks"),
+            ["swappers/inswapper", "enhancers/dmdnet"]
+        );
     }
 
     #[test]
@@ -1181,6 +1342,17 @@ mod tests {
             &paths,
             [(OsString::from("RECAST_ALLOW_ONLINE"), OsString::from("yes"))],
         );
+        assert!(!environment.contains_key(OsStr::new("RECAST_OFFLINE")));
+    }
+
+    #[test]
+    fn installer_marker_allows_model_downloads_without_inherited_environment() {
+        let root = tempdir().expect("temp root");
+        let local = tempdir().expect("local app data");
+        let paths = test_runtime_paths(root.path(), local.path(), true);
+        fs::write(root.path().join("allow-model-downloads.marker"), "1")
+            .expect("installer marker");
+        let environment = build_child_environment(&paths, std::iter::empty());
         assert!(!environment.contains_key(OsStr::new("RECAST_OFFLINE")));
     }
 

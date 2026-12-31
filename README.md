@@ -37,6 +37,10 @@ still takes, the jobs that wait, the graphics card, and downloads. Click into th
 Set `RECAST_TERMINAL=plain` for simple lines instead. Everything that is left out of the picture is in
 `data/logs/details.log`, and what an install or update printed is in `data/logs/setup.log`.
 
+### Stand-alone Windows app
+
+The GitHub release includes a Windows setup package that lets you choose where model files live and which optional model packs to queue. The compact setup leaves model weights out of its download; standard models are fetched on first launch and all skipped packs remain available in **Settings → Models**. See [Windows installation and updates](docs/windows-installation-and-updates.md) for model folder behavior and the private-repository update setup.
+
 ### By hand
 
 Needs Python 3.12, Node 22 or newer, and ffmpeg.

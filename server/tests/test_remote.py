@@ -36,6 +36,18 @@ class PhoneCase(ApiCase):
     def test_models_route_is_statically_allowed_for_phones(self):
         self.assertIn(("GET", r"/api/models"), PHONE_PATHS)
 
+    def test_private_github_update_routes_are_not_exposed_to_phones(self):
+        for method, path in (
+            ("GET", "/api/updates"),
+            ("POST", "/api/updates/token"),
+            ("DELETE", "/api/updates/token"),
+            ("POST", "/api/updates/check"),
+            ("POST", "/api/updates/download"),
+            ("POST", "/api/updates/install"),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assertFalse(phone_route_allowed(method, path))
+
     def test_capture_and_audit_routes_are_allowed_for_phones(self):
         self.assertTrue(phone_route_allowed("POST", "/api/facesets/set-1/capture-angles"))
         self.assertTrue(phone_route_allowed("GET", "/api/facesets/set-1/capture-angles/job-1"))

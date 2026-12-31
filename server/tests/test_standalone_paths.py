@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from server import options
-from server.app import create_app
+from server.app import create_app, parse_initial_model_picks
 from server.engine import Engine
 from server.models import Models, add_routes
 from server.settings import tensorrt_ready
@@ -48,6 +48,12 @@ class StandalonePathTests(unittest.TestCase):
                 os.environ.pop("RECAST_CLIP_CACHE_DIR", None)
                 self.assertEqual(options.get_models_dir(), str(Path(folder).resolve()))
                 self.assertTrue(next(item for item in options.catalogue()["masks"] if item["id"] == "clip")["installed"])
+
+    def test_installer_model_pack_choices_are_allowlisted(self):
+        self.assertEqual(
+            parse_initial_model_picks("swappers/inswapper,../outside,enhancers/dmdnet,unknown/model"),
+            [("swappers", "inswapper"), ("enhancers", "dmdnet")],
+        )
 
     def test_explicit_clip_cache_is_required_when_configured(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -169,7 +175,7 @@ class DesktopHealthTests(ApiCase):
             health = self.client.get("/api/desktop/health")
             self.assertEqual(health.status_code, 200, health.text)
             body = health.json()
-            self.assertEqual(body["version"], "0.4.4")
+            self.assertEqual(body["version"], "0.4.5")
             self.assertEqual(body["engine_state"], self.engine.state)
             self.assertTrue(body["standalone"])
             self.assertEqual(body["pid"], os.getpid())

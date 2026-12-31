@@ -4,6 +4,7 @@ import type {
   Paint, ProjectRecord, ProjectSummary, OpenedProject, Sound, Target, TargetFace, CaptureAnglesJob, CaptureAnglesResult, SwapAudit,
   BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary, SettingsPatch,
   ConvertCapabilities, ConvertEstimate, ConvertJob, ConvertRequest,
+  UpdateStatus,
 } from "./types";
 
 const PREVIEW_CLIENT_ID =
@@ -343,6 +344,12 @@ export const api = {
   removeFaster: () => send<ServerSettings>("POST", "/api/faster/remove"),
   storage: () => get<Storage>("/api/storage"),
   about: () => get<About>("/api/about"),
+  updates: () => get<UpdateStatus>("/api/updates"),
+  checkUpdates: () => send<UpdateStatus>("POST", "/api/updates/check"),
+  saveUpdateToken: (token: string) => send<UpdateStatus>("POST", "/api/updates/token", { token }),
+  deleteUpdateToken: () => send<UpdateStatus>("DELETE", "/api/updates/token"),
+  downloadUpdate: () => send<UpdateStatus>("POST", "/api/updates/download"),
+  installUpdate: () => send<{ started: boolean; filename: string }>("POST", "/api/updates/install"),
   openFolder: (what: "results" | "facesets" | "models") => send<void>("POST", `/api/open/${what}`),
   /** Backup and restore. What a backup would hold, then making one; the progress comes as events. */
   backupSummary: () => get<BackupSummary>("/api/backup"),

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api/client";
 import type { Commit } from "./api/types";
 import { effects } from "./effects/effects";
@@ -59,11 +59,37 @@ function LiteToggle() {
 /** Which commit the running server is on, so it is clear whether an update has arrived. */
 function Build() {
   const connected = useStore((s) => s.connected);
+  const toast = useStore((s) => s.toast);
   const [commit, setCommit] = useState<Commit | null>(null);
+  const notifiedVersion = useRef<string | null>(null);
   useEffect(() => {
     if (!connected) return;   // asked again after a restart, which is when the commit changes
     api.about().then((about) => setCommit(about.commit), () => setCommit(null));
   }, [connected]);
+  useEffect(() => {
+    if (!connected) return;
+    let active = true;
+    const check = async () => {
+      try {
+        const status = await api.checkUpdates();
+        const version = status.update?.version;
+        if (active && version && notifiedVersion.current !== version) {
+          notifiedVersion.current = version;
+          toast(`Recast ${version} is available. Open Settings → About to update.`, "info");
+        }
+      } catch {
+        // GitHub may be offline or not configured yet; About has the manual status.
+      }
+    };
+    void check();
+    // Private GitHub releases need a user-provided read-only token. Recheck while
+    // the app is open so a later release is announced without requiring a restart.
+    const timer = window.setInterval(() => { void check(); }, 6 * 60 * 60 * 1000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [connected, toast]);
   if (!commit) return null;
   return (
     <p className="build" title={`${commit.title}\n${commit.hash} · ${commitTime(commit.date)}`}>
