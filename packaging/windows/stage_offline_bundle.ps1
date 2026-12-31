@@ -146,6 +146,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $RuntimeRoot "python.exe") -PathType
     }
     Copy-RequiredTree $pythonBuildRoot $RuntimeRoot
 }
+$externallyManaged = Join-Path $RuntimeRoot "Lib\EXTERNALLY-MANAGED"
+if (Test-Path -LiteralPath $externallyManaged -PathType Leaf) {
+    Remove-Item -LiteralPath $externallyManaged -Force
+}
 $RuntimePython = Join-Path $RuntimeRoot "python.exe"
 if (Test-Path -LiteralPath (Join-Path $RuntimeRoot "pyvenv.cfg")) {
     throw "runtime\python must be relocatable standalone CPython, not a virtual environment."
@@ -173,8 +177,8 @@ try {
     $env:PYTHONNOUSERSITE = "1"
     Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
     Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
-    Invoke-Checked $UvPath (@("pip", "install", "--python", $RuntimePython, "--system", "torch==2.13.0", "torchvision==0.28.0", "numpy>=1.26,<2.0") + $torchIndexArgs + $wheelhouseInstallArgs)
-    Invoke-Checked $UvPath (@("pip", "install", "--python", $RuntimePython, "--system", $insightfaceWheel, "numpy>=1.26,<2.0", "-r", $requirementsEngine, "-r", $requirementsServer) + $wheelhouseInstallArgs)
+    Invoke-Checked $UvPath (@("pip", "install", "--python", $RuntimePython, "--system", "--break-system-packages", "--link-mode=copy", "torch==2.13.0", "torchvision==0.28.0", "numpy>=1.26,<2.0") + $torchIndexArgs + $wheelhouseInstallArgs)
+    Invoke-Checked $UvPath (@("pip", "install", "--python", $RuntimePython, "--system", "--break-system-packages", "--link-mode=copy", $insightfaceWheel, "numpy>=1.26,<2.0", "-r", $requirementsEngine, "-r", $requirementsServer) + $wheelhouseInstallArgs)
 
     $trtTarget = Join-Path $RecastRoot "app\optional\tensorrt-rtx"
     if (Test-Path -LiteralPath $trtTarget) {
@@ -182,7 +186,7 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $trtTarget | Out-Null
     Invoke-Checked $UvPath (@(
-        "pip", "install", "--python", $RuntimePython, "--target", $trtTarget, "--no-deps", "--only-binary=:all:",
+        "pip", "install", "--python", $RuntimePython, "--target", $trtTarget, "--no-deps", "--only-binary=:all:", "--link-mode=copy",
         "onnxconverter-common==1.16.0",
         "tensorrt-rtx-cu12-libs==1.8.2.18",
         "tensorrt-rtx-cu12-bindings==1.8.2.18"
