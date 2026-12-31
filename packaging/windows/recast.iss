@@ -35,7 +35,7 @@ DisableProgramGroupPage=yes
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "app\models\*.onnx,app\models\*.pth,app\models\*.pt"
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "app\models\*.onnx,app\models\*.pth,app\models\*.pt,app\models\fast\*"
 Source: "{#SourceDir}\app\models\*.onnx"; DestDir: "{app}\app\models"; Flags: ignoreversion nocompression recursesubdirs createallsubdirs
 Source: "{#SourceDir}\app\models\*.pth"; DestDir: "{app}\app\models"; Flags: ignoreversion nocompression recursesubdirs createallsubdirs
 Source: "{#SourceDir}\app\models\*.pt"; DestDir: "{app}\app\models"; Flags: ignoreversion nocompression recursesubdirs createallsubdirs
@@ -47,3 +47,4 @@ Name: "{autodesktop}\Recast"; Filename: "{app}\Recast.exe"; WorkingDir: "{app}";
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\runtime\python\__pycache__"
 Type: filesandordirs; Name: "{app}\app\optional\tensorrt-rtx\cache"
+Type: filesandordirs; Name: "{app}\app\models\fast"

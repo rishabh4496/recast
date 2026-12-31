@@ -51,7 +51,11 @@ TEXT_SUFFIXES = {
     ".bat", ".cfg", ".cmd", ".conf", ".css", ".html", ".ini", ".iss", ".js",
     ".json", ".log", ".md", ".ps1", ".py", ".pyi", ".toml", ".txt", ".xml", ".yaml", ".yml",
 }
-LEAK_PATTERNS = ("F:\\Recast", "C:\\Users\\rishr")
+HOST_PATH_PATTERNS = (
+    re.compile(r"(?i)[a-z]:[/\\]users[/\\][^/\\]+(?:[/\\]|$)"),
+    re.compile(r"(?i)F:[/\\]Recast(?:[/\\]|$)"),
+    re.compile(r"(?i)t3-worktrees(?:[/\\]|$)"),
+)
 SUM_LINE = re.compile(r"^([0-9a-fA-F]{64}) [ *](.+)$")
 
 
@@ -86,12 +90,29 @@ def audit_bundle(bundle_dir: str | Path) -> list[str]:
         if not (root / "app/models" / Path(relative)).is_file():
             failures.append(f"Missing Tier 1 model: app/models/{relative}")
 
+    marker_path = root / "app/optional/tensorrt-rtx/.recast-setup-tensorrt.json"
+    if marker_path.is_file():
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            if not isinstance(marker, dict):
+                failures.append(".recast-setup-tensorrt.json must contain a JSON object.")
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            failures.append(f"Could not parse .recast-setup-tensorrt.json as UTF-8 JSON: {exc}")
+
+    bindings_dir = root / "app/optional/tensorrt-rtx/tensorrt_rtx_bindings"
+    if not any(bindings_dir.glob("tensorrt_rtx*.pyd")):
+        failures.append("Missing TensorRT RTX bindings extension: tensorrt_rtx_bindings/tensorrt_rtx*.pyd")
+
     if root.is_dir():
         for path in root.rglob("*"):
+            if path.is_dir() and path.name.casefold() == "__pycache__":
+                failures.append(f"Forbidden bundle directory: {path.relative_to(root).as_posix()}")
+                continue
             if not path.is_file():
                 continue
             lowered = path.name.lower()
-            if lowered in {"pyvenv.cfg", "buffalo_l.zip"} or path.suffix.lower() in {".plan", ".rcache"} or lowered.endswith(".part"):
+            if (lowered in {"pyvenv.cfg", "buffalo_l.zip"} or
+                    path.suffix.lower() in {".plan", ".rcache", ".pyc"} or lowered.endswith(".part")):
                 failures.append(f"Forbidden bundle file: {path.relative_to(root).as_posix()}")
                 continue
             is_small_pth_text = path.suffix.lower() == ".pth" and path.stat().st_size <= (1 << 20)
@@ -103,9 +124,10 @@ def audit_bundle(bundle_dir: str | Path) -> list[str]:
                 failures.append(f"Could not scan text file {path.relative_to(root)}: {exc}")
                 continue
             searchable = contents.replace("\\\\", "\\")
-            for leak in LEAK_PATTERNS:
-                if leak.casefold() in searchable.casefold():
-                    failures.append(f"Machine path leak {leak!r} in {path.relative_to(root).as_posix()}")
+            for pattern in HOST_PATH_PATTERNS:
+                match = pattern.search(searchable)
+                if match:
+                    failures.append(f"Machine path leak {match.group(0)!r} in {path.relative_to(root).as_posix()}")
     return failures
 
 
@@ -170,6 +192,10 @@ def audit_release(release_dir: str | Path, max_bytes: int = MAX_RELEASE_BYTES) -
         computed_hashes[name] = digest.lower()
     if not entries:
         failures.append("SHA256SUMS.txt contains no checksums.")
+    metadata_files = {"SHA256SUMS.txt", "RELEASE_MANIFEST.json"}
+    unlisted = (set(files) - metadata_files) - entries
+    for name in sorted(unlisted):
+        failures.append(f"Release file is not listed in SHA256SUMS.txt: {name}")
     manifest_path = root / "RELEASE_MANIFEST.json"
     if not manifest_path.is_file():
         failures.append("Missing RELEASE_MANIFEST.json.")
@@ -229,8 +255,6 @@ def _runtime_environment(bundle_root: Path, data_root: Path) -> dict[str, str]:
     env.update(
         PATH=os.pathsep.join(path_parts),
         PYTHONNOUSERSITE="1",
-        PYTHONPATH=os.pathsep.join((str(bundle_root / "app"), str(bundle_root))),
-        PYTHONHOME="",
         RECAST_STANDALONE="1",
         RECAST_OFFLINE="1",
         RECAST_DATA=str(data_root / "data"),
@@ -244,6 +268,8 @@ def _runtime_environment(bundle_root: Path, data_root: Path) -> dict[str, str]:
         HF_HUB_OFFLINE="1",
         TRANSFORMERS_OFFLINE="1",
     )
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
     return env
 
 
@@ -257,21 +283,34 @@ def _run_runtime_smoke(bundle_root: Path, data_root: Path, load_clip: bool = Tru
     if load_clip:
         clip_code = """
 import clip.clip as clip_module
-model, _ = clip_module.load(str(root / "app" / "models" / "CLIP" / "ViT-B-16.pt"), device="cpu", jit=False)
+model, _ = clip_module.load("ViT-B/16", device="cpu", jit=False)
 del model
 """
     code = f"""
-import json, pathlib, shutil, socket
+import ipaddress, json, pathlib, shutil, socket
 root = pathlib.Path({str(bundle_root)!r})
-def reject_non_loopback(self, address):
+def loopback_only(address):
     if isinstance(address, tuple):
         host = address[0]
-        if host not in ("127.0.0.1", "::1", "localhost"):
+        try:
+            allowed = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            allowed = host.casefold() == "localhost"
+        if not allowed:
             raise OSError("offline gate blocked non-loopback socket: " + str(host))
+def reject_non_loopback(self, address):
+    loopback_only(address)
     return original_connect(self, address)
+def reject_non_loopback_ex(self, address):
+    loopback_only(address)
+    return original_connect_ex(self, address)
 original_connect = socket.socket.connect
+original_connect_ex = socket.socket.connect_ex
 socket.socket.connect = reject_non_loopback
+socket.socket.connect_ex = reject_non_loopback_ex
 import tkinter
+# Import the production engine first; it adds the bundled app/ directory to sys.path.
+import server.engine
 from types import SimpleNamespace
 from server.options import catalogue
 from server.models import Models
@@ -527,7 +566,7 @@ def _run_gate(name: str, bundle_dir: Path | None, release_dir: Path | None,
             raise RuntimeError("G2 requires --bundle-dir.")
         bundle_dir = _bundle_root(bundle_dir)
         with tempfile.TemporaryDirectory(prefix="recast-offline-g2-") as temporary:
-            runtime = _run_runtime_smoke(bundle_dir, Path(temporary), load_clip=False)
+            runtime = _run_runtime_smoke(bundle_dir, Path(temporary), load_clip=True)
             if sample_video and sample_face:
                 swap = _run_server_gate(bundle_dir, Path(temporary), sample_video, sample_face)
                 return {"status": "passed", "runtime": runtime, "swap": swap}
@@ -565,6 +604,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sample-video", type=Path)
     parser.add_argument("--sample-face", type=Path)
     parser.add_argument("--gates", "--gate", default="", help="comma-separated gates: G1,G2,G3,G4")
+    parser.add_argument("--strict", action="store_true", help="return non-zero if any requested gate did not pass")
     parser.add_argument("--report", type=Path, help="write the JSON report to this path")
     args = parser.parse_args(argv)
     report: dict[str, Any] = {"gates": {}, "failures": []}
@@ -595,7 +635,11 @@ def main(argv: list[str] | None = None) -> int:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(text + "\n", encoding="utf-8")
     print(text)
-    return 1 if report["failures"] else 0
+    if report["failures"]:
+        return 1
+    if args.strict and any(result.get("status") != "passed" for result in report["gates"].values()):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

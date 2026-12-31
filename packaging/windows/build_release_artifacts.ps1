@@ -18,11 +18,31 @@ $OutputDir = [IO.Path]::GetFullPath($OutputDir)
 $SourceDir = Join-Path $StageDir "Recast"
 $InstallerScript = Join-Path $PSScriptRoot "recast.iss"
 $maxReleaseBytes = [long]2000000000
+$localAppData = [Environment]::GetFolderPath("LocalApplicationData")
+$programFiles = [Environment]::GetFolderPath("ProgramFiles")
+$programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
 
 if (-not $IsccPath) {
-    $IsccPath = Join-Path $env:LOCALAPPDATA "Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe"
+    $isccCommand = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    $isccCandidates = @(
+        (Join-Path $localAppData "Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe"),
+        (Join-Path $programFiles "Inno Setup 6\ISCC.exe")
+    )
+    if ($programFilesX86) { $isccCandidates += Join-Path $programFilesX86 "Inno Setup 6\ISCC.exe" }
+    $IsccPath = if ($isccCommand) { $isccCommand.Source } else { $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1 }
 }
-if (-not $SevenZipPath) { $SevenZipPath = "C:\Program Files\NVIDIA Corporation\NVIDIA App\7z.exe" }
+if (-not $SevenZipPath) {
+    $sevenZipCommand = Get-Command 7z.exe -ErrorAction SilentlyContinue
+    $sevenZipCandidates = @(
+        (Join-Path $localAppData "Programs\7-Zip\7z.exe"),
+        (Join-Path $programFiles "7-Zip\7z.exe"),
+        (Join-Path $programFiles "NVIDIA Corporation\NVIDIA App\7z.exe")
+    )
+    if ($programFilesX86) { $sevenZipCandidates += Join-Path $programFilesX86 "7-Zip\7z.exe" }
+    $SevenZipPath = if ($sevenZipCommand) { $sevenZipCommand.Source } else { $sevenZipCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1 }
+}
+if (-not $IsccPath) { throw "ISCC.exe was not found on PATH or in standard Inno Setup locations." }
+if (-not $SevenZipPath) { throw "7z.exe was not found on PATH or in standard 7-Zip locations." }
 foreach ($required in @($IsccPath, $SevenZipPath, $InstallerScript, $SourceDir)) {
     if (-not (Test-Path -LiteralPath $required)) { throw "Required release input was not found: $required" }
 }
@@ -30,6 +50,24 @@ if (-not (Test-Path -LiteralPath (Join-Path $SourceDir "Recast.exe"))) {
     throw "The staged Recast.exe is missing from $SourceDir."
 }
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+Get-ChildItem -LiteralPath $OutputDir -File | Where-Object {
+    $_.Name -like "Recast-Setup-v*.exe" -or
+    $_.Name -like "Recast-Setup-v*.bin" -or
+    $_.Name -like "Recast-Portable-v*.7z*" -or
+    $_.Name -in @("SHA256SUMS.txt", "RELEASE_MANIFEST.json")
+} | Remove-Item -Force
+
+$portableMarker = Join-Path $SourceDir "portable.marker"
+if (Test-Path -LiteralPath $portableMarker) {
+    try {
+        Remove-Item -LiteralPath $portableMarker -Force -ErrorAction Stop
+    } catch {
+        throw "Could not remove stale portable marker before ISCC: $portableMarker. $($_.Exception.Message)"
+    }
+    if (Test-Path -LiteralPath $portableMarker) {
+        throw "Stale portable marker still exists before ISCC: $portableMarker"
+    }
+}
 
 $isccArgs = @(
     "/DSourceDir=$SourceDir",
@@ -40,10 +78,9 @@ $isccArgs = @(
 & $IsccPath @isccArgs
 if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
 
-$portableMarker = Join-Path $SourceDir "portable.marker"
 $portableArchive = Join-Path $OutputDir "Recast-Portable-v$MyAppVersion-win64.7z"
 try {
-    Set-Content -LiteralPath $portableMarker -Value "Recast portable mode" -Encoding utf8
+    [IO.File]::WriteAllText($portableMarker, "Recast portable mode", [Text.UTF8Encoding]::new($false))
     Push-Location $StageDir
     try {
         & $SevenZipPath "a" "-t7z" "-mx=1" "-mmt=on" "-v1900m" $portableArchive "Recast\*"
@@ -76,7 +113,8 @@ $hashRows = foreach ($file in $releaseFiles) {
     $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     "$digest  $($file.Name)"
 }
-Set-Content -LiteralPath (Join-Path $OutputDir "SHA256SUMS.txt") -Value $hashRows -Encoding ascii
+$sumsText = ($hashRows -join "`n") + "`n"
+[IO.File]::WriteAllText((Join-Path $OutputDir "SHA256SUMS.txt"), $sumsText, [Text.Encoding]::ASCII)
 $manifest = [ordered]@{
     product = "Recast"
     version = $MyAppVersion

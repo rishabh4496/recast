@@ -1,9 +1,10 @@
 [CmdletBinding()]
 param(
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
-    [string]$AssetsRoot = "F:\Recast",
+    [string]$AssetsRoot = $RepoRoot,
     [string]$FfmpegBinDir = "D:\ffmpeg\bin",
-    [string]$ClipCacheDir = (Join-Path $env:USERPROFILE ".cache\clip"),
+    [string]$ClipCacheDir = (Join-Path $RepoRoot "app\models\CLIP"),
+    [string]$WheelhouseDir = "",
     [string]$TauriExePath = "",
     [string]$StageDir = "",
     [switch]$RebuildPython
@@ -18,12 +19,16 @@ $RepoRoot = [IO.Path]::GetFullPath($RepoRoot)
 $AssetsRoot = [IO.Path]::GetFullPath($AssetsRoot)
 $RecastRoot = Join-Path $StageDir "Recast"
 $RuntimeRoot = Join-Path $RecastRoot "runtime\python"
-$UvPath = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe\uv.exe"
-if (-not (Test-Path -LiteralPath $UvPath -PathType Leaf)) {
-    $uv = Get-Command uv.exe -ErrorAction SilentlyContinue
-    if ($uv) { $UvPath = $uv.Source }
-}
-if (-not (Test-Path -LiteralPath $UvPath -PathType Leaf)) {
+$UvCommand = Get-Command uv.exe -ErrorAction SilentlyContinue
+$localAppData = [Environment]::GetFolderPath("LocalApplicationData")
+$programFiles = [Environment]::GetFolderPath("ProgramFiles")
+$uvCandidates = @(
+    (Join-Path $localAppData "Programs\uv\uv.exe"),
+    (Join-Path $localAppData "Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe\uv.exe"),
+    (Join-Path $programFiles "uv\uv.exe")
+)
+$UvPath = if ($UvCommand) { $UvCommand.Source } else { $uvCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1 }
+if (-not $UvPath -or -not (Test-Path -LiteralPath $UvPath -PathType Leaf)) {
     throw "Astral uv was not found. Install uv or add uv.exe to PATH."
 }
 
@@ -31,6 +36,26 @@ function Invoke-Checked {
     param([string]$Program, [string[]]$Arguments)
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE." }
+}
+
+function Invoke-CleanPython {
+    param([string]$Program, [string[]]$Arguments)
+    $oldPythonNoUserSite = $env:PYTHONNOUSERSITE
+    $oldPythonPath = $env:PYTHONPATH
+    $oldPythonHome = $env:PYTHONHOME
+    try {
+        $env:PYTHONNOUSERSITE = "1"
+        Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+        Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+        Invoke-Checked $Program $Arguments
+    } finally {
+        if ($null -eq $oldPythonNoUserSite) { Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue }
+        else { $env:PYTHONNOUSERSITE = $oldPythonNoUserSite }
+        if ($null -eq $oldPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+        else { $env:PYTHONPATH = $oldPythonPath }
+        if ($null -eq $oldPythonHome) { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
+        else { $env:PYTHONHOME = $oldPythonHome }
+    }
 }
 
 function Copy-RequiredFile {
@@ -108,48 +133,50 @@ if (Test-Path -LiteralPath (Join-Path $RuntimeRoot "pyvenv.cfg")) {
     throw "runtime\python must be relocatable standalone CPython, not a virtual environment."
 }
 Ensure-MsvcRuntime $RuntimeRoot
-$oldPythonNoUserSite = $env:PYTHONNOUSERSITE
-try {
-    $env:PYTHONNOUSERSITE = "1"
-    Invoke-Checked $RuntimePython @("-c", "import tkinter; print(tkinter.TkVersion)")
-} finally {
-    $env:PYTHONNOUSERSITE = $oldPythonNoUserSite
-}
+Invoke-CleanPython $RuntimePython @("-c", "import tkinter; print(tkinter.TkVersion)")
 
 $insightfaceWheel = Join-Path $RepoRoot "app\vendor\insightface-0.7.3-cp312-cp312-win_amd64.whl"
 $requirementsEngine = Join-Path $RepoRoot "app\requirements-engine.txt"
 $requirementsServer = Join-Path $RepoRoot "server\requirements.txt"
 Copy-RequiredFile $requirementsEngine (Join-Path $RecastRoot "app\requirements-engine.txt")
 Copy-RequiredFile $requirementsServer (Join-Path $RecastRoot "server\requirements.txt")
+$wheelhouseInstallArgs = @()
+$torchIndexArgs = @()
+if ($WheelhouseDir -and (Test-Path -LiteralPath $WheelhouseDir -PathType Container)) {
+    $WheelhouseDir = [IO.Path]::GetFullPath($WheelhouseDir)
+    $wheelhouseInstallArgs = @("--no-index", "--find-links", $WheelhouseDir, "--find-links", (Join-Path $RepoRoot "app\vendor"))
+} else {
+    $torchIndexArgs = @("--index-url", "https://download.pytorch.org/whl/cu126", "--extra-index-url", "https://pypi.org/simple")
+}
 $oldPythonNoUserSite = $env:PYTHONNOUSERSITE
+$oldPythonPath = $env:PYTHONPATH
+$oldPythonHome = $env:PYTHONHOME
 try {
     $env:PYTHONNOUSERSITE = "1"
-    Invoke-Checked $UvPath @("pip", "install", "--python", $RuntimePython, "--system", "torch==2.13.0", "torchvision==0.28.0", "--index-url", "https://download.pytorch.org/whl/cu126")
-    Invoke-Checked $UvPath @("pip", "install", "--python", $RuntimePython, "--system", $insightfaceWheel, "-r", $requirementsEngine, "-r", $requirementsServer)
-} finally {
-    $env:PYTHONNOUSERSITE = $oldPythonNoUserSite
-}
+    Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+    Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+    Invoke-Checked $UvPath (@("pip", "install", "--python", $RuntimePython, "--system", "torch==2.13.0", "torchvision==0.28.0", "numpy>=1.26,<2.0") + $torchIndexArgs + $wheelhouseInstallArgs)
+    Invoke-Checked $UvPath (@("pip", "install", "--python", $RuntimePython, "--system", $insightfaceWheel, "numpy>=1.26,<2.0", "-r", $requirementsEngine, "-r", $requirementsServer) + $wheelhouseInstallArgs)
 
-$trtTarget = Join-Path $RecastRoot "app\optional\tensorrt-rtx"
-if (Test-Path -LiteralPath $trtTarget) {
-    Remove-Item -LiteralPath $trtTarget -Recurse -Force
-}
-New-Item -ItemType Directory -Force -Path $trtTarget | Out-Null
-Invoke-Checked $UvPath @(
-    "pip", "install", "--python", $RuntimePython, "--target", $trtTarget, "--no-deps", "--only-binary=:all:",
-    "onnxconverter-common==1.16.0",
-    "tensorrt-rtx-cu12-libs==1.8.2.18",
-    "tensorrt-rtx-cu12-bindings==1.8.2.18"
-)
-@{
-    packages = @(
+    $trtTarget = Join-Path $RecastRoot "app\optional\tensorrt-rtx"
+    if (Test-Path -LiteralPath $trtTarget) {
+        Remove-Item -LiteralPath $trtTarget -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $trtTarget | Out-Null
+    Invoke-Checked $UvPath (@(
+        "pip", "install", "--python", $RuntimePython, "--target", $trtTarget, "--no-deps", "--only-binary=:all:",
         "onnxconverter-common==1.16.0",
         "tensorrt-rtx-cu12-libs==1.8.2.18",
         "tensorrt-rtx-cu12-bindings==1.8.2.18"
-    )
-    python = "3.12"
-    install_mode = "offline-bundle"
-} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $trtTarget ".recast-setup-tensorrt.json") -Encoding utf8
+    ) + $wheelhouseInstallArgs)
+} finally {
+    if ($null -eq $oldPythonNoUserSite) { Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue }
+    else { $env:PYTHONNOUSERSITE = $oldPythonNoUserSite }
+    if ($null -eq $oldPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+    else { $env:PYTHONPATH = $oldPythonPath }
+    if ($null -eq $oldPythonHome) { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
+    else { $env:PYTHONHOME = $oldPythonHome }
+}
 
 foreach ($relativeTree in @("app\roop", "app\clip", "app\models")) {
     $stagedTree = Join-Path $RecastRoot $relativeTree
@@ -234,12 +261,82 @@ foreach ($root in @($RuntimeRoot, $trtTarget, $serverTarget, (Join-Path $RecastR
     Get-ChildItem -LiteralPath $root -File -Recurse -Force -Filter "*.pyc" -ErrorAction SilentlyContinue |
         Remove-Item -Force
 }
-Get-ChildItem -LiteralPath $RuntimeRoot -File -Recurse -Force -Filter "direct_url.json" -ErrorAction SilentlyContinue |
-    Remove-Item -Force
 Get-ChildItem -LiteralPath $trtTarget -File -Recurse -Force |
-    Where-Object { $_.Extension -in @(".plan", ".rcache") -or $_.Name -eq "RECORD" } |
+    Where-Object { $_.Extension -in @(".plan", ".rcache") } |
     Remove-Item -Force
 Get-ChildItem -LiteralPath $trtTarget -Directory -Recurse -Force -Filter "cache" |
     Remove-Item -Recurse -Force
+
+$profilePath = [Environment]::GetFolderPath("UserProfile")
+$hostLeakPattern = "(?i)(?:F:[/\\]|[a-z]:[/\\]{1,2}users[/\\]{1,2}[^/\\]+)"
+if ($profilePath) { $hostLeakPattern += "|" + [regex]::Escape($profilePath) }
+foreach ($packageRoot in @($RuntimeRoot, $trtTarget)) {
+    foreach ($file in Get-ChildItem -LiteralPath $packageRoot -File -Recurse -Force) {
+        if ($file.Name -eq "RECORD") {
+            $lines = [IO.File]::ReadAllLines($file.FullName)
+            $keptLines = @($lines | Where-Object { $_ -notmatch $hostLeakPattern })
+            if ($keptLines.Count -ne $lines.Count) {
+                [IO.File]::WriteAllText($file.FullName, (($keptLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+            }
+            continue
+        }
+        if ($file.Extension -notin @(".bat", ".cfg", ".cmd", ".conf", ".html", ".ini", ".json", ".log", ".md", ".ps1", ".py", ".pyi", ".toml", ".txt", ".xml", ".yaml", ".yml")) { continue }
+        $contents = [IO.File]::ReadAllText($file.FullName)
+        if ($contents -match $hostLeakPattern) { Remove-Item -LiteralPath $file.FullName -Force }
+    }
+}
+
+$verifyCode = @'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+target = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root))
+import torch, numpy, insightface, tkinter
+from server.setup import TENSORRT_PACKAGES, fingerprint, python_version, tensorrt_satisfied
+if not torch.__version__.startswith("2.13.0"):
+    raise RuntimeError("torch version must start with 2.13.0, got " + torch.__version__)
+if not numpy.__version__.startswith("1."):
+    raise RuntimeError("numpy must be version 1.x, got " + numpy.__version__)
+if insightface.__version__ != "0.7.3":
+    raise RuntimeError("insightface version must be 0.7.3, got " + insightface.__version__)
+if not tensorrt_satisfied(target):
+    raise RuntimeError("server.setup.tensorrt_satisfied rejected the staged TensorRT RTX package")
+print(json.dumps({
+    "fingerprint": fingerprint(root, [], (*TENSORRT_PACKAGES, python_version())),
+    "packages": TENSORRT_PACKAGES,
+    "python": "3.12",
+    "install_mode": "offline-bundle",
+    "torch": torch.__version__,
+    "numpy": numpy.__version__,
+    "insightface": insightface.__version__,
+    "tkinter": tkinter.TkVersion,
+}))
+'@
+$oldPythonNoUserSite = $env:PYTHONNOUSERSITE
+$oldPythonPath = $env:PYTHONPATH
+$oldPythonHome = $env:PYTHONHOME
+try {
+    $env:PYTHONNOUSERSITE = "1"
+    Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+    Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+    $verificationOutput = & $RuntimePython -c $verifyCode $RecastRoot $trtTarget
+    $verificationExitCode = $LASTEXITCODE
+} finally {
+    if ($null -eq $oldPythonNoUserSite) { Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue }
+    else { $env:PYTHONNOUSERSITE = $oldPythonNoUserSite }
+    if ($null -eq $oldPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+    else { $env:PYTHONPATH = $oldPythonPath }
+    if ($null -eq $oldPythonHome) { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
+    else { $env:PYTHONHOME = $oldPythonHome }
+}
+if ($verificationExitCode -ne 0) { throw "Runtime post-install verification failed with exit code $verificationExitCode." }
+$verification = ($verificationOutput -join "`n") | ConvertFrom-Json
+$markerJson = @{
+    packages = $verification.packages
+    python = $verification.python
+    install_mode = $verification.install_mode
+    fingerprint = $verification.fingerprint
+} | ConvertTo-Json -Depth 4
+[IO.File]::WriteAllText((Join-Path $trtTarget ".recast-setup-tensorrt.json"), $markerJson + "`n", [Text.UTF8Encoding]::new($false))
 
 Write-Host "Offline bundle staged at $RecastRoot"

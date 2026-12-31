@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -16,16 +18,31 @@ if str(ROOT) not in sys.path:
 
 from scripts import verify_windows_offline as verify
 
-ISCC_DEFAULT = Path(
-    r"C:\Users\rishr\AppData\Local\Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe"
+LOCAL_APP_DATA = Path(os.environ.get("LOCALAPPDATA", ""))
+PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+PROGRAM_FILES_X86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+ISCC_FALLBACKS = (
+    LOCAL_APP_DATA / "Programs" / "Antigravity IDE" / "resources" / "app" / "node_modules" / "innosetup" / "bin" / "ISCC.exe",
+    PROGRAM_FILES / "Inno Setup 6" / "ISCC.exe",
+    PROGRAM_FILES_X86 / "Inno Setup 6" / "ISCC.exe",
 )
-SEVEN_ZIP_DEFAULT = Path(r"C:\Program Files\NVIDIA Corporation\NVIDIA App\7z.exe")
+SEVEN_ZIP_FALLBACKS = (
+    PROGRAM_FILES / "NVIDIA Corporation" / "NVIDIA App" / "7z.exe",
+    PROGRAM_FILES / "7-Zip" / "7z.exe",
+    PROGRAM_FILES_X86 / "7-Zip" / "7z.exe",
+)
 
 
-def _tool_from_env(name: str, default: Path) -> Path | None:
+def _tool_from_env(name: str, command: str, fallbacks: tuple[Path, ...]) -> Path | None:
     configured = os.environ.get(name)
-    candidate = Path(configured) if configured else default
-    return candidate if candidate.is_file() else None
+    if configured:
+        candidate = Path(configured)
+        if candidate.is_file():
+            return candidate
+    discovered = shutil.which(command)
+    if discovered:
+        return Path(discovered)
+    return next((candidate for candidate in fallbacks if candidate.is_file()), None)
 
 
 def _populate_bundle(root: Path) -> None:
@@ -40,14 +57,16 @@ def _populate_bundle(root: Path) -> None:
         "web/dist/index.html",
         "web/dist/recast.apk",
         "app/optional/tensorrt-rtx/.recast-setup-tensorrt.json",
+        "app/optional/tensorrt-rtx/tensorrt_rtx_bindings/tensorrt_rtx.cp312-win_amd64.pyd",
     ):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"fixture")
+        target.write_text("{}", encoding="utf-8") if target.name == ".recast-setup-tensorrt.json" else target.write_bytes(b"fixture")
     for relative in verify.MODEL_FILES:
         target = root / "app/models" / Path(relative)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"model fixture")
+    (root / "app/models/small-fixture.onnx").write_bytes(b"small onnx fixture")
 
 
 class WindowsBundleAuditTests(unittest.TestCase):
@@ -79,6 +98,39 @@ class WindowsBundleAuditTests(unittest.TestCase):
             failures = verify.audit_bundle(root)
             self.assertTrue(any("Machine path leak" in failure for failure in failures), failures)
 
+    def test_python_bytecode_and_cache_directories_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "Recast"
+            _populate_bundle(root)
+            (root / "server" / "__pycache__").mkdir(parents=True)
+            (root / "server" / "__pycache__" / "module.pyc").write_bytes(b"bytecode")
+            failures = verify.audit_bundle(root)
+            self.assertTrue(any("Forbidden bundle directory" in failure for failure in failures), failures)
+            self.assertTrue(any("module.pyc" in failure for failure in failures), failures)
+
+    def test_runtime_environment_clears_pythonpath_and_pythonhome(self):
+        with mock.patch.dict(os.environ, {"PYTHONPATH": "host-checkout", "PYTHONHOME": "host-runtime"}):
+            env = verify._runtime_environment(Path("bundle"), Path("data"))
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertNotIn("PYTHONHOME", env)
+
+    def test_g2_runtime_smoke_keeps_real_clip_enabled(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary)
+            with mock.patch.object(verify, "_run_runtime_smoke", return_value={}) as smoke:
+                result = verify._run_gate("G2", bundle, None, None, None)
+            self.assertEqual(result["status"], "manual_required")
+            smoke.assert_called_once_with(bundle.resolve(), mock.ANY, load_clip=True)
+
+    def test_tensorrt_marker_rejects_utf8_bom(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "Recast"
+            _populate_bundle(root)
+            marker = root / "app/optional/tensorrt-rtx/.recast-setup-tensorrt.json"
+            marker.write_bytes(b"\xef\xbb\xbf{}")
+            failures = verify.audit_bundle(root)
+            self.assertTrue(any("Could not parse .recast-setup-tensorrt.json" in failure for failure in failures), failures)
+
     def test_release_checksums_and_strict_size_limit(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -91,6 +143,11 @@ class WindowsBundleAuditTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(verify.audit_release(root), [])
+
+            (root / "extra-slice.bin").write_bytes(b"unlisted")
+            self.assertTrue(any("not listed in SHA256SUMS.txt: extra-slice.bin" in failure
+                                for failure in verify.audit_release(root)))
+            (root / "extra-slice.bin").unlink()
 
             (root / "SHA256SUMS.txt").write_text(f"{'0' * 64}  {installer.name}\n", encoding="ascii")
             self.assertTrue(any("SHA-256 mismatch" in failure for failure in verify.audit_release(root)))
@@ -113,6 +170,25 @@ class WindowsBundleAuditTests(unittest.TestCase):
             self.assertIn('"status": "passed"', result.stdout)
             self.assertEqual(report.read_text(encoding="utf-8"), result.stdout.rstrip() + "\n")
 
+    def test_strict_cli_returns_nonzero_for_failing_g1_and_g4(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            release = root / "release"
+            release.mkdir()
+            for args in (("G1", "--bundle-dir", str(bundle)), ("G4", "--release-dir", str(release))):
+                with self.subTest(gate=args[0]):
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "scripts" / "verify_windows_offline.py"),
+                         "--gates", args[0], "--strict", *args[1:]],
+                        cwd=ROOT,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 @unittest.skipUnless(os.name == "nt", "Inno Setup and 7-Zip integration fixtures require Windows.")
 class WindowsReleaseToolTests(unittest.TestCase):
@@ -129,7 +205,7 @@ class WindowsReleaseToolTests(unittest.TestCase):
             raise RuntimeError(result.stdout + result.stderr)
 
     def test_inno_setup_compiles_and_silent_installs_fixture(self):
-        iscc = _tool_from_env("RECAST_ISCC", ISCC_DEFAULT)
+        iscc = _tool_from_env("RECAST_ISCC", "ISCC.exe", ISCC_FALLBACKS)
         if iscc is None:
             self.skipTest("ISCC.exe is not installed.")
         with tempfile.TemporaryDirectory(prefix="recast-iscc-fixture-", ignore_cleanup_errors=True) as temporary:
@@ -153,6 +229,25 @@ class WindowsReleaseToolTests(unittest.TestCase):
             self.assertTrue(installer.is_file(), compiled.stdout + compiled.stderr)
             self.assertTrue((output / "Recast-Setup-v9.8.7-test-1.bin").is_file(), compiled.stdout + compiled.stderr)
 
+            compile_log = compiled.stdout + compiled.stderr
+            if "small-fixture.onnx" in compile_log:
+                self.assertEqual(compile_log.count("small-fixture.onnx"), 1, compile_log)
+            else:
+                seven_zip = _tool_from_env("RECAST_7Z", "7z.exe", SEVEN_ZIP_FALLBACKS)
+                if seven_zip is None:
+                    self.skipTest("7-Zip is required to inspect the compiled Inno payload for duplicate files.")
+                listed = subprocess.run(
+                    [str(seven_zip), "l", "-slt", str(installer)],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+                self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+                packed_paths = [line for line in listed.stdout.splitlines()
+                                if line.startswith("Path = ") and line.endswith("small-fixture.onnx")]
+                self.assertEqual(len(packed_paths), 1, listed.stdout + listed.stderr)
+
             try:
                 installed = subprocess.run(
                     [str(installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/DIR={install}"],
@@ -171,7 +266,7 @@ class WindowsReleaseToolTests(unittest.TestCase):
             self.assertTrue((install / "web" / "dist" / "recast.apk").is_file())
 
     def test_7zip_multivolume_archive_extracts_from_first_volume(self):
-        seven_zip = _tool_from_env("RECAST_7Z", SEVEN_ZIP_DEFAULT)
+        seven_zip = _tool_from_env("RECAST_7Z", "7z.exe", SEVEN_ZIP_FALLBACKS)
         if seven_zip is None:
             self.skipTest("7-Zip CLI is not installed.")
         with tempfile.TemporaryDirectory(prefix="recast-7z-fixture-") as temporary:
@@ -204,6 +299,84 @@ class WindowsReleaseToolTests(unittest.TestCase):
             )
             self.assertEqual(extracted.returncode, 0, extracted.stdout + extracted.stderr)
             self.assertEqual((destination / "Recast" / "payload.bin").read_bytes(), contents)
+
+    def test_release_script_strips_stale_marker_before_iscc_and_cleans_it_after_7zip(self):
+        self._run_release_script_fixture(sevenzip_fails=False)
+
+    def test_release_script_cleans_marker_when_7zip_fails(self):
+        self._run_release_script_fixture(sevenzip_fails=True)
+
+    def _run_release_script_fixture(self, sevenzip_fails: bool) -> None:
+        powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+        if not powershell:
+            self.skipTest("Windows PowerShell is not installed.")
+        with tempfile.TemporaryDirectory(prefix="recast-release-script-fixture-") as temporary:
+            root = Path(temporary)
+            stage = root / "stage"
+            source = stage / "Recast"
+            source.mkdir(parents=True)
+            (source / "Recast.exe").write_bytes(b"app")
+            marker = source / "portable.marker"
+            marker.write_text("stale marker", encoding="utf-8")
+            repo = root / "repo"
+            (repo / "web" / "dist").mkdir(parents=True)
+            (repo / "web" / "dist" / "recast.apk").write_bytes(b"apk")
+            output = root / "release"
+            output.mkdir()
+            for stale_name in (
+                "Recast-Setup-v0.1.exe", "Recast-Setup-v0.1-1.bin",
+                "Recast-Portable-v0.1-win64.7z.001", "SHA256SUMS.txt", "RELEASE_MANIFEST.json",
+            ):
+                (output / stale_name).write_bytes(b"stale")
+
+            setup_path = output / "Recast-Setup-v9.8.7-test.exe"
+            slice_path = output / "Recast-Setup-v9.8.7-test-1.bin"
+            archive_path = output / "Recast-Portable-v9.8.7-test-win64.7z"
+            iscc = root / "fake-iscc.cmd"
+            iscc.write_text(
+                '@echo off\r\n'
+                'if exist "%RECAST_TEST_SOURCE%\\portable.marker" exit /b 21\r\n'
+                'echo installer>"%RECAST_TEST_SETUP%"\r\n'
+                'echo slice>"%RECAST_TEST_SLICE%"\r\n'
+                'exit /b 0\r\n', encoding="ascii",
+            )
+            seven_zip = root / "fake-7z.cmd"
+            seven_zip.write_text(
+                '@echo off\r\n'
+                'if not exist "%RECAST_TEST_SOURCE%\\portable.marker" exit /b 22\r\n'
+                'if "%RECAST_TEST_SEVENZIP_FAIL%"=="1" exit /b 9\r\n'
+                'echo archive>"%RECAST_TEST_ARCHIVE%"\r\n'
+                'exit /b 0\r\n', encoding="ascii",
+            )
+            env = {
+                **os.environ,
+                "RECAST_TEST_SOURCE": str(source),
+                "RECAST_TEST_SETUP": str(setup_path),
+                "RECAST_TEST_SLICE": str(slice_path),
+                "RECAST_TEST_ARCHIVE": str(archive_path),
+                "RECAST_TEST_SEVENZIP_FAIL": "1" if sevenzip_fails else "0",
+            }
+            result = subprocess.run(
+                [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 str(ROOT / "packaging" / "windows" / "build_release_artifacts.ps1"),
+                 "-RepoRoot", str(repo), "-StageDir", str(stage), "-OutputDir", str(output),
+                 "-MyAppVersion", "9.8.7-test", "-IsccPath", str(iscc), "-SevenZipPath", str(seven_zip)],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertFalse(marker.exists(), result.stdout + result.stderr)
+            self.assertTrue(setup_path.is_file(), result.stdout + result.stderr)
+            self.assertTrue(slice_path.is_file(), result.stdout + result.stderr)
+            for stale_name in (
+                "Recast-Setup-v0.1.exe", "Recast-Setup-v0.1-1.bin",
+                "Recast-Portable-v0.1-win64.7z.001",
+            ):
+                self.assertFalse((output / stale_name).exists(), result.stdout + result.stderr)
+            self.assertEqual(result.returncode != 0, sevenzip_fails, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
