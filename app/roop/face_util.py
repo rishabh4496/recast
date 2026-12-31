@@ -162,7 +162,17 @@ def get_all_faces_any_orientation(frame: Frame, lenient=False, skip=(), side_by_
 
 def measure_face(frame: Frame, points, strictness=1.0, skip=()) -> Any:
     """The face near five given points, measured upright, or None."""
-    return measure(get_face_analyser(), frame, points, _det_threshold() * strictness, skip)
+    track_cache = getattr(points, '_track_cache', None)
+    if track_cache is None:
+        return measure(get_face_analyser(), frame, points, _det_threshold() * strictness, skip)
+    skip_names = set(skip)
+    skip_names.add('recognition')
+    return measure(
+        get_face_analyser(), frame, points, _det_threshold() * strictness, skip_names,
+        cached_embedding=track_cache.get('embedding'),
+        cached_normed_embedding=track_cache.get('normed_embedding'),
+        expected_score=track_cache.get('det_score'),
+    )
 
 
 def _det_threshold():

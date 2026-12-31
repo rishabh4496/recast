@@ -33,6 +33,9 @@ FACE_SCALE = 1.75          # size of the 112 px ArcFace template inside the cut-
 CONFIRM = 0.6              # share of the detection threshold needed in the cut-out
 LEAST = 0.25               # but never less than this, or a blurred light counts as a face
 SIDEWAYS = (45.0, 65.0)    # yaw over which the 68 landmarks lose their say to the detector
+MIRROR_SKIP_SCORE = 0.9    # a canonical, very sure frontal crop needs no second detector pass
+MIRROR_SKIP_ROLL = 3.0
+MIRROR_SKIP_YAW = 8.0
 
 TEMPLATE = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
                      [41.5493, 92.3655], [70.7299, 92.2041]], dtype=np.float64)
@@ -141,7 +144,24 @@ def _scan(model, frame, border, threshold, side=SCAN, views=4, cancelled=None):
             hit = (score - ROLL_PENALTY * min(roll, 90) / 90, points)
             sure = turns == 0 or (score >= max(threshold, TURNED_MIN_SCORE) and roll <= TURNED_MAX_ROLL)
             (strong if sure else weak).append(hit)
+        if turns == 0 and strong and getattr(model, 'stop_after_upright', False):
+            break
     return strong, weak
+
+
+class _UprightFirst:
+    """Let a clear upright hit end the broad detector's otherwise four-view scan."""
+
+    stop_after_upright = True
+
+    def __init__(self, model):
+        self.model = model
+
+    def forward(self, image, threshold):
+        return self.model.forward(image, threshold)
+
+    def nms(self, boxes):
+        return self.model.nms(boxes)
 
 
 def _same_place(a, b):
@@ -166,9 +186,11 @@ def _best_per_place(hits):
 
 
 # ── measuring ────────────────────────────────────────────────────────────────
-def measure(analyser, frame, points, threshold, skip=(), cancelled=None):
+def measure(analyser, frame, points, threshold, skip=(), cancelled=None,
+            cached_embedding=None, cached_normed_embedding=None, expected_score=None):
     """The face near `points`, measured upright, or None if there is none."""
     model = analyser.det_model
+    seed_points = np.asarray(points, dtype=np.float64).copy()
     enough = max(threshold * CONFIRM, min(threshold, LEAST))
     for attempt in range(3):
         if cancelled is not None and cancelled():
@@ -193,11 +215,11 @@ def measure(analyser, frame, points, threshold, skip=(), cancelled=None):
     if max(box[2:4] - box[:2]) > LARGEST_BOX * fitted:
         return None
 
-    # Every way of looking has its own small error, so averaging them is
-    # steadier than the best one: the detector, the detector on the mirrored
-    # face, and the 68 landmarks. The last ones are unreliable in profile, and
-    # collapse on a deeply bowed head, which shows in their size.
-    mirrored = _with_mirror(model, crop, found, enough)
+    # A canonical, high-confidence frontal result is already a strong confirmation.
+    # Keep the mirrored check for profiles, tilt, low confidence and asymmetry.
+    candidate_yaw = _kps_yaw(found)
+    mirror_is_redundant = _mirror_is_redundant(score, found)
+    mirrored = None if mirror_is_redundant else _with_mirror(model, crop, found, enough)
     if cancelled is not None and cancelled():
         return None
     if mirrored is None and score < TURNED_MIN_SCORE * threshold / 0.5:
@@ -222,13 +244,36 @@ def measure(analyser, frame, points, threshold, skip=(), cancelled=None):
             outline = None
     points = move(found, back)
     face = Face(bbox=box.astype(np.float32), kps=found.astype(np.float32), det_score=score, visible=visible)
+    skip_names = set(skip)
+    skip_recognition = 'recognition' in skip_names
+    if skip_recognition and cached_embedding is not None:
+        expected = float(expected_score) if expected_score is not None else None
+        confidence_drop = expected is not None and score < expected * 0.8
+        input_scale = scale_of(similarity(seed_points, TEMPLATE))
+        output_scale = scale_of(similarity(points, TEMPLATE))
+        expected_size = 112 / max(input_scale, 1e-6)
+        observed_size = 112 / max(output_scale, 1e-6)
+        area_jump = abs((observed_size / max(expected_size, 1e-6)) ** 2 - 1) > 0.25
+        position_jump = np.hypot(*(points.mean(0) - seed_points.mean(0))) > 0.25 * expected_size
+        pose_yaw = max(candidate_yaw, _kps_yaw(found),
+                       abs(yaw_of(outline)) if outline is not None else 0.0)
+        if confidence_drop or area_jump or position_jump or pose_yaw >= 18.0:
+            skip_recognition = False
+    if not skip_recognition:
+        skip_names.discard('recognition')
     for name, other in analyser.models.items():
-        if name != 'detection' and name not in skip:
+        if name != 'detection' and name not in skip_names:
             if cancelled is not None and cancelled():
                 return None
             other.get(crop, face)
             if cancelled is not None and cancelled():
                 return None
+    if skip_recognition and cached_embedding is not None:
+        face.embedding = np.asarray(cached_embedding).copy()
+        # InsightFace exposes normed_embedding as a property of embedding.
+        # Keeping both cached vectors in the track still avoids recomputing it
+        # elsewhere, while setting embedding restores the same Face API here.
+        face['_recognition_skipped'] = True
     corners = move([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]], back)
     face.bbox = np.concatenate([corners.min(0), corners.max(0)]).astype(np.float32)
     face.kps = points.astype(np.float32)
@@ -241,6 +286,17 @@ def measure(analyser, frame, points, threshold, skip=(), cancelled=None):
         solid = face.landmark_3d_68
         face.landmark_3d_68 = np.column_stack([move(solid[:, :2], back), solid[:, 2] * scale_of(back)]).astype(np.float32)
     return face
+
+
+def _mirror_is_redundant(score, found):
+    """Whether the crop detector has an exceptionally clear frontal result."""
+    if score < MIRROR_SKIP_SCORE:
+        return False
+    align = similarity(found, _CROP_TEMPLATE)
+    if abs(roll_of(align)) > MIRROR_SKIP_ROLL or _kps_yaw(found) > MIRROR_SKIP_YAW:
+        return False
+    # A noticeably off-centre crop is ambiguous even when its five points look frontal.
+    return np.hypot(*(np.asarray(found).mean(0) - _CROP_TEMPLATE.mean(0))) <= 1.0
 
 
 def _with_mirror(model, crop, found, threshold):
@@ -393,10 +449,13 @@ def find_faces(analyser, frame, threshold, lenient=False, skip=(), side_by_side=
             else:
                 strong, weak = _scan(scanner, frame, border, threshold * SCANNER_SHARE, views=1, cancelled=cancelled)
         else:
+            # The broad detector still gets turned views when an upright pass
+            # misses, but a strong upright hit makes the other three views redundant.
+            primary = _UprightFirst(analyser.det_model)
             if cancelled is None:
-                strong, weak = _scan(analyser.det_model, frame, border, threshold)
+                strong, weak = _scan(primary, frame, border, threshold)
             else:
-                strong, weak = _scan(analyser.det_model, frame, border, threshold, cancelled=cancelled)
+                strong, weak = _scan(primary, frame, border, threshold, cancelled=cancelled)
         if cancelled is not None and cancelled():
             return []
         guesses += weak
@@ -412,6 +471,26 @@ def find_faces(analyser, frame, threshold, lenient=False, skip=(), side_by_side=
             if cancelled is None:
                 return _with_close_up(analyser, frame, faces, threshold, skip, side_by_side)
             return _with_close_up(analyser, frame, faces, threshold, skip, side_by_side, cancelled=cancelled)
+        if scanner is None and strong:
+            # An upright scanner hit that failed close-up validation leaves the
+            # expected face missing, so spend the turned-view retry here.
+            if cancelled is not None and cancelled():
+                return []
+            if cancelled is None:
+                turned_strong, turned_weak = _scan(analyser.det_model, frame, border, threshold)
+            else:
+                turned_strong, turned_weak = _scan(analyser.det_model, frame, border, threshold, cancelled=cancelled)
+            guesses += turned_weak
+            if cancelled is None:
+                faces = _measured(analyser, frame, turned_strong, threshold, skip, side_by_side)
+            else:
+                faces = _measured(analyser, frame, turned_strong, threshold, skip, side_by_side, cancelled=cancelled)
+            if faces:
+                if border:
+                    return faces
+                if cancelled is None:
+                    return _with_close_up(analyser, frame, faces, threshold, skip, side_by_side)
+                return _with_close_up(analyser, frame, faces, threshold, skip, side_by_side, cancelled=cancelled)
     if not lenient:
         return []
     if scanner is not None:     # the turned views of the other detector are one more chance
@@ -435,12 +514,12 @@ def _with_close_up(analyser, frame, faces, threshold, skip, side_by_side=map, ca
     if max(np.ptp(face.bbox.reshape(2, 2), 0).max() for face in faces) >= room:
         return faces
     if cancelled is None:
-        strong, _ = _scan(analyser.det_model, frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN)
+        strong, _ = _scan(_UprightFirst(analyser.det_model), frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN)
         large_faces = _measured(analyser, frame, strong, threshold, skip, side_by_side)
     else:
         if cancelled():
             return []
-        strong, _ = _scan(analyser.det_model, frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN, cancelled=cancelled)
+        strong, _ = _scan(_UprightFirst(analyser.det_model), frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN, cancelled=cancelled)
         if cancelled():
             return []
         large_faces = _measured(analyser, frame, strong, threshold, skip, side_by_side, cancelled=cancelled)

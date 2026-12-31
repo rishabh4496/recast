@@ -20,6 +20,7 @@ from scipy.optimize import linear_sum_assignment
 from roop.any_angle import TEMPLATE, move, scale_of, similarity
 
 SEARCH_EVERY = 4        # frames between searches of the whole picture
+RECOG_EVERY = 6         # maximum frames between fresh ArcFace embeddings on a steady track
 LAG = 12                # frames held back
 BRIDGE = 3              # longest gap that is filled without seeing the face
 MIN_FRAMES = 3          # a real face shows up at least this often within the lag
@@ -29,6 +30,15 @@ MAX_UNSURE = 25         # frames in a row that only the less strict search may c
 SAME_PERSON = 0.75      # ArcFace cosine distance that rules out the same person
 FRONTAL = 40            # degrees of yaw or pitch up to which identity can be trusted
 WINDOWS = (2, 4, 7)     # half widths of the smoothing window
+
+
+class _TrackPoints(np.ndarray):
+    """Five points with a cache policy understood by face_util.measure_face."""
+
+    def __new__(cls, points, cache):
+        result = np.asarray(points).view(cls)
+        result._track_cache = cache
+        return result
 
 
 def _pose(face):
@@ -64,13 +74,19 @@ def turned_away(face):
 
 
 class Track:
-    def __init__(self, number):
+    def __init__(self, number, acquired=None):
         self.number = number
+        self.acquired = acquired
+        self.ended = None       # frame at which a cut/reset closed this track
         self.faces = {}      # frame number -> face as measured
         self.poses = {}      # frame number -> pose
         self.seen = 0        # frames measured in total
         self.unsure = 0      # frames in a row with a poor score
         self.identity = None
+        self.embedding = None
+        self.normed_embedding = None
+        self.last_recognition = None
+        self.last_det_score = None
         self.choice = None   # what the caller decided about this person
         self.paint = None    # and which painted mask belongs to it
 
@@ -87,9 +103,20 @@ class Track:
         self.seen += 1
         self.unsure = 0 if sure else self.unsure + 1
         embedding = face.get('embedding')
-        if embedding is not None and turned_away(face) < FRONTAL:
+        recognition_skipped = bool(face.pop('_recognition_skipped', False))
+        if embedding is not None and not recognition_skipped and turned_away(face) < FRONTAL:
             unit = embedding / max(np.linalg.norm(embedding), 1e-6)
             self.identity = unit if self.identity is None else self.identity * 0.9 + unit * 0.1
+        if embedding is not None and not recognition_skipped:
+            if self.last_recognition is None or index >= self.last_recognition:
+                self.embedding = np.asarray(embedding).copy()
+                normed = face.get('normed_embedding')
+                self.normed_embedding = (np.asarray(normed).copy() if normed is not None
+                                         else self.embedding / max(np.linalg.norm(self.embedding), 1e-6))
+                self.last_recognition = index
+        score = face.get('det_score')
+        if score is not None and (self.last_det_score is None or index >= self.last):
+            self.last_det_score = float(score)
 
     def predict(self, index):
         """Where the face should be, going on with half its recent speed."""
@@ -165,6 +192,7 @@ class Tracker:
         self.count = 0
         self.tracks = []
         self.born = 0
+        self._explicit_cut = False
 
     def look_ahead(self, index, picture, submit, ahead=None):
         """Start measuring known tracks for an upcoming frame ahead of `add`."""
@@ -177,12 +205,16 @@ class Tracker:
                 ahead[track.number] = (points, submit(self.research, picture, points))
         return ahead
 
-    def add(self, picture, faces, ahead=None):
+    def add(self, picture, faces, ahead=None, cut=False):
         """`faces` comes from a search of the whole picture, None if there was none."""
         index = self.count
+        if cut or self._explicit_cut:
+            self.reset()
+            self._explicit_cut = False
         self.count += 1
         self.buffer.append((index, picture))
-        alive = [t for t in self.tracks if index - t.last <= self.lag and t.unsure < MAX_UNSURE]
+        alive = [t for t in self.tracks if (t.ended is None or index < t.ended)
+                 and index - t.last <= self.lag and t.unsure < MAX_UNSURE]
         found = [(face, True) for face in faces or []]
         need = [track for track in alive if not self._already_found(track, index, found)]
         reused, fresh = {}, []
@@ -244,7 +276,63 @@ class Tracker:
         """The face where this track expects it."""
         if self.research is None:
             return None
-        return self.research(picture, self._points(track, index))
+        points = self._points(track, index)
+        if self._can_skip_recognition(track, index):
+            points = _TrackPoints(points, {
+                'embedding': track.embedding,
+                'normed_embedding': track.normed_embedding,
+                'det_score': track.last_det_score,
+            })
+        return self.research(picture, points)
+
+    def _can_skip_recognition(self, track, index):
+        if (track.embedding is None or track.normed_embedding is None
+                or track.last_recognition is None or track.acquired is None):
+            return False
+        if index - track.acquired <= 2 or index - track.last != 1:
+            return False                    # acquisition, recovery and backward research
+        if index - track.last_recognition >= RECOG_EVERY or track.unsure:
+            return False                    # periodic refresh or a weak tracking result
+        if track.last_det_score is not None and track.last_det_score < self.threshold * 1.2:
+            return False
+        if self._nearby_track(track, index) or self._motion_changed(track, index):
+            return False                    # crossing, sudden scale change or movement
+        if self._turning(track):
+            return False
+        return True
+
+    def _nearby_track(self, track, index):
+        pose = track.predict(index)
+        size = 112 * np.exp(pose[3])
+        for other in self.tracks:
+            if other is track or other.ended is not None or not other.poses:
+                continue
+            other_pose = other.predict(index)
+            other_size = 112 * np.exp(other_pose[3])
+            # Both boxes grow by 25%; any expanded overlap forces a fresh identity.
+            reach = 0.625 * (size + other_size)
+            if abs(pose[0] - other_pose[0]) < reach and abs(pose[1] - other_pose[1]) < reach:
+                return True
+        return False
+
+    def _motion_changed(self, track, index):
+        if not track.poses:
+            return True
+        latest = track.poses[track.last]
+        predicted = track.predict(index)
+        size = 112 * np.exp(latest[3])
+        if np.hypot(*(predicted[:2] - latest[:2])) > 0.25 * size:
+            return True
+        ratio = np.exp(predicted[3] - latest[3])
+        return abs(ratio ** 2 - 1) > 0.25
+
+    @staticmethod
+    def _turning(track):
+        if not track.faces:
+            return False
+        indices = sorted(track.faces, reverse=True)[:2]
+        turns = [turned_away(track.faces[i]) for i in indices]
+        return turns[0] >= 18.0 or (len(turns) == 2 and abs(turns[0] - turns[1]) >= 10.0)
 
     def _occupied(self, face, index):
         """A second hit on a face that already has a track."""
@@ -252,7 +340,7 @@ class Tracker:
 
     def _new_track(self, face, index):
         self.born += 1
-        track = Track(self.born)
+        track = Track(self.born, acquired=index)
         track.add(index, face, sure=True)
         self.tracks.append(track)
         # The face was probably there a little earlier, at an angle or size that
@@ -267,6 +355,16 @@ class Tracker:
     def skip(self, frames=1):
         """Frames pass that nobody looks at. Take everything `ready` first."""
         self.count += frames
+
+    def reset(self):
+        """Close active tracks at the current frame, for a shot boundary."""
+        for track in self.tracks:
+            if track.ended is None:
+                track.ended = self.count
+
+    def cut(self):
+        """Mark the next frame as a new shot."""
+        self._explicit_cut = True
 
     def ready(self, end=False):
         """[(picture, [(track, face), ...]), ...] that no later frame can change."""
