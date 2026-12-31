@@ -82,7 +82,8 @@ class AuditStoreTest(unittest.TestCase):
             self.assertEqual(saved["model_calls"]["enhancer"], 200)
 
     def test_runtime_engine_settings_survive_audit_round_trip(self):
-        runtime = {"engine_choice": "tensorrt", "precision": "mixed", "threads": 5, "tensorrt_active": True}
+        runtime = {"engine_choice": "tensorrt", "precision": "mixed", "threads": 5,
+                   "keep_models": True, "faster_note": "on"}
         saved = self.store.save({**self.record, "runtime": runtime})
         self.assertEqual(saved["runtime"], runtime)
         self.assertEqual(self.store.get(self.record["id"])["runtime"], runtime)

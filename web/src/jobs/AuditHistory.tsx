@@ -132,7 +132,8 @@ export const targetNames = (record: SwapAudit) => record.targets.map((target) =>
 
 export function auditEngineLabel(record: Pick<SwapAudit, "provider" | "runtime">): string {
   if (record.runtime?.engine_choice === "tensorrt") {
-    return record.runtime.tensorrt_active ? `TensorRT RTX · ${record.runtime.precision}` : "TensorRT requested · CUDA fallback";
+    const status = record.runtime.faster_note === "on" ? "latest note on" : "fallback noted";
+    return `TensorRT requested · ${record.runtime.precision} · ${status} · per-model status unknown`;
   }
   return record.provider ?? "Unknown";
 }

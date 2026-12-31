@@ -180,7 +180,8 @@ export type SwapAudit = {
     engine_choice: "cuda" | "tensorrt";
     precision: "mixed" | "fp32" | "fp16";
     threads: number;
-    tensorrt_active: boolean;
+    keep_models: boolean;
+    faster_note: string;
   };
   settings: Record<string, unknown>;
   stage_wall_s: Record<string, number>;

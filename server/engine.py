@@ -157,7 +157,7 @@ class Engine:
         self.provider = None
         self.threads, self.keep_models = 3, True
         self.engine_choice, self.precision, self.faster = "cuda", "mixed", "off"  # the settings choice; what the faster engine did at start
-        self.runtime_settings = None  # immutable snapshot of settings used to initialize this engine
+        self.runtime_settings = None  # snapshot of settings used to initialize this engine
         self._cancel = threading.Event()
         self._pipeline_manager = None
         self.on_status = None
@@ -200,6 +200,7 @@ class Engine:
                     "engine_choice": self.engine_choice,
                     "precision": self.precision,
                     "threads": self.threads,
+                    "keep_models": self.keep_models,
                 }
                 self._start()
             self.state, self.message = "ready", "Ready"
@@ -209,6 +210,10 @@ class Engine:
             raise
 
     def _start(self):
+        runtime = self.runtime_settings or {
+            "engine_choice": self.engine_choice, "precision": self.precision,
+            "threads": self.threads, "keep_models": self.keep_models,
+        }
         self._status("Loading the face processing engine")
         import roop.core as core
         import roop.face_util as face_util
@@ -224,8 +229,8 @@ class Engine:
         g.CFG.output_template = "{file}"
         g.log_level = "error"
         g.max_memory = None
-        g.tensorrt_wanted = self.engine_choice == "tensorrt"
-        g.tensorrt_precision = self.precision.upper()
+        g.tensorrt_wanted = runtime["engine_choice"] == "tensorrt"
+        g.tensorrt_precision = runtime["precision"].upper()
         g.execution_providers = core.decode_execution_providers(["cuda" if util.has_cuda_device() else "cpu"])
         first = g.execution_providers[0]
         self.provider = (first[0] if isinstance(first, tuple) else first).replace("ExecutionProvider", "")
@@ -253,7 +258,8 @@ class Engine:
         set in roop's preview slot: the first batch can take it over instead of
         constructing a second copy of the models.
         """
-        if not self.keep_models:
+        runtime = self.runtime_settings or {}
+        if not runtime.get("keep_models", self.keep_models):
             return
 
         manager = None
@@ -661,7 +667,9 @@ class Engine:
     # ── swapping ─────────────────────────────────────────────────────────────
     def _apply(self, options: SwapOptions, face_sets, target_faces):
         g = self.g
-        g.execution_threads, g.keep_models = self.threads, self.keep_models
+        runtime = self.runtime_settings or {}
+        g.execution_threads = runtime.get("threads", self.threads)
+        g.keep_models = runtime.get("keep_models", self.keep_models)
         g.selected_enhancer = ENHANCERS[options.enhancer][0]
         g.distance_threshold = options.max_face_distance
         g.blend_ratio = options.enhancer_blend

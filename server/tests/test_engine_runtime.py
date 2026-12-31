@@ -15,11 +15,13 @@ class EngineRuntimeTests(unittest.TestCase):
         engine.engine_choice = "cuda"
         engine.precision = "mixed"
         engine.threads = 3
+        engine.keep_models = False
 
         self.assertEqual(engine.runtime_settings, {
             "engine_choice": "tensorrt",
             "precision": "fp16",
             "threads": 5,
+            "keep_models": True,
         })
 
 

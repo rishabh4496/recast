@@ -502,6 +502,7 @@ def create_app(engine=None, data_dir=None):
     target_users = {}
 
     def faster_status():
+        # The optional backend exposes one process-wide latest note, not per-model state.
         module = sys.modules.get("roop.faster")
         return getattr(module, "note", getattr(engine, "faster", "off"))
 
@@ -532,7 +533,8 @@ def create_app(engine=None, data_dir=None):
                 "engine_choice": engine_choice,
                 "precision": runtime.get("precision", getattr(engine, "precision", "mixed")),
                 "threads": runtime.get("threads", getattr(engine, "threads", 3)),
-                "tensorrt_active": engine_choice == "tensorrt" and note == "on",
+                "keep_models": runtime.get("keep_models", getattr(engine, "keep_models", True)),
+                "faster_note": note if engine_choice == "tensorrt" else "off",
             },
             "settings": job.options.model_dump(mode="json"),
             "stage_wall_s": job.stages.durations(),
