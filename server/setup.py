@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -608,13 +609,33 @@ class Setup:
         target = self.root / TENSORRT_DIR
 
         def install():
+            preserved_cache = None
             try:
                 if target.exists():
+                    cache = target / "cache"
+                    if cache.is_dir():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        candidate = Path(tempfile.mkdtemp(prefix=".recast-tensorrt-cache-", dir=target.parent))
+                        candidate.rmdir()
+                        os.replace(cache, candidate)
+                        preserved_cache = candidate
                     shutil.rmtree(target)
+                command = pip_install() + ["--no-deps", "--target", str(target), *TENSORRT_PACKAGES]
+                self._commands(TENSORRT_STEP, [(command, self.root)])
             except OSError as exc:
-                raise SetupFailure(f"{TENSORRT_STEP} files are in use. Stop the faster engine and try again.") from exc
-            command = pip_install() + ["--no-deps", "--target", str(target), *TENSORRT_PACKAGES]
-            self._commands(TENSORRT_STEP, [(command, self.root)])
+                raise SetupFailure(f"{TENSORRT_STEP} files are in use or could not be updated. Stop the faster engine and try again.") from exc
+            finally:
+                if preserved_cache is not None and preserved_cache.exists():
+                    try:
+                        target.mkdir(parents=True, exist_ok=True)
+                        cache = target / "cache"
+                        if cache.is_dir():
+                            shutil.rmtree(cache)
+                        elif cache.exists():
+                            cache.unlink()
+                        os.replace(preserved_cache, cache)
+                    except OSError as exc:
+                        raise SetupFailure(f"Could not restore the TensorRT engine cache: {exc}") from exc
 
         return Step(
             TENSORRT_STEP,
@@ -661,25 +682,34 @@ class Setup:
             self._rotate_log()
             state_path = self.root / "app/env/.recast-setup-state.json"
             runtime_path = self.root / "app/env" / RUNTIME_MARKER
-            runtime_path.unlink(missing_ok=True)
+            tensorrt_only = self.tensorrt and not all_steps
             previous_state_path = state_path.with_name(".recast-setup-state.previous.json")
-            try:
-                old_state = json.loads(state_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            old_state = {}
+            if tensorrt_only:
+                # Optional engine maintenance must not hide the working app if
+                # the TensorRT download fails. It never changes app/env.
+                steps = [self._tensorrt_step()]
+                revision = None
+            else:
+                runtime_path.unlink(missing_ok=True)
                 try:
-                    old_state = json.loads(previous_state_path.read_text(encoding="utf-8"))
+                    old_state = json.loads(state_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
-                    old_state = {}
-            # Keep the previous revision for the update summary, but do not let
-            # Pinokio launch this environment if the new setup fails midway.
-            state_path.unlink(missing_ok=True)
-            previous_state_path.unlink(missing_ok=True)
-            revision = self._revision()
-            steps = self._steps()
-            if self.tensorrt or (self.root / TENSORRT_DIR).is_dir():
-                steps.append(self._tensorrt_step())
+                    try:
+                        old_state = json.loads(previous_state_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        old_state = {}
+                # Keep the previous revision for the update summary, but do not let
+                # Pinokio launch this environment if the new setup fails midway.
+                state_path.unlink(missing_ok=True)
+                previous_state_path.unlink(missing_ok=True)
+                revision = self._revision()
+                steps = self._steps()
+                if self.tensorrt or (self.root / TENSORRT_DIR).is_dir():
+                    steps.append(self._tensorrt_step())
             self.screen.begin([step.name for step in steps])
-            self._show_new_commits(old_state.get("revision"), revision)
+            if not tensorrt_only:
+                self._show_new_commits(old_state.get("revision"), revision)
             python_changed = False
             for index, step in enumerate(steps):
                 force = all_steps or (step.name == "Models and engine" and python_changed)
@@ -693,11 +723,12 @@ class Setup:
                 changed = self._apply(step, force)
                 if index < 2 and changed:
                     python_changed = True
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = state_path.with_name(state_path.name + ".tmp")
-            temporary.write_text(json.dumps({"revision": revision}, separators=(",", ":")), encoding="utf-8", newline="\n")
-            os.replace(temporary, state_path)
-            write_runtime_marker(self.root)
+            if not tensorrt_only:
+                state_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = state_path.with_name(state_path.name + ".tmp")
+                temporary.write_text(json.dumps({"revision": revision}, separators=(",", ":")), encoding="utf-8", newline="\n")
+                os.replace(temporary, state_path)
+                write_runtime_marker(self.root)
             self.screen.end(True, time.monotonic() - started)
             return 0
         except KeyboardInterrupt:

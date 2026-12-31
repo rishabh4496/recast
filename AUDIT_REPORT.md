@@ -1,7 +1,7 @@
 # Recast repository audit
 
 **Audit date:** 2026-12-31
-**Revision audited:** working tree based on `master`
+**Revision audited:** follow-up changes based on `master` at `1abe704`
 **Result:** implemented and verified fixes across the backend, swap engine, model setup, React client, and Pinokio scripts. This is a broad engineering audit, not a proof that every possible input, control, device, or media file is bug-free.
 
 ## Scope
@@ -27,21 +27,23 @@ Three independent review passes covered backend behavior, frontend behavior, and
 - Validated persisted paint strokes before use and improved keyboard focus containment and dismissal for phone dialogs and the result viewer.
 - Made Pinokio updates use fast-forward-only pulls and invalidate setup readiness before an update, with restoration of the prior marker when the pull fails.
 - Migrated normal installs to Python 3.12 while retaining Python 3.10 only for an existing installation's update step. Added a locally built CPython 3.12 InsightFace wheel, runtime-specific dependency markers, an ABI-aware TensorRT check, and a Pinokio readiness marker that requires the new runtime.
+- Made TensorRT-only setup preserve the core readiness markers and retain cached TensorRT engine plans when refreshing the optional packages. Corrected the pipeline verification harness to select reference results and videos for the requested CUDA or TensorRT engine.
+- Added a source-pinned CPython 3.12 InsightFace wheel build script. It checks the source archive hash, verifies the wheel's `RECORD` entries, and imports the native extension before replacing the vendored wheel.
 - Changed Pinokio's reinstall action to recreate only `app/env`; models and user files remain in `app/models` and `data`.
 - Extracted cross-volume detection into a helper so Windows drive behavior can be tested without redirecting Python's global temporary-directory paths. Made the active-download cancellation test hold the transfer until the stop request is observed.
 
 ## Python 3.12 migration verification
 
-- Built `app/vendor/insightface-0.7.3-cp312-cp312-win_amd64.whl` from InsightFace 0.7.3 source and installed it in a disposable Python 3.12.10 environment. SHA-256: `7809cedd153cc94a1d2313949ef419fb9212ceec538e99679906e130d36b02c8`.
+- Built `app/vendor/insightface-0.7.3-cp312-cp312-win_amd64.whl` from the InsightFace 0.7.3 source archive (SHA-256 `f191f719612ebb37018f41936814500544cd0f86e6fcd676c023f354c668ddf7`) with the pinned setuptools, wheel, Cython, and NumPy build dependencies in `scripts/build_insightface_cp312.ps1`. The current vendored wheel SHA-256 is `338b4fe6a1287f1dcd538e81a3dcd30fcd6718f620fd1f35cf27fbf2d278e582`; its `RECORD` hashes and sizes were verified and its native extension imported in a disposable CPython 3.12 environment. The installed MSVC toolchain is not pinned, so rebuilding may produce a different binary hash.
 - Verified imports for InsightFace 0.7.3, PyTorch 2.13.0+cu126, torchvision 0.28.0+cu126, ONNX 1.22.0, ONNX Runtime 1.19.0, Pillow 13.0.0, and filelock 4.6.1. PyTorch reported CUDA available; ONNX Runtime listed TensorRT, CUDA, and CPU providers.
 - Downloaded the pinned TensorRT RTX packages for Windows CPython 3.12 into a disposable folder, installed and imported the native bindings, and confirmed Recast's TensorRT readiness check accepted the CPython 3.12 extension.
-- Setup/TensorRT unit tests: **32 passed on Python 3.10 and 32 passed on Python 3.12**.
+- Setup, TensorRT, and pipeline-baseline unit tests: **37 passed on Python 3.10 and 37 passed on Python 3.12**.
 - `pip check`: no broken requirements. `pip-audit`: one finding, Pillow 13.0.0 `CVE-2026-137940`, which requires an ImageMath integer divide or modulo against `-1` on mode-I image values. Recast has no `ImageMath` calls. The pinned CUDA PyTorch packages are not available to pip-audit on PyPI and were skipped by that tool.
 - The Python 3.12 migration was verified in a disposable environment. The already-installed Pinokio app was not replaced or restarted; its existing Python 3.10 environment remains until the new source is pulled and **Install** is run.
 
 ## Verification
 
-- Server suite on Python 3.12: **544 tests run, 543 passed, 1 skipped** (175.534 seconds).
+- Server suite on Python 3.12 after the follow-up fixes: **549 tests passed** (163.797 seconds).
 - Engine suite on Python 3.12: **229 tests passed**.
 - Web suite: **60 tests passed**; TypeScript check and production build completed.
 - `pip check` in the disposable Python 3.12 environment: no broken requirements.

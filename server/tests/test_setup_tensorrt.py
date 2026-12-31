@@ -82,6 +82,31 @@ class TensorRTTests(SetupFixture):
         names = {item.partition("==")[0] for item in command if not item.startswith("-")}
         self.assertFalse(names & {"torch", "torchvision", "onnxruntime-gpu", "insightface", "fastapi"})
 
+    def test_install_preserves_engine_cache_on_success(self):
+        cache_file = self.target() / "cache" / "hyperswap.mixed.plan"
+        cache_file.parent.mkdir(parents=True)
+        cache_file.write_bytes(b"existing engine plan")
+        runner = self.runner(executor=RecordingExecutor())
+        runner.log = io.StringIO()
+        step = runner._tensorrt_step()
+
+        step.action()
+
+        self.assertEqual(cache_file.read_bytes(), b"existing engine plan")
+
+    def test_install_preserves_engine_cache_on_failure(self):
+        cache_file = self.target() / "cache" / "hyperswap.mixed.plan"
+        cache_file.parent.mkdir(parents=True)
+        cache_file.write_bytes(b"existing engine plan")
+        runner = self.runner(executor=RecordingExecutor(code=1, lines=["download failed"]))
+        runner.log = io.StringIO()
+        step = runner._tensorrt_step()
+
+        with self.assertRaises(setup.SetupFailure):
+            step.action()
+
+        self.assertEqual(cache_file.read_bytes(), b"existing engine plan")
+
     def test_pins_name_the_faster_engine_build(self):
         self.assertFalse([p for p in setup.TENSORRT_PACKAGES if p.startswith("onnxruntime")], "a second onnxruntime would hide the app's own")
         self.assertIn("tensorrt-rtx-cu12-libs==1.8.2.18", setup.TENSORRT_PACKAGES)
@@ -130,17 +155,22 @@ class TensorRTTests(SetupFixture):
 
     def test_asked_for_install_failure_is_reported(self):
         out = io.StringIO()
+        state_path = self.write("app/env/.recast-setup-state.json", '{"revision":"good"}')
+        runtime_path = self.write("app/env/" + setup.RUNTIME_MARKER, '{"python":"3.12"}')
 
         def fail(step, force):
             raise setup.SetupFailure("TensorRT RTX could not be completed.")
 
-        with mock.patch.object(setup.Setup, "_steps", side_effect=lambda: []), mock.patch.object(setup.Setup, "_apply", side_effect=fail):
+        with mock.patch.object(setup.Setup, "_steps", side_effect=AssertionError("optional setup must not inspect core steps")), \
+                mock.patch.object(setup.Setup, "_apply", side_effect=fail):
             runner = self.runner(executor=RecordingExecutor())
             runner.tensorrt = True
             with contextlib.redirect_stdout(out):
                 code = runner.run()
         self.assertEqual(code, 1)
         self.assertIn("Error: TensorRT RTX could not be completed.", out.getvalue())
+        self.assertEqual(state_path.read_text(encoding="utf-8"), '{"revision":"good"}')
+        self.assertEqual(runtime_path.read_text(encoding="utf-8"), '{"python":"3.12"}')
 
     def test_disk_space_is_checked_before_download(self):
         step = self.runner(executor=RecordingExecutor())._tensorrt_step()

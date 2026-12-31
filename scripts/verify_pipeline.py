@@ -620,6 +620,18 @@ def baseline_run(results: list[dict], run_number: int) -> dict:
     raise SetupError(f"The baseline results have no run-{run_number}")
 
 
+def baseline_paths(baseline: Path, engine: str, cold_run: int, warm_run: int) -> tuple[Path, dict[str, Path]]:
+    """Select results and reference videos from the requested engine's baseline."""
+    if engine not in {"cuda", "tensorrt"}:
+        raise SetupError(f"Unsupported engine baseline: {engine}")
+    results = baseline / f"{engine}_results.json"
+    videos = {
+        "cold": baseline / "outputs" / engine / f"run-{cold_run}" / CLIP_NAME,
+        "warm": baseline / "outputs" / engine / f"run-{warm_run}" / CLIP_NAME,
+    }
+    return results, videos
+
+
 # ── the engine run ──────────────────────────────────────────────────────────
 
 def run_engine(args, code: Path, assets: Path, work: Path, models_dir: Path) -> dict:
@@ -726,8 +738,9 @@ def run_mode(args) -> int:
                           (baseline, "baseline folder")):
         if not folder.is_dir():
             raise SetupError(f"Missing {label}: {folder}")
+    baseline_results_file, base_videos = baseline_paths(baseline, args.engine, args.baseline_cold, args.baseline_warm)
     for file, label in ((assets / CLIP_REL, "fixed clip"), (assets / SOURCE_REL, "source face"),
-                        (baseline / "tensorrt_results.json", "baseline results")):
+                        (baseline_results_file, "baseline results")):
         if not file.is_file():
             raise SetupError(f"Missing {label}: {file}")
     if args.engine == "tensorrt" and not (assets / TRT_REL / TRT_MARKER).is_file():
@@ -740,13 +753,9 @@ def run_mode(args) -> int:
         raise SetupError(f"The work folder already exists; choose a new one: {work}")
     work.mkdir(parents=True)
 
-    baseline_results = json.loads((baseline / "tensorrt_results.json").read_text(encoding="utf-8"))
+    baseline_results = json.loads(baseline_results_file.read_text(encoding="utf-8"))
     base_cold = baseline_run(baseline_results, args.baseline_cold)
     base_warm = baseline_run(baseline_results, args.baseline_warm)
-    base_videos = {
-        "cold": baseline / "outputs" / "tensorrt" / f"run-{args.baseline_cold}" / CLIP_NAME,
-        "warm": baseline / "outputs" / "tensorrt" / f"run-{args.baseline_warm}" / CLIP_NAME,
-    }
     for video in base_videos.values():
         if not video.is_file():
             raise SetupError(f"Missing baseline output: {video}")
@@ -759,7 +768,8 @@ def run_mode(args) -> int:
 
     link = None
     report: dict = {"started": stamp, "code": str(code), "code_commit": git_commit(code), "assets": str(assets),
-                    "work": str(work), "engine": args.engine, "threads": args.threads,
+                    "work": str(work), "engine": args.engine, "baseline_engine": args.engine,
+                    "baseline_results": str(baseline_results_file), "threads": args.threads,
                     "gpu": query_gpu("name,driver_version"), "baseline": str(baseline)}
     checks: list[dict] = []
     try:
