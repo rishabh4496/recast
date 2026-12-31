@@ -29,7 +29,8 @@ PIPE = -1
 STDOUT = -2
 DEVNULL = -3
 
-FFMPEG_BINARY = ffmpeg_executable("ffmpeg")
+_DEFAULT_FFMPEG_BINARY = ffmpeg_executable("ffmpeg")
+FFMPEG_BINARY = _DEFAULT_FFMPEG_BINARY
 
 def quality_args(codec, quality, size=None):
     """NVIDIA's encoders silently ignore -crf; their equivalent is -cq.
@@ -136,9 +137,11 @@ class FFMPEG_VideoWriter:
         h = size[1] - 1 if size[1] % 2 != 0 else size[1]
 
 
+        ffmpeg_bin = FFMPEG_BINARY if FFMPEG_BINARY != _DEFAULT_FFMPEG_BINARY else ffmpeg_executable("ffmpeg")
+
         # order is important
         cmd = [
-            FFMPEG_BINARY,
+            ffmpeg_bin,
             '-hide_banner',
             '-hwaccel', 'auto',
             '-y',
