@@ -49,15 +49,21 @@ def session(model_path, providers, make_plain, folder):
 
 
 def _pool_size(model_name):
-    """Scale context count with worker threads while keeping large models light."""
-    heavy_model = (model_name.startswith(("gpen-bfr-1024", "gpen-bfr-512"))
+    """Scale context count with worker threads while keeping large/unused models light."""
+    unused_landmark = model_name.startswith(("1k3d68", "2d106det"))
+    heavy_model = (model_name.startswith(("gpen-bfr-1024", "gpen-bfr-512", "hyperswap", "alphaface"))
                    or "gfpgan" in model_name or "restoreformer" in model_name
                    or "codeformer" in model_name)
     try:
         threads = int(getattr(roop.globals, "execution_threads", 3))
     except (TypeError, ValueError):
         threads = 3
-    default = 2 if heavy_model else max(2, min(4, threads))
+    if unused_landmark:
+        default = 1
+    elif heavy_model:
+        default = 2
+    else:
+        default = max(2, min(4, threads))
     override = os.environ.get("RECAST_TRT_POOL_SIZE")
     if override is None:
         return default

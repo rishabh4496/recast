@@ -30,6 +30,8 @@ _CUDA_GRAPH_WARN_LOCK = threading.Lock()
 _GRAPH_REWRITE_VERSION = 7
 _PINNED_CACHE_LIMIT = 32 << 20
 _PINNED_CACHE_MAX_ITEMS = 16
+_DEVICE_CACHE_LIMIT = 64 << 20
+_DEVICE_CACHE_MAX_ITEMS = 16
 
 
 def _warn_cuda_graph_once(reason):
@@ -41,8 +43,9 @@ def _warn_cuda_graph_once(reason):
 
 
 def _configure_cuda_graph(runtime_config, trt, *, enabled):
-    """Opt into RTX whole-graph capture when the binding exposes its API."""
-    if not enabled or os.environ.get("RECAST_TRT_CUDA_GRAPHS", "1").strip() == "0":
+    """Opt into RTX whole-graph capture when explicitly enabled via RECAST_TRT_CUDA_GRAPHS=1."""
+    flag = os.environ.get("RECAST_TRT_CUDA_GRAPHS", "0").strip().lower()
+    if not enabled or flag not in {"1", "true", "yes", "on"}:
         return False
 
     try:
@@ -331,6 +334,8 @@ class TensorRTSession:
         self._buffer_set = {}
         self._pinned_buffers = OrderedDict()
         self._pinned_buffer_bytes = 0
+        self._device_buffers = OrderedDict()
+        self._device_buffer_bytes = 0
         self._pending_event = None
         self._inputs = [self._describe(i) for i in range(self._engine.num_io_tensors)
                         if self._engine.get_tensor_mode(self._engine.get_tensor_name(i)) == trt.TensorIOMode.INPUT]
@@ -658,6 +663,9 @@ class TensorRTSession:
             if pending_event is not None:
                 pending_event.synchronize()
                 self._pending_event = None
+            graph_active = bool(getattr(self, "_cuda_graph_enabled", False))
+            bound_inputs = {}
+            device_input_copies = {}
             for name, info in by_name.items():
                 tensor = inputs[name]
                 if not tensor.is_cuda or tensor.device != device or not tensor.is_contiguous():
@@ -669,22 +677,34 @@ class TensorRTSession:
                 if any(size < low or size > high for size, low, high in
                        zip(shape, profile["min"], profile["max"])):
                     raise ValueError(f"{name} shape {shape} is outside profile {profile}")
-                if tensor.dtype != self._torch_dtype(self._numpy_dtype(self._engine.get_tensor_dtype(name))):
+                expected_dtype = self._torch_dtype(self._numpy_dtype(self._engine.get_tensor_dtype(name)))
+                if tensor.dtype != expected_dtype:
                     raise ValueError(f"{name} has wrong dtype {tensor.dtype}")
-                if not self._context.set_input_shape(name, tuple(tensor.shape)):
+                bound_in = (self._device_buffer(f"input:{name}", shape, expected_dtype, device)
+                            if graph_active else tensor)
+                if bound_in.data_ptr() != tensor.data_ptr() and name not in (host_inputs or {}):
+                    device_input_copies[name] = (bound_in, tensor)
+                bound_inputs[name] = bound_in
+                if not self._context.set_input_shape(name, shape):
                     raise RuntimeError(f"TensorRT rejected input shape for {name}")
-                if not self._context.set_tensor_address(name, tensor.data_ptr()):
+                if not self._context.set_tensor_address(name, bound_in.data_ptr()):
                     raise RuntimeError(f"Could not bind input {name}")
             outputs = {}
+            caller_outputs = {}
             for info in self._outputs:
                 shape = tuple(self._context.get_tensor_shape(info.name))
                 if any(dim < 0 for dim in shape):
                     raise RuntimeError(f"Unresolved output shape for {info.name}: {shape}")
                 dtype = self._torch_dtype(self._numpy_dtype(self._engine.get_tensor_dtype(info.name)))
-                tensor = torch.empty(shape, dtype=dtype, device=device)
+                if copy_outputs_to_host or graph_active:
+                    tensor = self._device_buffer(f"output:{info.name}", shape, dtype, device)
+                else:
+                    tensor = torch.empty(shape, dtype=dtype, device=device)
                 if not self._context.set_tensor_address(info.name, tensor.data_ptr()):
                     raise RuntimeError(f"Could not bind output {info.name}")
                 outputs[info.name] = tensor
+                if graph_active and not copy_outputs_to_host:
+                    caller_outputs[info.name] = torch.empty(shape, dtype=dtype, device=device)
             host_outputs = {}
             if copy_outputs_to_host:
                 for name, tensor in outputs.items():
@@ -693,9 +713,10 @@ class TensorRTSession:
                         f"output:{name}", tuple(tensor.shape), np_dtype,
                     )
             # Retain the in-flight buffers through synchronization and let the
-            # bounded pinned cache own reusable CPU allocations between calls.
+            # bounded caches own reusable CPU/GPU allocations between calls.
             self._buffer_set = {
-                "inputs": dict(inputs), "outputs": outputs,
+                "inputs": dict(inputs), "bound_inputs": bound_inputs,
+                "outputs": outputs, "caller_outputs": caller_outputs,
                 "host_inputs": host_inputs or {}, "host_outputs": host_outputs,
             }
             enqueued = False
@@ -706,12 +727,17 @@ class TensorRTSession:
                 with torch.cuda.stream(execution_stream):
                     enqueued = True
                     for name, host_tensor in (host_inputs or {}).items():
-                        inputs[name].copy_(host_tensor, non_blocking=True)
+                        bound_inputs[name].copy_(host_tensor, non_blocking=True)
+                    for bound_in, src_tensor in device_input_copies.values():
+                        bound_in.copy_(src_tensor, non_blocking=True)
                     if not self._context.execute_async_v3(execution_stream.cuda_stream):
                         raise RuntimeError("TensorRT enqueue failed")
+                    for name, dst_tensor in caller_outputs.items():
+                        dst_tensor.copy_(outputs[name], non_blocking=True)
                     for name, host_tensor in host_outputs.items():
                         host_tensor.copy_(outputs[name], non_blocking=True)
-                    for tensor in [*inputs.values(), *outputs.values()]:
+                    for tensor in [*inputs.values(), *bound_inputs.values(),
+                                   *outputs.values(), *caller_outputs.values()]:
                         tensor.record_stream(execution_stream)
                 if synchronize:
                     execution_stream.synchronize()
@@ -720,6 +746,8 @@ class TensorRTSession:
                     self._pending_event.record(execution_stream)
                 if host_outputs:
                     return [host_outputs[name].numpy().copy() for name in wanted]
+                if caller_outputs:
+                    return [caller_outputs[name] for name in wanted]
                 return [outputs[name] for name in wanted]
             except BaseException:
                 if enqueued:
@@ -757,6 +785,33 @@ class TensorRTSession:
             self._pinned_buffer_bytes -= removed.numel() * removed.element_size()
         cache[key] = tensor
         self._pinned_buffer_bytes += size
+        return tensor
+
+    def _device_buffer(self, name, shape, torch_dtype, device="cuda"):
+        """Return a bounded, worker-local CUDA tensor with a stable device address."""
+        shape = tuple(shape)
+        device_key = (getattr(device, "type", str(device)), getattr(device, "index", None))
+        key = (name, shape, torch_dtype, device_key)
+        cache = getattr(self, "_device_buffers", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._device_buffers = cache
+            self._device_buffer_bytes = 0
+        cached = cache.get(key)
+        if cached is not None:
+            cache.move_to_end(key)
+            return cached
+
+        tensor = self._torch.empty(shape, dtype=torch_dtype, device=device)
+        size = tensor.numel() * tensor.element_size()
+        if size > _DEVICE_CACHE_LIMIT:
+            return tensor
+        while cache and (len(cache) >= _DEVICE_CACHE_MAX_ITEMS
+                         or self._device_buffer_bytes + size > _DEVICE_CACHE_LIMIT):
+            _, removed = cache.popitem(last=False)
+            self._device_buffer_bytes -= removed.numel() * removed.element_size()
+        cache[key] = tensor
+        self._device_buffer_bytes += size
         return tensor
 
     def save_runtime_cache(self):
@@ -810,8 +865,8 @@ class TensorRTSession:
             host = self._pinned_host_buffer(f"input:{name}", value.shape, numpy_dtype)
             host.copy_(torch.from_numpy(value))
             host_inputs[name] = host
-            torch_inputs[name] = torch.empty(
-                value.shape, dtype=self._torch_dtype(numpy_dtype), device="cuda",
+            torch_inputs[name] = self._device_buffer(
+                f"input:{name}", value.shape, self._torch_dtype(numpy_dtype), "cuda",
             )
         return self._run_torch_exclusive(
             output_names, torch_inputs, synchronize=True, host_inputs=host_inputs,
@@ -828,6 +883,8 @@ class TensorRTSession:
         worker._buffer_set = {}
         worker._pinned_buffers = OrderedDict()
         worker._pinned_buffer_bytes = 0
+        worker._device_buffers = OrderedDict()
+        worker._device_buffer_bytes = 0
         worker._pending_event = None
         worker._pool_owner = getattr(self, "_pool_owner", self)
         return worker
@@ -867,6 +924,8 @@ class TensorRTSession:
             worker._buffer_set.clear()
             getattr(worker, "_pinned_buffers", {}).clear()
             worker._pinned_buffer_bytes = 0
+            getattr(worker, "_device_buffers", {}).clear()
+            worker._device_buffer_bytes = 0
             worker._context = None
             worker._stream = None
         with self._pool_condition:

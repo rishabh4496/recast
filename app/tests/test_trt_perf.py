@@ -40,10 +40,11 @@ class FakeStream:
 
 class FakeTensor:
     def __init__(self, array, device, dtype):
+        device_type = getattr(device, "type", device)
         self.array = array
-        self.device = SimpleNamespace(type=device)
+        self.device = SimpleNamespace(type=device_type)
         self.dtype = dtype
-        self.is_cuda = device == "cuda"
+        self.is_cuda = device_type == "cuda"
         self.copy_flags = []
 
     @property
@@ -142,6 +143,10 @@ class TensorRTPerfTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RECAST_TRT_POOL_SIZE", None)
             self.assertEqual(faster._pool_size("inswapper_128.onnx"), 4)
+            self.assertEqual(faster._pool_size("hyperswap_zero_256.onnx"), 2)
+            self.assertEqual(faster._pool_size("alphaface_256.onnx"), 2)
+            self.assertEqual(faster._pool_size("1k3d68.onnx"), 1)
+            self.assertEqual(faster._pool_size("2d106det.onnx"), 1)
             self.assertEqual(faster._pool_size("gpen-bfr-1024.v2.onnx"), 2)
             self.assertEqual(faster._pool_size("gpen-bfr-512.v2.onnx"), 2)
             self.assertEqual(faster._pool_size("codeformerv0.1.onnx"), 2)
@@ -188,6 +193,15 @@ class TensorRTPerfTests(unittest.TestCase):
 
             def set_execution_context_allocation_strategy(self, value):
                 self.allocation = value
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RECAST_TRT_CUDA_GRAPHS", None)
+            self.assertFalse(_configure_cuda_graph(
+                Config(),
+                SimpleNamespace(CudaGraphStrategy=graph_api,
+                                ExecutionContextAllocationStrategy=allocation_api),
+                enabled=True,
+            ))
 
         config = Config()
         with mock.patch.dict(os.environ, {"RECAST_TRT_CUDA_GRAPHS": "1"}):
@@ -236,6 +250,9 @@ class TensorRTPerfTests(unittest.TestCase):
         np.testing.assert_array_equal(second, [5, 6])
         np.testing.assert_array_equal(first, [99, 99])
         self.assertEqual(len(session._pinned_buffers), 2)
+        self.assertEqual(len(session._device_buffers), 2)
+        cuda_allocs = [tensor for tensor, _ in session._torch.allocations if tensor.device.type == "cuda"]
+        self.assertEqual(len(cuda_allocs), 2)
         self.assertTrue(all(pinned for tensor, pinned in session._torch.allocations
                             if tensor.device.type == "cpu"))
         self.assertIn(True, session._context.addresses["x"].copy_flags)

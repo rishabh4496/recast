@@ -331,7 +331,10 @@ class TrackedSession:
         self.stage = model_stage(model_path)
 
     def __getattr__(self, name):
-        return getattr(self.raw, name)
+        attr = getattr(self.raw, name)
+        if name in ("run_torch", "run_cuda") and callable(attr):
+            return lambda *args, **kwargs: self._timed(attr, args, kwargs)
+        return attr
 
     def _timed(self, method, args, kwargs):
         before = backend_name(self.raw)
@@ -874,6 +877,14 @@ def baseline_run(results: list[dict], run_number: int) -> dict:
     raise SetupError(f"The baseline results have no run-{run_number}")
 
 
+def expected_tensorrt_backend(model: str, baseline_backends: dict[str, str]) -> bool:
+    """Return True if `model` should finish on a TensorRT backend in --engine tensorrt runs."""
+    if model in baseline_backends:
+        return baseline_backends[model].startswith("TensorRT")
+    # TransNetV2 uses opset-17 ScatterElements(reduction="add"), intentionally kept on CUDA ORT.
+    return not model.lower().startswith("transnetv2")
+
+
 def baseline_paths(baseline: Path, engine: str, cold_run: int, warm_run: int) -> tuple[Path, dict[str, Path]]:
     """Select results and reference videos from the requested engine's baseline."""
     if engine not in {"cuda", "tensorrt"}:
@@ -1070,7 +1081,7 @@ def run_mode(args) -> int:
                 # A model that fell back before the measuring began leaves no fallback to record, only its backend.
                 base = base_warm.get("stage_measurements", {}).get("model_backends_final", {})
                 slow = {model: backend for model, backend in run["stage_measurements"]["model_backends_final"].items()
-                        if not backend.startswith("TensorRT") and base.get(model, "TensorRT").startswith("TensorRT")}
+                        if not backend.startswith("TensorRT") and expected_tensorrt_backend(model, base)}
                 checks.append(check(f"{label}: every model ends on the backend of the baseline", not slow, f"{slow or 'all'}"))
             checks.append(check(f"{label}: threads used = requested", run["threads_used"] == args.threads,
                                 f"used {run['threads_used']}, requested {args.threads}"))

@@ -17,7 +17,9 @@ from scripts.verify_pipeline import (
     MIB,
     ResourceMonitor,
     SetupError,
+    TrackedSession,
     baseline_paths,
+    expected_tensorrt_backend,
     format_telemetry_line,
     parse_args as parse_verify_args,
     projected_minutes,
@@ -80,6 +82,40 @@ class BaselinePathsTests(unittest.TestCase):
     def test_unknown_engine_has_no_baseline(self):
         with self.assertRaisesRegex(SetupError, "Unsupported engine baseline"):
             baseline_paths(Path(tempfile.gettempdir()), "cpu", 5, 6)
+
+    def test_expected_tensorrt_backend_allows_transnetv2_cuda_and_gates_face_models(self):
+        base = {"det_10g.onnx": "TensorRT-RTX"}
+        self.assertFalse(expected_tensorrt_backend("transnetv2.onnx", base))
+        self.assertTrue(expected_tensorrt_backend("det_10g.onnx", base))
+        self.assertTrue(expected_tensorrt_backend("hyperswap_zero_256.v4.onnx", base))
+
+    def test_tracked_session_times_run_cuda_only_when_underlying_supports_it(self):
+        class PlainSession:
+            def get_providers(self):
+                return ["CUDAExecutionProvider"]
+
+            def run(self, *_args):
+                return ["ok"]
+
+        class FastSession(PlainSession):
+            def get_providers(self):
+                return ["TensorRTExecutionProvider"]
+
+            def run_cuda(self, *_args, **_kwargs):
+                return ["cuda-ok"]
+
+        METRICS.reset()
+        METRICS.enabled = True
+        try:
+            plain = TrackedSession(PlainSession(), "plain.onnx")
+            self.assertFalse(hasattr(plain, "run_cuda"))
+            fast = TrackedSession(FastSession(), "xseg_2.onnx")
+            self.assertTrue(hasattr(fast, "run_cuda"))
+            self.assertEqual(fast.run_cuda(None, {}), ["cuda-ok"])
+            self.assertEqual(METRICS.per_model_calls["xseg_2.onnx"], 1)
+        finally:
+            METRICS.enabled = False
+            METRICS.reset()
 
 
 class TelemetryAndResourceMonitorTests(unittest.TestCase):
