@@ -15,7 +15,7 @@ import onnxruntime
 from roop.fast_models import open_model
 from roop.model_files import URLS, fetch as fetch_files
 from roop.typing import Frame
-from roop.utilities import resolve_relative_path, run_batch
+from roop.utilities import _max_batch_for, resolve_relative_path, run_batch
 
 FILES = {name: URLS[name] for name in ('xseg.onnx', 'xseg_2.onnx')}
 SOFT = 0.3          # how much of the probability range around one half is a soft edge
@@ -49,6 +49,23 @@ class Mask_XSegZero():
 
     def Run(self, img1, keywords:str) -> Frame:
         """1 where the original stays, 0 where the new face goes (256 x 256 x 1)."""
+        try:
+            import torch
+            if torch.is_tensor(img1):
+                try:
+                    return self.Run_cuda(img1, keywords)
+                except (RuntimeError, ValueError):
+                    was_chw = img1.ndim == 3
+                    pictures = img1.unsqueeze(0) if was_chw else img1
+                    pictures = pictures.detach().cpu().permute(0, 2, 3, 1).numpy()
+                    result = self._run_numpy(pictures[0] if was_chw else pictures)
+                    return torch.from_numpy(np.ascontiguousarray(result))
+        except ImportError:
+            pass
+        return self._run_numpy(img1)
+
+
+    def _run_numpy(self, img1) -> Frame:
         pictures = np.asarray(img1)
         single = pictures.ndim == 3
         if single:
@@ -65,6 +82,69 @@ class Mask_XSegZero():
         result += 0.5
         np.clip(result, 0, 1, out=result)
         np.subtract(1, result, out=result)
+        return result[0] if single else result
+
+
+    @staticmethod
+    def _supports_run_cuda(session):
+        backend = getattr(session, 'fast', session)
+        return callable(getattr(backend, 'run_cuda', None))
+
+
+    @staticmethod
+    def _run_cuda(session, output_names, inputs, stream=None):
+        kw = {"stream": stream} if stream is not None else {}
+        candidate = session
+        while candidate is not None:
+            timed = getattr(candidate, '_timed', None)
+            raw = getattr(candidate, 'raw', None)
+            runner = getattr(raw, 'run_cuda', None) if raw is not None else None
+            if callable(timed) and callable(runner):
+                return timed(runner, (output_names, inputs), kw)
+            candidate = getattr(candidate, 'fast', None)
+        return session.run_cuda(output_names, inputs, **kw)
+
+
+    def Run_cuda(self, img1, keywords: str = ''):
+        """Run XSeg Zero on a CHW/NCHW BGR tensor and retain the result there."""
+        import torch
+        from roop.gpu_composite import gpu_composite_available, resize_torch
+
+        if (not gpu_composite_available() or not self.sessions
+                or not all(self._supports_run_cuda(session) for session in self.sessions)):
+            raise RuntimeError("XSeg Zero has no CUDA tensor runners")
+        if not torch.is_tensor(img1) or img1.ndim not in (3, 4):
+            raise ValueError("CUDA XSeg input must be a CHW or NCHW tensor")
+        stream = None
+        if img1.is_cuda:
+            cur = torch.cuda.current_stream(img1.device)
+            if cur.cuda_stream != torch.cuda.default_stream(img1.device).cuda_stream:
+                stream = cur
+        single = img1.ndim == 3
+        pictures = img1.unsqueeze(0) if single else img1
+        face = resize_torch(pictures, (256, 256), "bilinear").to(torch.float32).div_(255.0)
+        feed_input = face.permute(0, 2, 3, 1).contiguous()
+        found = []
+        for session in self.sessions:
+            name = session.get_inputs()[0].name
+            feed = {name: feed_input}
+            max_batch = _max_batch_for(session, feed) or feed_input.shape[0]
+            if feed_input.shape[0] > max_batch:
+                parts = [
+                    self._run_cuda(session, None, {name: feed_input[i:i + max_batch].contiguous()}, stream=stream)[0]
+                    for i in range(0, feed_input.shape[0], max_batch)
+                ]
+                result = torch.cat(parts, dim=0)
+            else:
+                result = self._run_cuda(session, None, feed, stream=stream)[0]
+            if result.ndim == 4 and result.shape[-1] == 1:
+                result = result[..., 0]
+            elif result.ndim == 4 and result.shape[1] == 1:
+                result = result[:, 0]
+            found.append(result)
+        result = torch.stack(found, dim=0).mean(0)
+        result = ((result - 0.5) / SOFT + 0.5).clamp(0, 1)
+        result = (1.0 - result).unsqueeze(-1).contiguous()
         return result[0] if single else result
 
 

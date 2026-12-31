@@ -28,9 +28,10 @@ from roop.utilities import compute_cosine_distance, get_device, str_to_class
 
 from typing import Any, List, Callable
 from roop.typing import Frame, Face
+from bisect import bisect_left
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
-from threading import Condition, Thread, Lock
+from threading import Condition, Thread, Lock, local
 from types import SimpleNamespace
 from collections import deque
 from functools import lru_cache
@@ -41,7 +42,18 @@ from queue import Full, Queue
 # corrupt its CUDA context (error 999). Whole frames take turns there. Plain
 # CUDA only needs one run at a time per model, see utilities.LockedSession.
 _gpu_lock = Lock()
+_WORKER_TLS = local()
 _PROCESS = psutil.Process(os.getpid())
+
+
+def _worker_cuda_stream(torch_mod):
+    if not torch_mod.cuda.is_available():
+        return None
+    stream = getattr(_WORKER_TLS, 'cuda_stream', None)
+    if stream is None:
+        stream = torch_mod.cuda.Stream(device=0)
+        _WORKER_TLS.cuda_stream = stream
+    return stream
 SCAN_SHARE = 0.8    # Stage 1 takes less certain hits too: missing a face costs more than a swap too many
 RENDER_DECODE_THREADS = 4  # bounded FFmpeg readers leave CPU for face workers and benchmark faster than its full-core default
 
@@ -321,6 +333,10 @@ class ProcessMgr():
         self._model_names = {}
         self.last_splice_report = None
         self._active_plan = None
+        self._prescan_cuts = frozenset() # absolute source-frame indices
+        self._prescan_cuts_ready = False
+        self._shot_cuts_tracker = None   # live TransNet cuts while a scan is running
+        self._shot_cuts_origin = 0
         self._scan_completed = False
         self._progress_offset = 0
         self._segment_state_root = None
@@ -778,6 +794,7 @@ class ProcessMgr():
         turned = getattr(roop.globals, 'autorotate_faces', False)
         searches, number = deque(), max(0, first - self.mask_start)
         frame = ()      # until the first one arrives
+        previous_thumb = None
         serial = _gpu_turn() is _gpu_lock
 
         def look(frame):
@@ -791,8 +808,12 @@ class ProcessMgr():
         def kick_ahead():
             if serial or not turned:
                 return
-            for fidx, pic, found, ahead in searches:
-                if found is None:
+            after_cut = bool(getattr(tracker, '_explicit_cut', False))
+            for fidx, pic, found, ahead, is_cut in searches:
+                if is_cut:
+                    after_cut = True
+                    continue
+                if found is None and not after_cut:
                     tracker.look_ahead(fidx, pic, followers.submit, ahead)
 
         def hand_over(end=False):
@@ -800,9 +821,9 @@ class ProcessMgr():
                 emit(tracked, tuple(tracker.tracks))
 
         def take():
-            _, picture, found, ahead = searches.popleft()
+            _, picture, found, ahead, is_cut = searches.popleft()
             tracker.threshold = getattr(roop.globals, 'det_score_threshold', 0.5)
-            tracker.add(picture, found.result() if found else None, ahead)
+            tracker.add(picture, found.result() if found else None, ahead, cut=is_cut)
             kick_ahead()
             hand_over()
 
@@ -827,18 +848,49 @@ class ProcessMgr():
                         if frame is None:
                             break
                         continue
-                    if self._skipped(self.mask_start + number):
+                    frame_index = self.mask_start + number
+                    skipped = self._skipped(frame_index)
+                    prescan_cuts = getattr(self, '_prescan_cuts', frozenset())
+                    is_cut = frame_index in prescan_cuts
+                    transnet_covered = bool(getattr(self, '_prescan_cuts_ready', False)) or bool(prescan_cuts)
+                    live_cuts = getattr(self, '_shot_cuts_tracker', None)
+                    if live_cuts is not None:
+                        live_index = frame_index - getattr(self, '_shot_cuts_origin', self.mask_start)
+                        starts = getattr(live_cuts, '_starts', ())
+                        pos = bisect_left(starts, live_index)
+                        if not is_cut and pos < len(starts) and starts[pos] == live_index:
+                            is_cut = True
+                        if 0 <= live_index < getattr(live_cuts, 'known', 0):
+                            transnet_covered = True
+
+                    # Only use a thumbnail luma-jump fallback when TransNetV2
+                    # has not already covered this frame.
+                    if not transnet_covered:
+                        thumb = cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA)
+                        if thumb.ndim == 3:
+                            thumb = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
+                        if previous_thumb is not None and not is_cut:
+                            is_cut = float(cv2.absdiff(thumb, previous_thumb).mean()) > 38.0
+                        previous_thumb = thumb
+                    else:
+                        previous_thumb = None
+
+                    if skipped:
                         while searches and roop.globals.processing:     # finish those held back
                             take()
                         hand_over(end=True)
+                        if is_cut:
+                            tracker.cut()
                         tracker.skip()
                         number += 1
                         emit([], ())
                         continue
-                    # Upright detection cannot follow a face, so it looks every time.
-                    due = not turned or number % SEARCH_EVERY == 0
+                    # Upright detection cannot follow a face, so it looks every time;
+                    # cuts also force a fresh search on the first frame of the new shot.
+                    due = (not turned or is_cut or getattr(tracker, '_explicit_cut', False)
+                           or number % SEARCH_EVERY == 0)
                     ahead = {}
-                    searches.append((number, frame, finders.submit(look, frame) if due else None, ahead))
+                    searches.append((number, frame, finders.submit(look, frame) if due else None, ahead, is_cut))
                     number += 1
                     kick_ahead()
                     while len(searches) > 3 and roop.globals.processing:
@@ -852,7 +904,7 @@ class ProcessMgr():
                 while frame is not None:
                     frame = frames.get()
             finally:
-                for _, _, found, ahead in searches:
+                for _, _, found, ahead, _ in searches:
                     if found is not None:
                         found.cancel()
                     for _, future in ahead.values():
@@ -1071,6 +1123,10 @@ class ProcessMgr():
         self._active_key_index = None
         self._segment_state_root = None
         self.gate = None
+        self._prescan_cuts = frozenset()
+        self._prescan_cuts_ready = False
+        self._shot_cuts_tracker = None
+        self._shot_cuts_origin = 0
         self._scan_running = False
         self._progress_offset = 0
 
@@ -1103,6 +1159,9 @@ class ProcessMgr():
 
     def _splice_plan(self, source_video, target_video, frame_start, frame_end, fps, kx, *, stream=False):
         """Return a persisted, newly built, or streaming plan; stub interfaces cleanly select legacy mode."""
+        self._prescan_cuts = frozenset()
+        self._prescan_cuts_ready = False
+        self._shot_cuts_tracker = None
         if (kx is None or kx.count <= 0 or not self._may_skip_faceless()
                 or roop.globals.no_face_action not in (eNoFaceAction.USE_ORIGINAL_FRAME, eNoFaceAction.RETRY_ROTATED)
                 or source_video.lower().endswith((".gif", ".webp"))):
@@ -1163,6 +1222,10 @@ class ProcessMgr():
                     if encoder is None and saved.get("encoder"):
                         encoder = splice_merge.EncoderSettings.from_json(saved["encoder"])
                     if encoder is not None:
+                        self._prescan_cuts = frozenset(
+                            frame_start + int(cut) for cut in (saved.get("cuts") or ())
+                            if 0 < int(cut) < total_frames)
+                        self._prescan_cuts_ready = True
                         self._stage("scan", "skipped", detail="Reused the saved segment plan")
                         return plan, encoder
                 elif decided and saved.get("mask_rle") is not None:
@@ -1181,6 +1244,9 @@ class ProcessMgr():
             if saved_progress.decided_until > len(resume_mask):
                 resume_mask = saved_progress.mask
                 resume_cuts = list(saved_progress.cuts)
+
+        self._prescan_cuts = frozenset(
+            frame_start + int(cut) for cut in resume_cuts if 0 < int(cut) < total_frames)
 
         if not saved_valid:
             # Segment checkpoints and partial scan prefixes belong to the exact
@@ -1225,6 +1291,8 @@ class ProcessMgr():
             try:
                 if len(cur_resume_mask) < total_frames:
                     cuts_tracker = [Cuts(turn=_gpu_turn)]
+                    self._shot_cuts_tracker = cuts_tracker[0]
+                    self._shot_cuts_origin = scan_start
 
                     def on_progress(done, _total):
                         fresh_done = max(0, int(done) - context_frames)
@@ -1264,6 +1332,8 @@ class ProcessMgr():
                         context_frames = 25 if len(cur_resume_mask) >= 50 else 0
                         scan_start = frame_start + len(cur_resume_mask) - context_frames
                         cuts_tracker[0] = Cuts(turn=_gpu_turn)
+                        self._shot_cuts_tracker = cuts_tracker[0]
+                        self._shot_cuts_origin = scan_start
                         found = prescan.scan(
                             (frame for frame, _ in self._frames(source_video, scan_start, frame_end, colour=False)),
                             self._face_probe(), frame_end - scan_start, fps,
@@ -1295,9 +1365,13 @@ class ProcessMgr():
                         len(cur_resume_mask) + int(cut) - context_frames
                         for cut in scan_result.cuts if int(cut) > context_frames
                     ]
+                    self._prescan_cuts = frozenset(frame_start + int(cut) for cut in cuts)
+                    self._prescan_cuts_ready = True
                 else:
                     mask = cur_resume_mask[:total_frames]
                     cuts = list(cur_resume_cuts)
+                    self._prescan_cuts = frozenset(frame_start + int(cut) for cut in cuts)
+                    self._prescan_cuts_ready = True
                     with self.lock:
                         self.stage_decode_counts["scan"] = 0
 
@@ -1726,6 +1800,11 @@ class ProcessMgr():
             cap = cv2.VideoCapture(source_video)
             fps = cap.get(cv2.CAP_PROP_FPS) or 25
             cap.release()
+            self._prescan_cuts = frozenset()
+            self._prescan_cuts_ready = False
+            cuts = Cuts(turn=_gpu_turn)
+            self._shot_cuts_tracker = cuts
+            self._shot_cuts_origin = frame_start
             def scan_frames():
                 for frame, _ in self._frames(source_video, frame_start, frame_end, colour=False):
                     self.stage_decode_counts["scan"] += 1
@@ -1733,13 +1812,15 @@ class ProcessMgr():
 
             found = scan(scan_frames(), self._face_probe(), total, fps,
                          stopped=lambda: not roop.globals.processing, decided=gate.decided,
-                         cuts=Cuts(turn=_gpu_turn),
+                         cuts=cuts,
                          progress=lambda done, of: self._stage(
                              'scan', 'running', done / max(of, 1),
                              f'Scanned {done:,} / {of:,} frames ({max(0, of - done):,} left)',
                              done=done, total=of))
             if found is not None:
                 mask, cuts = found
+                self._prescan_cuts = frozenset(frame_start + int(cut) for cut in cuts)
+                self._prescan_cuts_ready = True
                 active = int(mask.sum())
                 self.scanned.append({'ranges': len(ranges_of(mask)), 'active': active, 'total': len(mask),
                                      'shots': len(cuts) + 1})
@@ -2025,6 +2106,60 @@ class ProcessMgr():
         return temp_frame
 
 
+    @staticmethod
+    def _has_cuda_runner(session):
+        backend = getattr(session, 'fast', session)
+        return callable(getattr(backend, 'run_cuda', None))
+
+
+    def _gpu_models_supported(self, subsample_size, frontal_matrix):
+        """Whether Swap -> Mask -> Enhance can stay GPU-resident on CUDA tensors."""
+        from roop.gpu_composite import gpu_composite_available
+
+        if not gpu_composite_available() or subsample_size < 256 or frontal_matrix is not None:
+            return False
+        if (getattr(self.options, 'expression_strength', 0.0) > 0.0
+                and self.expression_driving_data is not None):
+            return False
+
+        swappers = [processor for processor in self.processors if processor.type == 'swap']
+        if len(swappers) != 1 or not callable(getattr(swappers[0], 'Run_cuda', None)):
+            return False
+        swap_session = getattr(swappers[0], 'session', None)
+        if swap_session is None or not self._has_cuda_runner(swap_session):
+            return False
+        for processor in self.processors:
+            if processor.type == 'mask':
+                sessions = getattr(processor, 'sessions', ())
+                if (not callable(getattr(processor, 'Run_cuda', None)) or not sessions
+                        or not all(self._has_cuda_runner(session) for session in sessions)):
+                    return False
+            elif processor.type == 'enhance':
+                sessions = getattr(processor, 'sessions', {})
+                needed = (256, 1024) if getattr(processor, 'model', None) == 'zero' else (
+                    (int(getattr(processor, 'model', 512)),)
+                    if str(getattr(processor, 'model', '512')).isdigit() else ())
+                if (not callable(getattr(processor, 'Run_cuda', None)) or not needed
+                        or any(size not in sessions or not self._has_cuda_runner(sessions[size]) for size in needed)):
+                    return False
+            elif processor.type != 'swap':
+                return False
+        return True
+
+    def _gpu_pipeline_supported(self, target_face, paint, subsample_size, frontal_matrix):
+        """Compatibility helper: True when both models and paste stay on tensors."""
+        if not self._gpu_models_supported(subsample_size, frontal_matrix) or paint is not None:
+            return False
+        if (getattr(self.options, 'restore_original_mouth', False)
+                or getattr(self.options, 'inner_mouth_blend', 0.0) > 0.0):
+            return False
+        landmark_106 = getattr(target_face, 'landmark_2d_106', None)
+        landmark_68 = target_face.get('landmark_68') if hasattr(target_face, 'get') else None
+        kps = target_face.get('kps') if hasattr(target_face, 'get') else getattr(target_face, 'kps', None)
+        steady_link = target_face.get('steady') if hasattr(target_face, 'get') else None
+        return landmark_106 is None and landmark_68 is None and kps is None and steady_link is None
+
+
     def process_face(self, face_index, target_face:Face, frame:Frame):
         # Every step below works in the upright face, whatever its angle in the
         # picture: one warp out of the untouched frame and one back into it.
@@ -2163,6 +2298,21 @@ class ProcessMgr():
                 print(f"[ProcessMgr] Frontalization failed: {e}")
 
         fake_frame = aligned_for_swap
+        gpu_flow = self._gpu_models_supported(subsample_size, M_frontal)
+        aligned_cuda = None
+        worker_stream = None
+        stream_ctx = nullcontext()
+        if gpu_flow:
+            import torch
+            tensor_device = 'cuda' if torch.cuda.is_available() else 'cpu'
+            worker_stream = _worker_cuda_stream(torch) if tensor_device == 'cuda' else None
+            stream_ctx = (
+                torch.cuda.stream(worker_stream)
+                if worker_stream is not None else nullcontext()
+            )
+            with stream_ctx, torch.inference_mode():
+                aligned_cuda = torch.as_tensor(
+                    np.ascontiguousarray(aligned_img.transpose(2, 0, 1)), device=tensor_device)
 
         for p in self.processors:
             if self._preview_is_cancelled():
@@ -2172,16 +2322,38 @@ class ProcessMgr():
             token, stage_started = self._pipeline_start(step)
             try:
                 if p.type == 'swap':
-                    tiles = self.implode_pixel_boost(aligned_for_swap, model_output_size, subsample_total)
-                    tiles = tiles[..., ::-1].transpose(0, 3, 1, 2).astype(np.float32) / 255.0
-                    if self.options.num_swap_steps > 1 and callable(getattr(p, 'Run_steps', None)):
-                        tiles = p.Run_steps(inputface, target_face, tiles, self.options.num_swap_steps)
+                    if gpu_flow:
+                        import torch
+                        with stream_ctx, torch.inference_mode():
+                            tiles = aligned_cuda.permute(1, 2, 0).reshape(
+                                model_output_size, subsample_total, model_output_size, subsample_total, 3) \
+                                .permute(1, 3, 0, 2, 4).reshape(
+                                    subsample_total * subsample_total, model_output_size, model_output_size, 3) \
+                                .permute(0, 3, 1, 2).flip(1).to(torch.float32).div_(255.0).contiguous()
+                            for _ in range(self.options.num_swap_steps):
+                                tiles = p.Run(inputface, target_face, tiles)
+                                tiles = torch.round(tiles * 255.0).clamp(0, 255).div_(255.0)
+                            tiles_u8 = torch.round(tiles * 255.0).clamp(0, 255).to(torch.uint8) \
+                                .permute(0, 2, 3, 1).flip(-1)
+                            fake_frame = tiles_u8.reshape(
+                                subsample_total, subsample_total, model_output_size, model_output_size, 3) \
+                                .permute(2, 0, 3, 1, 4).reshape(subsample_size, subsample_size, 3) \
+                                .permute(2, 0, 1).contiguous()
+                        gpu_flow = torch.is_tensor(fake_frame) and (
+                            fake_frame.device.type == 'cuda' or not torch.cuda.is_available())
+                        if not gpu_flow and torch.is_tensor(fake_frame):
+                            fake_frame = fake_frame.permute(1, 2, 0).cpu().numpy()
                     else:
-                        for _ in range(0, self.options.num_swap_steps):
-                            tiles = np.rint(p.Run(inputface, target_face, tiles) * 255.0).clip(0, 255) / 255.0
-                            tiles = tiles.astype(np.float32)
-                    tiles = np.rint(tiles * 255.0).astype(np.uint8).transpose(0, 2, 3, 1)[..., ::-1]
-                    fake_frame = self.explode_pixel_boost(tiles, model_output_size, subsample_total, subsample_size)
+                        tiles = self.implode_pixel_boost(aligned_for_swap, model_output_size, subsample_total)
+                        tiles = tiles[..., ::-1].transpose(0, 3, 1, 2).astype(np.float32) / 255.0
+                        if self.options.num_swap_steps > 1 and callable(getattr(p, 'Run_steps', None)):
+                            tiles = p.Run_steps(inputface, target_face, tiles, self.options.num_swap_steps)
+                        else:
+                            for _ in range(0, self.options.num_swap_steps):
+                                tiles = np.rint(p.Run(inputface, target_face, tiles) * 255.0).clip(0, 255) / 255.0
+                                tiles = tiles.astype(np.float32)
+                        tiles = np.rint(tiles * 255).astype(np.uint8).transpose(0, 2, 3, 1)[..., ::-1]
+                        fake_frame = self.explode_pixel_boost(tiles, model_output_size, subsample_total, subsample_size)
                 # ── Defrontalize after swap (Option 2) ────────────────────────
                     if M_frontal is not None:
                         try:
@@ -2190,9 +2362,31 @@ class ProcessMgr():
                         except Exception as e:
                             print(f"[ProcessMgr] Defrontalization failed: {e}")
                 elif p.type == 'mask':
-                    fake_frame = self.process_mask(p, aligned_img, fake_frame, paint)
+                    if gpu_flow:
+                        import torch
+                        with stream_ctx, torch.inference_mode():
+                            fake_frame = self.process_mask(p, aligned_cuda, fake_frame, paint)
+                        if not torch.is_tensor(fake_frame) or (
+                                torch.cuda.is_available() and fake_frame.device.type != 'cuda'):
+                            gpu_flow = False
+                            if torch.is_tensor(fake_frame):
+                                fake_frame = fake_frame.permute(1, 2, 0).cpu().numpy()
+                    else:
+                        fake_frame = self.process_mask(p, aligned_img, fake_frame, paint)
                 else:
-                    enhanced_frame, _ = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
+                    if gpu_flow:
+                        import torch
+                        with stream_ctx, torch.inference_mode():
+                            enhanced_frame, _ = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
+                        if not torch.is_tensor(enhanced_frame) or (
+                                torch.cuda.is_available() and enhanced_frame.device.type != 'cuda'):
+                            gpu_flow = False
+                            if torch.is_tensor(fake_frame):
+                                fake_frame = fake_frame.permute(1, 2, 0).cpu().numpy()
+                            if torch.is_tensor(enhanced_frame):
+                                enhanced_frame = enhanced_frame.permute(1, 2, 0).cpu().numpy()
+                    else:
+                        enhanced_frame, _ = p.Run(self.input_face_datas[face_index], target_face, fake_frame)
             finally:
                 self._pipeline_finish(token, step, stage_started, preview_stage)
             if self._preview_is_cancelled():
@@ -2238,19 +2432,11 @@ class ProcessMgr():
         _inner_box = None
         _inner_original = None
         if _imb > 0.0 and face_lm is not None:
-            _inner_mask = self.create_inner_mouth_mask(face_lm, frame.shape, mask_offsets[4])
+            _inner_mask, _inner_box = self.create_inner_mouth_mask_roi(
+                face_lm, frame.shape, mask_offsets[4])
             if _inner_mask is not None:
-                _pts = face_lm[_INNER_LIP_IDX].astype(np.int32)
-                _mouth_w = max(1, int(np.ptp(_pts[:, 0])))
-                _mouth_h = max(1, int(np.ptp(_pts[:, 1])))
-                _blur_px = max(1, int(max(1, int(np.sqrt(_mouth_w * _mouth_h))) * mask_offsets[4] / 300))
-                _x0 = max(0, int(_pts[:, 0].min()) - _blur_px)
-                _y0 = max(0, int(_pts[:, 1].min()) - _blur_px)
-                _x1 = min(frame.shape[1], int(_pts[:, 0].max()) + _blur_px + 1)
-                _y1 = min(frame.shape[0], int(_pts[:, 1].max()) + _blur_px + 1)
-                if _x1 > _x0 and _y1 > _y0:
-                    _inner_box = (_x0, _y0, _x1, _y1)
-                    _inner_original = frame[_y0:_y1, _x0:_x1].copy()
+                _x0, _y0, _x1, _y1 = _inner_box
+                _inner_original = frame[_y0:_y1, _x0:_x1].copy()
 
         _mouth_data = None
         if self.options.restore_original_mouth:
@@ -2276,7 +2462,7 @@ class ProcessMgr():
         # landmarks — the outer lips and the rest of the face are untouched.
         if _imb > 0.0 and _inner_mask is not None and _inner_box is not None:
             _x0, _y0, _x1, _y1 = _inner_box
-            _m3 = _inner_mask[_y0:_y1, _x0:_x1, np.newaxis]
+            _m3 = _inner_mask[:, :, np.newaxis]
             _roi = result[_y0:_y1, _x0:_x1]
             _weight = _imb * _m3
             _roi[:] = (_roi.astype(np.float32) * (1.0 - _weight) +
@@ -2306,18 +2492,70 @@ class ProcessMgr():
         `paint` is what the user painted, see roop/paint.py.
         `strength` below 1 lets the original show through a face that turns away,
         `link` holds the face steady over the frames of a video."""
-        size = 256 if roop.globals.draft else 512
-        if enhanced is not None and enhanced.shape[0] > size and fake_face.shape[0] / scale_of(M) > size:
-            size = enhanced.shape[0]        # large enough in the picture to show the extra detail
-        factor = size / fake_face.shape[0]
-        # Pixel centres, not corners, have to land on each other when resizing.
-        to_face = M * factor + [[0, 0, (factor - 1) / 2]] * 2
-        if factor != 1:
-            fake_face = cv2.resize(fake_face, (size, size), interpolation=cv2.INTER_CUBIC)
-        if enhanced is not None:
-            if enhanced.shape[0] != size:
-                enhanced = cv2.resize(enhanced, (size, size), interpolation=cv2.INTER_AREA if enhanced.shape[0] > size else cv2.INTER_CUBIC)
-            fake_face = cv2.addWeighted(enhanced, self.options.blend_ratio, fake_face, 1.0 - self.options.blend_ratio, 0)
+        gpu_preblended = False
+        orig_fake_size = None
+        try:
+            import torch
+            if torch.is_tensor(fake_face):
+                worker_stream = _worker_cuda_stream(torch) if fake_face.is_cuda else None
+                stream_ctx = (
+                    torch.cuda.stream(worker_stream)
+                    if worker_stream is not None else nullcontext()
+                )
+                with stream_ctx, torch.inference_mode():
+                    try:
+                        result = self._paste_face_cuda(
+                            fake_face, enhanced, M, target_img, mask_offsets,
+                            face_landmarks, paint, strength, link, kps,
+                            profile_dx, auto_mouth)
+                        if result is not None:
+                            return result
+                    except RuntimeError:
+                        pass
+                    # Fuse crop resize + enhancer blend on GPU so we transfer only
+                    # one uint8 crop back to host for landmark/steady preservation.
+                    from roop import gpu_composite
+                    orig_fake_size = int(fake_face.shape[-1])
+                    size = 256 if roop.globals.draft else 512
+                    enh_side = (int(enhanced.shape[-2]) if torch.is_tensor(enhanced)
+                                else int(enhanced.shape[0]) if enhanced is not None else 0)
+                    if enhanced is not None and enh_side > size and orig_fake_size / scale_of(M) > size:
+                        size = enh_side
+                    face_t = fake_face
+                    if orig_fake_size != size:
+                        face_t = gpu_composite.resize_torch(face_t, (size, size), 'bicubic')
+                    if enhanced is not None:
+                        enh_t = (enhanced.to(device=face_t.device) if torch.is_tensor(enhanced)
+                                 else torch.as_tensor(np.ascontiguousarray(enhanced.transpose(2, 0, 1)),
+                                                      device=face_t.device))
+                        if enh_t.shape[-2:] != (size, size):
+                            mode = 'area' if enh_t.shape[-2] > size else 'bicubic'
+                            enh_t = gpu_composite.resize_torch(enh_t, (size, size), mode)
+                        face_t = (enh_t.to(torch.float32) * self.options.blend_ratio
+                                  + face_t.to(torch.float32) * (1.0 - self.options.blend_ratio)) \
+                            .round().clamp(0, 255).to(torch.uint8)
+                    fake_face = face_t.detach().permute(1, 2, 0).cpu().numpy()
+                    enhanced = None
+                    gpu_preblended = True
+        except ImportError:
+            pass
+        if gpu_preblended:
+            size = fake_face.shape[0]
+            factor = size / orig_fake_size
+            to_face = M * factor + [[0, 0, (factor - 1) / 2]] * 2
+        else:
+            size = 256 if roop.globals.draft else 512
+            if enhanced is not None and enhanced.shape[0] > size and fake_face.shape[0] / scale_of(M) > size:
+                size = enhanced.shape[0]        # large enough in the picture to show the extra detail
+            factor = size / fake_face.shape[0]
+            # Pixel centres, not corners, have to land on each other when resizing.
+            to_face = M * factor + [[0, 0, (factor - 1) / 2]] * 2
+            if factor != 1:
+                fake_face = cv2.resize(fake_face, (size, size), interpolation=cv2.INTER_CUBIC)
+            if enhanced is not None:
+                if enhanced.shape[0] != size:
+                    enhanced = cv2.resize(enhanced, (size, size), interpolation=cv2.INTER_AREA if enhanced.shape[0] > size else cv2.INTER_CUBIC)
+                fake_face = cv2.addWeighted(enhanced, self.options.blend_ratio, fake_face, 1.0 - self.options.blend_ratio, 0)
 
         # ── Mask, in the upright face ────────────────────────────────────────
         img_matte = np.zeros((size, size), dtype=np.uint8)
@@ -2375,6 +2613,99 @@ class ProcessMgr():
 
         matte = np.asarray(matte, np.float32)
         target_img[y0:y1, x0:x1] = cv2.blendLinear(face, region, matte, 1 - matte)
+        return target_img
+
+
+    def _paste_face_cuda(self, fake_face, enhanced, M, target_img, mask_offsets,
+                         face_landmarks, paint, strength, link, kps,
+                         profile_dx, auto_mouth):
+        """Torch ROI compositor for crops with no CPU-only face edits."""
+        import torch
+        from roop import gpu_composite
+
+        if (not gpu_composite.gpu_composite_available() or fake_face.ndim != 3
+                or fake_face.shape[-1] < 256 or paint is not None or link is not None
+                or face_landmarks is not None or kps is not None
+                or (auto_mouth and (face_landmarks is not None or kps is not None))):
+            return None
+        size = 256 if roop.globals.draft else 512
+        if enhanced is not None and enhanced.shape[-2] > size and fake_face.shape[-1] / scale_of(M) > size:
+            size = enhanced.shape[-2]
+        factor = size / fake_face.shape[-1]
+        to_face = M * factor + [[0, 0, (factor - 1) / 2]] * 2
+        device = fake_face.device
+        face_t = fake_face
+        if factor != 1:
+            face_t = gpu_composite.resize_torch(face_t, (size, size), 'bicubic')
+        if enhanced is not None:
+            enhanced_t = enhanced.to(device=device)
+            if enhanced_t.shape[-2:] != (size, size):
+                mode = 'area' if enhanced_t.shape[-2] > size else 'bicubic'
+                enhanced_t = gpu_composite.resize_torch(enhanced_t, (size, size), mode)
+            face_t = (enhanced_t.to(torch.float32) * self.options.blend_ratio
+                      + face_t.to(torch.float32) * (1 - self.options.blend_ratio)) \
+                .round().clamp(0, 255).to(torch.uint8)
+
+        matte_u8 = np.zeros((size, size), dtype=np.uint8)
+        top, bottom = int(mask_offsets[0] * size), int(size - mask_offsets[1] * size)
+        left, right = int(mask_offsets[2] * size), int(size - mask_offsets[3] * size)
+        cv2.ellipse(matte_u8, ((left + right) // 2, (top + bottom) // 2),
+                    (max(1, (right - left) // 2), max(1, (bottom - top) // 2)),
+                    0, 0, 360, 255, -1)
+        matte_u8[:1, :] = matte_u8[-1:, :] = matte_u8[:, :1] = matte_u8[:, -1:] = 0
+        matte = self.blur_area(matte_u8, mask_offsets[4]).astype(np.float32) / 255
+        matte *= self._border_fade(size)
+
+        def warp(image, matrix, out_hw, padding_mode):
+            """Area-prefilter shrinking affine maps, then bilinear-sample them."""
+            affine = np.asarray(matrix, dtype=np.float64)
+            scale = scale_of(affine)
+            if scale < 0.6:
+                in_h, in_w = image.shape[-2:]
+                small_h, small_w = max(1, round(in_h * scale)), max(1, round(in_w * scale))
+                sx, sy = small_w / in_w, small_h / in_h
+                image = gpu_composite.resize_torch(image, (small_h, small_w), 'area')
+                original_from_small = np.array([
+                    [1 / sx, 0, (1 / sx - 1) / 2],
+                    [0, 1 / sy, (1 / sy - 1) / 2],
+                    [0, 0, 1],
+                ], dtype=np.float64)
+                affine = (np.vstack((affine, [0, 0, 1])) @ original_from_small)[:2]
+            return gpu_composite.warp_affine_torch(
+                image, affine, out_hw, mode='bilinear', padding_mode=padding_mode)
+
+        back = cv2.invertAffineTransform(to_face)
+        corners = move([[0, 0], [size, 0], [size, size], [0, size]], back)
+        frame_h, frame_w = target_img.shape[:2]
+        x0, y0 = np.clip(np.floor(corners.min(0)) - 1, 0, [frame_w, frame_h]).astype(int)
+        x1, y1 = np.clip(np.ceil(corners.max(0)) + 2, 0, [frame_w, frame_h]).astype(int)
+        if x1 <= x0 or y1 <= y0:
+            return target_img
+        pad = max(2, int(np.ceil(2 / max(scale_of(to_face), 1e-3))) + 2)
+        src_x0, src_y0 = max(0, int(x0) - pad), max(0, int(y0) - pad)
+        src_x1, src_y1 = min(frame_w, int(x1) + pad), min(frame_h, int(y1) + pad)
+        src_roi = torch.as_tensor(
+            np.ascontiguousarray(target_img[src_y0:src_y1, src_x0:src_x1].transpose(2, 0, 1)),
+            device=device)
+        to_face_roi = (np.vstack((to_face, [0, 0, 1])) @ np.array([
+            [1.0, 0.0, float(src_x0)],
+            [0.0, 1.0, float(src_y0)],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64))[:2]
+        original = warp(src_roi, to_face_roi, (size, size), 'border')
+        matte_t = torch.as_tensor(np.ascontiguousarray(matte), dtype=torch.float32, device=device)
+        if self.options.match_light > 0:
+            from roop.light import match_light_torch
+            face_t = match_light_torch(face_t, original, matte_t, self.options.match_light)
+        face_t = gpu_composite.match_edges_torch(face_t, original, matte_t)
+
+        back = back - [[0, 0, x0], [0, 0, y0]]
+        matte_back = warp((matte_t * np.float32(strength)).unsqueeze(0), back,
+                          (y1 - y0, x1 - x0), 'zeros')[0]
+        face_back = warp(face_t, back, (y1 - y0, x1 - x0), 'border')
+        target_roi = src_roi[:, y0 - src_y0:y1 - src_y0, x0 - src_x0:x1 - src_x0]
+        blended = gpu_composite.blend_roi_torch(target_roi, face_back, matte_back)
+        target_img[y0:y1, x0:x1] = blended.permute(1, 2, 0).cpu().numpy()
         return target_img
 
 
@@ -2493,6 +2824,31 @@ class ProcessMgr():
         return final_frame
 
     def process_mask(self, processor, frame:Frame, target:Frame, paint=None):
+        try:
+            import torch
+            if torch.is_tensor(target):
+                from roop.gpu_composite import process_mask_torch, resize_torch
+
+                img_mask = processor.Run(frame, self.options.masking_text)
+                if not torch.is_tensor(img_mask):
+                    img_mask = torch.as_tensor(img_mask, dtype=torch.float32, device=target.device)
+                else:
+                    img_mask = img_mask.to(device=target.device, dtype=torch.float32)
+                if img_mask.ndim == 3 and img_mask.shape[-1] == 1:
+                    img_mask = img_mask.permute(2, 0, 1)
+                elif img_mask.ndim == 4 and img_mask.shape[-1] == 1:
+                    img_mask = img_mask[0].permute(2, 0, 1)
+                img_mask = resize_torch(img_mask, target.shape[-2:], 'bilinear')
+                if paint is not None:
+                    painted = torch.as_tensor(np.ascontiguousarray(paint[1]), dtype=torch.float32,
+                                               device=target.device)
+                    painted = resize_torch(painted.unsqueeze(0), target.shape[-2:], 'bilinear')[0]
+                    img_mask = img_mask * (1 - painted.unsqueeze(0))
+                frame_t = frame.to(device=target.device) if torch.is_tensor(frame) else torch.as_tensor(
+                    np.ascontiguousarray(frame.transpose(2, 0, 1)), device=target.device)
+                return process_mask_torch(frame_t, target, img_mask[0])
+        except ImportError:
+            pass
         img_mask = processor.Run(frame, self.options.masking_text)
         img_mask = cv2.resize(img_mask, (target.shape[1], target.shape[0]))
         img_mask = np.reshape(img_mask, [img_mask.shape[0], img_mask.shape[1], 1])
@@ -2546,21 +2902,54 @@ class ProcessMgr():
 
         Returns a float32 H×W mask in [0,1], or None if landmarks are invalid.
         """
-        pts = landmarks_2d[_INNER_LIP_IDX].astype(np.int32)
-        hull = cv2.convexHull(pts)
-        mask = np.zeros(frame_shape[:2], dtype=np.uint8)
-        cv2.fillConvexPoly(mask, hull, 255)
+        mask, (x0, y0, x1, y1) = self.create_inner_mouth_mask_roi(
+            landmarks_2d, frame_shape, blend_amount)
+        if mask is None:
+            return None
+        full = np.zeros(frame_shape[:2], dtype=np.float32)
+        full[y0:y1, x0:x1] = mask
+        return full
 
+
+    @staticmethod
+    def create_inner_mouth_mask_roi(landmarks_2d: np.ndarray, frame_shape: tuple,
+                                    blend_amount: float = 20.0):
+        """Blur the inner-mouth polygon inside its padded ROI only.
+
+        The zero-filled working halo is at least ceil(3*sigma) and the kernel
+        radius, so pixels inside the returned box match a full-frame blur. At
+        a frame edge the clipped ROI keeps OpenCV's original reflected border.
+        """
+        pts = landmarks_2d[_INNER_LIP_IDX].astype(np.int32)
         mouth_w = max(1, int(np.ptp(pts[:, 0])))
         mouth_h = max(1, int(np.ptp(pts[:, 1])))
         face_size = max(1, int(np.sqrt(mouth_w * mouth_h)))
         blur_px = max(1, int(face_size * blend_amount / 300))
-        mask = cv2.GaussianBlur(mask.astype(np.float32), (blur_px * 2 + 1, blur_px * 2 + 1), 0)
+        sigma = 0.3 * (blur_px - 1) + 0.8  # OpenCV's sigma when the kernel size is explicit
+        pad = max(blur_px, int(np.ceil(3 * sigma)))
+        frame_h, frame_w = frame_shape[:2]
+        x0 = max(0, int(pts[:, 0].min()) - blur_px)
+        y0 = max(0, int(pts[:, 1].min()) - blur_px)
+        x1 = min(frame_w, int(pts[:, 0].max()) + blur_px + 1)
+        y1 = min(frame_h, int(pts[:, 1].max()) + blur_px + 1)
+        if x1 <= x0 or y1 <= y0:
+            return None, (x0, y0, x1, y1)
 
-        max_val = mask.max()
+        # Keep a separate filter halo around the visible output box. Without
+        # it OpenCV would reflect at the ROI edge where the full-frame mask
+        # still has actual zero-valued pixels.
+        work_x0, work_y0 = max(0, x0 - pad), max(0, y0 - pad)
+        work_x1, work_y1 = min(frame_w, x1 + pad), min(frame_h, y1 + pad)
+        roi_mask = np.zeros((work_y1 - work_y0, work_x1 - work_x0), dtype=np.uint8)
+        hull = cv2.convexHull(pts - np.array([work_x0, work_y0], dtype=np.int32))
+        cv2.fillConvexPoly(roi_mask, hull, 255)
+        roi_mask = cv2.GaussianBlur(
+            roi_mask.astype(np.float32), (blur_px * 2 + 1, blur_px * 2 + 1), 0)
+        roi_mask = roi_mask[y0 - work_y0:y1 - work_y0, x0 - work_x0:x1 - work_x0]
+        max_val = roi_mask.max()
         if max_val <= 0:
-            return None
-        return mask / max_val
+            return None, (x0, y0, x1, y1)
+        return roi_mask / max_val, (x0, y0, x1, y1)
 
     def create_feathered_mask(self, shape, feather_amount=30):
         mask = np.zeros(shape[:2], dtype=np.float32)

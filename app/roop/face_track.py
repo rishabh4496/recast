@@ -193,6 +193,7 @@ class Tracker:
         self.tracks = []
         self.born = 0
         self._explicit_cut = False
+        self._shot_start = 0
 
     def look_ahead(self, index, picture, submit, ahead=None):
         """Start measuring known tracks for an upcoming frame ahead of `add`."""
@@ -360,6 +361,8 @@ class Tracker:
         # The face was probably there a little earlier, at an angle or size that
         # the normal search does not catch.
         for earlier, picture in reversed(list(self.buffer)[:-1]):
+            if earlier < self._shot_start:
+                break
             before = self._look(track, earlier, picture)
             if before is None or track.distance(before, earlier) is None or self._occupied(before, earlier):
                 break
@@ -372,6 +375,7 @@ class Tracker:
 
     def reset(self):
         """Close active tracks at the current frame, for a shot boundary."""
+        self._shot_start = self.count
         for track in self.tracks:
             if track.ended is None:
                 track.ended = self.count

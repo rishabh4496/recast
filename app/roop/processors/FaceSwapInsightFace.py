@@ -8,7 +8,7 @@ from roop.blend import FILE as HYPERSWAP_ZERO, make_hyperswap_zero
 from roop.fast_models import open_model
 from roop.model_files import URLS, fetch as fetch_files
 from roop.typing import Face
-from roop.utilities import resolve_relative_path, run_batch
+from roop.utilities import _max_batch_for, resolve_relative_path, run_batch
 
 # file, download, picture size, (mean, std) of the input picture, of the output picture
 MODELS = {
@@ -78,6 +78,22 @@ class FaceSwapInsightFace():
 
     def Run(self, source_face: Face, target_face: Face, tiles) -> np.ndarray:
         """Swap several tiles (N, 3, size, size), RGB from 0 to 1, of one face."""
+        try:
+            import torch
+            if torch.is_tensor(tiles):
+                try:
+                    return self.Run_cuda(source_face, target_face, tiles)
+                except (RuntimeError, ValueError):
+                    # Keep the established NumPy path available if CUDA cannot
+                    # execute this model or its tensor handoff.
+                    result = self._run_numpy(source_face, target_face, tiles.detach().cpu().numpy())
+                    return torch.from_numpy(np.ascontiguousarray(result))
+        except ImportError:
+            pass
+        return self._run_numpy(source_face, target_face, tiles)
+
+
+    def _run_numpy(self, source_face, target_face, tiles):
         latent = self._latent(source_face)
         tiles = tiles - self.scale_in[0]
         tiles /= self.scale_in[1]
@@ -87,6 +103,66 @@ class FaceSwapInsightFace():
         result = result * self.scale_out[1]
         result += self.scale_out[0]
         return result
+
+
+    @staticmethod
+    def _supports_run_cuda(session):
+        backend = getattr(session, 'fast', session)
+        return callable(getattr(backend, 'run_cuda', None))
+
+
+    @staticmethod
+    def _run_cuda(session, output_names, inputs, stream=None):
+        kw = {"stream": stream} if stream is not None else {}
+        candidate = session
+        while candidate is not None:
+            timed = getattr(candidate, '_timed', None)
+            raw = getattr(candidate, 'raw', None)
+            runner = getattr(raw, 'run_cuda', None) if raw is not None else None
+            if callable(timed) and callable(runner):
+                return timed(runner, (output_names, inputs), kw)
+            candidate = getattr(candidate, 'fast', None)
+        return session.run_cuda(output_names, inputs, **kw)
+
+
+    def Run_cuda(self, source_face: Face, target_face: Face, tiles):
+        """Run a normalized RGB tile batch on the model's CUDA session.
+
+        `tiles` is NCHW float data in [0, 1]. Results stay on the input
+        device, so XSeg and GPEN can consume them without a host copy.
+        """
+        import torch
+        from roop.gpu_composite import gpu_composite_available
+
+        if not gpu_composite_available() or not self._supports_run_cuda(self.session):
+            raise RuntimeError("the face swap model has no CUDA tensor runner")
+        if not torch.is_tensor(tiles) or tiles.ndim != 4:
+            raise ValueError("CUDA face swap tiles must be an NCHW tensor")
+        stream = None
+        if tiles.is_cuda:
+            cur = torch.cuda.current_stream(tiles.device)
+            if cur.cuda_stream != torch.cuda.default_stream(tiles.device).cuda_stream:
+                stream = cur
+        latent = torch.as_tensor(self._latent(source_face), dtype=torch.float32, device=tiles.device)
+        model_input = (tiles - self.scale_in[0]) / self.scale_in[1]
+        feed = {
+            "target": model_input.contiguous(),
+            "source": latent.repeat(tiles.shape[0], 1).contiguous(),
+        }
+        max_batch = _max_batch_for(self.session, feed) or tiles.shape[0]
+        if tiles.shape[0] > max_batch:
+            parts = [
+                self._run_cuda(
+                    self.session, None,
+                    {k: v[i:i + max_batch].contiguous() for k, v in feed.items()},
+                    stream=stream,
+                )[0]
+                for i in range(0, tiles.shape[0], max_batch)
+            ]
+            result = torch.cat(parts, dim=0)
+        else:
+            result = self._run_cuda(self.session, None, feed, stream=stream)[0]
+        return result * self.scale_out[1] + self.scale_out[0]
 
 
     def Run_steps(self, source_face: Face, target_face: Face, tiles, steps: int) -> np.ndarray:
