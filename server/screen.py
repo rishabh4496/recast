@@ -1222,7 +1222,7 @@ def _render_queue(queue_raw: Any, paused: bool, q_left: Any, width: int, max_row
     if paused:
         header_parts.append("paused")
     elif _num(q_left) is not None and _num(q_left) > 0:
-        header_parts.append(f"about {_fmt_short(q_left)} left")
+        header_parts.append(f"swap work about {_fmt_short(q_left)} left")
     hdr_cap = max(8, width - 5)
     while len(header_parts) > 1 and visible_len(" · ".join(header_parts)) > hdr_cap:
         header_parts.pop()

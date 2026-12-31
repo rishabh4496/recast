@@ -242,6 +242,16 @@ class ScreenTest(unittest.TestCase):
         self.assertIn("28.4 fps", text)
         self.assertIn("1m 02s left", text)
 
+    def test_queue_eta_is_explicitly_limited_to_swap_work(self):
+        snap = dict(screen._demo_snaps()["working"])
+        snap["queue"] = [
+            {"name": "current.mp4", "state": "running", "done": 400, "total": 1000},
+            {"name": "waiting.mp4", "state": "queued", "done": 0, "total": 1000},
+        ]
+        snap["queue_left"] = 120
+        text = "\n".join(screen.compose(snap, 160, 35, color="none"))
+        self.assertIn("swap work about 2m 00s left", text)
+
     def test_pipeline_steps_show_live_model_cost_and_active_step(self):
         snap = dict(screen._demo_snaps()["working"])
         snap["job"] = dict(snap["job"], pipeline_steps=[

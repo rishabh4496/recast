@@ -10,6 +10,7 @@ const PREVIEW_CLIENT_ID =
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const API_COMMAND_TIMEOUT_MS = 45_000;
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
@@ -30,7 +31,7 @@ async function request(url: string, init?: RequestInit) {
     response = await fetch(url, init);
   } catch (error) {
     if (error instanceof Error && error.name === "TimeoutError") {
-      throw new ApiError("The server did not accept the swap within 45 seconds. Check the queue before trying again.", 0);
+      throw new ApiError("The request timed out after 45 seconds. Check the queue before trying again.", 0);
     }
     if (error instanceof Error && error.name === "AbortError") throw error;
     throw new ApiError("Recast's engine is not answering. Is it still running?", 0);
@@ -178,17 +179,17 @@ export const api = {
   },
   jobs: () => get<Job[]>("/api/jobs"),
   /** All of the jobs are added, or none. */
-  startJobs: (jobs: JobRequest[]) => send<Job[]>("POST", "/api/jobs/batch", { jobs }, AbortSignal.timeout(45_000)),
+  startJobs: (jobs: JobRequest[]) => send<Job[]>("POST", "/api/jobs/batch", { jobs }, AbortSignal.timeout(API_COMMAND_TIMEOUT_MS)),
   retryJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/retry`),
   /** Go on with a stopped or failed job after the frames that are done. */
   resumeJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/resume`),
   forgetJob: (id: string) => send<void>("DELETE", `/api/jobs/${id}`),
   orderJobs: (ids: string[]) => send<Queue>("PUT", "/api/jobs/order", { ids }),
   /** `now` also stops the running job, which goes on where it was once the queue does. */
-  pauseQueue: (paused: boolean, now = false) => send<Queue>("PUT", "/api/queue", { paused, now }),
+  pauseQueue: (paused: boolean, now = false) => send<Queue>("PUT", "/api/queue", { paused, now }, AbortSignal.timeout(API_COMMAND_TIMEOUT_MS)),
   /** The same as a draft job, in full quality. */
   fullJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/full`),
-  cancelJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/cancel`),
+  cancelJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/cancel`, undefined, AbortSignal.timeout(API_COMMAND_TIMEOUT_MS)),
   results: () => get<Result[]>("/api/results"),
   deleteResult: (name: string) => send<void>("DELETE", `/api/results/${encodeURIComponent(name)}`),
   deleteResults: () => send<void>("DELETE", "/api/results"),

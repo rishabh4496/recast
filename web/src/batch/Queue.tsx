@@ -23,6 +23,7 @@ export function Queue() {
   const jobs = useStore((s) => s.jobs);
   const queue = useStore((s) => s.queue);
   const connected = useStore((s) => s.connected);
+  const queueActionPending = useStore((s) => s.queueActionPending);
   const moveJob = useStore((s) => s.moveJob);
   const setPaused = useStore((s) => s.setPaused);
   const forgetJob = useStore((s) => s.forgetJob);
@@ -65,7 +66,10 @@ export function Queue() {
   const goOn = () => void setPaused(false);
   const stopping = running?.message === "Stopping";
   const stopped = queued.some((job) => job.message === "Paused");
-  const pauseNote = stopping ? "Stopping the running clip now. It keeps its finished frames and waits first in line."
+  const pauseNote = queueActionPending === "pause-now" ? "Stopping the running clip and pausing the queue…"
+    : queueActionPending === "pause-after" ? "The running clip will finish before the queue pauses…"
+    : queueActionPending === "resume" ? "Resuming the queue…"
+    : stopping ? "Stopping the running clip now. It keeps its finished frames and waits first in line."
     : stopped ? "The queue is paused. A stopped clip waits first in line and goes on from where it stopped."
     : running ? "The running clip will finish, then the queue waits. Waiting clips are paused."
     : "The queue is paused. Waiting clips stay where they are.";
@@ -82,19 +86,25 @@ export function Queue() {
         </div>
         <div className="bat-queue-tools">
           {queue.paused ? (
-            <Button look="solid" emoji="▶️" onClick={goOn}>Go on</Button>
+            <Button look="solid" emoji="▶️" disabled={Boolean(queueActionPending)} onClick={goOn}>
+              {queueActionPending === "resume" ? "Resuming…" : "Go on"}
+            </Button>
           ) : (running || waitingCount > 0) && (<>
-            <Button look="soft" emoji="⏸️" onClick={pauseAfter} title="The running clip finishes first, then the queue waits.">Pause after this clip</Button>
-            <Button look="ghost" emoji="⏹️" onClick={pauseNow} disabled={running?.can_cancel === false}
+            <Button look="soft" emoji="⏸️" onClick={pauseAfter} disabled={Boolean(queueActionPending)} title="The running clip finishes first, then the queue waits.">
+              {queueActionPending === "pause-after" ? "Pausing after this clip…" : "Pause after this clip"}
+            </Button>
+            <Button look="ghost" emoji="⏹️" onClick={pauseNow} disabled={Boolean(queueActionPending) || running?.can_cancel === false}
               title={running?.can_cancel === false
                 ? "The running clip is finishing, so it cannot be stopped now."
-                : "The running clip stops at once. It keeps its finished frames and waits first in line."}>Pause now</Button>
+                : "The running clip stops at once. It keeps its finished frames and waits first in line."}>
+              {queueActionPending === "pause-now" ? "Stopping clip…" : "Pause now"}
+            </Button>
           </>)}
           {doneCount > 0 && <Button look="ghost" emoji="🧹" onClick={clearFinished}>Clear finished</Button>}
         </div>
       </header>
       {!queue.paused && running && <p className="bat-pause-help">After this clip: the running clip finishes first. Now: it stops at once, keeps its finished frames and goes on later.</p>}
-      {queue.paused && <p className="bat-pause-note" role="status">{pauseNote}</p>}
+      {(queue.paused || queueActionPending) && <p className="bat-pause-note" role="status">{pauseNote}</p>}
       {running && !connected ? (
         <p className="bat-job-stale is-offline" role="status">Connection to Recast was lost. This is the last reported progress; the job may still be running in Pinokio.</p>
       ) : running && stale ? (
@@ -148,6 +158,8 @@ export function Queue() {
 
 function JobRow({ job, position, queueLength, onMove }: { job: Job; position: number; queueLength: number; onMove(to: number): void }) {
   const cancelJob = useStore((s) => s.cancelJob);
+  const cancelPending = useStore((s) => Boolean(s.cancelPending[job.id]));
+  const queueActionPending = useStore((s) => s.queueActionPending);
   const retryJob = useStore((s) => s.retryJob);
   const resumeJob = useStore((s) => s.resumeJob);
   const forgetJob = useStore((s) => s.forgetJob);
@@ -240,10 +252,14 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
           {job.state === "queued" && <>
             <Button look="ghost" disabled={position <= 0} emoji="⬆️" onClick={() => onMove(Math.max(0, position - 1))}>Move up</Button>
             <Button look="ghost" disabled={position < 0 || position >= queueLength - 1} emoji="⬇️" onClick={() => onMove(position + 1)}>Move down</Button>
-            <Button look="ghost" emoji="⏹️" onClick={() => void cancelJob(job.id)}>Cancel</Button>
+            <Button look="ghost" emoji="⏹️" disabled={cancelPending} onClick={() => void cancelJob(job.id)}>
+              {cancelPending ? "Cancelling…" : "Cancel"}
+            </Button>
           </>}
-          {job.state === "running" && <Button look="ghost" emoji="⏹️" disabled={finalizing || job.can_cancel === false} onClick={() => void cancelJob(job.id)}>
-            {finalizing && job.message === "Putting the partial video together" ? "Saving partial…" : job.can_cancel === false ? "Finishing…" : "Cancel clip"}
+          {job.state === "running" && <Button look="ghost" emoji="⏹️" disabled={finalizing || cancelPending || Boolean(queueActionPending) || job.can_cancel === false} onClick={() => void cancelJob(job.id)}>
+            {finalizing && job.message === "Putting the partial video together" ? "Saving partial…"
+              : cancelPending || queueActionPending === "pause-now" ? "Stopping…"
+              : job.can_cancel === false ? "Finishing…" : "Cancel clip"}
           </Button>}
           {resumable && <>
             <Button look="solid" emoji="▶️" onClick={() => void resumeJob(job.id)}>Carry on</Button>

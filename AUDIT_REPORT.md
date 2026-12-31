@@ -1,7 +1,7 @@
 # Recast repository audit
 
 **Audit date:** 2026-12-31
-**Revision audited:** `master` at `528086e` plus the UI fixes listed below
+**Revision audited:** `master`, including the queue-control and terminal follow-up listed below
 **Result:** implemented and verified fixes across the backend, swap engine, model setup, React client, and Pinokio scripts. This is a broad engineering audit, not a proof that every possible input, control, device, or media file is bug-free.
 
 ## Scope
@@ -26,6 +26,7 @@ Three independent review passes covered backend behavior, frontend behavior, and
 - Updated the CUDA dependency pair to PyTorch 2.13.0 / torchvision 0.28.0 with CUDA 12.6, checked the exact installed build, pinned ONNX 1.22.0, and constrained `ml-dtypes` to preserve the engine’s NumPy 1.x stack.
 - Validated persisted paint strokes before use and improved keyboard focus containment and dismissal for phone dialogs and the result viewer.
 - Made the Studio and Batch views distinguish finalization from frame work, label frame-based ETA as swap time, and keep the newest non-resumable failure visible when newer jobs exist.
+- Added visible in-flight cancel and pause/resume states across desktop, batch, and phone queue controls; duplicate queue actions are ignored until the current request finishes. Cancel, queue pause, queue resume, and start requests time out after 45 seconds so a lost response cannot leave controls disabled indefinitely. Pinokio's queue ETA now explicitly says `swap work`.
 - Corrected the README’s video-stage description: prepass overlaps swapping, but the default Smart-Splice path scans the source first; final verification and saving happen after swap work.
 - Added visible start-request state and a 45-second start timeout, connection-loss and stale-update notices, confirmations before deleting clips or face sources, and backup-state resync from reconnect `hello` events. Clarified that the Studio pause control pauses the queue.
 - Captured engine choice, precision, thread count, model-retention setting, and the latest TensorRT note in each new swap audit. Audit History labels the note as aggregate because it is not reliable per-model telemetry. Settings reads the live fallback note, and TensorRT installation is blocked while the running engine is configured to use it.
@@ -49,14 +50,14 @@ Three independent review passes covered backend behavior, frontend behavior, and
 
 - Server suite on Python 3.12 after the follow-up fixes: **549 tests passed** (163.797 seconds).
 - Engine suite on Python 3.12: **229 tests passed**.
-- Web suite after the latest audit changes: **68 tests passed**; TypeScript check and production build completed.
+- Web suite after the latest audit changes: **71 tests passed**; TypeScript check and production build completed.
+- Follow-up verification: **27** Pinokio screen and terminal tests passed, including queue ETA wording; the web suite and production build passed again after pending-action and timeout changes.
 - Focused API, runtime snapshot, and audit persistence checks: **34 tests passed** on the installed Python 3.10 Pinokio environment. The full Python 3.12 suites remain the separate **549 server / 229 engine** results recorded above.
 - `pip check` in the disposable Python 3.12 environment: no broken requirements.
 - CUDA/model runtime imports passed with `torch 2.13.0+cu126`, `torchvision 0.28.0+cu126`, `onnx 1.22.0`, `ml-dtypes 0.5.4`, and `numpy 1.26.4`.
 - `git diff --check` and JavaScript syntax checks for the Pinokio scripts passed.
 - `npm audit`: zero known web dependency vulnerabilities.
-- An earlier browser check rendered Studio and Settings against the already-installed Pinokio backend and reported no console or network errors. That backend was older than the audited source and did not exercise these latest UI changes.
-- A follow-up attempt to open the local Pinokio UI at port 8601 returned `ERR_EMPTY_RESPONSE` in both the shared preview and Playwright browsers. No visual screenshot of the latest UI changes was obtained.
+- An earlier browser check rendered Studio and Settings against the already-installed Pinokio backend and reported no console or network errors. That backend was older than the audited source and did not exercise these latest UI changes. The latest attempt to open the local Pinokio UI at port 8601 returned `ERR_EMPTY_RESPONSE` in both the shared preview and Playwright browsers, so no screenshot of the latest UI changes was obtained.
 
 ## Remaining risks and limits
 
@@ -64,7 +65,6 @@ Three independent review passes covered backend behavior, frontend behavior, and
 - The recorded **24.2–24.9 fps** TensorRT benchmark was a 600-frame, single-clip run; it is not a defensible end-to-end estimate for a 55,348-frame, two-face job. A read-only performance review found the reported 67-minute duration is **13.77 fps end-to-end**, close to a recorded warm two-face CUDA result of **13.582 fps** (67.9-minute straight-line projection). The recorded warm two-face TensorRT result was 19.161 fps (48.1 minutes), while the faster 600-frame TensorRT run projects to 35–36 minutes before accounting for workload differences. Reaching 30–35 minutes requires 26.4–30.8 end-to-end fps. The current server default is CUDA; the workspace’s legacy settings file has no engine selection and its two threads migrate to three. This supports—but does not prove—the CUDA explanation for the old Pinokio run. Its engine, thread count, face density, and scan/finalize duration are not recorded. Supporting evidence is in [P2-TrackA.md](.swarm/reports/P2-TrackA.md) and [P4-A1.md](.swarm/reports/P4-A1.md).
 - By default, Auto Smart-Splice performs a synchronous scan over the full source before swapping starts. The live FPS/ETA starts with the first completed swap frame and estimates remaining swap work; it excludes model load and the pre-scan, and it does not include later verification/publication time. The full-job report’s `effective_fps` uses wall time from job start through finalization. The scan’s cost for a 55k-frame input was not measured, and the earlier 600-frame benchmark did not establish its performance at that scale.
 - The earlier live UI check used the installed older backend because the current source backend was not running; it does not verify a current-source, real-media, full-pipeline integration run. A 50,000-frame GPU job was not started: the existing Pinokio process was already using the GPU, and starting another heavy job would interfere with it.
-- The visual pass checked the Studio and Settings pages. It was not an exhaustive automated click-through of every control or a cross-device accessibility certification.
-- Cancel and pause actions do not yet have their own visible in-flight states.
+- The visual pass checked the Studio and Settings pages. It was not an exhaustive automated click-through of every control or a cross-device accessibility certification. The latest pending-action UI code has compile, timeout, and state-lifecycle coverage, but no live screenshot was obtained because the local Pinokio UI returned `ERR_EMPTY_RESPONSE`.
 
 The CUDA wheel pair follows the [official PyTorch 2.13.0 installation matrix](https://pytorch.org/get-started/previous-versions/).

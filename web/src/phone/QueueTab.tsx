@@ -22,6 +22,8 @@ function reasonText(job: Job): string {
 export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
   const jobs = useStore((s) => s.jobs);
   const queue = useStore((s) => s.queue);
+  const cancelPending = useStore((s) => s.cancelPending);
+  const queueActionPending = useStore((s) => s.queueActionPending);
   const night = useStore((s) => s.night);
   const running = useRunningJob();
 
@@ -90,10 +92,10 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
             <Button
               look="soft"
               emoji="⏹️"
-              disabled={running.message === "Stopping" || running.message === "Putting the partial video together" || running.can_cancel === false}
+              disabled={Boolean(cancelPending[running.id]) || Boolean(queueActionPending) || running.message === "Stopping" || running.message === "Putting the partial video together" || running.can_cancel === false}
               onClick={() => void cancelJob(running.id)}
             >
-              {running.message === "Putting the partial video together" ? "Saving partial…" : running.message === "Stopping" ? "Stopping…" : running.can_cancel === false ? "Finishing…" : "Stop"}
+              {running.message === "Putting the partial video together" ? "Saving partial…" : cancelPending[running.id] || running.message === "Stopping" || queueActionPending === "pause-now" ? "Stopping…" : running.can_cancel === false ? "Finishing…" : "Stop"}
             </Button>
           </div>
           <JobPreview job={running} />
@@ -110,19 +112,19 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
           {queue.paused ? (
             <div className="ph-pause-controls">
               <p className="ph-muted ph-small-note">The queue is paused. Waiting swaps will stay put until you go on.</p>
-              <Button look="solid" emoji="▶️" className="ph-wide-btn" onClick={() => void setPaused(false)}>
-                Go on
+              <Button look="solid" emoji="▶️" className="ph-wide-btn" disabled={Boolean(queueActionPending)} onClick={() => void setPaused(false)}>
+                {queueActionPending === "resume" ? "Resuming…" : "Go on"}
               </Button>
             </div>
           ) : (
             <div className="ph-row-actions ph-wrap">
-              <Button look="soft" emoji="⏸️" onClick={() => void setPaused(true, false)}>
-                Pause after this one
+              <Button look="soft" emoji="⏸️" disabled={Boolean(queueActionPending)} onClick={() => void setPaused(true, false)}>
+                {queueActionPending === "pause-after" ? "Pausing after this one…" : "Pause after this one"}
               </Button>
-              <Button look="soft" emoji="⏹️" disabled={running?.can_cancel === false}
+              <Button look="soft" emoji="⏹️" disabled={Boolean(queueActionPending) || running?.can_cancel === false}
                 title={running?.can_cancel === false ? "The running clip is finishing, so it cannot be stopped now." : undefined}
                 onClick={() => void setPaused(true, true)}>
-                Pause now
+                {queueActionPending === "pause-now" ? "Stopping clip…" : "Pause now"}
               </Button>
             </div>
           )}
@@ -178,10 +180,11 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
                   <button
                     type="button"
                     className="ph-sq-btn ph-sq-danger"
-                    aria-label={`Cancel ${jobTitle(job)}`}
+                    aria-label={cancelPending[job.id] ? `Cancelling ${jobTitle(job)}` : `Cancel ${jobTitle(job)}`}
+                    disabled={Boolean(cancelPending[job.id])}
                     onClick={() => void cancelJob(job.id)}
                   >
-                    ✕
+                    {cancelPending[job.id] ? "…" : "✕"}
                   </button>
                 </div>
               </li>

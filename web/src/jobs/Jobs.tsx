@@ -117,6 +117,8 @@ function Running() {
   const targets = useStore((s) => s.targets);
   const cancelJob = useStore((s) => s.cancelJob);
   const setPaused = useStore((s) => s.setPaused);
+  const cancelPending = useStore((s) => Boolean(jobId && s.cancelPending[jobId]));
+  const queueActionPending = useStore((s) => s.queueActionPending);
   if (!job) return null;
 
   const progress = Math.min(1, Math.max(0, job.progress));
@@ -141,9 +143,12 @@ function Running() {
         {job.fps > 0 && <span><span aria-hidden>⚡</span> {job.fps.toFixed(1)} fps</span>}
       </p>
       <div className="job-running-foot">
-        <span className="job-status">{status}</span>
-        <Button look="soft" emoji="⏹️" disabled={stopping || job.can_cancel === false} onClick={() => void cancelJob(job.id)}>
-          {finalizing && job.message === "Putting the partial video together" ? "Saving partial…" : stopping ? "Finishing…" : job.can_cancel === false ? "Finishing…" : photos ? "Cancel" : "Stop"}
+        <span className="job-status">{queueActionPending === "pause-now" ? "Stopping this clip and pausing the queue…"
+          : queueActionPending === "pause-after" ? "Pausing the queue after this clip…" : status}</span>
+        <Button look="soft" emoji="⏹️" disabled={stopping || cancelPending || Boolean(queueActionPending) || job.can_cancel === false} onClick={() => void cancelJob(job.id)}>
+          {finalizing && job.message === "Putting the partial video together" ? "Saving partial…"
+            : cancelPending || job.message === "Stopping" || queueActionPending === "pause-now" ? "Stopping…"
+            : job.can_cancel === false ? "Finishing…" : photos ? "Cancel" : "Stop"}
         </Button>
       </div>
       {!connected ? (
@@ -151,8 +156,10 @@ function Running() {
       ) : stale ? (
         <p className="job-stale" role="status">No job update has arrived for two minutes. Model loading or finalization can take longer; check Pinokio before stopping it.</p>
       ) : null}
-      {!photos && <Button look="ghost" onClick={() => void setPaused(true, true)} disabled={stopping || job.can_cancel === false}
-        title={job.can_cancel === false ? "The running clip is finishing, so it cannot be stopped now." : "Stops this clip and pauses the queue. It can continue later from its saved frames."}>Pause queue now</Button>}
+      {!photos && <Button look="ghost" onClick={() => void setPaused(true, true)} disabled={stopping || Boolean(queueActionPending) || job.can_cancel === false}
+        title={job.can_cancel === false ? "The running clip is finishing, so it cannot be stopped now." : "Stops this clip and pauses the queue. It can continue later from its saved frames."}>
+        {queueActionPending === "pause-now" ? "Stopping clip…" : "Pause queue now"}
+      </Button>}
       <JobPreview job={job} />
     </section>
   );

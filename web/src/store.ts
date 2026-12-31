@@ -74,6 +74,8 @@ type State = {
   jobs: Job[]; results: Result[]; viewing: string | null; // result shown on the stage instead of the target
   converts: ConvertJob[]; convertSource: { kind: "target" | "result"; id: string } | null;
   uploading: "sources" | "targets" | null; findingFaces: boolean; starting: boolean;
+  cancelPending: Record<string, boolean>;
+  queueActionPending: "pause-after" | "pause-now" | "resume" | null;
   themeId: ThemeId; calm: boolean; // calm: little or no motion
   toasts: Toast[];
 };
@@ -769,6 +771,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
     prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, scrubbing: false, preview: NO_PREVIEW,
     night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, converts: [], convertSource: null, uploading: null, findingFaces: false, starting: false,
+    cancelPending: {}, queueActionPending: null,
     themeId: themes.some((t) => t.id === savedTheme) ? savedTheme : themes[0].id,
     calm: saved("calm", matchMedia("(prefers-reduced-motion: reduce)").matches),
     toasts: [],
@@ -1326,7 +1329,15 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
     async cancelJob(id) {
       return oncePerClick(`cancel:${id}`, async () => {
+        set((state) => ({ cancelPending: { ...state.cancelPending, [id]: true } }));
         try { updateJob(await api.cancelJob(id), true); } catch (error) { fail(error); }
+        finally {
+          set((state) => {
+            const cancelPending = { ...state.cancelPending };
+            delete cancelPending[id];
+            return { cancelPending };
+          });
+        }
       });
     },
     async retryJob(id) {
@@ -1370,7 +1381,11 @@ export const useStore = create<State & Actions>()((set, get) => {
       try { updateJob(await api.redoProblems(name, ranges, options), true); return true; } catch (error) { fail(error); return false; }
     },
     async setPaused(paused, now) {
+      if (get().queueActionPending) return;
+      const pending = !paused ? "resume" : now ? "pause-now" : "pause-after";
+      set({ queueActionPending: pending });
       try { set({ queue: await api.pauseQueue(paused, now) }); } catch (error) { fail(error); }
+      finally { set({ queueActionPending: null }); }
     },
 
     async loadFacesets() {

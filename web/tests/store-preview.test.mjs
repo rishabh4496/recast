@@ -53,6 +53,73 @@ test("time-left copy identifies its estimate as swap work", () => {
   assert.equal(formatSwapTimeLeft(600), "About 10 min of swap work left");
 });
 
+test("cancel action stays visible until the server responds", async () => {
+  const priorCancel = api.cancelJob;
+  const prior = useStore.getState();
+  const active = job({ id: "pending-cancel-job" });
+  let complete;
+  api.cancelJob = () => new Promise((resolve) => { complete = resolve; });
+  useStore.setState({ jobs: [active], cancelPending: {} });
+  try {
+    const pending = useStore.getState().cancelJob(active.id);
+    assert.deepEqual(useStore.getState().cancelPending, { [active.id]: true });
+    assert.equal(typeof complete, "function");
+    complete(job({ id: active.id, state: "cancelled", message: "Stopped" }));
+    await pending;
+    assert.deepEqual(useStore.getState().cancelPending, {});
+    assert.equal(useStore.getState().jobs[0].state, "cancelled");
+  } finally {
+    api.cancelJob = priorCancel;
+    useStore.setState({ jobs: prior.jobs, cancelPending: prior.cancelPending });
+  }
+});
+
+test("queue controls ignore a second pause or resume action while one is pending", async () => {
+  const priorPause = api.pauseQueue;
+  const prior = useStore.getState();
+  let complete;
+  let calls = 0;
+  api.pauseQueue = () => {
+    calls += 1;
+    return new Promise((resolve) => { complete = resolve; });
+  };
+  useStore.setState({ queue: { paused: false, order: [] }, queueActionPending: null });
+  try {
+    const pending = useStore.getState().setPaused(true, true);
+    assert.equal(useStore.getState().queueActionPending, "pause-now");
+    await useStore.getState().setPaused(false);
+    assert.equal(calls, 1);
+    assert.equal(useStore.getState().queueActionPending, "pause-now");
+    complete({ paused: true, order: [] });
+    await pending;
+    assert.deepEqual(useStore.getState().queue, { paused: true, order: [] });
+    assert.equal(useStore.getState().queueActionPending, null);
+  } finally {
+    api.pauseQueue = priorPause;
+    useStore.setState({ queue: prior.queue, queueActionPending: prior.queueActionPending });
+  }
+});
+
+test("cancel and pause pending states clear after a timed out request", async () => {
+  const priorCancel = api.cancelJob;
+  const priorPause = api.pauseQueue;
+  const prior = useStore.getState();
+  api.cancelJob = async () => { throw new ApiError("Timed out", 0); };
+  api.pauseQueue = async () => { throw new ApiError("Timed out", 0); };
+  useStore.setState({ jobs: [job({ id: "timed-out-cancel" })], cancelPending: {}, queueActionPending: null, toasts: [] });
+  try {
+    await useStore.getState().cancelJob("timed-out-cancel");
+    assert.deepEqual(useStore.getState().cancelPending, {});
+    await useStore.getState().setPaused(true);
+    assert.equal(useStore.getState().queueActionPending, null);
+  } finally {
+    api.cancelJob = priorCancel;
+    api.pauseQueue = priorPause;
+    useStore.setState({ jobs: prior.jobs, cancelPending: prior.cancelPending,
+      queueActionPending: prior.queueActionPending, toasts: prior.toasts });
+  }
+});
+
 test("a newer queued job does not hide the latest non-resumable failure", () => {
   const failed = job({ id: "failed", state: "error", message: "Could not save output", created: 1 });
   const newer = job({ id: "newer", state: "queued", created: 2 });
@@ -93,11 +160,19 @@ test("starting a swap is visible until the server accepts it", async () => {
   }
 });
 
-test("a timed out start request tells the user to check the queue before retrying", async () => {
+test("timed out queue commands tell the user to check the queue before retrying", async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => { throw new DOMException("request timed out", "TimeoutError"); };
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url, signal: init?.signal });
+    throw new DOMException("request timed out", "TimeoutError");
+  };
   try {
-    await assert.rejects(api.startJobs([]), /Check the queue before trying again/);
+    for (const command of [api.startJobs([]), api.pauseQueue(true), api.cancelJob("timeout-job")]) {
+      await assert.rejects(command, /Check the queue before trying again/);
+    }
+    assert.deepEqual(requests.map((request) => request.url), ["/api/jobs/batch", "/api/queue", "/api/jobs/timeout-job/cancel"]);
+    assert.equal(requests.every((request) => request.signal instanceof AbortSignal), true);
   } finally {
     globalThis.fetch = originalFetch;
   }
