@@ -78,6 +78,13 @@ class StandalonePathTests(unittest.TestCase):
                 self.assertEqual(manager.models_dir, Path(second))
                 self.assertEqual(explicit.models_dir, Path(second))
 
+    def test_remove_silently_skips_missing_or_read_only_files(self):
+        path = Path("read-only-models", "weight.onnx")
+        for error in (FileNotFoundError(), PermissionError(), OSError()):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(Path, "unlink", autospec=True, side_effect=error):
+                Models._remove(path)
+
     def test_models_endpoint_checks_offline_clip_weights_from_resolved_dir(self):
         with tempfile.TemporaryDirectory() as folder:
             models = Path(folder, "models")
@@ -110,8 +117,16 @@ class StandalonePathTests(unittest.TestCase):
             stale.write_bytes(b"stale")
             app = FastAPI()
             ctx = SimpleNamespace(app=app, engine=SimpleNamespace(), on_start=[], on_stop=[])
+            real_probe = tempfile.NamedTemporaryFile
+
+            def probe(*args, **kwargs):
+                if Path(kwargs["dir"]) == models / "fast":
+                    raise PermissionError("write denied by ACL")
+                return real_probe(*args, **kwargs)
+
             with mock.patch.dict(os.environ, {"RECAST_MODELS_DIR": str(models), "RECAST_DATA": str(data)}), \
-                    mock.patch.object(fast_models.os, "access", return_value=False):
+                    mock.patch.object(fast_models.os, "access", return_value=True), \
+                    mock.patch.object(fast_models.tempfile, "NamedTemporaryFile", side_effect=probe):
                 inspected = Models(ctx)._disk(force=True)
             self.assertEqual(inspected["leftovers"], [("fast/GPEN-BFR-256.v1-1-1.onnx", len(b"stale"))])
 

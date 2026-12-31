@@ -118,8 +118,16 @@ class StandaloneAppTests(unittest.TestCase):
             package.mkdir()
             env = {"RECAST_MODELS_DIR": str(models), "RECAST_DATA": str(data)}
             blocked = {models / "fast", package / "cache"}
+            real_probe = tempfile.NamedTemporaryFile
+
+            def probe(*args, **kwargs):
+                if Path(kwargs["dir"]) in blocked:
+                    raise PermissionError("write denied by ACL")
+                return real_probe(*args, **kwargs)
+
             with mock.patch.dict(os.environ, env, clear=False), \
-                    mock.patch.object(fast_models.os, "access", side_effect=lambda path, mode: Path(path) not in blocked):
+                    mock.patch.object(fast_models.os, "access", return_value=True), \
+                    mock.patch.object(fast_models.tempfile, "NamedTemporaryFile", side_effect=probe):
                 self.assertEqual(fast_models._fast_models_dir(), str(data / "fast_models"))
                 self.assertEqual(faster.trt_cache_dir(str(package)), str(data / "trt-cache"))
 
@@ -141,24 +149,48 @@ class StandaloneAppTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             models = Path(folder, "models")
             data = Path(folder, "data")
+            fast = Path(folder, "fast")
             models.mkdir()
             matrix = np.eye(2, dtype=np.float32)
             real_save = np.save
 
             def save(path, values):
-                if Path(path.name).parent == models:
-                    raise PermissionError("read-only")
+                if Path(path.name).parent in {models, fast}:
+                    raise PermissionError("write denied by ACL")
                 return real_save(path, values)
 
             with mock.patch.dict(os.environ, {"RECAST_MODELS_DIR": str(models), "RECAST_DATA": str(data)}), \
+                    mock.patch.dict(os.environ, {"RECAST_FAST_MODELS_DIR": str(fast)}), \
                     mock.patch("roop.processors.FaceSwapInsightFace.onnx.load", return_value=mock.Mock(
                         graph=mock.Mock(initializer=[object()]))), \
                     mock.patch("roop.processors.FaceSwapInsightFace.onnx.numpy_helper.to_array", return_value=matrix), \
                     mock.patch("roop.processors.FaceSwapInsightFace.np.save", side_effect=save), \
-                    mock.patch("roop.processors.FaceSwapInsightFace.os.access", return_value=False):
+                    mock.patch("roop.processors.FaceSwapInsightFace.os.access", return_value=True):
                 actual = FaceSwapInsightFace.FaceSwapInsightFace._inswapper_matrix("inswapper.onnx")
             np.testing.assert_array_equal(actual, matrix)
             self.assertTrue((data / "fast_models" / "inswapper_128_emap.npy").is_file())
+
+    def test_inswapper_matrix_reads_data_cache_before_loading_bundled_model(self):
+        import numpy as np
+        from roop.processors import FaceSwapInsightFace
+
+        with tempfile.TemporaryDirectory() as folder:
+            models = Path(folder, "models")
+            fast = Path(folder, "fast")
+            data_cache = Path(folder, "data", "fast_models", "inswapper_128_emap.npy")
+            models.mkdir()
+            data_cache.parent.mkdir(parents=True)
+            expected = np.eye(2, dtype=np.float32)
+            np.save(data_cache, expected)
+            with mock.patch.dict(os.environ, {
+                "RECAST_MODELS_DIR": str(models),
+                "RECAST_FAST_MODELS_DIR": str(fast),
+                "RECAST_DATA": str(data_cache.parents[1]),
+            }), mock.patch("roop.processors.FaceSwapInsightFace.onnx.load") as load_model, \
+                    mock.patch("roop.processors.FaceSwapInsightFace.os.access", return_value=True):
+                actual = FaceSwapInsightFace.FaceSwapInsightFace._inswapper_matrix("inswapper.onnx")
+            np.testing.assert_array_equal(actual, expected)
+            load_model.assert_not_called()
 
     def test_fast_graph_write_error_retries_in_data_cache(self):
         import onnx

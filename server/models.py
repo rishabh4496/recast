@@ -517,7 +517,7 @@ class Models:
     def _remove(path):
         try:
             path.unlink()
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError, OSError):
             pass
 
     def clean(self):

@@ -60,9 +60,29 @@ class FaceSwapInsightFace():
     def _inswapper_matrix(model_path):
         """A small weight inside inswapper_128.onnx. Parsing the full ~550MB file
         for it is slow, so it is kept in a file of its own."""
-        cache_path = resolve_relative_path('../models/inswapper_128_emap.npy')
+        cache_name = 'inswapper_128_emap.npy'
+        cache_path = resolve_relative_path(f'../models/{cache_name}')
         if os.path.isfile(cache_path):
             return np.load(cache_path)
+
+        from roop.fast_models import _data_fast_models_path, _fast_models_dir
+
+        fallback_paths = []
+        try:
+            fallback_paths.append(os.path.join(_fast_models_dir(), cache_name))
+        except OSError:
+            pass
+        data_fallback = os.path.join(_data_fast_models_path(), cache_name)
+        if os.path.abspath(data_fallback) not in {os.path.abspath(path) for path in fallback_paths}:
+            fallback_paths.append(data_fallback)
+
+        for fallback in fallback_paths:
+            if os.path.isfile(fallback):
+                try:
+                    return np.load(fallback)
+                except OSError:
+                    pass
+
         matrix = onnx.numpy_helper.to_array(onnx.load(model_path).graph.initializer[-1])
 
         def save_cache(path):
@@ -81,16 +101,15 @@ class FaceSwapInsightFace():
             save_cache(cache_path)
             return np.load(cache_path)
         except OSError:
-            from roop.fast_models import _fast_models_dir
-
-            fallback = os.path.join(_fast_models_dir(), 'inswapper_128_emap.npy')
-            if os.path.isfile(fallback):
-                return np.load(fallback)
-            try:
-                save_cache(fallback)
-                return np.load(fallback)
-            except OSError:
-                return matrix
+            for fallback in fallback_paths:
+                try:
+                    if os.path.isfile(fallback):
+                        return np.load(fallback)
+                    save_cache(fallback)
+                    return np.load(fallback)
+                except OSError:
+                    continue
+            return matrix
 
 
     def _latent(self, source_face):

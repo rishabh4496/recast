@@ -5,6 +5,7 @@ CUDA session that Recast always used, so a swap keeps working.
 """
 import os
 import sys
+import tempfile
 import threading
 
 import roop.globals
@@ -21,8 +22,8 @@ def trt_cache_dir(package_dir: str) -> str:
     cache = os.path.join(package_dir, "cache")
     try:
         os.makedirs(cache, exist_ok=True)
-        if not os.access(cache, os.W_OK):
-            raise PermissionError(f"TensorRT cache is not writable: {cache}")
+        with tempfile.NamedTemporaryFile(dir=cache, prefix=".recast-write-test-", delete=True):
+            pass
         return os.path.abspath(cache)
     except OSError:
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

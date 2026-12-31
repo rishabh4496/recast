@@ -16,6 +16,7 @@ equivalent graph is written to models/fast/ and reused from then on:
 Anything unexpected falls back to the original model.
 """
 import os
+import tempfile
 import threading
 
 import numpy as np
@@ -49,8 +50,8 @@ def _fast_models_dir(models_root=None) -> str:
     folder = os.path.join(os.path.abspath(models_root or models_dir()), "fast")
     try:
         os.makedirs(folder, exist_ok=True)
-        if not os.access(folder, os.W_OK):
-            raise PermissionError(f"Fast model folder is not writable: {folder}")
+        with tempfile.NamedTemporaryFile(dir=folder, prefix=".recast-write-test-", delete=True):
+            pass
         return os.path.abspath(folder)
     except OSError:
         return _data_fast_models_dir()
