@@ -174,7 +174,7 @@ without a single false find in 100 pictures without a face. Faces under 36 pixel
 3. **Swap.**
 4. **Finalize.** The finished video is checked (frame count, length, size, sound, last seconds decode) before it is saved. A video that fails is not handed out, and the job can be carried on.
 
-The three first steps run side by side. Skipping saves the most on videos with long stretches without a face; where a face is in every frame it saves nothing. The shot model (31 MB) is downloaded the first time it is needed.
+The prepass overlaps with swapping. With **Skip stretches without a face** enabled, Recast first scans the whole video to plan which stretches can be copied; swapping starts after that scan. Skipping saves the most on videos with long stretches without a face, and saves no swap work where a face is in every frame. The time-left estimate covers swapping only; checking and saving the finished video follows. The shot model (31 MB) is downloaded the first time it is needed.
 
 ### Painted masks
 

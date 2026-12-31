@@ -5,7 +5,7 @@ import { useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
 import { isVideoFileName } from "../convert/helpers";
 import { StageReportSummary, StageSteps } from "../jobs/StageSteps";
-import { finalizingStatus, isFinalizingJob, useJobStale } from "../jobs/job-status";
+import { finalizingStatus, formatSwapTimeLeft, isFinalizingJob, useJobStale } from "../jobs/job-status";
 import { Overnight } from "./Overnight";
 
 const JOB_DRAG = "application/x-recast-batch-job";
@@ -105,7 +105,8 @@ export function Queue() {
         <section className="bat-batch-progress" aria-label="Running batch progress">
           <div className="bat-batch-progress-top">
             <strong>{activeGroup.title}</strong>
-            <span>{Math.round(progress * 100)}% · {finalizing && running ? finalizingStatus(running) : timeLeft(etaSeconds, Boolean(waitingFrames))}</span>
+            <span>{Math.round(progress * 100)}% · {finalizing && running ? finalizingStatus(running)
+              : formatSwapTimeLeft(etaSeconds, waitingFrames ? "Swap work estimate is being worked out" : "Waiting to start")}</span>
           </div>
           <div className="bat-progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
             <span style={{ width: `${progress * 100}%` }} />
@@ -303,11 +304,4 @@ function groupKey(job: Job) {
 function duration(seconds: number) {
   if (seconds < 60) return `${Math.round(seconds)} sec`;
   return `${Math.floor(seconds / 60)} min ${Math.round(seconds % 60)} sec`;
-}
-
-function timeLeft(seconds: number | null, hasWaiting: boolean) {
-  if (seconds === null) return hasWaiting ? "Time left is being worked out" : "Waiting to start";
-  if (seconds < 10) return "A few seconds left";
-  if (seconds < 90) return `About ${Math.round(seconds)} sec left`;
-  return `About ${Math.round(seconds / 60)} min left`;
 }

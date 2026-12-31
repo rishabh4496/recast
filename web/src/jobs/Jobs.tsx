@@ -3,7 +3,7 @@ import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Result, Target } from "../api/types";
 import { currentSelection, type Trim, useJobProgress, useStore, useTarget } from "../store";
 import { Button, Panel } from "../ui/ui";
-import { finalizingStatus, isFinalizingJob, newestUnfinishedFailure, useJobStale } from "./job-status";
+import { finalizingStatus, formatSwapTimeLeft, isFinalizingJob, newestUnfinishedFailure, useJobStale } from "./job-status";
 import { AuditHistory } from "./AuditHistory";
 import { StageReportSummary, StageSteps } from "./StageSteps";
 import "./jobs.css";
@@ -125,7 +125,7 @@ function Running() {
   const finalizing = isFinalizingJob(job);
   const stopping = job.message === "Stopping" || finalizing;
   const status = finalizing ? finalizingStatus(job)
-    : !job.message || job.message === "Swapping" ? timeLeft(job.seconds_left) : job.message;
+    : !job.message || job.message === "Swapping" ? formatSwapTimeLeft(job.seconds_left) : job.message;
   return (
     <section className="job-running" aria-label="Swap in progress">
       <div className="job-running-top">
@@ -199,14 +199,6 @@ function describeProgress(job: Job, photos: boolean) {
   if (photos && job.total === 1) return "Your picture is being swapped";
   const unit = photos ? "pictures" : job.total === 1 ? "frame" : "frames";
   return `${job.done.toLocaleString()} of ${job.total.toLocaleString()} ${unit}`;
-}
-
-function timeLeft(seconds: number | null) {
-  if (seconds === null || !Number.isFinite(seconds)) return "Working out the time left";
-  if (seconds < 10) return "A few seconds left";
-  if (seconds < 90) return `About ${Math.round(seconds)} seconds left`;
-  if (seconds < 3600) return `About ${Math.round(seconds / 60)} min left`;
-  return `About ${Math.round(seconds / 3600)} h left`;
 }
 
 function Queue() {

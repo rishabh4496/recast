@@ -24,7 +24,7 @@ const { api, ApiError, listen } = await import("../src/api/client.ts");
 const { expressionArrowIndex } = await import("../src/controls/Expression.tsx");
 const { handleModalKeyDown, trapTabWithin } = await import("../src/phone/modalFocus.ts");
 const { validStrokePoints, validStrokeSize } = await import("../src/paint/strokes.ts");
-const { finalizingStatus, isFinalizingJob, isJobStale, newestUnfinishedFailure } = await import("../src/jobs/job-status.ts");
+const { finalizingStatus, formatSwapTimeLeft, isFinalizingJob, isJobStale, newestUnfinishedFailure } = await import("../src/jobs/job-status.ts");
 const { backupFromEvent } = await import("../src/settings/backup-events.ts");
 
 function job(overrides = {}) {
@@ -43,6 +43,14 @@ test("finalizing jobs suppress frame-based ETA and preview state", () => {
   assert.equal(isFinalizingJob(job({ done: 10, progress: 1 })), true);
   assert.equal(finalizingStatus(job({ message: "Verifying the result", stage: "finalize" })), "Verifying the result");
   assert.equal(finalizingStatus(job({ message: "Swapping", stage: "finalize" })), "Checking and saving the result");
+});
+
+test("time-left copy identifies its estimate as swap work", () => {
+  assert.equal(formatSwapTimeLeft(null), "Working out the swap time");
+  assert.equal(formatSwapTimeLeft(null, "Waiting to start"), "Waiting to start");
+  assert.equal(formatSwapTimeLeft(5), "A few seconds of swap work left");
+  assert.equal(formatSwapTimeLeft(62), "About 62 seconds of swap work left");
+  assert.equal(formatSwapTimeLeft(600), "About 10 min of swap work left");
 });
 
 test("a newer queued job does not hide the latest non-resumable failure", () => {

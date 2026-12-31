@@ -23,6 +23,15 @@ export function finalizingStatus(job: Pick<Job, "message" | "stage">): string {
   return job.stage === "finalize" ? "Checking and saving the result" : "Finishing the result";
 }
 
+/** Job FPS is a swap-work estimate; scanning and finalization have their own duration. */
+export function formatSwapTimeLeft(seconds: number | null, empty = "Working out the swap time"): string {
+  if (seconds === null || !Number.isFinite(seconds)) return empty;
+  if (seconds < 10) return "A few seconds of swap work left";
+  if (seconds < 90) return `About ${Math.round(seconds)} seconds of swap work left`;
+  if (seconds < 3600) return `About ${Math.round(seconds / 60)} min of swap work left`;
+  return `About ${Math.round(seconds / 3600)} h of swap work left`;
+}
+
 /** Keep the newest non-resumable failure visible when newer jobs are queued or completed. */
 export function newestUnfinishedFailure(jobs: readonly Job[]): Job | null {
   return jobs
