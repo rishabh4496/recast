@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app"))
 
 import roop.globals  # noqa: E402
 from roop import prescan, shots, splice_merge  # noqa: E402
+from roop.parts import Parts  # noqa: E402
 from roop.ProcessMgr import Ahead, Gate, ProcessMgr  # noqa: E402
 from roop.splice_merge import EncoderSettings  # noqa: E402
 from roop.splice_plan import Plan, Segment  # noqa: E402
@@ -48,6 +49,62 @@ def clip(*shots_):
 
 def has_face(frame):
     return bool(frame[0, 0, 2])
+
+
+class PartsFinishTest(unittest.TestCase):
+    def test_standalone_finish_still_cleans_checkpoint_media(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parts = Parts(folder, "clip")
+            path = parts.folder / "0.mp4"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"checkpoint")
+            parts.state = {"frames": 2, "parts": [{"file": "0.mp4", "frames": 2}], "done": False}
+            try:
+                parts.finish()
+            finally:
+                parts.closer.shutdown(wait=True)
+
+            self.assertFalse(path.exists())
+            self.assertTrue((parts.folder / "state.json").is_file())
+
+    def test_server_finalization_can_keep_checkpoint_media_until_verification(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parts = Parts(folder, "clip")
+            path = parts.folder / "0.mp4"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"checkpoint")
+            parts.state = {"frames": 2, "parts": [{"file": "0.mp4", "frames": 2}], "done": False}
+            try:
+                parts.finish(cleanup=False)
+            finally:
+                parts.closer.shutdown(wait=True)
+
+            self.assertTrue(path.is_file())
+            self.assertTrue(parts.done)
+
+    def test_server_job_keeps_splice_segments_for_final_verification_retry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            job = root / "job"
+            segment = job / "parts" / "clip" / "seg-00000000"
+            segment.mkdir(parents=True)
+            (segment / "0.mp4").write_bytes(b"checkpoint")
+            (job / "job.json").write_text("{}", encoding="utf-8")
+
+            ProcessMgr._cleanup_completed_segments(job / "parts" / "clip", job)
+
+            self.assertTrue(segment.is_dir())
+
+    def test_standalone_splice_cleanup_still_removes_segments(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder, "output")
+            segment = output / "parts" / "clip" / "seg-00000000"
+            segment.mkdir(parents=True)
+            (segment / "0.mp4").write_bytes(b"checkpoint")
+
+            ProcessMgr._cleanup_completed_segments(output / "parts" / "clip", output)
+
+            self.assertFalse(segment.exists())
 
 
 class CutsTest(unittest.TestCase):

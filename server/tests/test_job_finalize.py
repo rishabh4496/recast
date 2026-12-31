@@ -338,6 +338,69 @@ class JobFinalizeTest(unittest.TestCase):
         self.assertTrue(job.report["finalize"]["verified"])
         self.assertEqual(job.report["finalize"]["sha256"], "passed-digest")
 
+    def test_failed_verification_reopens_retained_checkpoints_for_carry_on(self):
+        folder = self.root / "job"
+
+        class CheckpointEngine:
+            on_stage = on_status = on_metrics = g = None
+
+            def __init__(self):
+                self.calls = 0
+                self.reused_checkpoint = False
+
+            def run(self, items, output_dir, *args, **kwargs):
+                self.calls += 1
+                root = Path(output_dir, "parts", "clip")
+                root.mkdir(parents=True, exist_ok=True)
+                checkpoint = root / "0.mp4"
+                checkpoint.write_bytes(b"retained frames")
+                state_path = root / "state.json"
+                if self.calls > 1:
+                    state = json.loads(state_path.read_text("utf-8"))
+                    self.reused_checkpoint = state["frames"] == 4 and not state["done"] and checkpoint.is_file()
+                state_path.write_text(json.dumps({
+                    "frames": 4, "parts": [{"file": "0.mp4", "frames": 4}], "done": True,
+                }), encoding="utf-8")
+                Path(output_dir, "clip.mp4").write_bytes(
+                    b"reassembled from checkpoints" if self.calls > 1 else b"rejected output")
+                return 0
+
+        engine = CheckpointEngine()
+        job, queue = self.make_job(folder), self.make_queue(engine)
+        failed = {"verified": False, "errors": ["bad output"], "warnings": [], "checks": {},
+                  "wall_s": 0.01, "output_bytes": 14, "sha256": "failed-digest"}
+        passed = {"verified": True, "errors": [], "warnings": [], "checks": {"frame_count": True},
+                  "wall_s": 0.01, "output_bytes": 29, "sha256": "passed-digest"}
+        with mock.patch("server.jobs.verify_output", side_effect=[failed, passed]):
+            state, _ = queue._run(job, folder)
+            checkpoint = folder / "parts" / "clip" / "0.mp4"
+            saved_state = json.loads((checkpoint.parent / "state.json").read_text("utf-8"))
+            self.assertEqual(state, "error")
+            self.assertTrue(checkpoint.is_file())
+            self.assertFalse(saved_state["done"])
+            self.assertFalse((folder / "clip.mp4").exists())
+
+            state, message = queue._run(job, folder)
+
+        self.assertEqual((state, message), ("done", "Finished"))
+        self.assertTrue(engine.reused_checkpoint)
+
+    def test_failed_verification_discards_stale_done_state_when_checkpoint_media_is_missing(self):
+        folder = self.root / "job"
+        checkpoint = folder / "parts" / "clip"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "state.json").write_text(json.dumps({
+            "frames": 4, "parts": [{"file": "0.mp4", "frames": 4}], "done": True,
+        }), encoding="utf-8")
+        made = folder / "clip.mp4"
+        made.write_bytes(b"rejected")
+
+        from server.unfinished import reopen_unverified
+        reopen_unverified(self.target, made, folder)
+
+        self.assertFalse(made.exists())
+        self.assertFalse(checkpoint.exists())
+
     def test_work_reports_file_lock_and_fails_finalize_stage(self):
         folder = self.root / "work"
 

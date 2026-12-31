@@ -249,10 +249,12 @@ class Parts:
             raise RuntimeError(f"ffmpeg could not set the times in {file}")
         return copy
 
-    def finish(self):
-        """The result is complete: only the numbers stay."""
+    def finish(self, cleanup=True):
+        """Mark the result complete and optionally discard checkpoint media."""
         self.state["done"] = True
         self._save()
+        if not cleanup:
+            return
         for path in self.folder.iterdir():
             if path.name != "state.json":
                 if path.is_dir():

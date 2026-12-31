@@ -14,7 +14,7 @@ import shutil
 import traceback
 from pathlib import Path, PureWindowsPath
 
-from .media import Target
+from .media import IMAGES, VIDEOS, Target
 from .options import SwapOptions
 
 JOB_FILE, FACES_FILE = "job.json", "faces.pkl"
@@ -110,8 +110,57 @@ def load(job):
 
 
 def result_of(target, folder):
-    """The finished file, or None. "__temp" files are leftovers of a failed step."""
-    return next((path for path in folder.glob(f"{target.path.stem}.*") if path.stat().st_size), None)
+    """The finished media file, or None. Ignore splice reports and temporary files."""
+    extensions = VIDEOS if target.kind == "video" else IMAGES if target.kind == "image" else ()
+    prefix = (target.path.stem + ".").casefold()
+    try:
+        paths = tuple(Path(folder).iterdir())
+    except OSError:
+        return None
+    for path in paths:
+        if not path.name.casefold().startswith(prefix):
+            continue
+        if path.suffix.lower() not in extensions or not path.is_file():
+            continue
+        try:
+            if path.stat().st_size:
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def reopen_unverified(target, made, folder):
+    """Make a rejected video safe to assemble again from its retained checkpoints."""
+    state_path = Path(folder) / "parts" / target.path.stem / "state.json"
+    try:
+        state = json.loads(state_path.read_text("utf-8"))
+        if (not isinstance(state, dict) or not isinstance(state.get("frames"), int) or
+                not isinstance(state.get("parts"), list)):
+            raise ValueError("Checkpoint state is incomplete")
+        if state.get("version") != 2:
+            root = state_path.parent.resolve()
+            for part in state["parts"]:
+                if not isinstance(part, dict):
+                    raise ValueError("Checkpoint part is incomplete")
+                filename = part.get("file")
+                if filename is None:
+                    continue
+                if not isinstance(filename, str) or not filename:
+                    raise ValueError("Checkpoint part filename is invalid")
+                checkpoint = (state_path.parent / filename).resolve()
+                if checkpoint.parent != root or not checkpoint.is_file():
+                    raise ValueError("Checkpoint media is missing")
+        state["done"] = False
+        _write(state_path, lambda file: json.dump(state, file), "w")
+    except (OSError, ValueError, TypeError):
+        # If the checkpoint index itself is damaged, retry from the source rather
+        # than trusting an output that failed verification.
+        shutil.rmtree(state_path.parent, ignore_errors=True)
+    if made is not None:
+        made = Path(made)
+        made.unlink(missing_ok=True)
+        Path(str(made) + ".splice.json").unlink(missing_ok=True)
 
 
 def _parts(target, folder):

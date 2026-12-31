@@ -1127,6 +1127,14 @@ class ProcessMgr():
             "frames": max(0, int(frames)), "parts": [], "done": bool(done), "version": 2,
         })
 
+    @staticmethod
+    def _cleanup_completed_segments(root, output_dir):
+        """Keep server-job segments until its caller verifies the joined output."""
+        if Path(output_dir, "job.json").is_file():
+            return
+        for child in Path(root).glob("seg-*"):
+            shutil.rmtree(child, ignore_errors=True)
+
 
     def _run_splice_segments(self, source_video, target_video, frame_start, frame_end, fps, threads,
                              skip_audio, paints, plan, encoder, kx, size):
@@ -1212,10 +1220,9 @@ class ProcessMgr():
         report_data = report.to_json() if hasattr(report, "to_json") else report
         roop.globals.last_splice_report = report_data
         self._stage("finalize", "running", 0.85, "Merged video; checking output...", report_data)
-        # The completed output no longer needs segment checkpoints. Removing
-        # them here also keeps the older Parts.finish() safe before WS-C lands.
-        for child in root.glob("seg-*"):
-            shutil.rmtree(child, ignore_errors=True)
+        # Server jobs verify the joined output after Engine.run returns, so keep
+        # the checkpoints until that verification accepts or rejects the file.
+        self._cleanup_completed_segments(root, os.path.dirname(target_video))
         self._active_plan = None
         self._active_key_index = None
         self._segment_state_root = None

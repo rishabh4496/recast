@@ -14,7 +14,10 @@ from .finalize import promote, verify_output
 from .stages import Stages
 from .media import clean_name, save_result
 from .options import SwapOptions
-from .unfinished import _parts, frame_counts, is_done, load, mark, prepare, record_published, result_of
+from .unfinished import (
+    _parts, frame_counts, is_done, load, mark, prepare, record_published,
+    result_of, reopen_unverified,
+)
 
 
 def _cleanup_preview_artifacts(folder):
@@ -844,6 +847,7 @@ class JobQueue:
                     first_error = report["errors"][0] if report["errors"] else "output did not pass verification"
                     logging.getLogger(__name__).error("Result verification failed for %s: %s", target.name,
                                                       "; ".join(report["errors"]) or first_error)
+                    reopen_unverified(target, made, folder)
                     report = {**report, "errors": ["The result did not pass its checks."]}
                     record_finalize(report)
                     stage("finalize", "failed", detail="The result did not pass its checks.")

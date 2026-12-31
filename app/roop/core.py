@@ -408,7 +408,8 @@ def batch_process(files:list[ProcessEntry]) -> None:
                         os.replace(temp_splice, destination + ".splice.json")
 
                 if os.path.isfile(destination):
-                    Parts(roop.globals.output_path, pathlib.Path(v.filename).stem).finish()
+                    server_job = os.path.isfile(os.path.join(roop.globals.output_path, "job.json"))
+                    Parts(roop.globals.output_path, pathlib.Path(v.filename).stem).finish(cleanup=not server_job)
             else:
                 update_status(f'Failed processing {os.path.basename(v.finalname)}!')
             process_mgr.frames_before += v.endframe - v.startframe

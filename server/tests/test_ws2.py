@@ -1,4 +1,5 @@
 """Regression coverage for Phase B WS-2 security and concurrency fixes."""
+import asyncio
 import io
 import json
 import tempfile
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from fastapi import HTTPException
 
 from server import app as app_module, backup, editor, hdr, media, remote, setup, unfinished
-from server.app import allowed
+from server.app import Hub, allowed
 from server.engine import Engine
 from server.settings import AppSettings, Store
 from server.tests.test_api import ApiCase
@@ -32,6 +33,27 @@ class BoundaryTests(unittest.TestCase):
                 result = True
             self.assertFalse(result, origin)
         self.assertFalse(allowed({"host": "evil.localhost:8600"}))
+
+
+class HubDeliveryTests(unittest.TestCase):
+    def test_full_client_queue_keeps_terminal_job_updates(self):
+        hub, client = Hub(), asyncio.Queue()
+        hub.clients.add(client)
+        queued = []
+        for index in range(hub.LIMIT):
+            event = {"type": "job", "job": {"id": str(index), "state": "running"}}
+            queued.append(event)
+            client.put_nowait(event)
+
+        terminal = {"type": "job", "job": {"id": "finished", "state": "error"}}
+        hub._send(terminal)
+        self.assertEqual(client.qsize(), hub.LIMIT)
+        self.assertIn(terminal, client._queue)
+        self.assertNotIn(queued[0], client._queue)
+
+        hub._send({"type": "job", "job": {"id": "later", "state": "running"}})
+        self.assertEqual(client.qsize(), hub.LIMIT)
+        self.assertIn(terminal, client._queue)
 
     def test_phone_path_allows_percent_but_rejects_encoded_traversal_and_nul(self):
         self.assertEqual(remote._safe_path({"path": "/api/results/50%.mp4", "raw_path": b"/api/results/50%25.mp4"}),
@@ -365,6 +387,22 @@ class ApiRegressionTests(ApiCase):
 
 
 class UnfinishedPathTests(unittest.TestCase):
+    def test_result_lookup_ignores_splice_json_sidecar(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            input_path = root / "inputs" / "clip.mp4"
+            input_path.parent.mkdir()
+            input_path.write_bytes(b"source")
+            video = root / "clip.mp4"
+            report = root / "clip.mp4.splice.json"
+            report.write_text('{"mode":"copy"}', "utf-8")
+            video.write_bytes(b"render")
+            target = SimpleNamespace(path=input_path, kind="video")
+            self.assertEqual(unfinished.result_of(target, root), video)
+
+            video.unlink()
+            self.assertIsNone(unfinished.result_of(target, root))
+
     def test_restored_job_filename_cannot_escape_inputs(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)

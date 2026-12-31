@@ -122,6 +122,8 @@ class LocalOnly:
 
 class Hub:
     """Passes events from the job thread to every connected browser."""
+    LIMIT = 500
+
     def __init__(self):
         self.loop, self.clients = None, set()
 
@@ -129,10 +131,40 @@ class Hub:
         if self.loop and not self.loop.is_closed():
             self.loop.call_soon_threadsafe(self._send, event)
 
+    @staticmethod
+    def _terminal(event):
+        if not isinstance(event, dict):
+            return False
+        if event.get("type") == "job_removed":
+            return True
+        job = event.get("job")
+        return (event.get("type") == "job" and isinstance(job, dict) and
+                job.get("state") in {"done", "cancelled", "error"})
+
+    def _make_room(self, client):
+        pending, removed = [], False
+        while not client.empty():
+            queued = client.get_nowait()
+            client.task_done()
+            if not removed and not self._terminal(queued):
+                removed = True
+            else:
+                pending.append(queued)
+        for queued in pending:
+            client.put_nowait(queued)
+        return removed
+
     def _send(self, event):
         for client in self.clients:
-            if client.qsize() < 500:
-                client.put_nowait(event)
+            terminal = self._terminal(event)
+            if client.qsize() >= self.LIMIT:
+                if not terminal:
+                    continue
+                # Preserve final job snapshots by evicting the oldest queued
+                # progress/state event. If the queue contains only terminal
+                # events, let it grow rather than lose a completed job update.
+                self._make_room(client)
+            client.put_nowait(event)
 
 
 class _TargetUploadStream:

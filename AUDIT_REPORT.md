@@ -1,7 +1,7 @@
 # Recast repository audit
 
 **Audit date:** 2026-12-31
-**Revision audited:** `master`, including the queue-control and terminal follow-up listed below
+**Revision audited:** `master`, including the pipeline lifecycle follow-up listed below
 **Result:** implemented and verified fixes across the backend, swap engine, model setup, React client, and Pinokio scripts. This is a broad engineering audit, not a proof that every possible input, control, device, or media file is bug-free.
 
 ## Scope
@@ -14,7 +14,7 @@
 - Python, web, dependency, and browser visual checks.
 - A short GPU workload measurement and review of the existing long-run timing evidence.
 
-Three independent review passes covered backend behavior, frontend behavior, and setup/operations.
+Independent review passes covered backend behavior, frontend behavior, and setup/operations. A dedicated pipeline lifecycle review prompted the final follow-up fixes below.
 
 ## Changes made
 
@@ -37,6 +37,8 @@ Three independent review passes covered backend behavior, frontend behavior, and
 - Changed Pinokio's reinstall action to recreate only `app/env`; models and user files remain in `app/models` and `data`.
 - Corrected the README's disk-space minimum to match the 12 GiB PyTorch setup check and explained that existing Python 3.10 installs need **Install** after **Update** to migrate to Python 3.12.
 - Added a read-only install preflight for disk space, Node.js, npm, and FFmpeg before Pinokio removes the existing environment. Python 3.10 updates now exit with migration guidance, Pinokio labels the needed action **Install Python 3.12**, and translated runtime errors point to the same repair action. The preflight command works without the normal setup log.
+- Preserved legacy part files and v2 segment checkpoints in server-managed job folders until final output verification. On verification failure, Carry on now invalidates the target's completed state and removes the rejected join so it can be assembled again; damaged or missing legacy checkpoints reset that target for a full retry. Standalone runs still clean their checkpoints.
+- Restricted unfinished-result lookup to supported image and video extensions so a `.splice.json` report cannot be selected as the rendered video. When a websocket client's event queue is full, terminal job snapshots evict the oldest nonterminal event; a full queue no longer drops terminal job updates.
 - Extracted cross-volume detection into a helper so Windows drive behavior can be tested without redirecting Python's global temporary-directory paths. Made the active-download cancellation test hold the transfer until the stop request is observed.
 
 ## Python 3.12 migration verification
@@ -56,6 +58,7 @@ Three independent review passes covered backend behavior, frontend behavior, and
 - Follow-up verification: **27** Pinokio screen and terminal tests passed, including queue ETA wording; the web suite and production build passed again after pending-action and timeout changes.
 - Current installed-environment checks: **74** resume, finalization, and pipeline tests plus **41** setup and TensorRT tests passed on the app Python 3.10 environment. Its `pip check` reported no broken requirements.
 - Latest focused setup, TensorRT, and translated-error run: **59 tests passed** on the app Python 3.10 environment.
+- Follow-up pipeline regression run across `test_job_finalize`, `test_pipeline`, `test_ws2`, and `test_resume`: **84 tests passed** on the app Python 3.10 environment. This covers failed-verification carry-on, retained and missing checkpoints, sidecar result selection, and terminal websocket delivery under queue pressure.
 - Current `npm audit --audit-level=moderate`: zero vulnerabilities. Node syntax checks passed for the five Pinokio scripts (`pinokio.js`, `start.js`, `update.js`, `reset.js`, and `install.js`).
 - Live `python -m server.setup --preflight` passed in the existing Python 3.10 environment. Node assertions passed for fresh-install, Python 3.12 migration, and ready menu labels, and verified preflight runs before `app/env` removal.
 - Focused API, runtime snapshot, and audit persistence checks: **34 tests passed** on the installed Python 3.10 Pinokio environment. The full Python 3.12 suites remain the separate **549 server / 229 engine** results recorded above.
