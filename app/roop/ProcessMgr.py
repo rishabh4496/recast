@@ -1075,6 +1075,32 @@ class ProcessMgr():
         self._progress_offset = 0
 
 
+    def _scan_settings_digest(self, fps, encoder) -> str:
+        """Hash scan-relevant options and encoder settings so changed reruns invalidate stale prefixes."""
+        h = hashlib.sha256()
+        opts = self.options
+        parts = [
+            f"fps={round(float(fps or 0.0), 4)}",
+            f"swap_mode={getattr(opts, 'swap_mode', '')}",
+            f"selected={getattr(opts, 'selected_index', 0)}",
+            f"dist={round(float(getattr(opts, 'face_distance_threshold', 0.0) or 0.0), 4)}",
+            f"det={round(float(getattr(roop.globals, 'det_score_threshold', 0.5) or 0.5), 4)}",
+            f"auto={bool(getattr(getattr(roop.globals, 'CFG', None), 'autorotate_faces', True))}",
+            f"draft={bool(getattr(roop.globals, 'draft', False))}",
+            f"enc={getattr(roop.globals, 'video_encoder', '')}:{getattr(roop.globals, 'video_quality', '')}",
+            f"enc_fam={getattr(encoder, 'codec_family', '') if encoder is not None else ''}",
+        ]
+        h.update("|".join(parts).encode("utf-8"))
+        for target in (getattr(self, "target_face_datas", None) or ()):
+            emb = getattr(target, "normed_embedding", None)
+            if emb is None and isinstance(target, dict):
+                emb = target.get("normed_embedding")
+            if emb is None:
+                emb = getattr(target, "embedding", None)
+            if emb is not None:
+                h.update(np.asarray(emb, dtype=np.float32).tobytes())
+        return h.hexdigest()
+
     def _splice_plan(self, source_video, target_video, frame_start, frame_end, fps, kx, *, stream=False):
         """Return a persisted, newly built, or streaming plan; stub interfaces cleanly select legacy mode."""
         if (kx is None or kx.count <= 0 or not self._may_skip_faceless()
@@ -1113,6 +1139,7 @@ class ProcessMgr():
 
         safe_bytes = np.asarray(kx.safe, dtype=np.int64).tobytes()
         safe_keys_digest = hashlib.sha256(safe_bytes).hexdigest()
+        settings_digest = self._scan_settings_digest(fps, encoder)
         total_frames = max(0, frame_end - frame_start)
 
         resume_mask, resume_cuts = np.zeros(0, dtype=bool), []
@@ -1122,9 +1149,10 @@ class ProcessMgr():
             if not isinstance(saved, dict):
                 raise ValueError("plan.json must be an object")
             digest_ok = saved.get("safe_keys_digest") in (None, "", safe_keys_digest)
+            settings_ok = saved.get("settings_digest") in (None, "", settings_digest)
             valid = (saved.get("version") == 2 and saved.get("source") == source_info
                      and saved.get("frame_start") == frame_start and saved.get("frame_end") == frame_end
-                     and saved.get("mode") == mode and digest_ok)
+                     and saved.get("mode") == mode and digest_ok and settings_ok)
             if valid:
                 decided = min(total_frames, max(0, int(saved.get("decided_until", 0))))
                 saved_valid = (decided >= total_frames
@@ -1146,7 +1174,8 @@ class ProcessMgr():
 
         saved_progress = prescan.load_scan_progress(
             progress_path, source=source_info, frame_start=frame_start, frame_end=frame_end,
-            mode=mode, safe_keys_digest=safe_keys_digest)
+            mode=mode, safe_keys_digest=safe_keys_digest,
+            settings_digest=settings_digest, fps=fps)
         if saved_progress is not None:
             saved_valid = True
             if saved_progress.decided_until > len(resume_mask):
@@ -1175,7 +1204,10 @@ class ProcessMgr():
             cur_resume_cuts = list(resume_cuts)
             latest_mask = cur_resume_mask
             latest_cuts = cur_resume_cuts
-            scan_start = frame_start + len(cur_resume_mask)
+            # Back up by TransNetV2's left-context window (25 frames) on long-video
+            # resumes (>=50 decided frames) so shot-cut inference sees real preceding frames.
+            context_frames = 25 if len(cur_resume_mask) >= 50 else 0
+            scan_start = frame_start + len(cur_resume_mask) - context_frames
             decoded_tail = [0]
 
             def persist_prefix(combined_mask, combined_cuts):
@@ -1183,32 +1215,38 @@ class ProcessMgr():
                 prescan.save_scan_progress(progress_path, prescan.ScanProgress(
                     source=source_info, frame_start=frame_start, frame_end=frame_end,
                     decided_until=len(combined_mask), mask=combined_mask, cuts=combined_cuts,
-                    mode=mode, safe_keys_digest=safe_keys_digest, fps=fps))
+                    mode=mode, safe_keys_digest=safe_keys_digest,
+                    settings_digest=settings_digest, fps=fps))
                 latest_mask, latest_cuts = combined_mask, combined_cuts
                 gate.decided(combined_mask)
                 if builder is not None and mode == "copy":
                     active_stream.push(builder.feed(combined_mask, frame_start + len(combined_mask)))
 
             try:
-                if scan_start < frame_end:
+                if len(cur_resume_mask) < total_frames:
                     cuts_tracker = [Cuts(turn=_gpu_turn)]
 
                     def on_progress(done, _total):
-                        decoded_tail[0] = max(decoded_tail[0], int(done))
-                        overall_done = min(total_frames, len(cur_resume_mask) + int(done))
+                        fresh_done = max(0, int(done) - context_frames)
+                        decoded_tail[0] = max(decoded_tail[0], fresh_done)
+                        overall_done = min(total_frames, len(cur_resume_mask) + fresh_done)
                         self._stage(
                             "scan", "running", overall_done / max(total_frames, 1),
                             f"Scanned {overall_done:,} / {total_frames:,} frames ({max(0, total_frames - overall_done):,} left)",
                             done=overall_done, total=total_frames)
 
                     def on_decided(tail_prefix):
-                        tail_arr = np.asarray(tail_prefix, dtype=bool).reshape(-1)
+                        raw_tail = np.asarray(tail_prefix, dtype=bool).reshape(-1)
+                        if len(raw_tail) <= context_frames:
+                            return
+                        tail_arr = raw_tail[context_frames:]
                         combined_mask = (np.concatenate((cur_resume_mask, tail_arr))
                                          if len(cur_resume_mask) else tail_arr.copy())[:total_frames]
                         if len(combined_mask) <= len(latest_mask):
                             return
-                        tail_cuts = [len(cur_resume_mask) + int(c)
-                                     for c in cuts_tracker[0].starts() if 0 < int(c) <= len(tail_arr)]
+                        tail_cuts = [len(cur_resume_mask) + int(c) - context_frames
+                                     for c in cuts_tracker[0].starts()
+                                     if context_frames < int(c) <= len(raw_tail)]
                         persist_prefix(combined_mask, cur_resume_cuts + tail_cuts)
 
                     scan_result = None
@@ -1223,7 +1261,8 @@ class ProcessMgr():
 
                     if fallback_needed or (scan_result is None and not self._is_stopped()):
                         cur_resume_mask, cur_resume_cuts = latest_mask, latest_cuts
-                        scan_start = frame_start + len(cur_resume_mask)
+                        context_frames = 25 if len(cur_resume_mask) >= 50 else 0
+                        scan_start = frame_start + len(cur_resume_mask) - context_frames
                         cuts_tracker[0] = Cuts(turn=_gpu_turn)
                         found = prescan.scan(
                             (frame for frame, _ in self._frames(source_video, scan_start, frame_end, colour=False)),
@@ -1243,7 +1282,8 @@ class ProcessMgr():
                         active_stream.finish()
                         return
 
-                    tail_mask = np.asarray(scan_result.mask, dtype=bool).reshape(-1)
+                    raw_tail_mask = np.asarray(scan_result.mask, dtype=bool).reshape(-1)
+                    tail_mask = raw_tail_mask[context_frames:]
                     mask = (np.concatenate((cur_resume_mask, tail_mask))
                             if len(cur_resume_mask) else tail_mask)
                     if total_frames:
@@ -1251,7 +1291,10 @@ class ProcessMgr():
                     with self.lock:
                         self.stage_decode_counts["scan"] = (
                             len(tail_mask) + max(0, len(cur_resume_mask) - len(resume_mask)))
-                    cuts = cur_resume_cuts + [len(cur_resume_mask) + int(cut) for cut in scan_result.cuts]
+                    cuts = cur_resume_cuts + [
+                        len(cur_resume_mask) + int(cut) - context_frames
+                        for cut in scan_result.cuts if int(cut) > context_frames
+                    ]
                 else:
                     mask = cur_resume_mask[:total_frames]
                     cuts = list(cur_resume_cuts)
@@ -1262,7 +1305,8 @@ class ProcessMgr():
                     prescan.save_scan_progress(progress_path, prescan.ScanProgress(
                         source=source_info, frame_start=frame_start, frame_end=frame_end,
                         decided_until=len(mask), mask=mask, cuts=cuts,
-                        mode=mode, safe_keys_digest=safe_keys_digest, fps=fps))
+                        mode=mode, safe_keys_digest=safe_keys_digest,
+                        settings_digest=settings_digest, fps=fps))
                     latest_mask, latest_cuts = mask, cuts
 
                 if self._is_stopped():
@@ -1293,6 +1337,7 @@ class ProcessMgr():
                     "mask_rle": splice_plan.encode_rle(mask),
                     "cuts": [int(cut) for cut in cuts],
                     "safe_keys_digest": safe_keys_digest,
+                    "settings_digest": settings_digest,
                     "encoder": encoder.to_json(),
                     "plan": final_plan.to_json(),
                 }

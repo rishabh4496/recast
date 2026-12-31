@@ -40,6 +40,7 @@ class ScanProgress:
     cuts: list[int] = field(default_factory=list)
     mode: str = ""
     safe_keys_digest: str = ""
+    settings_digest: str = ""
     fps: float = 0.0
 
     def to_json(self) -> dict:
@@ -55,6 +56,7 @@ class ScanProgress:
             "fps": round(float(self.fps or 0.0), 6),
             "mode": str(self.mode or ""),
             "safe_keys_digest": str(self.safe_keys_digest or ""),
+            "settings_digest": str(self.settings_digest or ""),
             "decided_until": decided,
             "mask_rle": encode_rle(self.mask[:decided]),
             "cuts": [int(c) for c in self.cuts if 0 < int(c) <= decided],
@@ -75,6 +77,7 @@ class ScanProgress:
             cuts=cuts,
             mode=str(data.get("mode") or ""),
             safe_keys_digest=str(data.get("safe_keys_digest") or ""),
+            settings_digest=str(data.get("settings_digest") or ""),
             fps=float(data.get("fps") or 0.0),
         )
 
@@ -104,7 +107,8 @@ def save_scan_progress(path, progress: ScanProgress) -> None:
 
 
 def load_scan_progress(path, *, source: dict, frame_start: int, frame_end: int,
-                       mode: str = "", safe_keys_digest: str = "") -> ScanProgress | None:
+                       mode: str = "", safe_keys_digest: str = "",
+                       settings_digest: str = "", fps: float = 0.0) -> ScanProgress | None:
     """Load persisted scan progress if its source fingerprint and range match."""
     target = Path(path)
     try:
@@ -119,6 +123,11 @@ def load_scan_progress(path, *, source: dict, frame_start: int, frame_end: int,
         if mode and data.get("mode") and str(data.get("mode")) != str(mode):
             return None
         if safe_keys_digest and data.get("safe_keys_digest") and str(data.get("safe_keys_digest")) != str(safe_keys_digest):
+            return None
+        if settings_digest and data.get("settings_digest") and str(data.get("settings_digest")) != str(settings_digest):
+            return None
+        saved_fps = float(data.get("fps") or 0.0)
+        if fps > 0.0 and saved_fps > 0.0 and abs(saved_fps - float(fps)) > 0.01:
             return None
         total = max(0, int(frame_end) - int(frame_start))
         decided = int(data.get("decided_until", 0))

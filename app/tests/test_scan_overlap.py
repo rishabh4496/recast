@@ -486,7 +486,7 @@ class ScanOverlapTest(unittest.TestCase):
              mock.patch.object(pm.splice_merge, "merge", merge_mock):
             manager2.run_batch_inmem(str(self.source), str(self.output), 0, total, 30.0, threads=2)
 
-        self.assertEqual(scan_ranges, [(0, 360), (210, 360)])
+        self.assertEqual(scan_ranges, [(0, 360), (185, 360)])
         self.assertEqual(swapped_segments_run2, [(270, 300)])
         self.assertTrue(merge_mock.called)
         merged_parts = merge_mock.call_args.args[2]
@@ -800,7 +800,7 @@ class ScanOverlapTest(unittest.TestCase):
         with mock.patch.object(pm.prescan, "scan_video", side_effect=cpu_scan_resume):
             mgr2.run_batch_inmem(str(clip_path), str(out_path), 0, total, 30.0, threads=1)
 
-        self.assertEqual(resumed_starts, [(decided_run1, total)])
+        self.assertEqual(resumed_starts, [(max(0, decided_run1 - 25), total)])
         self.assertTrue(out_path.is_file())
         self.assertIsNotNone(mgr2.last_splice_report)
         verified = verify_output(clip_path, out_path, 0, total, False, 30.0,
