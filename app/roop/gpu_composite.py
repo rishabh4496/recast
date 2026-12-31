@@ -61,7 +61,7 @@ def resize_torch(img_nchw, out_hw, mode="bilinear"):
     values = img if dtype.is_floating_point else img.to(torch.float32)
     height, width = (int(out_hw[0]), int(out_hw[1]))
     if (height, width) == values.shape[-2:]:
-        return _restore_shape(values, was_chw)
+        return _restore_shape(img, was_chw)
     if mode == "area":
         wy = _area_weights(values.shape[-2], height).to(device=values.device, dtype=values.dtype)
         wx = _area_weights(values.shape[-1], width).to(device=values.device, dtype=values.dtype)
@@ -109,10 +109,10 @@ def warp_affine_torch(img_nchw, M_2x3, out_hw, mode="bilinear", padding_mode="bo
     img, was_chw = _as_nchw(img_nchw)
     dtype = img.dtype
     values = img if dtype.is_floating_point else img.to(torch.float32)
-    matrix = torch.as_tensor(M_2x3, dtype=torch.float32, device=values.device)
+    matrix = torch.as_tensor(M_2x3, dtype=torch.float64, device=values.device)
     if matrix.shape != (2, 3):
         raise ValueError("M_2x3 must have shape 2x3")
-    inverse = torch.linalg.inv(torch.cat((matrix, matrix.new_tensor([[0, 0, 1]])), dim=0))[:2]
+    inverse = torch.linalg.inv(torch.cat((matrix, matrix.new_tensor([[0.0, 0.0, 1.0]])), dim=0))[:2].to(torch.float32)
     out_h, out_w = int(out_hw[0]), int(out_hw[1])
     y, x = torch.meshgrid(
         torch.arange(out_h, dtype=torch.float32, device=values.device),
@@ -129,8 +129,6 @@ def warp_affine_torch(img_nchw, M_2x3, out_hw, mode="bilinear", padding_mode="bo
 
 @lru_cache(maxsize=64)
 def _gaussian_kernel(ksize, sigma):
-    # OpenCV supplies the exact sigma=0 rule and kernel coefficients used by
-    # GaussianBlur, avoiding a second approximation of its kernel.
     kernel = cv2.getGaussianKernel(int(ksize), float(sigma), cv2.CV_32F).reshape(-1)
     return torch.from_numpy(kernel.copy())
 
@@ -140,7 +138,7 @@ def _gaussian_kernel_on_device(ksize, sigma, device, dtype):
     return _gaussian_kernel(ksize, sigma).to(device=device, dtype=dtype)
 
 
-def _kernel_size(ksize, sigma):
+def _kernel_size(ksize, sigma, dtype=torch.float32):
     if isinstance(ksize, (tuple, list)):
         if len(ksize) != 2 or int(ksize[0]) != int(ksize[1]):
             raise ValueError("only square Gaussian kernels are supported")
@@ -148,7 +146,9 @@ def _kernel_size(ksize, sigma):
     else:
         size = int(ksize)
     if size == 0:
-        size = int(round(float(sigma) * 6 + 1)) | 1
+        # OpenCV GaussianBlur uses 3*sigma per side for 8-bit and 4*sigma for float32.
+        factor = 3 if dtype == torch.uint8 else 4
+        size = int(round(float(sigma) * factor * 2 + 1)) | 1
     if size <= 0 or size % 2 == 0:
         raise ValueError("Gaussian kernel size must be a positive odd number")
     return size
@@ -174,7 +174,7 @@ def _gaussian_blur(x_nchw, ksize, sigma, border="reflect"):
     x, was_chw = _as_nchw(x_nchw)
     dtype = x.dtype
     values = x if dtype.is_floating_point else x.to(torch.float32)
-    size = _kernel_size(ksize, sigma)
+    size = _kernel_size(ksize, sigma, dtype=dtype)
     kernel = _gaussian_kernel_on_device(size, float(sigma), values.device, values.dtype)
     channels = values.shape[1]
     pad = size // 2

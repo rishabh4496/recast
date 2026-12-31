@@ -95,38 +95,49 @@ def _steady_tensor(original, change, old, where, trust, size, device=None):
         blended = blended.round().clamp(-32768, 32767).to(torch.int16)
         original_t = torch.as_tensor(np.ascontiguousarray(original), device=device, dtype=torch.float32).permute(2, 0, 1)
         result = (original_t + blended[0] / FINE).round().clamp(0, 255).to(torch.uint8)
-        return result.permute(1, 2, 0).cpu().numpy()
+        return (
+            result.permute(1, 2, 0).cpu().numpy(),
+            blended[0].permute(1, 2, 0).cpu().numpy(),
+        )
 
 
 def steady(face, original, link):
     """`face` with its change to `original` averaged over time. Both are the same
     upright square of BGR pixels, `link` belongs to this face in this frame."""
-    size = face.shape[0]
-    small = cv2.resize(original, (WORK, WORK), interpolation=cv2.INTER_AREA)
-    link.show(small)
-    change = cv2.addWeighted(face, FINE, original, -FINE, 0, dtype=cv2.CV_16S)
-    before = link.before
-    if before is not None:
-        before._seen.wait()
-        if before.small is not None:
-            where, trust = _follow(small, before.small, link.gray, before.gray)
-            before._done.wait()
-            if before.change is not None:
-                old = before.change
-                if size >= 256 and gpu_composite_available():
-                    face = _steady_tensor(original, change, old, where, trust, size)
-                else:
-                    if old.shape[0] != size:
-                        old = cv2.resize(old, (size, size), interpolation=cv2.INTER_LINEAR)
-                    factor = size / WORK
-                    where = cv2.resize(where, (size, size), interpolation=cv2.INTER_LINEAR) * factor + (factor - 1) / 2
-                    old = cv2.remap(old, where, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-                    apart = cv2.resize(cv2.absdiff(old, change), (WORK, WORK), interpolation=cv2.INTER_AREA)
-                    apart = cv2.GaussianBlur(apart.astype(np.float32).mean(2) / FINE, (0, 0), 2)
-                    stay = KEEP * trust * np.exp(-(apart / CHANGE) ** 2)
-                    stay = cv2.resize(stay.astype(np.float32), (size, size), interpolation=cv2.INTER_LINEAR)
-                    change = cv2.blendLinear(old.astype(np.float32), change.astype(np.float32), stay, 1 - stay)
-                    change = np.rint(change, out=change).astype(np.int16)
-                    face = cv2.addWeighted(original, 1, change, 1 / FINE, 0, dtype=cv2.CV_8U)
-    link.finish(change)
-    return face
+    change = None
+    try:
+        size = face.shape[0]
+        small = cv2.resize(original, (WORK, WORK), interpolation=cv2.INTER_AREA)
+        link.show(small)
+        change = cv2.addWeighted(face, FINE, original, -FINE, 0, dtype=cv2.CV_16S)
+        before = link.before
+        if before is not None:
+            before._seen.wait()
+            if before.small is not None:
+                where, trust = _follow(small, before.small, link.gray, before.gray)
+                before._done.wait()
+                if before.change is not None:
+                    old = before.change
+                    used_gpu = False
+                    if size >= 256 and gpu_composite_available():
+                        try:
+                            face, change = _steady_tensor(original, change, old, where, trust, size)
+                            used_gpu = True
+                        except RuntimeError:
+                            used_gpu = False
+                    if not used_gpu:
+                        if old.shape[0] != size:
+                            old = cv2.resize(old, (size, size), interpolation=cv2.INTER_LINEAR)
+                        factor = size / WORK
+                        where = cv2.resize(where, (size, size), interpolation=cv2.INTER_LINEAR) * factor + (factor - 1) / 2
+                        old = cv2.remap(old, where, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+                        apart = cv2.resize(cv2.absdiff(old, change), (WORK, WORK), interpolation=cv2.INTER_AREA)
+                        apart = cv2.GaussianBlur(apart.astype(np.float32).mean(2) / FINE, (0, 0), 2)
+                        stay = KEEP * trust * np.exp(-(apart / CHANGE) ** 2)
+                        stay = cv2.resize(stay.astype(np.float32), (size, size), interpolation=cv2.INTER_LINEAR)
+                        change = cv2.blendLinear(old.astype(np.float32), change.astype(np.float32), stay, 1 - stay)
+                        change = np.rint(change, out=change).astype(np.int16)
+                        face = cv2.addWeighted(original, 1, change, 1 / FINE, 0, dtype=cv2.CV_8U)
+        return face
+    finally:
+        link.finish(change)

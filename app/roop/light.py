@@ -56,8 +56,9 @@ def _skin_torch(logs, inside):
 
 
 def _without_colour_torch(tint, inside):
-    values = tint[:, inside].transpose(0, 1)
-    varies = values.std(0, unbiased=True).amax()
+    high = tint - _broad_torch(tint)
+    values = high[:, inside].transpose(0, 1)
+    varies = values.std(0, unbiased=False).amax()
     return ((NO_COLOUR[1] - varies) / (NO_COLOUR[1] - NO_COLOUR[0])).clamp(0, 1)
 
 
@@ -109,12 +110,20 @@ def match_light_torch(face_t, orig_t, matte_t, amount):
 def match_light(face, original, matte, amount):
     """`face` in the light of `original`, both upright squares of BGR pixels.
     `matte` (0-1) tells where the new face goes, `amount` (0-1) how much changes."""
+    if amount <= 0:
+        return face
     if face.shape[0] >= 256 and gpu_composite_available():
-        device = torch.device("cuda")
-        face_t = torch.from_numpy(np.ascontiguousarray(face.transpose(2, 0, 1))).to(device)
-        original_t = torch.from_numpy(np.ascontiguousarray(original.transpose(2, 0, 1))).to(device)
-        matte_t = torch.from_numpy(np.ascontiguousarray(matte)).to(device)
-        return match_light_torch(face_t, original_t, matte_t, amount).permute(1, 2, 0).cpu().numpy()
+        try:
+            device = torch.device("cuda")
+            face_t = torch.from_numpy(np.ascontiguousarray(face.transpose(2, 0, 1))).to(device)
+            original_t = torch.from_numpy(np.ascontiguousarray(original.transpose(2, 0, 1))).to(device)
+            matte_t = torch.from_numpy(np.ascontiguousarray(matte)).to(device)
+            out_t = match_light_torch(face_t, original_t, matte_t, amount)
+            if out_t is face_t:
+                return face
+            return out_t.permute(1, 2, 0).cpu().numpy()
+        except RuntimeError:
+            pass
 
     small, size = (SMALL, SMALL), face.shape[1::-1]
     cover = cv2.resize(matte, small, interpolation=cv2.INTER_AREA)

@@ -9,10 +9,6 @@ import numpy as np
 import torch
 from skimage.metrics import structural_similarity
 
-# This module is listed first in the requested unittest command. Keep every
-# later steady/light test CPU-only even on machines with a CUDA installation.
-torch.cuda.is_available = lambda: False
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from roop import steady as steady_module
@@ -113,7 +109,11 @@ class GPUCompositeParityTest(unittest.TestCase):
         self.rng = np.random.default_rng(4108)
 
     def test_gpu_available_check_is_safe_and_boolean(self):
-        self.assertIs(gpu_composite_available(), False)
+        self.assertIsInstance(gpu_composite_available(), bool)
+        with mock.patch("torch.cuda.is_available", return_value=False):
+            self.assertIs(gpu_composite_available(), False)
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            self.assertIs(gpu_composite_available(), True)
 
     def test_affine_and_remap_match_opencv_pixel_centres(self):
         image = self.rng.uniform(0, 255, (73, 91, 3)).astype(np.float32)
@@ -217,8 +217,30 @@ class SteadyParityTest(unittest.TestCase):
                 old_size = 256 if size == 512 else size
                 old = rng.integers(-70, 71, (old_size, old_size, 3), dtype=np.int16)
                 expected = _reference_steady_composite(original, change, old, where, trust, size)
-                actual = steady_module._steady_tensor(original, change, old, where, trust, size, device="cpu")
+                actual, actual_change = steady_module._steady_tensor(original, change, old, where, trust, size, device="cpu")
                 _parity(expected, actual, f"steady_tensor_blend_{size}")
+                self.assertEqual(actual_change.dtype, np.int16)
+                self.assertEqual(actual_change.shape, (size, size, 3))
+                self.assertFalse(np.array_equal(actual_change, change))
+
+    def test_steady_finishes_link_and_falls_back_on_cuda_runtime_error(self):
+        rng = np.random.default_rng(91)
+        original = rng.integers(30, 220, (256, 256, 3), dtype=np.uint8)
+        face = np.clip(original.astype(np.int16) + 10, 0, 255).astype(np.uint8)
+        prev = Link()
+        prev.show(original.copy())
+        prev.finish(np.full((256, 256, 3), 80, dtype=np.int16))
+        link = Link(prev)
+        yy, xx = np.mgrid[:256, :256].astype(np.float32)
+        where = np.dstack((xx, yy))
+        trust = np.full((256, 256), 0.7, np.float32)
+        with mock.patch.object(steady_module, "_follow", return_value=(where, trust)), \
+                mock.patch.object(steady_module, "gpu_composite_available", return_value=True), \
+                mock.patch.object(steady_module, "_steady_tensor", side_effect=RuntimeError("CUDA OOM")):
+            out = steady(face.copy(), original, link)
+        self.assertEqual(out.shape, original.shape)
+        self.assertTrue(link._done.is_set())
+        self.assertIsNotNone(link.change)
 
     def test_steady_cpu_fallback_and_gray_cache(self):
         rng = np.random.default_rng(71)
