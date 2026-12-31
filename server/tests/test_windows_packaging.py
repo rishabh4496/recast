@@ -349,6 +349,11 @@ class WindowsReleaseToolTests(unittest.TestCase):
             repo = root / "repo"
             (repo / "web" / "dist").mkdir(parents=True)
             (repo / "web" / "dist" / "recast.apk").write_bytes(b"apk")
+            (repo / "android" / "app").mkdir(parents=True)
+            (repo / "android" / "app" / "build.gradle.kts").write_text(
+                'android {\n    defaultConfig {\n        versionName = "1.0.10"\n    }\n}\n',
+                encoding="utf-8",
+            )
             output = root / "release"
             output.mkdir()
             for stale_name in (

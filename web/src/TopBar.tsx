@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "./api/client";
 import type { Commit } from "./api/types";
 import { effects } from "./effects/effects";
@@ -11,6 +11,7 @@ import { Menu } from "./ui/Menu";
 import { Toggle } from "./ui/ui";
 import { ProjectMenu } from "./projects/ProjectMenu";
 import { commitTime } from "./settings/format";
+import { effectiveInstallMode } from "./updates/helpers";
 
 const PAGES: { id: Page; icon: IconName; label: string }[] = [
   { id: "studio", icon: "studio", label: "Studio" },
@@ -59,9 +60,8 @@ function LiteToggle() {
 /** Which commit the running server is on, so it is clear whether an update has arrived. */
 function Build() {
   const connected = useStore((s) => s.connected);
-  const toast = useStore((s) => s.toast);
+  const loadUpdates = useStore((s) => s.loadUpdates);
   const [commit, setCommit] = useState<Commit | null>(null);
-  const notifiedVersion = useRef<string | null>(null);
   useEffect(() => {
     if (!connected) return;   // asked again after a restart, which is when the commit changes
     api.about().then((about) => setCommit(about.commit), () => setCommit(null));
@@ -69,27 +69,27 @@ function Build() {
   useEffect(() => {
     if (!connected) return;
     let active = true;
-    const check = async () => {
-      try {
-        const status = await api.checkUpdates();
-        const version = status.update?.version;
-        if (active && version && notifiedVersion.current !== version) {
-          notifiedVersion.current = version;
-          toast(`Recast ${version} is available. Open Settings → About to update.`, "info");
-        }
-      } catch {
-        // GitHub may be offline or not configured yet; About has the manual status.
-      }
+    let timer: number | null = null;
+    const recheck = async () => {
+      const current = useStore.getState().updateStatus;
+      if (!active || !current || effectiveInstallMode(current) === "pinokio" || !current.configured) return;
+      await loadUpdates(true, true);
     };
-    void check();
-    // Private GitHub releases need a user-provided read-only token. Recheck while
-    // the app is open so a later release is announced without requiring a restart.
-    const timer = window.setInterval(() => { void check(); }, 6 * 60 * 60 * 1000);
+    const start = async () => {
+      const status = await loadUpdates(false, true);
+      if (!active || !status) return;
+      if (effectiveInstallMode(status) === "pinokio") return;
+      if (status.configured) await loadUpdates(true, true);
+      if (!active) return;
+      // Recheck while the app is open so a later release surfaces automatically without restarting.
+      timer = window.setInterval(() => { void recheck(); }, 6 * 60 * 60 * 1000);
+    };
+    void start();
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearInterval(timer);
     };
-  }, [connected, toast]);
+  }, [connected, loadUpdates]);
   if (!commit) return null;
   return (
     <p className="build" title={`${commit.title}\n${commit.hash} · ${commitTime(commit.date)}`}>

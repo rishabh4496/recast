@@ -39,6 +39,22 @@ def _relative(file):
     return file.replace("/", os.sep)
 
 
+def models_free_bytes(path) -> int:
+    """Return free space for the nearest existing ancestor of a models path."""
+    current = Path(path)
+    while True:
+        try:
+            if current.exists():
+                probe = current if current.is_dir() else current.parent
+                return shutil.disk_usage(probe).free
+        except OSError:
+            return 0
+        parent = current.parent
+        if parent == current:
+            return 0
+        current = parent
+
+
 class Models:
     def __init__(self, ctx, models_dir=None):
         self.ctx = ctx
@@ -114,21 +130,27 @@ class Models:
         return list(TABLES[kind][model_id][1])
 
     def _paths(self, key):
-        return [self.models_dir / _relative(file) for file in self._files(key)]
+        paths = [self.models_dir / _relative(file) for file in self._files(key)]
+        if key == ("masks", "clip"):
+            paths.append(self._clip_base_path() / "ViT-B-16.pt")
+        return paths
+
+    def _clip_base_path(self):
+        return Path(options_module.get_clip_cache_dir(self.models_dir))
 
     def _installed(self, key):
         kind, model_id = key
         if key == ("swappers", "hyperswap_zero"):
             return (self.models_dir / blend.FILE).is_file()
-        installed = all(path.is_file() for path in self._paths(key))
-        if key == ("masks", "clip") and installed and options_module._clip_weights_required():
-            installed = (Path(options_module.get_clip_cache_dir(self.models_dir)) / "ViT-B-16.pt").is_file()
-        return installed
+        return all(path.is_file() for path in self._paths(key))
 
     def _estimate(self, key):
         if self._installed(key):
             return 0
-        missing = [file for file, path in zip(self._files(key), self._paths(key)) if not path.is_file()]
+        files = self._files(key)
+        if key == ("masks", "clip"):
+            files = [*files, "ViT-B-16.pt"]
+        missing = [file for file, path in zip(files, self._paths(key)) if not path.is_file()]
         return sum(model_files.SIZES_MB.get(file, TABLES[key[0]][key[1]][2]) for file in missing)
 
     def _disk(self, force=False, held_locks=()):
@@ -225,8 +247,20 @@ class Models:
         files = list(TABLES[kind][model_id][1])
         if model_id == "inswapper":
             files.append("inswapper_128_emap.npy")
-        return sum(snapshot["entries"].get(_relative(file).replace(os.sep, "/"), (0, 0))[0] + self._fast_bytes(file, snapshot)
-                   for file in files)
+        total = sum(snapshot["entries"].get(_relative(file).replace(os.sep, "/"), (0, 0))[0] + self._fast_bytes(file, snapshot)
+                    for file in files)
+        if key == ("masks", "clip"):
+            path = self._clip_base_path() / "ViT-B-16.pt"
+            try:
+                resolved = path.resolve()
+                root = self.models_dir.resolve()
+                if resolved.is_relative_to(root):
+                    total += snapshot["entries"].get(resolved.relative_to(root).as_posix(), (0, 0))[0]
+                else:
+                    total += path.stat().st_size
+            except OSError:
+                pass
+        return total
 
     def _face_finder_bytes(self, snapshot):
         total = sum(snapshot["entries"].get(file, (0, 0))[0] for file in ("hrffa.onnx", "scrfd_34g_gnkps.onnx"))
@@ -302,10 +336,10 @@ class Models:
                                  "standard": key in STANDARD, "takes_along": self._takes_along(key),
                                  "busy": self._busy(key, installed), "download": shown_download,
                                  "error": self.errors.get(key)})
-            free = shutil.disk_usage(self.models_dir if self.models_dir.exists() else self.models_dir.parent).free
+            free = models_free_bytes(self.models_dir)
         return {"models": rows, "face_finder": {"bytes": self._face_finder_bytes(snapshot)},
                 "leftovers": {"bytes": sum(size for _, size in snapshot["leftovers"]), "count": len(snapshot["leftovers"])},
-                "disk": {"models": snapshot["models"], "free": free}}
+                "disk": {"models": snapshot["models"], "free": free}, "models_dir": str(self.models_dir)}
 
     def _affected_for_file(self, file):
         matched = []
@@ -340,10 +374,16 @@ class Models:
 
     def _download_event(self, file_path, received, total, state):
         path = os.path.abspath(file_path)
+        resolved = Path(path).resolve()
         try:
-            relative = Path(path).relative_to(self.models_dir.resolve()).as_posix()
-        except ValueError:
-            return
+            relative = resolved.relative_to(self.models_dir.resolve()).as_posix()
+        except (OSError, ValueError):
+            clip_base = self._clip_base_path().resolve()
+            resolved_clean = Path(str(resolved).removesuffix(".part"))
+            if resolved_clean == clip_base:
+                relative = "CLIP/ViT-B-16.pt"
+            else:
+                return
         relative = relative.removesuffix(".part")
         with self.lock:
             active = self.active_key
@@ -377,7 +417,7 @@ class Models:
     def _build_event(self, file_path, state):
         try:
             relative = Path(file_path).resolve().relative_to(self.models_dir.resolve()).as_posix()
-        except ValueError:
+        except (OSError, ValueError):
             return
         key = ("swappers", "hyperswap_zero")
         with self.lock:
@@ -456,6 +496,8 @@ class Models:
                     blend.make_hyperswap_zero(str(self.models_dir))
                 else:
                     model_files.fetch(*self._files(key), folder=str(self.models_dir))
+                    if key == ("masks", "clip"):
+                        model_files.fetch("ViT-B-16.pt", folder=str(self._clip_base_path()))
                 if stopped.is_set():
                     raise downloads.DownloadStopped()
             except downloads.DownloadStopped:
@@ -499,7 +541,14 @@ class Models:
                     targets = [self.models_dir / blend.FILE]
                 if key == ("swappers", "inswapper"):
                     targets.append(self.models_dir / "inswapper_128_emap.npy")
+                allowed_roots = [self.models_dir.resolve()]
+                clip_env = os.environ.get("RECAST_CLIP_CACHE_DIR", "").strip()
+                if clip_env:
+                    allowed_roots.append(Path(clip_env).resolve())
                 for target in targets:
+                    resolved_target = target.resolve()
+                    if not any(resolved_target.is_relative_to(root) for root in allowed_roots):
+                        continue
                     self._remove(target)
                     stem = target.stem
                     fast = self._fast_models_dir()

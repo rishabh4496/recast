@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api } from "../api/client";
-import type { About, UpdateStatus } from "../api/types";
+import type { About } from "../api/types";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
+import { canInstallInApp, effectiveInstallMode, formatUpdateSummary } from "../updates/helpers";
 import { commitTime, errorText, formatBytes } from "./format";
 import "./about.css";
 
@@ -14,14 +15,21 @@ function providerWord(provider: string | null): string {
 }
 
 export function AboutSection() {
-  const toast = useStore((s) => s.toast);
+  const updates = useStore((s) => s.updateStatus);
+  const updateError = useStore((s) => s.updateError);
+  const updateBusy = useStore((s) => s.updateBusy);
+  const updateLoading = useStore((s) => s.updateLoading);
+  const loadUpdates = useStore((s) => s.loadUpdates);
+  const saveUpdateToken = useStore((s) => s.saveUpdateToken);
+  const deleteUpdateToken = useStore((s) => s.deleteUpdateToken);
+  const startUpdateDownload = useStore((s) => s.startUpdateDownload);
+  const installUpdate = useStore((s) => s.installUpdate);
+
   const [about, setAbout] = useState<About | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [updates, setUpdates] = useState<UpdateStatus | null>(null);
-  const [updateError, setUpdateError] = useState<string | null>(null);
-  const [updateBusy, setUpdateBusy] = useState(false);
   const [token, setToken] = useState("");
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -35,79 +43,33 @@ export function AboutSection() {
   }, []);
   useEffect(() => { void load(); }, [load]);
 
-  const loadUpdates = useCallback(async (check = false) => {
-    setUpdateError(null);
-    try {
-      const status = check ? await api.checkUpdates() : await api.updates();
-      setUpdates(status);
-      return status;
-    } catch (caught) {
-      setUpdateError(errorText(caught));
-      return null;
-    }
-  }, []);
   useEffect(() => {
-    void (async () => {
-      const status = await loadUpdates();
-      if (status?.configured) await loadUpdates(true);
-    })();
+    if (useStore.getState().updateStatus === null) {
+      void loadUpdates(false);
+    }
   }, [loadUpdates]);
+
   useEffect(() => {
     if (updates?.download.state !== "downloading") return;
-    const timer = window.setInterval(() => { void loadUpdates(); }, 1000);
+    const timer = window.setInterval(() => { void loadUpdates(false, true); }, 1000);
     return () => window.clearInterval(timer);
   }, [loadUpdates, updates?.download.state]);
 
-  const saveToken = async () => {
-    if (updateBusy || !token.trim()) return;
-    setUpdateBusy(true);
-    setUpdateError(null);
-    try {
-      const status = await api.saveUpdateToken(token.trim());
-      setUpdates(status);
-      setToken("");
-      toast("GitHub update access saved for this Windows account", "success");
-    } catch (caught) {
-      setUpdateError(errorText(caught));
-    } finally {
-      setUpdateBusy(false);
-    }
+  const onSaveToken = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (updateBusy || token.trim().length < 20) return;
+    const saved = await saveUpdateToken(token);
+    if (saved) setToken("");
   };
-  const removeToken = async () => {
-    setUpdateBusy(true);
-    setUpdateError(null);
-    try {
-      setUpdates(await api.deleteUpdateToken());
-      toast("GitHub update access removed");
-    } catch (caught) {
-      setUpdateError(errorText(caught));
-    } finally {
-      setUpdateBusy(false);
-    }
-  };
-  const downloadUpdate = async () => {
-    setUpdateBusy(true);
-    setUpdateError(null);
-    try {
-      setUpdates(await api.downloadUpdate());
-    } catch (caught) {
-      setUpdateError(errorText(caught));
-    } finally {
-      setUpdateBusy(false);
-    }
-  };
-  const installUpdate = async () => {
-    setUpdateBusy(true);
-    setUpdateError(null);
-    try {
-      await api.installUpdate();
-      toast("The verified Recast installer is opening. Follow its prompts to finish the update.", "success");
-    } catch (caught) {
-      setUpdateError(errorText(caught));
-    } finally {
-      setUpdateBusy(false);
-    }
-  };
+
+  const installMode = effectiveInstallMode(updates);
+  const isPinokio = installMode === "pinokio";
+  const isPortable = installMode === "portable";
+  const inAppInstall = canInstallInApp(updates);
+  const checkDisabled = updateBusy || updateLoading || !updates || !updates.configured;
+  const checkHint = updates && !updates.configured && !isPinokio
+    ? "Save a read-only GitHub token first to check for updates."
+    : undefined;
 
   const versions = about ? [
     { emoji: "🎭", label: "Recast", value: about.version },
@@ -153,57 +115,120 @@ export function AboutSection() {
         <div className="set-block-head">
           <div>
             <h3 id="set-h-updates" className="set-h3">Updates</h3>
-            <p className="set-hint">Check GitHub for stable Windows updates. Downloads are verified with the SHA-256 digest published by GitHub.</p>
+            <p className="set-hint">
+              {updates === null
+                ? "Checking how this copy of Recast receives updates."
+                : isPinokio
+                  ? "This copy is managed by Pinokio or a source checkout."
+                  : isPortable
+                    ? "Check GitHub for new portable releases."
+                    : "Check GitHub for stable Windows updates. Downloads are verified with the SHA-256 digest published by GitHub."}
+            </p>
           </div>
-          <Button look="ghost" emoji={updateBusy ? "⏳" : "🔄"} disabled={updateBusy} onClick={() => void loadUpdates(true)}>
-            Check for updates
-          </Button>
+          {updates !== null && !isPinokio && (
+            <Button look="ghost" emoji={updateBusy ? "⏳" : "🔄"} disabled={checkDisabled} title={checkHint}
+              onClick={() => void loadUpdates(true)}>
+              Check for updates
+            </Button>
+          )}
         </div>
 
-        {updateError && <p className="set-error" role="alert">⚠️ {updateError}</p>}
-        {!updates?.configured ? (
-          <div className="set-card set-about update-credential">
-            <label htmlFor="recast-github-token" className="set-h3">Connect this device to private GitHub releases</label>
-            <p>Recast’s GitHub repository is private, so each Windows account using Recast needs a fine-grained GitHub token with read-only Contents access to <span className="mono">rishabh4496/recast</span>. The token is encrypted for your Windows account on this PC and is never included in the app or sent to other devices.</p>
-            <div className="update-token-row">
-              <input id="recast-github-token" className="set-input" type="password" value={token} autoComplete="off" spellCheck={false}
-                placeholder="Paste a read-only GitHub token" onChange={(event) => setToken(event.target.value)} />
-              <Button disabled={updateBusy || token.trim().length < 20} onClick={() => void saveToken()}>
-                {updateBusy ? "Checking…" : "Save and check"}
-              </Button>
-            </div>
+        {updateError && (
+          <p className="set-error" role="alert">
+            <span aria-hidden>⚠️</span> <span>{updateError}</span>
+            {updates === null && (
+              <Button look="ghost" emoji="🔄" disabled={updateLoading} onClick={() => void loadUpdates(false)}>Try again</Button>
+            )}
+          </p>
+        )}
+
+        {updates === null ? (
+          !updateError && <p className="set-note" role="status"><span aria-hidden>⏳</span> Checking update status…</p>
+        ) : isPinokio ? (
+          <div className="set-card set-about">
+            <p className="set-note" role="status">
+              <span aria-hidden>📦</span>
+              <span>This copy of Recast runs in Pinokio or from a source checkout. To update, stop Recast in Pinokio and click <strong>Update</strong>.</span>
+            </p>
           </div>
         ) : (
-          <div className="set-card set-about">
-            <div className="set-block-head">
-              <p className="set-note" role="status">Update access is stored encrypted for this Windows account.</p>
-              <Button look="ghost" disabled={updateBusy} onClick={() => void removeToken()}>Remove access</Button>
-            </div>
-            {updates.update ? (
-              <>
-                <h4 className="set-h3">Recast {updates.update.version} is available</h4>
-                <p>{updates.update.method === "patch" ? "A compatible patch" : "The full installer"} · {formatBytes(updates.update.size)} · from <a href={updates.update.release_url} target="_blank" rel="noreferrer">GitHub Releases</a></p>
-                {updates.update.notes && <p className="update-notes">{updates.update.notes}</p>}
-                {updates.download.state === "downloading" && (
-                  <div className="update-progress" role="status" aria-live="polite">
-                    <p>Downloading {updates.download.filename ?? "installer files"}: {formatBytes(updates.download.done)} of {formatBytes(updates.download.total)}</p>
-                    <progress max={Math.max(1, updates.download.total)} value={updates.download.done} />
+          <>
+            {!updates.configured && !(isPortable && updates.update) && (
+              <form className="set-card set-about update-credential" onSubmit={(event) => void onSaveToken(event)}>
+                <label htmlFor="recast-github-token" className="set-h3">Connect this device to private GitHub releases</label>
+                <p>
+                  Recast’s GitHub repository is private, so each Windows account using Recast needs a fine-grained GitHub token with read-only Contents access to <span className="mono">rishabh4496/recast</span>. The token is encrypted for your Windows account on this PC and is never included in the app or sent to other devices.
+                </p>
+                {isPortable && (
+                  <p className="set-hint">Portable copies update by extracting the new Portable archive from GitHub Releases.</p>
+                )}
+                <div className="update-token-row">
+                  <input id="recast-github-token" className="set-input" type="password" value={token} autoComplete="off" spellCheck={false}
+                    placeholder="Paste a read-only GitHub token" onChange={(event) => setToken(event.target.value)} />
+                  <Button type="submit" disabled={updateBusy || token.trim().length < 20}>
+                    {updateBusy ? "Checking…" : "Save and check"}
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            {(updates.configured || (isPortable && updates.update)) && (
+              <div className="set-card set-about">
+                {updates.configured && (
+                  <div className="set-block-head">
+                    <p className="set-note" role="status">Update access is stored encrypted for this Windows account.</p>
+                    <Button look="ghost" disabled={updateBusy} onClick={() => void deleteUpdateToken()}>Remove access</Button>
                   </div>
                 )}
-                {updates.download.state === "error" && <p className="set-error" role="alert">⚠️ {updates.download.message}</p>}
-                {updates.download.state === "ready" ? (
-                  <Button disabled={updateBusy} onClick={() => void installUpdate()}>Install verified update</Button>
+                {updates.update ? (
+                  <>
+                    <h4 className="set-h3">Recast {updates.update.version} is available</h4>
+                    <p>
+                      {formatUpdateSummary(updates.update)} · from{" "}
+                      <a href={updates.update.release_url} target="_blank" rel="noreferrer">GitHub Releases</a>
+                    </p>
+                    {updates.update.notes && <p className="update-notes">{updates.update.notes}</p>}
+                    {inAppInstall ? (
+                      <>
+                        {updates.download.state === "downloading" && (
+                          <div className="update-progress" role="status" aria-live="polite">
+                            <p>Downloading {updates.download.filename ?? "installer files"}: {formatBytes(updates.download.done)} of {formatBytes(updates.download.total)}</p>
+                            <progress max={Math.max(1, updates.download.total)} value={updates.download.done} />
+                          </div>
+                        )}
+                        {updates.download.state === "error" && <p className="set-error" role="alert"><span aria-hidden>⚠️</span> <span>{updates.download.message}</span></p>}
+                        <div className="update-actions">
+                          {updates.download.state === "ready" ? (
+                            <Button look="solid" disabled={updateBusy} onClick={() => void installUpdate()}>Install verified update</Button>
+                          ) : (
+                            <Button look="solid" disabled={updateBusy || updates.download.state === "downloading"} onClick={() => void startUpdateDownload()}>
+                              {updates.download.state === "downloading" ? "Downloading…" : "Download update"}
+                            </Button>
+                          )}
+                        </div>
+                        <p className="set-hint">Installing starts the Windows setup wizard. Save active work first; setup will ask before closing Recast.</p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="update-actions">
+                          <a className="btn btn-solid" href={updates.update.release_url} target="_blank" rel="noreferrer">
+                            Open GitHub Releases
+                          </a>
+                        </div>
+                        <p className="set-hint">
+                          {isPortable
+                            ? "Portable copies update by downloading and extracting the new Portable archive from GitHub Releases."
+                            : "In-app installation is not available for this copy. Download the new release from GitHub Releases."}
+                        </p>
+                      </>
+                    )}
+                  </>
                 ) : (
-                  <Button disabled={updateBusy || updates.download.state === "downloading"} onClick={() => void downloadUpdate()}>
-                    {updates.download.state === "downloading" ? "Downloading…" : "Download update"}
-                  </Button>
+                  <p className="set-note" role="status">{updates.download.message ?? "This device is up to date."}</p>
                 )}
-                <p className="set-hint">Installing starts the Windows setup wizard. Save active work first; setup will ask before closing Recast.</p>
-              </>
-            ) : (
-              <p className="set-note" role="status">{updates.download.message ?? "This device is up to date."}</p>
+              </div>
             )}
-          </div>
+          </>
         )}
       </div>
 

@@ -1,0 +1,451 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+const sessionData = new Map();
+globalThis.window = {
+  clearInterval,
+  clearTimeout,
+  setInterval,
+  setTimeout,
+};
+globalThis.localStorage = {
+  getItem: () => null,
+  setItem: () => {},
+};
+globalThis.sessionStorage = {
+  getItem: (key) => sessionData.get(key) ?? null,
+  setItem: (key, value) => sessionData.set(key, String(value)),
+  removeItem: (key) => sessionData.delete(key),
+};
+globalThis.location = new URL("http://localhost/");
+globalThis.matchMedia = () => ({ matches: false });
+globalThis.document = {
+  addEventListener: () => {},
+  hidden: false,
+  removeEventListener: () => {},
+};
+
+const React = await import("react");
+const { useStore } = await import("../src/store.ts");
+const { api, ApiError } = await import("../src/api/client.ts");
+const { UpdateNotice } = await import("../src/UpdateNotice.tsx");
+const { AboutSection } = await import("../src/settings/AboutSection.tsx");
+const { ModelsSection } = await import("../src/settings/ModelsSection.tsx");
+const { FilesSection } = await import("../src/settings/FilesSection.tsx");
+const {
+  canInstallInApp,
+  effectiveInstallMode,
+  firstNoteLine,
+  formatUpdateSummary,
+  shouldShowUpdateNotice,
+} = await import("../src/updates/helpers.ts");
+
+function makeStatus(overrides = {}) {
+  return {
+    current_version: "0.5.0",
+    install_mode: "standalone",
+    can_install_in_app: true,
+    configured: true,
+    checked_at: "2027-01-01T00:00:00Z",
+    update: {
+      version: "0.6.0",
+      tag: "v0.6.0",
+      method: "patch",
+      size: 4.8 * 1024 * 1024,
+      release_url: "https://github.com/rishabh4496/recast/releases/tag/v0.6.0",
+      notes: "## Highlights\n- Faster previews",
+      published_at: "2027-01-01T00:00:00Z",
+    },
+    download: { state: "idle", done: 0, total: 0, filename: null, message: null },
+    ...overrides,
+  };
+}
+
+function resetUpdateState() {
+  sessionData.clear();
+  useStore.setState({
+    page: "studio",
+    settingsSection: "look",
+    updateStatus: null,
+    updateError: null,
+    updateBusy: false,
+    updateLoading: false,
+    dismissedUpdateVersion: null,
+    toasts: [],
+  });
+}
+
+function withDispatcher(fn) {
+  const reactInternals = React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const prevDispatcher = reactInternals.H;
+  reactInternals.H = {
+    useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useCallback: (cb) => cb,
+    useMemo: (cb) => cb(),
+    useRef: (init) => ({ current: init }),
+    useId: () => "test-id",
+    useDebugValue: () => {},
+  };
+  try {
+    return fn();
+  } finally {
+    reactInternals.H = prevDispatcher;
+  }
+}
+
+function renderWithLiveStore(Component, props = {}) {
+  const tree = withDispatcher(() => Component(props));
+  return tree ? renderToStaticMarkup(tree) : "";
+}
+
+function findElements(node, predicate, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) findElements(child, predicate, out);
+    return out;
+  }
+  if (predicate(node)) out.push(node);
+  if (node.props?.children) findElements(node.props.children, predicate, out);
+  return out;
+}
+
+test("update helpers handle modes, dismissal, summaries, and note lines", () => {
+  assert.equal(effectiveInstallMode(null), "standalone");
+  assert.equal(effectiveInstallMode({}), "standalone");
+  assert.equal(effectiveInstallMode({ install_mode: "portable" }), "portable");
+  assert.equal(effectiveInstallMode({ install_mode: "pinokio" }), "pinokio");
+
+  assert.equal(canInstallInApp({ install_mode: "standalone" }), true);
+  assert.equal(canInstallInApp({ install_mode: "standalone", can_install_in_app: false }), false);
+  assert.equal(canInstallInApp({ install_mode: "portable" }), false);
+  assert.equal(canInstallInApp({ install_mode: "pinokio" }), false);
+
+  const standalone = makeStatus();
+  assert.equal(shouldShowUpdateNotice(standalone, null), true);
+  assert.equal(shouldShowUpdateNotice(standalone, "0.6.0"), false);
+  assert.equal(shouldShowUpdateNotice(standalone, "0.5.9"), true);
+  assert.equal(shouldShowUpdateNotice(makeStatus({ install_mode: "portable", can_install_in_app: false }), null), true);
+  assert.equal(shouldShowUpdateNotice(makeStatus({ install_mode: "pinokio", can_install_in_app: false }), null), false);
+  assert.equal(shouldShowUpdateNotice(makeStatus({ download: { state: "downloading", done: 1, total: 10, filename: "p.bin", message: null } }), null), false);
+
+  assert.equal(formatUpdateSummary(standalone.update), "Quick patch · 4.8 MB");
+  assert.equal(formatUpdateSummary({ ...standalone.update, method: "full", size: 2.8 * 1024 ** 3 }), "Full update · 2.8 GB");
+  assert.equal(formatUpdateSummary({ ...standalone.update, method: "portable", size: 0 }), "Portable release");
+  assert.equal(firstNoteLine("\n# Title line\nDetails"), "Title line");
+  assert.equal(firstNoteLine("  - Fixed crash on exit\nMore"), "Fixed crash on exit");
+});
+
+test("UpdateNotice renders for standalone and portable updates and hides for pinokio or dismissed versions", () => {
+  resetUpdateState();
+  assert.equal(renderWithLiveStore(UpdateNotice), "");
+
+  useStore.setState({ updateStatus: makeStatus({ install_mode: "pinokio", can_install_in_app: false }) });
+  assert.equal(renderWithLiveStore(UpdateNotice), "");
+
+  useStore.setState({ updateStatus: makeStatus() });
+  const html = renderWithLiveStore(UpdateNotice);
+  assert.match(html, /role="region"[^>]*aria-label="Update available"/);
+  assert.match(html, /Recast 0\.6\.0 is available/);
+  assert.match(html, /Quick patch · 4\.8 MB/);
+  assert.match(html, /Highlights/);
+  assert.match(html, />Update now</);
+  assert.match(html, />Later</);
+
+  useStore.setState({ dismissedUpdateVersion: "0.6.0" });
+  assert.equal(renderWithLiveStore(UpdateNotice), "");
+
+  useStore.setState({
+    dismissedUpdateVersion: null,
+    updateStatus: makeStatus({
+      install_mode: "portable",
+      can_install_in_app: false,
+      update: { ...makeStatus().update, method: "portable", size: 0 },
+    }),
+  });
+  const portableHtml = renderWithLiveStore(UpdateNotice);
+  assert.match(portableHtml, /Portable release/);
+  assert.match(portableHtml, />Update now</);
+});
+
+test("UpdateNotice Later dismisses and Update now triggers downloadUpdate and navigates to Settings About", async () => {
+  resetUpdateState();
+  const priorDownload = api.downloadUpdate;
+  let downloaded = 0;
+  api.downloadUpdate = async () => {
+    downloaded += 1;
+    return makeStatus({
+      download: { state: "downloading", done: 100, total: 1000, filename: "patch.bin", message: null },
+    });
+  };
+  try {
+    useStore.setState({ updateStatus: makeStatus() });
+    // Render UpdateNotice directly via store-backed tree inspection using a minimal hook stub.
+    const priorPage = useStore.getState().page;
+    assert.equal(priorPage, "studio");
+
+    // Verify Later via store action persisted to sessionStorage.
+    useStore.getState().dismissUpdateNotice("0.6.0");
+    assert.equal(useStore.getState().dismissedUpdateVersion, "0.6.0");
+    assert.equal(sessionData.get("recast.dismissedUpdateVersion"), "0.6.0");
+    assert.equal(renderWithLiveStore(UpdateNotice), "");
+
+    // Reset dismissal and exercise UpdateNotice buttons directly with a React dispatcher shim.
+    sessionData.clear();
+    useStore.setState({ dismissedUpdateVersion: null, page: "studio", settingsSection: "look" });
+    const tree = withDispatcher(() => UpdateNotice());
+    const buttons = findElements(tree, (el) => el.props?.children === "Update now" || el.props?.children === "Later");
+    const updateNow = buttons.find((el) => el.props.children === "Update now");
+    const later = buttons.find((el) => el.props.children === "Later");
+    assert.ok(updateNow, "Update now button found");
+    assert.ok(later, "Later button found");
+
+    later.props.onClick();
+    assert.equal(useStore.getState().dismissedUpdateVersion, "0.6.0");
+    assert.equal(sessionData.get("recast.dismissedUpdateVersion"), "0.6.0");
+    assert.equal(useStore.getState().page, "studio");
+
+    // Re-run Update now in standalone mode.
+    useStore.setState({ dismissedUpdateVersion: null });
+    updateNow.props.onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(downloaded, 1);
+    assert.equal(useStore.getState().dismissedUpdateVersion, "0.6.0");
+    assert.equal(useStore.getState().page, "settings");
+    assert.equal(useStore.getState().settingsSection, "about");
+    assert.equal(useStore.getState().updateStatus?.download.state, "downloading");
+
+    // Re-run Update now in portable mode (must NOT call downloadUpdate).
+    useStore.setState({
+      dismissedUpdateVersion: null,
+      page: "studio",
+      settingsSection: "look",
+      updateStatus: makeStatus({ install_mode: "portable", can_install_in_app: false }),
+    });
+    const portableTree = withDispatcher(() => UpdateNotice());
+    const portableUpdateNow = findElements(portableTree, (el) => el.props?.children === "Update now")[0];
+    assert.ok(portableUpdateNow);
+    portableUpdateNow.props.onClick();
+    await Promise.resolve();
+    assert.equal(downloaded, 1);
+    assert.equal(useStore.getState().page, "settings");
+    assert.equal(useStore.getState().settingsSection, "about");
+  } finally {
+    api.downloadUpdate = priorDownload;
+  }
+});
+
+test("store loadUpdates deduplicates concurrent checkUpdates calls and surfaces HTTP 400 details", async () => {
+  resetUpdateState();
+  const priorCheck = api.checkUpdates;
+  let calls = 0;
+  let finish;
+  api.checkUpdates = () => {
+    calls += 1;
+    return new Promise((resolve) => { finish = resolve; });
+  };
+  try {
+    const first = useStore.getState().loadUpdates(true);
+    const second = useStore.getState().loadUpdates(true);
+    assert.equal(calls, 1);
+    finish(makeStatus());
+    const [a, b] = await Promise.all([first, second]);
+    assert.equal(a?.update?.version, "0.6.0");
+    assert.equal(b?.update?.version, "0.6.0");
+
+    api.checkUpdates = async () => { throw new ApiError("GitHub rate limit reached.", 400); };
+    const failed = await useStore.getState().loadUpdates(true);
+    assert.equal(failed, null);
+    assert.equal(useStore.getState().updateError, "GitHub rate limit reached.");
+
+    // A non-silent caller joining a silent in-flight request still surfaces errors and clears updateLoading.
+    let rejectSilent;
+    api.checkUpdates = () => new Promise((_, reject) => { rejectSilent = reject; });
+    const silentReq = useStore.getState().loadUpdates(true, true);
+    const loudReq = useStore.getState().loadUpdates(true, false);
+    assert.equal(useStore.getState().updateLoading, true);
+    rejectSilent(new ApiError("Token rejected.", 400));
+    await Promise.all([silentReq, loudReq]);
+    assert.equal(useStore.getState().updateError, "Token rejected.");
+    assert.equal(useStore.getState().updateLoading, false);
+    assert.equal(firstNoteLine("**Bold** fix for `updates`"), "Bold fix for updates");
+  } finally {
+    api.checkUpdates = priorCheck;
+  }
+});
+
+test("AboutSection does not flash the token box while loading or on initial load error", () => {
+  resetUpdateState();
+  const loadingHtml = renderWithLiveStore(AboutSection);
+  assert.match(loadingHtml, /Checking update status…/);
+  assert.doesNotMatch(loadingHtml, /Connect this device to private GitHub releases/);
+  assert.doesNotMatch(loadingHtml, /id="recast-github-token"/);
+
+  useStore.setState({ updateError: "Cannot reach update service." });
+  const errorHtml = renderWithLiveStore(AboutSection);
+  assert.match(errorHtml, /Cannot reach update service\./);
+  assert.match(errorHtml, />Try again</);
+  assert.doesNotMatch(errorHtml, /Connect this device to private GitHub releases/);
+});
+
+test("AboutSection renders pinokio, portable, and standalone modes cleanly", () => {
+  resetUpdateState();
+  useStore.setState({
+    updateStatus: makeStatus({ install_mode: "pinokio", can_install_in_app: false, configured: false, update: null }),
+  });
+  const pinokioHtml = renderWithLiveStore(AboutSection);
+  assert.match(pinokioHtml, /runs in Pinokio or from a source checkout/);
+  assert.match(pinokioHtml, /<strong>Update<\/strong>/);
+  assert.doesNotMatch(pinokioHtml, /Check for updates/);
+  assert.doesNotMatch(pinokioHtml, /id="recast-github-token"/);
+  assert.doesNotMatch(pinokioHtml, /Windows setup wizard/);
+
+  useStore.setState({
+    updateStatus: makeStatus({
+      install_mode: "portable",
+      can_install_in_app: false,
+      configured: true,
+      update: { ...makeStatus().update, method: "portable", size: 0 },
+    }),
+  });
+  const portableHtml = renderWithLiveStore(AboutSection);
+  assert.match(portableHtml, /Portable release/);
+  assert.match(portableHtml, /Open GitHub Releases/);
+  assert.match(portableHtml, /extracting the new Portable archive/);
+  assert.doesNotMatch(portableHtml, /Windows setup wizard/);
+  assert.doesNotMatch(portableHtml, /Download update/);
+  assert.doesNotMatch(portableHtml, /Install verified update/);
+
+  useStore.setState({
+    updateStatus: makeStatus({ install_mode: "portable", can_install_in_app: false, configured: false, update: null }),
+  });
+  const portableUnconfiguredHtml = renderWithLiveStore(AboutSection);
+  assert.match(portableUnconfiguredHtml, /<form[^>]*update-credential/);
+  assert.match(portableUnconfiguredHtml, /type="submit"/);
+  assert.match(portableUnconfiguredHtml, /Check for updates/);
+  assert.match(portableUnconfiguredHtml, /disabled=""[^>]*title="Save a read-only GitHub token first to check for updates\."/);
+
+  // Standalone (also fallback when install_mode is omitted).
+  useStore.setState({
+    updateStatus: makeStatus({ install_mode: undefined, can_install_in_app: undefined, configured: false, update: null }),
+  });
+  const standaloneUnconfiguredHtml = renderWithLiveStore(AboutSection);
+  assert.match(standaloneUnconfiguredHtml, /<form[^>]*update-credential/);
+  assert.match(standaloneUnconfiguredHtml, /id="recast-github-token"/);
+  assert.match(standaloneUnconfiguredHtml, /type="submit"/);
+  assert.match(standaloneUnconfiguredHtml, /Save a read-only GitHub token first to check for updates\./);
+
+  useStore.setState({ updateStatus: makeStatus() });
+  const standaloneUpdateHtml = renderWithLiveStore(AboutSection);
+  assert.match(standaloneUpdateHtml, /Recast 0\.6\.0 is available/);
+  assert.match(standaloneUpdateHtml, /Quick patch · 4\.8 MB/);
+  assert.match(standaloneUpdateHtml, /Download update/);
+  assert.match(standaloneUpdateHtml, /Windows setup wizard/);
+
+  useStore.setState({
+    updateStatus: makeStatus({
+      download: { state: "downloading", done: 1024 * 1024, total: 4 * 1024 * 1024, filename: "patch.zip", message: null },
+    }),
+  });
+  const downloadingHtml = renderWithLiveStore(AboutSection);
+  assert.match(downloadingHtml, /Downloading patch\.zip/);
+  assert.match(downloadingHtml, /<progress /);
+
+  useStore.setState({
+    updateStatus: makeStatus({
+      download: { state: "ready", done: 4 * 1024 * 1024, total: 4 * 1024 * 1024, filename: "patch.zip", message: null },
+    }),
+  });
+  const readyHtml = renderWithLiveStore(AboutSection);
+  assert.match(readyHtml, /Install verified update/);
+
+  useStore.setState({ updateStatus: makeStatus({ can_install_in_app: false }) });
+  const noInAppHtml = renderWithLiveStore(AboutSection);
+  assert.match(noInAppHtml, /Open GitHub Releases/);
+  assert.doesNotMatch(noInAppHtml, /Windows setup wizard/);
+  assert.doesNotMatch(noInAppHtml, /Download update/);
+});
+
+test("ModelsSection and FilesSection display models_dir when present", () => {
+  const priorModels = useStore.getState().modelsState;
+  try {
+    useStore.setState({
+      modelsState: {
+        models: [],
+        face_finder: { bytes: 0 },
+        leftovers: { bytes: 0, count: 0 },
+        disk: { models: 0, free: 10 * 1024 ** 3 },
+        models_dir: "D:\\AI\\RecastModels",
+      },
+    });
+    const modelsHtml = renderWithLiveStore(ModelsSection);
+    assert.match(modelsHtml, /Models folder/);
+    assert.match(modelsHtml, /D:\\AI\\RecastModels/);
+
+    const filesHtml = renderWithLiveStore(FilesSection);
+    assert.match(filesHtml, /Models folder/);
+    assert.match(filesHtml, /D:\\AI\\RecastModels/);
+  } finally {
+    useStore.setState({ modelsState: priorModels });
+  }
+});
+
+test("AboutSection token form submits on Enter via form onSubmit", async () => {
+  resetUpdateState();
+  const priorSave = api.saveUpdateToken;
+  const savedTokens = [];
+  api.saveUpdateToken = async (token) => {
+    savedTokens.push(token);
+    return makeStatus({ configured: true });
+  };
+  useStore.setState({
+    updateStatus: makeStatus({ configured: false, update: null }),
+  });
+  const reactInternals = React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const prevDispatcher = reactInternals.H;
+  let stateIndex = 0;
+  const stateValues = [null, null, true, "github_pat_1234567890_validtoken"];
+  reactInternals.H = {
+    useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    useState: (init) => {
+      const idx = stateIndex++;
+      return [stateValues[idx] ?? (typeof init === "function" ? init() : init), (next) => { stateValues[idx] = next; }];
+    },
+    useEffect: () => {},
+    useLayoutEffect: () => {},
+    useCallback: (cb) => cb,
+    useMemo: (cb) => cb(),
+    useRef: (init) => ({ current: init }),
+    useId: () => "test-id",
+    useDebugValue: () => {},
+  };
+  try {
+    const tree = AboutSection();
+    const form = findElements(tree, (el) => el.type === "form")[0];
+    assert.ok(form, "token form found");
+    let prevented = false;
+    form.props.onSubmit({ preventDefault: () => { prevented = true; } });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(prevented, true);
+    assert.deepEqual(savedTokens, ["github_pat_1234567890_validtoken"]);
+    assert.equal(useStore.getState().updateStatus?.configured, true);
+    assert.equal(stateValues[3], "");
+  } finally {
+    reactInternals.H = prevDispatcher;
+    api.saveUpdateToken = priorSave;
+  }
+});
+
+test("TopBar delegates update checks to the shared store and skips polling in pinokio mode", async () => {
+  const topBarSource = await readFile(new URL("../src/TopBar.tsx", import.meta.url), "utf8");
+  assert.match(topBarSource, /loadUpdates\(false, true\)/);
+  assert.match(topBarSource, /effectiveInstallMode\(status\) === "pinokio"/);
+  assert.doesNotMatch(topBarSource, /api\.checkUpdates/);
+});

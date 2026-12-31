@@ -140,7 +140,7 @@ def catalogue():
         answer = []
         for key, (_, files, size) in table.items():
             installed = all(os.path.isfile(os.path.join(root, f)) for f in files)
-            if table is MASKS and key == "clip" and installed and _clip_weights_required():
+            if table is MASKS and key == "clip" and installed:
                 installed = os.path.isfile(os.path.join(get_clip_cache_dir(root), "ViT-B-16.pt"))
             answer.append({"id": key, "installed": installed, "download_mb": size})
         return answer

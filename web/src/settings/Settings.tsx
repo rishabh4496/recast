@@ -1,4 +1,5 @@
-import { useRef, useState, type KeyboardEvent } from "react";
+import { useRef, type KeyboardEvent } from "react";
+import { useStore } from "../store";
 import { Panel } from "../ui/ui";
 import { AboutSection } from "./AboutSection";
 import { BackupSection } from "./BackupSection";
@@ -29,12 +30,11 @@ const SECTIONS = [
   { id: "about", emoji: "ℹ️", label: "About", Section: AboutSection },
 ] as const;
 
-type SectionId = (typeof SECTIONS)[number]["id"];
-
 export function Settings() {
-  const [active, setActive] = useState<SectionId>("look");
+  const active = useStore((s) => s.settingsSection);
+  const setActive = useStore((s) => s.setSettingsSection);
   const tabs = useRef<(HTMLButtonElement | null)[]>([]);
-  const index = SECTIONS.findIndex((item) => item.id === active);
+  const index = Math.max(0, SECTIONS.findIndex((item) => item.id === active));
   const { Section } = SECTIONS[index];
 
   const onNavKey = (event: KeyboardEvent<HTMLButtonElement>, at: number) => {

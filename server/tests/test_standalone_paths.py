@@ -2,6 +2,7 @@
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,22 +16,18 @@ from server.app import create_app, parse_initial_model_picks
 from server.engine import Engine
 from server.models import Models, add_routes
 from server.settings import tensorrt_ready
-from server.tests.test_api import ApiCase, LOCAL
+from server.tests.test_api import ApiCase, FakeEngine, LOCAL
 
 
 class StandalonePathTests(unittest.TestCase):
-    def test_catalogue_uses_dynamic_models_dir_and_preserves_online_clip_rule(self):
+    def test_catalogue_uses_dynamic_models_dir_and_requires_both_clip_files(self):
         with tempfile.TemporaryDirectory() as folder:
             models = Path(folder, "models")
             clip = models / "CLIP"
             clip.mkdir(parents=True)
             (clip / "rd64-uni-refined.pth").touch()
-            with mock.patch.dict(os.environ, {"RECAST_MODELS_DIR": str(models)}, clear=False):
-                os.environ.pop("RECAST_OFFLINE", None)
+            with mock.patch.dict(os.environ, {"RECAST_MODELS_DIR": str(models), "RECAST_OFFLINE": "1"}, clear=False):
                 os.environ.pop("RECAST_CLIP_CACHE_DIR", None)
-                row = next(item for item in options.catalogue()["masks"] if item["id"] == "clip")
-                self.assertTrue(row["installed"])
-                os.environ["RECAST_OFFLINE"] = "1"
                 row = next(item for item in options.catalogue()["masks"] if item["id"] == "clip")
                 self.assertFalse(row["installed"])
                 (clip / "ViT-B-16.pt").touch()
@@ -44,9 +41,11 @@ class StandalonePathTests(unittest.TestCase):
             (clip / "rd64-uni-refined.pth").touch()
             with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(options, "MODELS_DIR", folder):
                 os.environ.pop("RECAST_MODELS_DIR", None)
-                os.environ.pop("RECAST_OFFLINE", None)
+                os.environ["RECAST_OFFLINE"] = "1"
                 os.environ.pop("RECAST_CLIP_CACHE_DIR", None)
                 self.assertEqual(options.get_models_dir(), str(Path(folder).resolve()))
+                self.assertFalse(next(item for item in options.catalogue()["masks"] if item["id"] == "clip")["installed"])
+                (clip / "ViT-B-16.pt").touch()
                 self.assertTrue(next(item for item in options.catalogue()["masks"] if item["id"] == "clip")["installed"])
 
     def test_installer_model_pack_choices_are_allowlisted(self):
@@ -193,6 +192,74 @@ class DesktopHealthTests(ApiCase):
                 response = self.client.get("/api/storage")
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json()["models"], {"count": 1, "bytes": len(b"weight")})
+            self.assertEqual(response.json()["models_dir"], str(models))
+            self.assertGreaterEqual(response.json()["models_free_bytes"], 0)
+
+    def test_update_check_exposes_update_error_as_bad_request(self):
+        from server.updates import UpdateError, UpdateManager
+
+        with mock.patch.object(UpdateManager, "check", side_effect=UpdateError("The real update message")):
+            response = self.client.post("/api/updates/check")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["detail"], "The real update message")
+
+    def test_update_token_is_trimmed_before_length_validation(self):
+        from server.app import UpdateToken
+
+        token = "x" * 500 + "  "
+        self.assertEqual(UpdateToken(token=token).token, "x" * 500)
+
+
+class InitialModelPickStartupTests(unittest.TestCase):
+    def test_picks_are_queued_and_file_consumed_only_after_successful_engine_start(self):
+        from server.models import Models
+
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder, "data")
+            data.mkdir()
+            picks_file = data / "initial-model-picks.txt"
+            picks_file.write_text("selected packs", encoding="utf-8")
+            queued = []
+            engine = FakeEngine()
+            app = create_app(engine, data)
+            with mock.patch.dict(os.environ, {
+                "RECAST_INITIAL_MODEL_PICKS": "swappers/inswapper,masks/clip",
+            }), mock.patch.object(Models, "enqueue", side_effect=lambda key: queued.append(key)):
+                with TestClient(app):
+                    until = time.monotonic() + 3
+                    while (engine.state == "starting" or picks_file.exists()) and time.monotonic() < until:
+                        time.sleep(0.01)
+            self.assertEqual(engine.state, "ready")
+            self.assertEqual(queued, [("swappers", "inswapper"), ("masks", "clip")])
+            self.assertFalse(picks_file.exists())
+
+    def test_failed_engine_start_keeps_picks_file_and_does_not_enqueue(self):
+        from server.models import Models
+
+        class BrokenEngine(FakeEngine):
+            def _start(self):
+                raise RuntimeError("startup failed")
+
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder, "data")
+            data.mkdir()
+            picks_file = data / "initial-model-picks.txt"
+            picks_file.write_text("selected packs", encoding="utf-8")
+            queued = []
+            engine = BrokenEngine()
+            app = create_app(engine, data)
+            with mock.patch.dict(os.environ, {
+                "RECAST_INITIAL_MODEL_PICKS": "swappers/inswapper",
+                "RECAST_INITIAL_MODEL_PICKS_FILE": str(picks_file),
+            }), mock.patch.object(Models, "enqueue", side_effect=lambda key: queued.append(key)):
+                with TestClient(app):
+                    until = time.monotonic() + 3
+                    while engine.state == "starting" and time.monotonic() < until:
+                        time.sleep(0.01)
+                    time.sleep(0.05)
+            self.assertEqual(engine.state, "error")
+            self.assertEqual(queued, [])
+            self.assertTrue(picks_file.is_file())
 
 
 if __name__ == "__main__":

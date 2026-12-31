@@ -4,6 +4,7 @@ param(
     [string]$StageDir = "",
     [string]$OutputDir = "",
     [string]$MyAppVersion = "0.4.5",
+    [string]$AndroidVersionName = "",
     [string]$IsccPath = "",
     [string]$SevenZipPath = "",
     [switch]$IncludeOfflineModels
@@ -24,6 +25,25 @@ $maxReleaseBytes = [long]2000000000
 $localAppData = [Environment]::GetFolderPath("LocalApplicationData")
 $programFiles = [Environment]::GetFolderPath("ProgramFiles")
 $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+
+if (-not $AndroidVersionName) {
+    $androidGradlePath = Join-Path $RepoRoot "android\app\build.gradle.kts"
+    if (-not (Test-Path -LiteralPath $androidGradlePath -PathType Leaf)) {
+        throw "Android Gradle config was not found: $androidGradlePath"
+    }
+    $androidVersionMatch = [regex]::Match(
+        (Get-Content -LiteralPath $androidGradlePath -Raw),
+        '(?m)^\s*versionName\s*=\s*"([^\"]+)"'
+    )
+    if (-not $androidVersionMatch.Success) {
+        throw "Could not read Android versionName from $androidGradlePath. Pass -AndroidVersionName explicitly."
+    }
+    $AndroidVersionName = $androidVersionMatch.Groups[1].Value
+}
+if ($AndroidVersionName -notmatch '^\d+(\.\d+){1,3}$') {
+    throw "Invalid Android versionName: $AndroidVersionName"
+}
+$androidAssetName = "Recast-Android-$AndroidVersionName.apk"
 
 function Get-RelativePath([string]$Base, [string]$Path) {
     $baseFull = [IO.Path]::GetFullPath($Base).TrimEnd('\') + '\'
@@ -65,8 +85,20 @@ Get-ChildItem -LiteralPath $OutputDir -File | Where-Object {
     $_.Name -like "Recast-Setup-v*.exe" -or
     $_.Name -like "Recast-Setup-v*.bin" -or
     $_.Name -like "Recast-Portable-v*.7z*" -or
+    $_.Name -like "Recast-Android-*.apk" -or
+    $_.Name -eq "recast.apk" -or
     $_.Name -in @("SHA256SUMS.txt", "RELEASE_MANIFEST.json")
 } | Remove-Item -Force
+$currentPatchPrefix = "Recast-Patch-v$MyAppVersion-from-"
+Get-ChildItem -LiteralPath $OutputDir -File | Where-Object {
+    $_.Name -like "Recast-Patch-v*.exe" -or $_.Name -like "Recast-Patch-v*.bin"
+} | Where-Object {
+    -not $_.Name.StartsWith($currentPatchPrefix, [StringComparison]::OrdinalIgnoreCase)
+} | Remove-Item -Force
+$leftoverCoreSourceDir = Join-Path $OutputDir "installer-core-source"
+if (Test-Path -LiteralPath $leftoverCoreSourceDir) {
+    Remove-Item -LiteralPath $leftoverCoreSourceDir -Recurse -Force
+}
 
 $InstallerSourceDir = $SourceDir
 if (-not $IncludeOfflineModels) {
@@ -146,15 +178,15 @@ try {
 
 $apkSource = Join-Path $RepoRoot "web\dist\recast.apk"
 if (-not (Test-Path -LiteralPath $apkSource -PathType Leaf)) { throw "The bundled APK is missing: $apkSource" }
-Copy-Item -LiteralPath $apkSource -Destination (Join-Path $OutputDir "recast.apk") -Force
+Copy-Item -LiteralPath $apkSource -Destination (Join-Path $OutputDir $androidAssetName) -Force
 
 foreach ($metadataName in @("SHA256SUMS.txt", "RELEASE_MANIFEST.json")) {
     $metadataPath = Join-Path $OutputDir $metadataName
     if (Test-Path -LiteralPath $metadataPath) { Remove-Item -LiteralPath $metadataPath -Force }
 }
-$releaseNamePattern = '^Recast-(?:Setup-v\d+(?:\.\d+){1,3}(?:-\d+)?\.(?:exe|bin)|Patch-v\d+(?:\.\d+){1,3}-from-v\d+(?:\.\d+){1,3}(?:-\d+)?\.(?:exe|bin)|Portable-v\d+(?:\.\d+){1,3}-win64\.7z\.\d{3})$'
+$releaseNamePattern = '^Recast-(?:Setup-v\d+(?:\.\d+){1,3}(?:-\d+)?\.(?:exe|bin)|Patch-v' + [regex]::Escape($MyAppVersion) + '-from-v\d+(?:\.\d+){1,3}(?:-\d+)?\.(?:exe|bin)|Portable-v\d+(?:\.\d+){1,3}-win64\.7z\.\d{3})$'
 $releaseFiles = @(Get-ChildItem -LiteralPath $OutputDir -File | Where-Object {
-    $_.Name -eq "recast.apk" -or $_.Name -match $releaseNamePattern
+    $_.Name -eq $androidAssetName -or $_.Name -match $releaseNamePattern
 } | Sort-Object Name)
 if (-not $releaseFiles) { throw "No release artifacts were produced in $OutputDir." }
 foreach ($file in $releaseFiles) {
@@ -184,7 +216,8 @@ $manifest = [ordered]@{
     )
 }
 $manifestJson = $manifest | ConvertTo-Json -Depth 5
-[IO.File]::WriteAllText((Join-Path $OutputDir "RELEASE_MANIFEST.json"), $manifestJson + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+$utf8NoBom = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList ([bool]$false)
+[System.IO.File]::WriteAllText((Join-Path $OutputDir "RELEASE_MANIFEST.json"), $manifestJson + [Environment]::NewLine, $utf8NoBom)
 foreach ($file in Get-ChildItem -LiteralPath $OutputDir -File) {
     if ($file.Length -ge $maxReleaseBytes) {
         throw "Release asset $($file.Name) is $($file.Length) bytes; each asset must be strictly smaller than $maxReleaseBytes bytes."

@@ -21,6 +21,18 @@
   background: var(--panel);
 }
 
+.update-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.update-actions a.btn {
+  text-decoration: none;
+}
+
 .update-progress {
   margin: 14px 0;
 }

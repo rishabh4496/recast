@@ -14,6 +14,8 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import is_standalone
+
 OWNER = "rishabh4496"
 REPOSITORY = "recast"
 API_ROOT = f"https://api.github.com/repos/{OWNER}/{REPOSITORY}"
@@ -30,6 +32,7 @@ ASSET_NAME = re.compile(
     r"(?:-(\d+))?\.(exe|bin)$",
     re.IGNORECASE,
 )
+PORTABLE_ASSET_NAME = re.compile(r"^Recast-Portable-v(\d+(?:\.\d+){1,3})-win64\.7z\.(\d{3})$", re.IGNORECASE)
 REDIRECT_HOSTS = {
     "github.com",
     "objects.githubusercontent.com",
@@ -44,7 +47,10 @@ class UpdateError(RuntimeError):
 def parse_version(value: str) -> tuple[int, ...]:
     if not isinstance(value, str) or not VERSION.fullmatch(value):
         raise UpdateError("GitHub returned a release version that is not numeric.")
-    return tuple(int(part) for part in value.split("."))
+    parts = [int(part) for part in value.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 def compare_versions(left: str, right: str) -> int:
@@ -105,6 +111,8 @@ def _group_assets(assets: list[dict]) -> list[dict]:
         parts = sorted((item for item in items if item["extension"] == "bin"), key=lambda item: item["part"])
         if len(executables) != 1:
             continue
+        if len(parts) < 1:
+            continue
         if [item["part"] for item in parts] != list(range(1, len(parts) + 1)):
             continue
         selected = [executables[0], *parts]
@@ -139,7 +147,7 @@ def select_update(release: dict, current_version: str, *, allow_patch: bool = Tr
         raise UpdateError(f"The release v{version} does not contain a complete Windows setup installer.")
     patch = next((group for group in groups
                   if group["kind"] == "patch" and group["version"] == version
-                  and group["base_version"] == current_version), None)
+                  and parse_version(group["base_version"]) == parse_version(current_version)), None)
     chosen = patch if allow_patch and patch and patch["size"] <= int(full["size"] * 0.65) else full
     url = release.get("html_url")
     if not isinstance(url, str) or not url.startswith(f"https://github.com/{OWNER}/{REPOSITORY}/releases/"):
@@ -154,6 +162,29 @@ def select_update(release: dict, current_version: str, *, allow_patch: bool = Tr
         "assets": chosen["assets"],
         "executable": chosen["executable"],
     }
+
+
+def _portable_size(release: dict, version: str) -> int | None:
+    raw_assets = release.get("assets")
+    if not isinstance(raw_assets, list):
+        return None
+    parts = {}
+    for raw in raw_assets:
+        if not isinstance(raw, dict):
+            continue
+        name = raw.get("name")
+        match = PORTABLE_ASSET_NAME.fullmatch(name) if isinstance(name, str) else None
+        if not match or parse_version(match.group(1)) != parse_version(version):
+            continue
+        part = int(match.group(2))
+        size = raw.get("size")
+        if part in parts or not isinstance(size, int) or not 0 < size < MAX_ASSET_BYTES:
+            return None
+        parts[part] = size
+    if not parts or sorted(parts) != list(range(1, len(parts) + 1)):
+        return None
+    total = sum(parts.values())
+    return total if total <= MAX_UPDATE_BYTES else None
 
 
 def _dpapi(data: bytes, *, protect: bool) -> bytes:
@@ -320,54 +351,110 @@ class GitHubReleaseClient:
                 pass
 
 
+class _DownloadCancelled(Exception):
+    pass
+
+
 class UpdateManager:
+    PINOKIO_MESSAGE = "This copy of Recast runs in Pinokio. Use Pinokio's Update button to update it."
+    PORTABLE_MESSAGE = "Portable copies update by downloading the new Portable archive from GitHub Releases."
+
     def __init__(self, data_dir: Path, current_version: str, client=None, token_store=None, *, allow_patch: bool = True):
         self.data_dir = Path(data_dir)
         self.current_version = current_version
         self.client = client or GitHubReleaseClient()
         self.token_store = token_store or TokenStore(self.data_dir)
         self.allow_patch = allow_patch
+        standalone = is_standalone()
+        portable = os.environ.get("RECAST_PORTABLE", "").strip().lower() in {"1", "true", "yes", "on"}
+        self.install_mode = "standalone" if standalone and not portable else "portable" if standalone else "pinokio"
+        self.can_install_in_app = self.install_mode == "standalone"
         self.lock = threading.RLock()
+        self.token_lock = threading.Lock()
         self.update = None
         self.state = {"state": "idle", "done": 0, "total": 0, "filename": None, "message": None}
         self.installer_path = None
         self.thread = None
+        self.download_cancel = None
+        if self.install_mode == "pinokio":
+            self.configured = False
+        else:
+            try:
+                self.configured = self.token_store.load() is not None
+            except (UpdateError, OSError):
+                # Keep Settings able to offer removal when a saved token is damaged or locked.
+                self.configured = True
 
     def _token(self) -> str | None:
-        return self.token_store.load()
+        with self.token_lock:
+            return self.token_store.load()
 
     def status(self) -> dict:
-        return {
-            "configured": self.token_store.load() is not None,
-            "current_version": self.current_version,
-            "update": self.update,
-            "download": dict(self.state),
-        }
+        with self.lock:
+            return {
+                "configured": self.configured,
+                "current_version": self.current_version,
+                "install_mode": self.install_mode,
+                "can_install_in_app": self.can_install_in_app,
+                "update": self.update,
+                "download": dict(self.state),
+            }
 
     def save_token(self, token: str) -> dict:
+        if self.install_mode == "pinokio":
+            raise UpdateError(self.PINOKIO_MESSAGE)
         token = token.strip()
         if not 20 <= len(token) <= 500 or any(char.isspace() for char in token):
             raise UpdateError("Enter a GitHub token with Contents: read access for rishabh4496/recast.")
-        # Verify permission before keeping any credential on disk.
-        self.client.latest_release(token)
-        self.token_store.save(token)
-        return self.check()
+        # Keep network I/O outside both locks and validate the release payload
+        # before storing the token so an error never leaves a token saved.
+        release = self.client.latest_release(token)
+        candidate = self._candidate(release)
+        with self.token_lock:
+            self.token_store.save(token)
+            with self.lock:
+                self.configured = True
+        return self._apply_candidate(candidate)
 
     def delete_token(self) -> dict:
-        self.token_store.delete()
-        with self.lock:
-            self.update = None
-            self.installer_path = None
-            self.state = {"state": "idle", "done": 0, "total": 0, "filename": None, "message": None}
+        if self.install_mode == "pinokio":
+            raise UpdateError(self.PINOKIO_MESSAGE)
+        with self.token_lock:
+            self.token_store.delete()
+            with self.lock:
+                self.configured = False
+                if self.download_cancel is not None:
+                    self.download_cancel.set()
+                self.update = None
+                self.installer_path = None
+                self.download_cancel = None
+                self.state = {"state": "idle", "done": 0, "total": 0, "filename": None, "message": None}
         return self.status()
 
-    def check(self) -> dict:
-        token = self._token()
-        if token is None:
-            return {"configured": False, "current_version": self.current_version, "update": None,
-                    "download": dict(self.state)}
-        release = self.client.latest_release(token)
-        candidate = select_update(release, self.current_version, allow_patch=self.allow_patch)
+    def _candidate(self, release: dict) -> dict | None:
+        if self.install_mode == "pinokio":
+            return None
+        if self.install_mode == "portable":
+            setup = select_update(release, self.current_version, allow_patch=False)
+            if setup is None:
+                return None
+            archive_size = _portable_size(release, setup["version"])
+            return {
+                "available": True,
+                "version": setup["version"],
+                "method": "portable",
+                "size": archive_size or setup["size"],
+                "portable_size": archive_size,
+                "setup_size": setup["size"],
+                "release_url": setup["release_url"],
+                "notes": setup["notes"],
+            }
+        return select_update(release, self.current_version, allow_patch=self.allow_patch)
+
+    def _apply_release(self, release: dict) -> dict:
+        return self._apply_candidate(self._candidate(release))
+
+    def _apply_candidate(self, candidate: dict | None) -> dict:
         with self.lock:
             # Do not switch the selected release while an asset group is being
             # downloaded. A check from the About page or background poll may run
@@ -380,9 +467,9 @@ class UpdateManager:
                 and self.installer_path.is_file()
                 and self.update is not None
                 and candidate is not None
-                and self.update["version"] == candidate["version"]
-                and self.update["method"] == candidate["method"]
-                and self.update["assets"] == candidate["assets"]
+                and self.update.get("version") == candidate.get("version")
+                and self.update.get("method") == candidate.get("method")
+                and self.update.get("assets") == candidate.get("assets")
             )
             self.update = candidate
             if not preserve_ready:
@@ -393,7 +480,27 @@ class UpdateManager:
                               "message": None if candidate else "Recast is up to date."}
         return self.status()
 
+    def check(self) -> dict:
+        if self.install_mode == "pinokio":
+            with self.lock:
+                self.update = None
+                return self.status()
+        token = self._token()
+        if token is None:
+            with self.lock:
+                self.update = None
+                self.installer_path = None
+                self.state = {"state": "idle", "done": 0, "total": 0,
+                              "filename": None, "message": None}
+            return self.status()
+        release = self.client.latest_release(token)
+        return self._apply_release(release)
+
     def start_download(self) -> dict:
+        if self.install_mode == "pinokio":
+            raise UpdateError(self.PINOKIO_MESSAGE)
+        if self.install_mode == "portable":
+            raise UpdateError(self.PORTABLE_MESSAGE)
         token = self._token()
         if token is None:
             raise UpdateError("Save a GitHub read-only token before downloading updates.")
@@ -410,11 +517,19 @@ class UpdateManager:
                 raise UpdateError("An update download is already running.")
             folder = self.data_dir / "updates"
             folder.mkdir(parents=True, exist_ok=True)
+            try:
+                free = shutil.disk_usage(folder).free
+            except OSError as exc:
+                raise UpdateError("Could not check free space for the update download.") from exc
+            if free < update["size"] + 128 * 1024 * 1024:
+                raise UpdateError("There is not enough free space for this update and its installer files.")
             self._remove_old_installers(folder)
+            cancel = threading.Event()
+            self.download_cancel = cancel
             self.state = {"state": "downloading", "done": 0, "total": update["size"],
                           "filename": None, "message": None}
             self.installer_path = None
-            self.thread = threading.Thread(target=self._download_worker, args=(update, token),
+            self.thread = threading.Thread(target=self._download_worker, args=(update, token, cancel),
                                            name="recast-update-download", daemon=True)
             self.thread.start()
         return self.status()
@@ -432,12 +547,11 @@ class UpdateManager:
                 except OSError as exc:
                     raise UpdateError("Could not clear an older installer from the update folder. Close it and try again.") from exc
 
-    def _download_worker(self, update: dict, token: str) -> None:
+    def _download_worker(self, update: dict, token: str, cancel: threading.Event | None = None) -> None:
+        cancel = cancel or threading.Event()
         folder = self.data_dir / "updates"
         try:
             folder.mkdir(parents=True, exist_ok=True)
-            if shutil.disk_usage(folder).free < update["size"] + 128 * 1024 * 1024:
-                raise UpdateError("There is not enough free space for this update and its installer files.")
             base = folder.resolve()
             exe_path = None
             completed = 0
@@ -445,9 +559,13 @@ class UpdateManager:
             def progress(file_done, file_total, name):
                 nonlocal completed
                 with self.lock:
+                    if cancel.is_set():
+                        raise _DownloadCancelled()
                     self.state.update(done=completed + file_done, filename=name)
 
             for asset in update["assets"]:
+                if cancel.is_set():
+                    raise _DownloadCancelled()
                 name = asset["name"]
                 if not ASSET_NAME.fullmatch(name):
                     raise UpdateError("GitHub returned an unsafe installer file name.")
@@ -455,31 +573,90 @@ class UpdateManager:
                 if destination.resolve().parent != base:
                     raise UpdateError("The installer download path escaped its update folder.")
                 self.client.download_asset(asset, token, destination, progress)
+                if cancel.is_set():
+                    raise _DownloadCancelled()
                 completed += asset["size"]
                 with self.lock:
+                    if cancel.is_set():
+                        raise _DownloadCancelled()
                     self.state.update(done=completed, filename=name)
                 if name == update["executable"]:
                     exe_path = destination
             if exe_path is None or not exe_path.is_file():
                 raise UpdateError("The downloaded update has no setup executable.")
             with self.lock:
+                if cancel.is_set():
+                    raise _DownloadCancelled()
                 self.installer_path = exe_path
+                self.download_cancel = None
                 self.state = {"state": "ready", "done": update["size"], "total": update["size"],
                               "filename": exe_path.name, "message": "Installer downloaded and verified."}
+        except _DownloadCancelled:
+            with self.lock:
+                if self.download_cancel is cancel:
+                    self.download_cancel = None
         except Exception as exc:
             with self.lock:
+                if cancel.is_set():
+                    if self.download_cancel is cancel:
+                        self.download_cancel = None
+                    return
                 self.installer_path = None
-                self.state = {"state": "error", "done": self.state["done"], "total": self.state["total"],
+                self.download_cancel = None
+                self.state = {"state": "error", "done": 0, "total": self.state["total"],
                               "filename": self.state["filename"],
                               "message": str(exc) if isinstance(exc, UpdateError) else "The update download failed. Try again."}
 
     def launch_installer(self) -> dict:
+        if self.install_mode == "pinokio":
+            raise UpdateError(self.PINOKIO_MESSAGE)
+        if self.install_mode == "portable":
+            raise UpdateError(self.PORTABLE_MESSAGE)
         if os.name != "nt":
             raise UpdateError("Launching the Windows installer is only available in the Windows app.")
         with self.lock:
             path = self.installer_path
-            if self.state["state"] != "ready" or path is None or not path.is_file():
+            update = self.update
+            if self.state["state"] != "ready" or path is None or not path.is_file() or not update:
                 raise UpdateError("Download and verify the update before installing it.")
-        subprocess.Popen([str(path)], cwd=str(path.parent), close_fds=True)
+            base = path.parent.resolve()
+            assets = list(update.get("assets") or [])
+            if not assets:
+                raise UpdateError("The update asset verification information is missing.")
+        for asset in assets:
+            name = asset.get("name")
+            expected = asset.get("sha256")
+            if not isinstance(name, str) or not isinstance(expected, str):
+                raise UpdateError("The update asset verification information is missing.")
+            asset_path = base / name
+            try:
+                if asset_path.resolve().parent != base or not asset_path.is_file():
+                    raise UpdateError(f"The downloaded update file {name} is missing.")
+                digest = hashlib.sha256()
+                with asset_path.open("rb") as source:
+                    for chunk in iter(lambda: source.read(4 * 1024 * 1024), b""):
+                        digest.update(chunk)
+            except OSError as exc:
+                raise UpdateError(f"Could not verify the downloaded update file {name}.") from exc
+            if digest.hexdigest() != expected:
+                raise UpdateError(f"The downloaded update file {name} failed its SHA-256 check.")
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+        flags = (breakaway | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                 | getattr(subprocess, "DETACHED_PROCESS", 0))
+        args = {"cwd": str(path.parent), "close_fds": True}
+        if os.name == "nt":
+            args["creationflags"] = flags
+            try:
+                subprocess.Popen([str(path)], **args)
+            except OSError as exc:
+                if not breakaway:
+                    raise UpdateError("Windows could not start the verified Recast installer.") from exc
+                args["creationflags"] = flags & ~breakaway
+                try:
+                    subprocess.Popen([str(path)], **args)
+                except OSError as fallback_exc:
+                    raise UpdateError("Windows could not start the verified Recast installer.") from fallback_exc
+        else:
+            subprocess.Popen([str(path)], **args)
         return {"started": True, "filename": path.name}
 

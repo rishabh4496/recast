@@ -18,9 +18,16 @@ Every model that is skipped remains available later in **Settings → Models**.
 
 The Recast GitHub repository is private. Each Windows account using the app therefore needs a fine-grained GitHub token with read-only **Contents** access to `rishabh4496/recast`. Recast verifies the credential by reading release metadata, then protects it with Windows DPAPI for the current Windows user and machine. The token is not bundled in the app or release.
 
-After saving access in **Settings → About**, Recast checks for the latest stable release when it starts and every six hours while running. You can also check manually. Downloads are checked against GitHub's published SHA-256 digest before setup can be launched.
+After saving access in **Settings → About**, Recast checks for the latest stable release when it starts and every six hours while running. When an update is available, the notice offers **Update now** and **Later**. **Later** dismisses the notice for now; you can still check or start the update in **Settings → About**. **Update now** opens About and starts downloading the update. Downloads are checked against GitHub's published SHA-256 digest before setup can be launched.
 
-An exact-base patch is offered only when its complete installer set is at most 65% of the full setup. If the installed version has no compatible patch, Recast downloads the full setup. The update starts the normal Windows setup wizard, which preserves the selected model folder. Model downloads are not part of app patches.
+An exact-base patch is offered only when its complete installer set is at most 65% of the full setup. For example, an eligible v0.4.4 install can use `Recast-Patch-v0.4.5-from-v0.4.4.exe`. If the installed version has no compatible patch, Recast downloads the full setup. The update starts the normal Windows setup wizard, which preserves the selected model folder. Model downloads are not part of app patches.
+
+## Update paths by edition
+
+- **Pinokio:** use Pinokio's **Update** action. It pulls the repository and runs setup; when an existing Python 3.10 environment needs migration, Pinokio rebuilds it with Python 3.12 automatically. The standalone app's update notice does not manage Pinokio installs.
+- **Standalone Windows setup:** use the in-app notice or **Settings → About**. The verified quick patch or full setup installer updates the app, and the setup wizard retains the selected model folder.
+- **Portable Offline:** updates are manual and use the complete `Recast-Portable-v<version>-win64.7z.001` through the final volume. Extract the newer archive and keep the existing portable `data` folder with the app; the standalone setup installer and Pinokio update action do not update a portable copy.
+- **Android Companion:** the Windows app update path does not update Android. The release APK asset is named `Recast-Android-1.0.10.apk`; Android app updates are handled separately in the companion app.
 
 ## Release build
 

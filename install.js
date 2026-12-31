@@ -16,14 +16,13 @@ module.exports = {
       // This uses only the current Python standard library and writes no setup markers.
       method: "shell.run",
       params: {
-        venv: "app/env",
-        venv_python: "3.12",
         message: "python -m server.setup --preflight"
       }
     },
     {
       // Pinokio activates an existing venv even when venv_python changes.
       // Rebuild only the package environment; models and user data are separate.
+      when: "{{exists('app/env')}}",
       method: "fs.rm",
       params: {
         path: "app/env"

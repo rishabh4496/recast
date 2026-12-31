@@ -12,6 +12,7 @@ import { Settings } from "./settings/Settings";
 import { isStandaloneMode, runtimeCopy } from "./standalone-copy";
 import { useStore } from "./store";
 import { TopBar } from "./TopBar";
+import { UpdateNotice } from "./UpdateNotice";
 
 const Scene = lazy(() => import("./scene/Scene").then((module) => ({ default: module.Scene }))); // three.js is large
 
@@ -56,6 +57,7 @@ export function App() {
       <div className="shell" data-room={[2000, 1900, 1800, 1600, 1500, 1400, 1280, 1180, 980, 640].filter((width) => room > width).join(" ")} style={{ "--text": textSize } as CSSProperties}>
         <TopBar />
         {connectionRejected && <p className="connection-rejected" role="alert">{copy.unauthorized}</p>}
+        <UpdateNotice />
         {page === "studio" ? <Studio stage={stage} /> : (
           <motion.main key={page} className="page" ref={stage} initial={{ opacity: 0, y: 26, rotateX: -5 }} animate={{ opacity: 1, y: 0, rotateX: 0 }}
             transition={{ duration: 0.4, ease: [0.2, 0.9, 0.25, 1] }}>

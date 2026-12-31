@@ -521,6 +521,11 @@ class CaptureAngles(FoundFace):
 class UpdateToken(BaseModel):
     token: Annotated[str, Field(min_length=20, max_length=500)]
 
+    @field_validator("token", mode="before")
+    @classmethod
+    def trim_token(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
 
 def folder_size(folder):
     files = [f.stat().st_size for f in Path(folder).rglob("*") if f.is_file()] if Path(folder).is_dir() else []
@@ -642,6 +647,8 @@ def create_app(engine=None, data_dir=None):
                 engine.start()
             except Exception:
                 traceback.print_exc()
+                hub.publish({"type": "engine", "engine": engine_info()})
+                return
             # The installer writes only explicitly selected optional model
             # packs here. Download them after the startup model check so the
             # user-selected packs cannot race the default engine bootstrap.
@@ -652,6 +659,14 @@ def create_app(engine=None, data_dir=None):
                         manager.enqueue(key)
                     except Exception:
                         logging.getLogger(__name__).exception("Could not queue selected model pack %s", key)
+                picks_file = os.environ.get("RECAST_INITIAL_MODEL_PICKS_FILE")
+                picks_file = Path(picks_file) if picks_file else data / "initial-model-picks.txt"
+                try:
+                    picks_file.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logging.getLogger(__name__).exception("Could not remove the consumed initial model picks file")
             hub.publish({"type": "engine", "engine": engine_info()})
         threading.Thread(target=start, name="engine-start", daemon=True).start()
         yield
@@ -1900,9 +1915,11 @@ def create_app(engine=None, data_dir=None):
     @app.get("/api/storage")
     def storage():
         results = result_files()
+        models_dir = Path(get_models_dir())
         return {"results": {"count": len(results), "bytes": sum(path.stat().st_size for path in results)},
                 "uploads": folder_size(uploads), "facesets": {**folder_size(data / "facesets"), "count": len(facesets.sets)},
-                "models": folder_size(get_models_dir()), "free": shutil.disk_usage(data).free}
+                "models": folder_size(models_dir), "models_dir": str(models_dir),
+                "models_free_bytes": models.models_free_bytes(models_dir), "free": shutil.disk_usage(data).free}
 
     @app.post("/api/open/{what}", status_code=204)
     def open_folder(what: Literal["results", "facesets", "models"]):
@@ -1949,7 +1966,7 @@ def create_app(engine=None, data_dir=None):
         try:
             return updates.check()
         except UpdateError as exc:
-            raise HTTPException(502, str(exc)) from exc
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/updates/download")
     def download_update():

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api } from "../api/client";
+import { modelsApi } from "../api/models";
 import type { Storage } from "../api/types";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
@@ -14,6 +15,8 @@ const cleanPath = (value: string) => value.trim().replace(/^"+|"+$/g, "");
 export function FilesSection() {
   const settings = useStore((s) => s.settings), changeSettings = useStore((s) => s.changeSettings);
   const results = useStore((s) => s.results), deleteResults = useStore((s) => s.deleteResults), toast = useStore((s) => s.toast);
+  const modelsDir = useStore((s) => s.modelsState?.models_dir);
+  const setModelsState = useStore((s) => s.setModelsState);
   const folderId = useId();
   const [folder, setFolder] = useState(settings?.output_dir ?? "");
   const [saving, setSaving] = useState(false);
@@ -23,6 +26,14 @@ export function FilesSection() {
   const storage = useStorage();
 
   useEffect(() => { setFolder(settings?.output_dir ?? ""); }, [settings?.output_dir]);
+  useEffect(() => {
+    if (useStore.getState().modelsState) return;
+    let active = true;
+    modelsApi.list().then((data) => {
+      if (active && !useStore.getState().modelsState) setModelsState(data);
+    }, () => {});
+    return () => { active = false; };
+  }, [setModelsState]);
 
   const saveFolder = async (event: FormEvent) => {
     event.preventDefault();
@@ -135,6 +146,12 @@ export function FilesSection() {
           <Button emoji="🗂️" onClick={() => void openFolder("facesets")}>Open face sets folder</Button>
           <Button emoji="🧠" onClick={() => void openFolder("models")}>Open models folder</Button>
         </div>
+        {modelsDir && (
+          <p className="set-current">
+            <span className="set-current-label"><span aria-hidden>📌</span> Models folder</span>
+            <code className="mono">{modelsDir}</code>
+          </p>
+        )}
       </div>
 
       <div className="set-block">

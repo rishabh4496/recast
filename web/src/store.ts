@@ -2,15 +2,16 @@ import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { api, ApiError, listen } from "./api/client";
 import type {
-  Catalogue, ConvertJob, ConvertRequest, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, PreviewTimings, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, SettingsPatch, Source, Stroke, SwapOptions, Target, TargetFace,
+  Catalogue, ConvertJob, ConvertRequest, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, PreviewTimings, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, SettingsPatch, Source, Stroke, SwapOptions, Target, TargetFace, UpdateStatus,
 } from "./api/types";
+import { errorText, formatBytes } from "./settings/format";
+import { readDismissedUpdateVersion, writeDismissedUpdateVersion } from "./updates/helpers";
 import { usefulPaint, validStrokePoints, validStrokeSize } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
 import { LAYOUT, type LayoutSizes } from "./layout/sizes";
 import { themes, type ThemeId } from "./theme/themes";
 import { onPhone } from "./phone/onPhone";
 import { acceptHdrEvent } from "./hdr/store";
-import { formatBytes } from "./settings/format";
 import { formatConvertRatio } from "./convert/helpers";
 
 export type Toast = { id: number; kind: "info" | "success" | "error"; text: string };
@@ -21,6 +22,7 @@ export type Preview = {
 };
 export type Trim = [start: number, end: number]; // frames from 0, `end` exclusive
 export type Page = "studio" | "editor" | "batch" | "convert" | "facesets" | "settings";
+export type SettingsSection = "look" | "layout" | "notify" | "engine" | "converter" | "files" | "backup" | "phone" | "presets" | "models" | "keys" | "about";
 /** Everything about how one clip is swapped, apart from its trim. */
 export type Setup = { options: SwapOptions; sourceId: string | null };
 /** Choices about the app itself, kept in this browser. */
@@ -64,7 +66,8 @@ type State = {
   shared: Setup | null; setups: Record<string, Setup>; // target id -> its own setup
   skipped: Record<string, boolean>; // targets left out of a batch
   presets: Preset[]; facesets: Faceset[] | null; settings: ServerSettings | null;
-  queue: Queue; page: Page; prefs: Prefs; layout: LayoutSizes;
+  queue: Queue; page: Page; settingsSection: SettingsSection; prefs: Prefs; layout: LayoutSizes;
+  updateStatus: UpdateStatus | null; updateError: string | null; updateBusy: boolean; updateLoading: boolean; dismissedUpdateVersion: string | null;
   comparing: boolean;
   livePreview: boolean; scrubbing: boolean; preview: Preview;
   edits: EditJob[]; // files made by the editor
@@ -93,6 +96,16 @@ type Actions = {
   setTheme(id: ThemeId): void;
   setCalm(calm: boolean): void;
   setPage(page: Page): void;
+  setSettingsSection(section: SettingsSection): void;
+  openSettings(section: SettingsSection): void;
+  loadUpdates(check?: boolean, silent?: boolean): Promise<UpdateStatus | null>;
+  setUpdateStatus(status: UpdateStatus | null): void;
+  setUpdateError(error: string | null): void;
+  dismissUpdateNotice(version: string): void;
+  startUpdateDownload(): Promise<UpdateStatus | null>;
+  saveUpdateToken(token: string): Promise<UpdateStatus | null>;
+  deleteUpdateToken(): Promise<UpdateStatus | null>;
+  installUpdate(): Promise<boolean>;
   setPrefs(patch: Partial<Prefs>): void;
   setLayout(patch: Partial<LayoutSizes>): void; // what you want; layout/sizes.ts fits it to the window
   addSources(files: File[]): Promise<void>;
@@ -463,6 +476,8 @@ let sessionVisibilityCleanup: (() => void) | null = null;
 let sessionRequest: Promise<{ state: Record<string, unknown> | null }> | null = null;
 let sessionApplied = false;
 let initGeneration = 0;
+let updateCheckInFlight: { promise: Promise<UpdateStatus | null>; notifyError: boolean } | null = null;
+let updateReadInFlight: { promise: Promise<UpdateStatus | null>; notifyError: boolean } | null = null;
 
 const installedKey = (data: ModelsState) =>
   data.models.map((model) => `${model.kind}/${model.id}:${model.installed ? 1 : 0}`).sort().join(",");
@@ -769,7 +784,8 @@ export const useStore = create<State & Actions>()((set, get) => {
     people: {}, peopleFrame: {}, assignments: {},
     paint: {}, paintPast: {}, paintFuture: {}, paintMode: false, brush: { kind: "original", size: 0.08, visible: true }, paintFaces: null, paintPeople: {}, paintPerson: null,
     options: null, shared: null, setups: {}, skipped: {},
-    presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
+    presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio", settingsSection: "look",
+    updateStatus: null, updateError: null, updateBusy: false, updateLoading: false, dismissedUpdateVersion: readDismissedUpdateVersion(),
     prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, scrubbing: false, preview: NO_PREVIEW,
     night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, converts: [], convertSource: null, uploading: null, findingFaces: false, starting: false,
     cancelPending: {}, queueActionPending: null,
@@ -952,6 +968,108 @@ export const useStore = create<State & Actions>()((set, get) => {
       if (page === "batch") syncStoreJobs();
       set({ page, playing: false });
       if (page === "studio") touch(0);
+    },
+    setSettingsSection: (settingsSection) => set({ settingsSection }),
+    openSettings(settingsSection) {
+      set({ page: "settings", settingsSection, playing: false });
+    },
+    setUpdateStatus: (updateStatus) => set({ updateStatus }),
+    setUpdateError: (updateError) => set({ updateError }),
+    dismissUpdateNotice(version) {
+      writeDismissedUpdateVersion(version);
+      set({ dismissedUpdateVersion: version });
+    },
+    async loadUpdates(check = false, silent = false) {
+      const existing = check ? updateCheckInFlight : updateReadInFlight;
+      if (existing) {
+        if (!silent) {
+          existing.notifyError = true;
+          set({ updateError: null, updateLoading: true });
+        }
+        return existing.promise;
+      }
+      if (!silent) set({ updateError: null, updateLoading: true });
+      const entry = {
+        notifyError: !silent,
+        promise: Promise.resolve<UpdateStatus | null>(null),
+      };
+      entry.promise = (async () => {
+        try {
+          const status = check ? await api.checkUpdates() : await api.updates();
+          set({ updateStatus: status, ...(entry.notifyError ? { updateError: null } : {}) });
+          return status;
+        } catch (caught) {
+          if (entry.notifyError) set({ updateError: errorText(caught) });
+          return null;
+        } finally {
+          if (check && updateCheckInFlight === entry) updateCheckInFlight = null;
+          if (!check && updateReadInFlight === entry) updateReadInFlight = null;
+          if (!updateCheckInFlight && !updateReadInFlight) set({ updateLoading: false });
+        }
+      })();
+      if (check) updateCheckInFlight = entry;
+      else updateReadInFlight = entry;
+      return entry.promise;
+    },
+    async startUpdateDownload() {
+      if (get().updateBusy) return get().updateStatus;
+      set({ updateBusy: true, updateError: null });
+      try {
+        const status = await api.downloadUpdate();
+        set({ updateStatus: status });
+        return status;
+      } catch (caught) {
+        const message = errorText(caught);
+        set({ updateError: message });
+        get().toast(message, "error");
+        return null;
+      } finally {
+        set({ updateBusy: false });
+      }
+    },
+    async saveUpdateToken(token) {
+      if (get().updateBusy || !token.trim()) return null;
+      set({ updateBusy: true, updateError: null });
+      try {
+        const status = await api.saveUpdateToken(token.trim());
+        set({ updateStatus: status });
+        get().toast("GitHub update access saved for this Windows account", "success");
+        return status;
+      } catch (caught) {
+        set({ updateError: errorText(caught) });
+        return null;
+      } finally {
+        set({ updateBusy: false });
+      }
+    },
+    async deleteUpdateToken() {
+      if (get().updateBusy) return null;
+      set({ updateBusy: true, updateError: null });
+      try {
+        const status = await api.deleteUpdateToken();
+        set({ updateStatus: status });
+        get().toast("GitHub update access removed");
+        return status;
+      } catch (caught) {
+        set({ updateError: errorText(caught) });
+        return null;
+      } finally {
+        set({ updateBusy: false });
+      }
+    },
+    async installUpdate() {
+      if (get().updateBusy) return false;
+      set({ updateBusy: true, updateError: null });
+      try {
+        await api.installUpdate();
+        get().toast("The verified Recast installer is opening. Follow its prompts to finish the update.", "success");
+        return true;
+      } catch (caught) {
+        set({ updateError: errorText(caught) });
+        return false;
+      } finally {
+        set({ updateBusy: false });
+      }
     },
     setPrefs(patch) {
       const prefs = { ...get().prefs, ...patch };

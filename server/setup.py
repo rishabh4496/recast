@@ -545,8 +545,9 @@ class Setup:
 
     def preflight(self):
         """Check local prerequisites before Pinokio replaces the current environment."""
-        if not insightface_wheel():
-            raise SetupFailure("Install preflight supports Python 3.10 for migration and Python 3.12 for normal use.")
+        wheel_312 = self.root / INSIGHTFACE_WHEELS[(3, 12)]
+        if not insightface_wheel() and not wheel_312.is_file():
+            raise SetupFailure("Install preflight requires Python 3.10/3.12 or the vendored Python 3.12 InsightFace wheel.")
         self._space(self.root / "app/env", TORCH_MINIMUM_FREE)
         node_version = self._node_version()
         match = re.match(r"v?(\d+)(?:\.|$)", node_version)

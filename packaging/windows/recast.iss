@@ -63,8 +63,10 @@ Type: files; Name: "{app}\allow-model-downloads.marker"
 
 [Code]
 var
+#if IsPatch != "yes"
   ModelDirPage: TInputDirWizardPage;
   ModelPacksPage: TInputOptionWizardPage;
+#endif
 #if IsPatch == "yes"
   PatchInstallDir: String;
   PatchNeedsElevation: Boolean;
@@ -120,6 +122,34 @@ begin
   Result := ((Length(Value) >= 3) and (Copy(Value, 2, 2) = ':\')) or StartsWithUNC(Value);
 end;
 
+function DirectoryContainsFiles(const Directory: String): Boolean;
+var
+  FindRec: TFindRec;
+  ChildPath: String;
+begin
+  Result := False;
+  if not FindFirst(AddBackslash(Directory) + '*', FindRec) then
+    exit;
+  try
+    repeat
+      if (FindRec.Name <> '.') and (FindRec.Name <> '..') then begin
+        ChildPath := AddBackslash(Directory) + FindRec.Name;
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then begin
+          if DirectoryContainsFiles(ChildPath) then begin
+            Result := True;
+            exit;
+          end;
+        end else begin
+          Result := True;
+          exit;
+        end;
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
 function DefaultModelDir: String;
 var
   ConfigPath, ConfigValue: String;
@@ -149,7 +179,7 @@ begin
   end;
 
   // Keep weights from older releases where they were stored inside the app.
-  if DirExists(ExpandConstant('{app}\app\models')) then begin
+  if DirectoryContainsFiles(ExpandConstant('{app}\app\models')) then begin
     Result := ExpandConstant('{app}\app\models');
     exit;
   end;
@@ -184,8 +214,10 @@ begin
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
+#if IsPatch != "yes"
 var
   ModelDir, ProbeFile: String;
+#endif
 begin
   Result := True;
 #if IsPatch != "yes"
@@ -213,11 +245,16 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+#if IsPatch != "yes"
 var
   Picks: String;
+#endif
 begin
-#if IsPatch != "yes"
   if CurStep = ssPostInstall then begin
+#if IsPatch == "yes"
+    if not FileExists(ExpandConstant('{app}\allow-model-downloads.marker')) then
+      SaveStringToFile(ExpandConstant('{app}\allow-model-downloads.marker'), Utf8Encode('1' + #13#10), False);
+#else
     ForceDirectories(ExpandConstant('{localappdata}\Recast\data'));
     SaveStringToFile(ExpandConstant('{localappdata}\Recast\data\models.path'), Utf8Encode(Trim(ModelDirPage.Values[0]) + #13#10), False);
     SaveStringToFile(ExpandConstant('{app}\allow-model-downloads.marker'), Utf8Encode('1' + #13#10), False);
@@ -231,8 +268,10 @@ begin
     if ModelPacksPage.Values[2] then
       Picks := Picks + 'masks/clip' + #13#10;
     ForceDirectories(ExpandConstant('{localappdata}\Recast\data'));
-    if (Picks <> '') or not FileExists(ExpandConstant('{localappdata}\Recast\data\initial-model-picks.txt')) then
-      SaveStringToFile(ExpandConstant('{localappdata}\Recast\data\initial-model-picks.txt'), Utf8Encode(Picks), False);
-  end;
+    if Picks <> '' then
+      SaveStringToFile(ExpandConstant('{localappdata}\Recast\data\initial-model-picks.txt'), Utf8Encode(Picks), False)
+    else
+      DeleteFile(ExpandConstant('{localappdata}\Recast\data\initial-model-picks.txt'));
 #endif
+  end;
 end;

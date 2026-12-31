@@ -87,6 +87,7 @@ export type ModelsState = {
   face_finder: { bytes: number };
   leftovers: { bytes: number; count: number };
   disk: { models: number; free: number };
+  models_dir?: string;
 };
 export type Catalogue = {
   defaults: SwapOptions;
@@ -239,15 +240,32 @@ export type BackupOutcome = { added: string[]; replaced: string[]; skipped: stri
 export type BackupResult = { parts: Partial<Record<BackupPart, BackupOutcome>>; notes: string[] };
 export type Commit = { hash: string; date: string; title: string };
 export type About = { version: string; commit: Commit | null; python: string; torch: string | null; onnxruntime: string | null; provider: string | null };
+export type InstallMode = "standalone" | "portable" | "pinokio";
+export type UpdateDownload = {
+  state: "idle" | "downloading" | "ready" | "error";
+  done: number;
+  total: number;
+  filename: string | null;
+  message: string | null;
+};
 export type UpdateOffer = {
-  available: true; version: string; method: "patch" | "full"; size: number;
-  release_url: string; notes: string;
+  available?: boolean;
+  version: string;
+  tag?: string;
+  method: "patch" | "full" | "portable";
+  size: number;
+  release_url: string;
+  notes: string;
+  published_at?: string;
 };
 export type UpdateStatus = {
-  configured: boolean;
   current_version: string;
+  install_mode?: InstallMode;
+  can_install_in_app?: boolean;
+  configured: boolean;
+  checked_at?: string | null;
   update: UpdateOffer | null;
-  download: { state: "idle" | "downloading" | "ready" | "error"; done: number; total: number; filename: string | null; message: string | null };
+  download: UpdateDownload;
 };
 
 /** A stretch of a file in an edit. Order: turn (clockwise), mirror and flip, crop (shares of the turned picture), speed. */

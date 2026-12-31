@@ -1,4 +1,4 @@
-# Third-Party Notices — Recast v0.4.4 (Standalone Windows Distribution)
+# Third-Party Notices — Recast v0.4.5 (Standalone Windows Distribution)
 
 Recast's own code is licensed under the GNU Affero General Public License v3.0 (see `app/LICENSE`). The standalone distribution bundles the third-party components and models listed below. Each is used under its own licence, reproduced or referenced from its upstream project. Where a model is listed as non-commercial or research only, redistribution and use are subject to those upstream terms.
 

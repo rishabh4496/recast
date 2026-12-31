@@ -26,6 +26,8 @@ BODY = b"model bytes" * 2048
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if hasattr(self.server, "paths"):
+            self.server.paths.append(self.path)
         if "fail" in self.path:
             self.send_error(404, "model is missing")
             return
@@ -115,7 +117,8 @@ class ModelsTest(unittest.TestCase):
                     "alphaface_256.onnx": 530, "GPEN-BFR-256.onnx": 72, "GPEN-BFR-512.onnx": 271,
                     "GPEN-BFR-1024.onnx": 272, "GFPGANv1.4.onnx": 324,
                     "CodeFormer/CodeFormerv0.1.onnx": 359, "restoreformer_plus_plus.onnx": 281,
-                    "DMDNet.pth": 576, "inswapper_128.onnx": 529, "xseg.onnx": 67, "xseg_2.onnx": 67}
+                    "DMDNet.pth": 576, "inswapper_128.onnx": 529, "xseg.onnx": 67, "xseg_2.onnx": 67,
+                    "ViT-B-16.pt": 351}
         self.assertEqual({name: model_files.SIZES_MB[name] for name in expected}, expected)
 
     def test_huggingface_onnx_assets_are_commit_pinned_and_hashed(self):
@@ -126,9 +129,11 @@ class ModelsTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(f"/resolve/{revision}/", model_files.URLS[name])
                 self.assertRegex(model_files.SHA256[name], r"^[0-9a-f]{64}$")
+        self.assertIn(model_files.SHA256["ViT-B-16.pt"], model_files.URLS["ViT-B-16.pt"])
 
     def test_catalogue_order_standard_and_shared_file_impact(self):
         body = self.client.get("/api/models").json()
+        self.assertEqual(body["models_dir"], str(self.models_dir))
         self.assertEqual([model["kind"] for model in body["models"][:4]], ["swappers"] * 4)
         self.assertEqual([model["id"] for model in body["models"][:4]], list(models.SWAPPERS))
         self.assertNotIn("none", [model["id"] for model in body["models"]])
@@ -136,6 +141,67 @@ class ModelsTest(unittest.TestCase):
         xseg = next(model for model in body["models"] if model["kind"] == "masks" and model["id"] == "xseg")
         self.assertEqual(xseg["takes_along"], [{"kind": "masks", "id": "xseg_zero"}])
         self.assertEqual(body["face_finder"], {"bytes": 0})
+
+    def test_missing_models_drive_and_disk_usage_error_keep_catalogue_available(self):
+        self.manager.models_dir = self.models_dir / "unplugged" / "models"
+        with mock.patch.object(models.shutil, "disk_usage", side_effect=OSError("drive unavailable")):
+            response = self.client.get("/api/models")
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["models_dir"], str(self.manager.models_dir))
+        self.assertEqual(body["disk"]["free"], 0)
+
+    def test_model_progress_resolves_a_symlinked_download_path(self):
+        actual = self.models_dir / "GFPGANv1.4.onnx.part"
+        alias = self.models_dir / "junction" / "GFPGANv1.4.onnx.part"
+        original_resolve = Path.resolve
+
+        def resolve(path, *args, **kwargs):
+            if path == alias:
+                return actual
+            return original_resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", resolve):
+            self.manager._download_event(str(alias), 3, 10, "running")
+        status = self.manager.downloads[("enhancers", "gfpgan")]
+        self.assertEqual(status["done"], 3)
+        self.assertGreaterEqual(status["total"], 10)
+
+    def test_clip_download_installs_both_verified_weights_and_delete_removes_both(self):
+        cache = Path(self.temp.name, "clip-cache")
+        self.http.paths = []
+        mask_path = "CLIP/rd64-uni-refined.pth"
+        clip_path = "ViT-B-16.pt"
+        with mock.patch.dict(os.environ, {"RECAST_CLIP_CACHE_DIR": str(cache)}), \
+                mock.patch.dict(model_files.URLS, {mask_path: self.base + "/mask", clip_path: self.base + "/vit"}), \
+                mock.patch.dict(model_files.SHA256, {
+                    mask_path: hashlib.sha256(BODY).hexdigest(), clip_path: hashlib.sha256(BODY).hexdigest(),
+                }):
+            answer = self.client.post("/api/models/masks/clip/download")
+            self.assertEqual(answer.status_code, 202, answer.text)
+            mask_file = self.models_dir / "CLIP" / "rd64-uni-refined.pth"
+            base_file = cache / "ViT-B-16.pt"
+            until = time.monotonic() + 8
+            while not ((mask_file.is_file() and base_file.is_file() and self.manager.active_key is None) or
+                       self.manager.errors.get(("masks", "clip")) is not None) and time.monotonic() < until:
+                time.sleep(0.01)
+            self.assertTrue(mask_file.is_file() and base_file.is_file(),
+                            {"errors": self.manager.errors, "requests": self.http.paths, "downloads": self.manager.downloads})
+            row = next(item for item in self.client.get("/api/models").json()["models"]
+                       if item["kind"] == "masks" and item["id"] == "clip")
+            self.assertTrue(row["installed"])
+            self.assertEqual(row["bytes"], len(BODY) * 2,
+                             {"row": row, "clip_base": str(self.manager._clip_base_path()),
+                              "base_bytes": base_file.stat().st_size, "root": str(self.models_dir.resolve())})
+            self.assertEqual(row["download_mb"], 0)
+
+            deleted = self.client.delete("/api/models/masks/clip")
+            self.assertEqual(deleted.status_code, 200, deleted.text)
+            self.assertFalse(mask_file.exists())
+            self.assertFalse(base_file.exists())
+            row = next(item for item in deleted.json()["models"]
+                       if item["kind"] == "masks" and item["id"] == "clip")
+            self.assertFalse(row["installed"])
 
     def test_standard_and_uninstalled_models_cannot_be_deleted(self):
         answer = self.client.delete("/api/models/swappers/hyperswap_zero")

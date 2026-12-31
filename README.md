@@ -18,8 +18,8 @@ For personal use. Only swap faces of people who agree to it.
 
 | Button | What it does |
 |---|---|
-| Update | Gets the newest version and shows what is new. If you are upgrading an existing Python 3.10 install, click **Install Python 3.12** afterward to rebuild the app environment |
-| Install again | Repairs the installation |
+| Update | Gets the newest version and runs setup. It also replaces an older Python 3.10 environment with Python 3.12 automatically |
+| Install again | Checks requirements first, then rebuilds the Python 3.12 environment; your results, face sets, settings and models stay |
 | Reset | Removes the installed packages. Results, face sets, settings and models stay |
 
 While Recast runs, Pinokio's terminal shows a live picture: the faces per second, how far the swap is and how long it
@@ -39,7 +39,7 @@ Set `RECAST_TERMINAL=plain` for simple lines instead. Everything that is left ou
 
 ### Stand-alone Windows app
 
-The GitHub release includes a Windows setup package that lets you choose where model files live and which optional model packs to queue. The compact setup leaves model weights out of its download; standard models are fetched on first launch and all skipped packs remain available in **Settings → Models**. See [Windows installation and updates](docs/windows-installation-and-updates.md) for model folder behavior and the private-repository update setup.
+Download `Recast-Setup-v0.4.5.exe`, `Recast-Setup-v0.4.5-1.bin`, and `Recast-Setup-v0.4.5-2.bin` from the [GitHub release](https://github.com/rishabh4496/recast/releases), keep them together, and run the EXE. Setup lets you choose a model folder and optional model packs; the model-light installer downloads standard model weights on first launch. Add a fine-grained GitHub token with read-only **Contents** access in **Settings → About**. Recast then checks for updates and can install an eligible quick patch or the full setup. See [Windows installation and updates](docs/windows-installation-and-updates.md) for the complete steps and the separate portable update path.
 
 ### By hand
 
@@ -52,7 +52,7 @@ python -m server.setup
 python -m server
 ```
 
-If `app/env` exists from an older install, remove that environment before creating it. The Pinokio Install action does this automatically; results, face sets, settings and downloaded models are kept.
+If `app/env` exists from an older install, remove that environment before creating it. Pinokio's Install action does this after its preflight checks; its Update action handles the Python 3.10 to 3.12 migration automatically. Results, face sets, settings and downloaded models are kept.
 
 `python -m server.setup` installs only what is missing or changed, so run it again after every `git pull`. With `--all` it
 repairs everything.

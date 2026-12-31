@@ -30,6 +30,9 @@ URLS = {
     # The 351 MB CLIP base model is kept in the user's cache. This is only the extra file in models/CLIP.
     'CLIP/rd64-uni-refined.pth': 'https://huggingface.co/countfloyd/deepfake/resolve/'
                                 '00b6100e5ca1ada078c97785965ef5b1c40e3e9d/rd64-uni-refined.pth',
+    # Matches the pinned ViT-B/16 URL and SHA-256 used by app/clip/clip.py.
+    'ViT-B-16.pt': 'https://openaipublic.azureedge.net/clip/models/'
+                   '5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f/ViT-B-16.pt',
 }
 
 SIZES_MB = {
@@ -51,12 +54,14 @@ SIZES_MB = {
     'xseg.onnx': 67,
     'xseg_2.onnx': 67,
     'CLIP/rd64-uni-refined.pth': 5,
+    'ViT-B-16.pt': 351,
 }
 
 # Not every page that answers instead of a file says that something is wrong.
 SHA256 = {
     'DMDNet.pth': '70daeb4b1fd10f241043b587d892a941f2651d7322db02f06ff64b166537f65c',
     'CLIP/rd64-uni-refined.pth': 'a4956f9a7978a75630b08c9d6ec075b7c51cf43b4751b686e3a011d4012ddc9d',
+    'ViT-B-16.pt': '5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f',
     'scrfd_34g_gnkps.onnx': 'aa19f0e7f4d120d4cf990086639ab74a0136adceaebd232e0dc4745e0cfd4257',
     'inswapper_128.onnx': 'e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af',
     'GPEN-BFR-512.onnx': '0960f836488735444d508b588e44fb5dfd19c68fde9163ad7878aa24d1d5115e',

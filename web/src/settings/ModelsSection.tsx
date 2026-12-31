@@ -328,6 +328,13 @@ export function ModelsSection() {
                 <p className="set-hint">Some models share files, so the bar scales them to match real space on disk.</p>
               )}
 
+              {modelsState.models_dir && (
+                <p className="set-current">
+                  <span className="set-current-label"><span aria-hidden>📌</span> Models folder</span>
+                  <code className="mono">{modelsState.models_dir}</code>
+                </p>
+              )}
+
               {cleanError && (
                 <div className="set-error" role="alert">
                   <span aria-hidden>⚠️</span>

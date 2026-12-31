@@ -209,38 +209,62 @@ pub fn resolve_runtime_paths(
 /// files. New installs keep models in LocalAppData so uninstalling/upgrading
 /// the application cannot remove user-downloaded weights.
 fn resolve_models_dir(install_root: &Path, data_dir: &Path, portable: bool) -> io::Result<PathBuf> {
-    for configured in [data_dir.join("models.path"), install_root.join("models.path")] {
+    for configured in [
+        data_dir.join("models.path"),
+        install_root.join("models.path"),
+    ] {
         if !configured.is_file() {
             continue;
         }
-        let value = fs::read_to_string(&configured)?;
-        let value = value.trim();
+        let value = match fs::read_to_string(&configured) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!(
+                    "warning: ignoring unreadable model storage path {}: {error}",
+                    configured.display()
+                );
+                continue;
+            }
+        };
+        let value = value.strip_prefix('\u{FEFF}').unwrap_or(&value).trim();
         if value.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("model storage path is empty in {}", configured.display()),
-            ));
+            eprintln!(
+                "warning: ignoring empty model storage path {}; using the default models folder",
+                configured.display()
+            );
+            continue;
         }
         let path = PathBuf::from(value);
         if !path.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("model storage path is not absolute in {}", configured.display()),
-            ));
+            eprintln!(
+                "warning: ignoring non-absolute model storage path in {}; using the default models folder",
+                configured.display()
+            );
+            continue;
         }
         return Ok(path);
     }
 
     let legacy = install_root.join("app").join("models");
-    let legacy_has_models = legacy.is_dir()
-        && fs::read_dir(&legacy)
-            .map(|mut entries| entries.next().is_some())
-            .unwrap_or(false);
+    let legacy_has_models = directory_contains_files(&legacy);
     if portable || legacy_has_models {
         Ok(legacy)
     } else {
         Ok(data_dir.join("models"))
     }
+}
+
+fn directory_contains_files(directory: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() || (path.is_dir() && directory_contains_files(&path)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_initial_model_picks(data_dir: &Path) -> io::Result<Vec<String>> {
@@ -333,8 +357,17 @@ where
     set_env(&mut environment, "HF_HUB_OFFLINE", "1");
     set_env(&mut environment, "TRANSFORMERS_OFFLINE", "1");
     if let Ok(picks) = read_initial_model_picks(&paths.data_dir) {
-        set_env(&mut environment, "RECAST_INITIAL_MODEL_PICKS", picks.join(","));
+        set_env(
+            &mut environment,
+            "RECAST_INITIAL_MODEL_PICKS",
+            picks.join(","),
+        );
     }
+    set_env(
+        &mut environment,
+        "RECAST_INITIAL_MODEL_PICKS_FILE",
+        paths.data_dir.join("initial-model-picks.txt").as_os_str(),
+    );
     if !allow_online {
         set_env(&mut environment, "RECAST_OFFLINE", "1");
     }
@@ -886,7 +919,23 @@ fn launch_worker(
                     thread::sleep(HEALTH_POLL_INTERVAL);
                 }
                 if ready {
-                    wait_until_exit(receiver, &stop_flag, &runtime, &instance_file);
+                    match wait_until_exit(receiver, &stop_flag, &runtime, &instance_file) {
+                        Ok(Some(status)) => {
+                            let message = format!(
+                                "The Recast backend stopped unexpectedly after startup ({status}). Restart Recast to reconnect."
+                            );
+                            eprintln!("launcher error: {message}");
+                            show_error(&window, &splash, &message, &read_log_tail(&paths));
+                        }
+                        Err(error) => {
+                            let message = format!(
+                                "The Recast launcher could not monitor the backend after startup: {error}"
+                            );
+                            eprintln!("launcher error: {message}");
+                            show_error(&window, &splash, &message, &read_log_tail(&paths));
+                        }
+                        Ok(None) => {}
+                    }
                     return;
                 }
             }
@@ -985,18 +1034,26 @@ fn wait_until_exit(
     stop_flag: &AtomicBool,
     runtime: &Arc<Mutex<Option<BackendRuntime>>>,
     instance_file: &Path,
-) {
+) -> io::Result<Option<ExitStatus>> {
     loop {
         if stop_flag.load(Ordering::Acquire) || receiver.recv_timeout(HEALTH_POLL_INTERVAL).is_ok()
         {
             clear_runtime(runtime);
             let _ = fs::remove_file(instance_file);
-            return;
+            return Ok(None);
         }
-        if matches!(runtime_child_status(runtime), Ok(Some(_))) {
-            clear_runtime(runtime);
-            let _ = fs::remove_file(instance_file);
-            return;
+        match runtime_child_status(runtime) {
+            Ok(Some(status)) => {
+                clear_runtime(runtime);
+                let _ = fs::remove_file(instance_file);
+                return Ok(Some(status));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                clear_runtime(runtime);
+                let _ = fs::remove_file(instance_file);
+                return Err(error);
+            }
         }
     }
 }
@@ -1023,7 +1080,9 @@ fn splash_status_script(message: &str) -> Option<String> {
 fn splash_error_script(message: &str, log: &str) -> Option<String> {
     let message = serde_json::to_string(message).ok()?;
     let log = serde_json::to_string(log).ok()?;
-    Some(format!("window.showStartupError({message}, {log})"))
+    Some(format!(
+        "(() => {{ const message = {message}; const log = {log}; if (typeof window.showStartupError === 'function') {{ window.showStartupError(message, log); return; }} let banner = document.getElementById('recast-launcher-error'); if (!banner) {{ banner = document.createElement('section'); banner.id = 'recast-launcher-error'; Object.assign(banner.style, {{ position: 'fixed', zIndex: '2147483647', left: '16px', right: '16px', bottom: '16px', maxHeight: '45vh', overflow: 'auto', padding: '18px 22px', color: '#fff', background: '#6f1d1b', border: '1px solid #ff8a80', borderRadius: '10px', boxShadow: '0 8px 32px #0008', font: '14px/1.5 system-ui, sans-serif', whiteSpace: 'pre-wrap' }}); document.body.appendChild(banner); }} banner.replaceChildren(); const title = document.createElement('strong'); title.textContent = 'Recast backend stopped'; banner.appendChild(title); const detail = document.createElement('div'); detail.textContent = message; banner.appendChild(detail); if (log) {{ const pre = document.createElement('pre'); pre.textContent = log; pre.style.whiteSpace = 'pre-wrap'; pre.style.marginTop = '10px'; banner.appendChild(pre); }} }})()"
+    ))
 }
 
 fn set_splash_status(window: &WebviewWindow, splash: &Arc<Mutex<SplashState>>, message: &str) {
@@ -1104,7 +1163,8 @@ fn bring_existing_window_forward(preferred_pid: Option<u32>) -> bool {
 mod tests {
     use super::{
         build_child_environment, find_free_port, instance_mutex_name, probe_backend,
-        read_initial_model_picks, resolve_install_root, resolve_runtime_paths, truthy,
+        read_initial_model_picks, resolve_install_root, resolve_models_dir, resolve_runtime_paths,
+        truthy,
     };
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
@@ -1156,7 +1216,10 @@ mod tests {
         assert_eq!(installed.python, python);
         assert!(!installed.portable);
         assert_eq!(installed.data_dir, local.path().join("Recast/data"));
-        assert_eq!(installed.models_dir, local.path().join("Recast/data/models"));
+        assert_eq!(
+            installed.models_dir,
+            local.path().join("Recast/data/models")
+        );
         assert_eq!(
             installed.trt_cache_dir,
             local.path().join("Recast/data/trt-cache")
@@ -1219,9 +1282,47 @@ mod tests {
             .expect("write invalid relative location");
         assert_eq!(
             resolve_runtime_paths(root.path(), Some(local.path()), false)
-                .expect_err("relative model paths must be rejected")
-                .kind(),
-            std::io::ErrorKind::InvalidData
+                .expect("invalid model paths use the default")
+                .models_dir,
+            local.path().join("Recast/data/models")
+        );
+    }
+
+    #[test]
+    fn models_path_strips_a_leading_utf8_bom() {
+        let root = tempdir().expect("install root");
+        let data = tempdir().expect("data folder");
+        let selected = tempdir().expect("selected model folder");
+        fs::write(
+            data.path().join("models.path"),
+            format!("\u{FEFF}{}\r\n", selected.path().display()),
+        )
+        .expect("write BOM-prefixed model path");
+
+        assert_eq!(
+            resolve_models_dir(root.path(), data.path(), false).expect("resolve BOM path"),
+            selected.path()
+        );
+    }
+
+    #[test]
+    fn corrupt_or_empty_models_path_falls_back_to_default() {
+        let root = tempdir().expect("install root");
+        let local = tempdir().expect("local app data");
+        let data = local.path().join("Recast/data");
+        fs::create_dir_all(&data).expect("data folder");
+        let config = data.join("models.path");
+
+        fs::write(&config, [0xff, 0xfe, 0x00]).expect("write invalid UTF-8 model path");
+        assert_eq!(
+            resolve_models_dir(root.path(), &data, false).expect("invalid UTF-8 falls back"),
+            data.join("models")
+        );
+
+        fs::write(&config, "  \r\n").expect("write empty model path");
+        assert_eq!(
+            resolve_models_dir(root.path(), &data, false).expect("empty config falls back"),
+            data.join("models")
         );
     }
 
@@ -1274,6 +1375,12 @@ mod tests {
         fs::create_dir_all(root.path().join("bin")).expect("bin directory");
         let local = tempdir().expect("local app data");
         let paths = test_runtime_paths(root.path(), local.path(), true);
+        fs::create_dir_all(&paths.data_dir).expect("portable data folder");
+        fs::write(
+            paths.data_dir.join("initial-model-picks.txt"),
+            "swappers/inswapper\nenhancers/dmdnet\n",
+        )
+        .expect("installer model picks");
         let inherited: HashMap<OsString, OsString> = [
             ("PYTHONHOME", "C:/Host/Python"),
             ("PYTHONPATH", "C:/Host/Packages"),
@@ -1310,6 +1417,20 @@ mod tests {
         assert_eq!(value("HF_HUB_OFFLINE").as_deref(), Some("1"));
         assert_eq!(value("TRANSFORMERS_OFFLINE").as_deref(), Some("1"));
         assert_eq!(value("RECAST_OFFLINE").as_deref(), Some("1"));
+        assert_eq!(
+            value("RECAST_INITIAL_MODEL_PICKS").as_deref(),
+            Some("swappers/inswapper,enhancers/dmdnet")
+        );
+        assert_eq!(
+            value("RECAST_INITIAL_MODEL_PICKS_FILE").as_deref(),
+            Some(
+                paths
+                    .data_dir
+                    .join("initial-model-picks.txt")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
         assert_eq!(
             value("RECAST_DATA").as_deref(),
             Some(paths.data_dir.to_string_lossy().as_ref())
@@ -1350,8 +1471,7 @@ mod tests {
         let root = tempdir().expect("temp root");
         let local = tempdir().expect("local app data");
         let paths = test_runtime_paths(root.path(), local.path(), true);
-        fs::write(root.path().join("allow-model-downloads.marker"), "1")
-            .expect("installer marker");
+        fs::write(root.path().join("allow-model-downloads.marker"), "1").expect("installer marker");
         let environment = build_child_environment(&paths, std::iter::empty());
         assert!(!environment.contains_key(OsStr::new("RECAST_OFFLINE")));
     }
