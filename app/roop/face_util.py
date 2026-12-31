@@ -12,7 +12,12 @@ from insightface.model_zoo.scrfd import SCRFD
 from skimage import transform as trans
 from roop.any_angle import find_faces, measure
 from roop.fast_models import open_model
-from roop.utilities import LockedSession, create_inference_session, resolve_relative_path
+from roop.utilities import (
+    LockedSession,
+    _configure_cuda_provider_options,
+    create_inference_session,
+    resolve_relative_path,
+)
 
 SCANNER_FILE = 'scrfd_34g_gnkps.onnx'
 FACE_ANALYSER = None
@@ -49,8 +54,14 @@ def get_face_analyser() -> Any:
                     root=model_path, providers=["CPUExecutionProvider"], allowed_modules=allowed_modules
                 )
             else:
+                trt_dir = os.environ.get("RECAST_TRT_PACKAGE_DIR",
+                                         resolve_relative_path("../optional/tensorrt-rtx"))
+                trt_installed = (bool(roop.globals.tensorrt_wanted)
+                                 and os.path.isfile(os.path.join(trt_dir, ".recast-setup-tensorrt.json")))
+                init_providers = (["CPUExecutionProvider"] if trt_installed
+                                  else _configure_cuda_provider_options(roop.globals.execution_providers))
                 FACE_ANALYSER = insightface.app.FaceAnalysis(
-                    name="buffalo_l", root=model_path, providers=roop.globals.execution_providers, allowed_modules=allowed_modules
+                    name="buffalo_l", root=model_path, providers=init_providers, allowed_modules=allowed_modules
                 )
             FACE_ANALYSER.prepare(
                 ctx_id=0,

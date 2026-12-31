@@ -54,6 +54,19 @@ def _worker_cuda_stream(torch_mod):
         stream = torch_mod.cuda.Stream(device=0)
         _WORKER_TLS.cuda_stream = stream
     return stream
+
+
+def _trim_cuda_cache_slack(slack_bytes=512 << 20):
+    """Release excess unallocated PyTorch CUDA cache blocks during long runs."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            reserved = torch.cuda.memory_reserved()
+            allocated = torch.cuda.memory_allocated()
+            if reserved - allocated > slack_bytes:
+                torch.cuda.empty_cache()
+    except Exception:
+        pass
 SCAN_SHARE = 0.8    # Stage 1 takes less certain hits too: missing a face costs more than a swap too many
 RENDER_DECODE_THREADS = 4  # bounded FFmpeg readers leave CPU for face workers and benchmark faster than its full-core default
 
@@ -767,6 +780,8 @@ class ProcessMgr():
             if self.worker_error is None and roop.globals.processing:
                 try:
                     parts.add(source, frame, result[1], self.num_failed_frames - failed, time)
+                    if getattr(parts, "count", 1) == 0:
+                        _trim_cuda_cache_slack()
                     if (self._active_plan is not None and self._segment_state_root is not None
                             and getattr(parts, "count", 1) == 0 and getattr(parts, "closing", None)):
                         # Parts checkpoints asynchronously at LENGTH boundaries.
