@@ -405,7 +405,8 @@ def _local_peers(process: subprocess.Popen[Any]) -> set[str]:
         processes = [parent, *parent.children(recursive=True)]
         for child in processes:
             try:
-                for connection in child.net_connections(kind="tcp"):
+                conn_fn = getattr(child, "net_connections", None) or child.connections
+                for connection in conn_fn(kind="tcp"):
                     if connection.raddr:
                         peers.add(str(connection.raddr.ip))
             except (psutil.AccessDenied, psutil.NoSuchProcess):
