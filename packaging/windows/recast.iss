@@ -67,6 +67,7 @@ var
   ModelPacksPage: TInputOptionWizardPage;
 #if IsPatch == "yes"
   PatchInstallDir: String;
+  PatchNeedsElevation: Boolean;
 #endif
 
 #if IsPatch == "yes"
@@ -74,20 +75,37 @@ function InitializeSetup(): Boolean;
 var
   ExistingVersion, ExistingInstallDir: String;
   RegistryPath: String;
+  FoundInstall: Boolean;
+  ErrorCode: Integer;
 begin
   Result := False;
   RegistryPath := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B4F43AE6-7FD5-4F59-8CA8-1D91DFF19B7E}_is1';
-  if not RegQueryStringValue(HKCU, RegistryPath, 'DisplayVersion', ExistingVersion) or
-     (ExistingVersion <> '{#PatchFromVersion}') then begin
+  FoundInstall := False;
+  PatchNeedsElevation := False;
+  if RegQueryStringValue(HKCU, RegistryPath, 'DisplayVersion', ExistingVersion) and
+     (ExistingVersion = '{#PatchFromVersion}') then begin
+    FoundInstall := RegQueryStringValue(HKCU, RegistryPath, 'InstallLocation', ExistingInstallDir);
+  end else if RegQueryStringValue(HKLM, RegistryPath, 'DisplayVersion', ExistingVersion) and
+              (ExistingVersion = '{#PatchFromVersion}') then begin
+    FoundInstall := RegQueryStringValue(HKLM, RegistryPath, 'InstallLocation', ExistingInstallDir);
+    PatchNeedsElevation := True;
+  end;
+  if not FoundInstall then begin
     MsgBox('This patch only applies to Recast {#PatchFromVersion}. Download the full installer from GitHub Releases for other versions.', mbError, MB_OK);
     exit;
   end;
-  if not RegQueryStringValue(HKCU, RegistryPath, 'InstallLocation', ExistingInstallDir) or
-     (not FileExists(AddBackslash(ExistingInstallDir) + 'Recast.exe')) then begin
+  if not FileExists(AddBackslash(ExistingInstallDir) + 'Recast.exe') then begin
     MsgBox('The Recast {#PatchFromVersion} installation folder could not be found. Download the full installer from GitHub Releases.', mbError, MB_OK);
     exit;
   end;
   PatchInstallDir := RemoveBackslashUnlessRoot(ExistingInstallDir);
+  if PatchNeedsElevation and not IsAdmin then begin
+    if not ShellExec('runas', ExpandConstant('{srcexe}'), '/PATCHELEVATED=1', '',
+                     SW_SHOWNORMAL, ewNoWait, ErrorCode) then begin
+      MsgBox('Windows could not elevate the installer for the machine-wide Recast install.', mbError, MB_OK);
+    end;
+    exit;
+  end;
   Result := True;
 end;
 #endif
@@ -144,7 +162,7 @@ begin
   WizardForm.DirEdit.Text := PatchInstallDir;
   WizardForm.DirEdit.Enabled := False;
   WizardForm.DirBrowseButton.Enabled := False;
-#endif
+#else
   ModelDirPage := CreateInputDirPage(wpSelectDir,
     'Model storage', 'Choose where Recast keeps its AI model files.',
     'This location is saved for your Windows account and kept when Recast is upgraded. Changing it during an upgrade does not move existing model files. Choose a folder outside the program folder to keep weights after uninstalling.',
@@ -162,6 +180,7 @@ begin
   ModelPacksPage.Values[0] := False;
   ModelPacksPage.Values[1] := False;
   ModelPacksPage.Values[2] := False;
+#endif
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -169,6 +188,7 @@ var
   ModelDir, ProbeFile: String;
 begin
   Result := True;
+#if IsPatch != "yes"
   if CurPageID = ModelDirPage.ID then begin
     ModelDir := Trim(ModelDirPage.Values[0]);
     if not IsAbsoluteModelPath(ModelDir) then begin
@@ -189,12 +209,14 @@ begin
     end;
     DeleteFile(ProbeFile);
   end;
+#endif
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Picks: String;
 begin
+#if IsPatch != "yes"
   if CurStep = ssPostInstall then begin
     ForceDirectories(ExpandConstant('{localappdata}\Recast\data'));
     SaveStringToFile(ExpandConstant('{localappdata}\Recast\data\models.path'), Utf8Encode(Trim(ModelDirPage.Values[0]) + #13#10), False);
@@ -212,4 +234,5 @@ begin
     if (Picks <> '') or not FileExists(ExpandConstant('{localappdata}\Recast\data\initial-model-picks.txt')) then
       SaveStringToFile(ExpandConstant('{localappdata}\Recast\data\initial-model-picks.txt'), Utf8Encode(Picks), False);
   end;
+#endif
 end;
