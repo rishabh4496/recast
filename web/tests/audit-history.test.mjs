@@ -11,7 +11,7 @@ globalThis.matchMedia = () => ({ matches: false });
 globalThis.document = { addEventListener: () => {}, hidden: false, removeEventListener: () => {} };
 
 const {
-  AuditRecord, averageMs, formatDuration, formatMilliseconds, formatPercent, formatTimestamp, frameSummary,
+  AuditRecord, auditEngineLabel, averageMs, formatDuration, formatMilliseconds, formatPercent, formatTimestamp, frameSummary,
   modelRows, newestFinished, newlyFinished, runSeconds, share, sortAudits, stageRows, targetNames, verificationOf, isTerminal,
 } = await import("../src/jobs/AuditHistory.tsx");
 
@@ -20,7 +20,7 @@ const audit = {
   targets: [{ name: "Clip A.mp4", kind: "video", start: 0, end: 300, frames: 300 }],
   frame_counts: { done: 1200, total: 1500, saved: 300 },
   models: { swapper: "hyperswap_zero", enhancer: "gpen_zero", mask: "xseg_zero" },
-  provider: "CUDA", settings: {},
+  provider: "CUDA", runtime: { engine_choice: "tensorrt", precision: "mixed", threads: 5, tensorrt_active: true }, settings: {},
   stage_wall_s: { scan: 2, prepass: 5, swap: 45, finalize: 3.5 },
   model_timings_ms: { analysis: 1200, swapper: 30000, enhancer: 6000 },
   model_calls: { analysis: 40, swapper: 1200, enhancer: 0 },
@@ -127,6 +127,12 @@ test("names and timestamps have plain fallbacks", () => {
   assert.equal(formatTimestamp(Number.NaN), "—");
 });
 
+test("audit engine labels distinguish active TensorRT from a CUDA fallback", () => {
+  assert.equal(auditEngineLabel(audit), "TensorRT RTX · mixed");
+  assert.equal(auditEngineLabel({ provider: "CUDA", runtime: { engine_choice: "tensorrt", precision: "fp16", threads: 3, tensorrt_active: false } }), "TensorRT requested · CUDA fallback");
+  assert.equal(auditEngineLabel({ provider: "CUDA", runtime: { engine_choice: "cuda", precision: "mixed", threads: 3, tensorrt_active: false } }), "CUDA");
+});
+
 test("an audit renders its outcome, targets, models, stage and model timings, checks, and download", () => {
   const html = renderToStaticMarkup(createElement(AuditRecord, { record: audit, open: true, onToggle: () => {} }));
   const text = html.replace(/<[^>]+>/g, "");
@@ -136,7 +142,8 @@ test("an audit renders its outcome, targets, models, stage and model timings, ch
   assert.match(text, /Clip A\.mp4/);
   assert.match(text, /1,200 \/ 1,500 frames · 300 saved/);
   assert.match(text, /Wall time1 min 1 s/);
-  assert.match(text, /Engine\s*CUDA/);
+  assert.match(text, /Engine\s*TensorRT RTX · mixed/);
+  assert.match(text, /Swap threads\s*5/);
   assert.match(text, /Face model\s*hyperswap_zero/);
   assert.match(text, /Detail model\s*gpen_zero/);
   assert.match(text, /Mask model\s*xseg_zero/);

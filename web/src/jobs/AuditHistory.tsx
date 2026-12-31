@@ -130,6 +130,13 @@ export function frameSummary(counts: SwapAudit["frame_counts"]): string {
 const modelName = (id: string) => (!id || id === "none" ? "Off" : id);
 export const targetNames = (record: SwapAudit) => record.targets.map((target) => target.name).join(", ") || "Swap";
 
+export function auditEngineLabel(record: Pick<SwapAudit, "provider" | "runtime">): string {
+  if (record.runtime?.engine_choice === "tensorrt") {
+    return record.runtime.tensorrt_active ? `TensorRT RTX · ${record.runtime.precision}` : "TensorRT requested · CUDA fallback";
+  }
+  return record.provider ?? "Unknown";
+}
+
 export const sortAudits = (records: readonly SwapAudit[]) => [...records].sort((a, b) => b.finished - a.finished);
 
 /** Jobs that reached a finished state since `before`, which holds the states seen last time. Null `before` means nothing is new yet. */
@@ -189,7 +196,8 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
             <div><dt>Frames</dt><dd>{frameSummary(record.frame_counts)}</dd></div>
             <div><dt>Kind</dt><dd>{KIND_LABELS[record.kind] ?? record.kind}</dd></div>
             <div><dt>{record.targets.length === 1 ? "Target" : "Targets"}</dt><dd>{names}</dd></div>
-            <div><dt>Engine</dt><dd>{record.provider ?? "Unknown"}</dd></div>
+            <div><dt>Engine</dt><dd>{auditEngineLabel(record)}</dd></div>
+            {record.runtime && <div><dt>Swap threads</dt><dd>{record.runtime.threads}</dd></div>}
             <div><dt>Face model</dt><dd>{modelName(record.models.swapper)}</dd></div>
             <div><dt>Detail model</dt><dd>{modelName(record.models.enhancer)}</dd></div>
             <div><dt>Mask model</dt><dd>{modelName(record.models.mask)}</dd></div>

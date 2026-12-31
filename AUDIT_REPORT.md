@@ -28,6 +28,7 @@ Three independent review passes covered backend behavior, frontend behavior, and
 - Made the Studio and Batch views distinguish finalization from frame work, label frame-based ETA as swap time, and keep the newest non-resumable failure visible when newer jobs exist.
 - Corrected the README’s video-stage description: prepass overlaps swapping, but the default Smart-Splice path scans the source first; final verification and saving happen after swap work.
 - Added visible start-request state and a 45-second start timeout, connection-loss and stale-update notices, confirmations before deleting clips or face sources, and backup-state resync from reconnect `hello` events. Clarified that the Studio pause control pauses the queue.
+- Captured the engine choice, precision, and thread count at engine startup in each new swap audit, together with live TensorRT fallback state. Audit History now distinguishes active TensorRT from a CUDA fallback. Settings reads the live fallback note, and TensorRT installation is blocked while the running engine is configured to use it.
 - Made Pinokio updates use fast-forward-only pulls and invalidate setup readiness before an update, with restoration of the prior marker when the pull fails.
 - Migrated normal installs to Python 3.12 while retaining Python 3.10 only for an existing installation's update step. Added a locally built CPython 3.12 InsightFace wheel, runtime-specific dependency markers, an ABI-aware TensorRT check, and a Pinokio readiness marker that requires the new runtime.
 - Made TensorRT-only setup preserve the core readiness markers and retain cached TensorRT engine plans when refreshing the optional packages. Corrected the pipeline verification harness to select reference results and videos for the requested CUDA or TensorRT engine.
@@ -48,7 +49,8 @@ Three independent review passes covered backend behavior, frontend behavior, and
 
 - Server suite on Python 3.12 after the follow-up fixes: **549 tests passed** (163.797 seconds).
 - Engine suite on Python 3.12: **229 tests passed**.
-- Web suite after the UI follow-up: **67 tests passed**; TypeScript check and production build completed.
+- Web suite after the latest audit changes: **68 tests passed**; TypeScript check and production build completed.
+- Focused API, runtime snapshot, and audit persistence checks: **34 tests passed** on the installed Python 3.10 Pinokio environment. The full Python 3.12 suites remain the separate **549 server / 229 engine** results recorded above.
 - `pip check` in the disposable Python 3.12 environment: no broken requirements.
 - CUDA/model runtime imports passed with `torch 2.13.0+cu126`, `torchvision 0.28.0+cu126`, `onnx 1.22.0`, `ml-dtypes 0.5.4`, and `numpy 1.26.4`.
 - `git diff --check` and JavaScript syntax checks for the Pinokio scripts passed.

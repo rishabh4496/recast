@@ -501,11 +501,19 @@ def create_app(engine=None, data_dir=None):
     keep = threading.RLock()  # a file cannot be deleted while an edit or read is using it
     target_users = {}
 
+    def faster_status():
+        module = sys.modules.get("roop.faster")
+        return getattr(module, "note", getattr(engine, "faster", "off"))
+
     def save_job_audit(job):
         stage_metrics = job.stages.model_metrics()
         report = dict(job.report or {})
         measured = report.get("model_timings_ms") or stage_metrics["model_timings_ms"]
         calls = report.get("model_calls") or stage_metrics["model_calls"]
+        runtime = getattr(engine, "runtime_settings", None)
+        runtime = runtime if isinstance(runtime, dict) else {}
+        engine_choice = runtime.get("engine_choice", getattr(engine, "engine_choice", "cuda"))
+        note = faster_status()
         audit_store.save({
             "id": job.id,
             "created": job.created,
@@ -520,6 +528,12 @@ def create_app(engine=None, data_dir=None):
             "models": {"swapper": job.options.swapper, "enhancer": job.options.enhancer,
                        "mask": job.options.mask},
             "provider": engine.provider,
+            "runtime": {
+                "engine_choice": engine_choice,
+                "precision": runtime.get("precision", getattr(engine, "precision", "mixed")),
+                "threads": runtime.get("threads", getattr(engine, "threads", 3)),
+                "tensorrt_active": engine_choice == "tensorrt" and note == "on",
+            },
             "settings": job.options.model_dump(mode="json"),
             "stage_wall_s": job.stages.durations(),
             "model_timings_ms": measured,
@@ -1743,9 +1757,10 @@ def create_app(engine=None, data_dir=None):
 
     def settings_info():
         faster_wanted = bool(getattr(getattr(engine, "g", None), "tensorrt_wanted", False))
-        faster_can_remove = engine.state != "starting" and engine.faster != "on" and not faster_wanted
+        note = faster_status()
+        faster_can_remove = engine.state != "starting" and note != "on" and not faster_wanted
         return {**saved.settings.model_dump(), "output_folder": str(saved.output), "faster_installed": installer.installed(),
-                "faster_busy": installer.busy(), "faster_note": engine.faster,
+                "faster_busy": installer.busy(), "faster_note": note,
                 "faster_can_remove": faster_can_remove}
 
     @app.get("/api/settings")
@@ -1770,7 +1785,7 @@ def create_app(engine=None, data_dir=None):
     def install_faster():
         if engine.state == "starting":
             raise HTTPException(409, "Wait for the engine to finish starting before installing the faster engine")
-        if engine.faster == "on":
+        if faster_status() == "on" or getattr(getattr(engine, "g", None), "tensorrt_wanted", False):
             raise HTTPException(409, "Restart Recast before changing the faster engine")
         try:
             installer.install()
@@ -1782,7 +1797,7 @@ def create_app(engine=None, data_dir=None):
     def remove_faster():
         if engine.state == "starting":
             raise HTTPException(409, "Wait for the engine to finish starting before removing the faster engine")
-        if engine.faster == "on" or getattr(getattr(engine, "g", None), "tensorrt_wanted", False):
+        if faster_status() == "on" or getattr(getattr(engine, "g", None), "tensorrt_wanted", False):
             raise HTTPException(409, "Choose CUDA and restart Recast before removing the faster engine")
         try:
             installer.remove()

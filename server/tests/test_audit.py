@@ -81,6 +81,12 @@ class AuditStoreTest(unittest.TestCase):
             self.assertEqual(saved["model_timings_ms"]["swapper"], 2800)
             self.assertEqual(saved["model_calls"]["enhancer"], 200)
 
+    def test_runtime_engine_settings_survive_audit_round_trip(self):
+        runtime = {"engine_choice": "tensorrt", "precision": "mixed", "threads": 5, "tensorrt_active": True}
+        saved = self.store.save({**self.record, "runtime": runtime})
+        self.assertEqual(saved["runtime"], runtime)
+        self.assertEqual(self.store.get(self.record["id"])["runtime"], runtime)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -176,6 +176,12 @@ export type SwapAudit = {
   frame_counts: { done: number; total: number; saved: number };
   models: { swapper: string; enhancer: string; mask: string };
   provider: string | null;
+  runtime?: {
+    engine_choice: "cuda" | "tensorrt";
+    precision: "mixed" | "fp32" | "fp16";
+    threads: number;
+    tensorrt_active: boolean;
+  };
   settings: Record<string, unknown>;
   stage_wall_s: Record<string, number>;
   model_timings_ms: Record<string, number>;

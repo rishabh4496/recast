@@ -157,6 +157,7 @@ class Engine:
         self.provider = None
         self.threads, self.keep_models = 3, True
         self.engine_choice, self.precision, self.faster = "cuda", "mixed", "off"  # the settings choice; what the faster engine did at start
+        self.runtime_settings = None  # immutable snapshot of settings used to initialize this engine
         self._cancel = threading.Event()
         self._pipeline_manager = None
         self.on_status = None
@@ -195,6 +196,11 @@ class Engine:
         self._cancel.clear()
         try:
             with self.lock:
+                self.runtime_settings = {
+                    "engine_choice": self.engine_choice,
+                    "precision": self.precision,
+                    "threads": self.threads,
+                }
                 self._start()
             self.state, self.message = "ready", "Ready"
         except Exception:
