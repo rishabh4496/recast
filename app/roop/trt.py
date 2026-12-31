@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Mapping
@@ -24,7 +25,58 @@ _BUILD_LOCKS = {}
 _BUILD_LOCKS_LOCK = threading.Lock()
 _CACHE_SAVE_LOCKS = {}
 _CACHE_SAVE_LOCKS_LOCK = threading.Lock()
+_CUDA_GRAPH_WARNED = set()
+_CUDA_GRAPH_WARN_LOCK = threading.Lock()
 _GRAPH_REWRITE_VERSION = 7
+_PINNED_CACHE_LIMIT = 32 << 20
+_PINNED_CACHE_MAX_ITEMS = 8
+
+
+def _warn_cuda_graph_once(reason):
+    with _CUDA_GRAPH_WARN_LOCK:
+        if reason in _CUDA_GRAPH_WARNED:
+            return
+        _CUDA_GRAPH_WARNED.add(reason)
+    print(f"[trt] CUDA graph support unavailable; using standard TensorRT execution: {reason}")
+
+
+def _configure_cuda_graph(runtime_config, trt, *, enabled):
+    """Opt into RTX whole-graph capture when the binding exposes its API."""
+    if not enabled or os.environ.get("RECAST_TRT_CUDA_GRAPHS", "1").strip() == "0":
+        return False
+
+    try:
+        graph_strategy = getattr(trt, "CudaGraphStrategy", None)
+        whole_graph = getattr(graph_strategy, "WHOLE_GRAPH_CAPTURE", None)
+        if whole_graph is None:
+            raise AttributeError("CudaGraphStrategy.WHOLE_GRAPH_CAPTURE is not exposed")
+
+        # Graph capture requires the non-blocking static activation allocation
+        # strategy. Older bindings use different method spellings or omit it.
+        allocation_strategy = getattr(trt, "ExecutionContextAllocationStrategy", None)
+        static_allocation = getattr(allocation_strategy, "STATIC", None)
+        allocation_setter = (getattr(runtime_config, "set_execution_context_allocation_strategy", None)
+                             or getattr(runtime_config, "setExecutionContextAllocationStrategy", None))
+        if static_allocation is not None and callable(allocation_setter):
+            result = allocation_setter(static_allocation)
+            if result is False:
+                raise RuntimeError("runtime config rejected static context allocation")
+
+        graph_setter = (getattr(runtime_config, "set_cuda_graph_strategy", None)
+                        or getattr(runtime_config, "setCudaGraphStrategy", None))
+        if callable(graph_setter):
+            result = graph_setter(whole_graph)
+            if result is False:
+                raise RuntimeError("runtime config rejected whole-graph capture")
+        else:
+            runtime_config.cuda_graph_strategy = whole_graph
+            configured = getattr(runtime_config, "cuda_graph_strategy", whole_graph)
+            if configured != whole_graph:
+                raise RuntimeError("runtime config did not retain whole-graph capture")
+        return True
+    except Exception as exc:
+        _warn_cuda_graph_once(f"{type(exc).__name__}: {exc}")
+        return False
 
 
 def _file_hash(path):
@@ -263,14 +315,23 @@ class TensorRTSession:
             if self.runtime_cache_path and self.runtime_cache_path.is_file():
                 self.runtime_cache_loaded = bool(self._runtime_cache.deserialize(self.runtime_cache_path.read_bytes()))
             self._runtime_config.set_runtime_cache(self._runtime_cache)
-            self._context = self._engine.create_execution_context(self._runtime_config)
+            profile_count = getattr(self._engine, "num_optimization_profiles", 1)
+            graph_eligible = not self._has_dynamic_input_shapes and profile_count == 1
+            self._cuda_graph_enabled = _configure_cuda_graph(
+                self._runtime_config, trt, enabled=graph_eligible,
+            )
+            self._context = self._create_execution_context()
         else:
-            self._context = self._engine.create_execution_context()
+            self._cuda_graph_enabled = False
+            self._context = self._create_execution_context()
         self.context_seconds = time.perf_counter() - context_started
         if self._context is None:
             raise RuntimeError("TensorRT could not create an execution context")
         self._stream = torch.cuda.Stream(device=0)
         self._buffer_set = {}
+        self._pinned_buffers = OrderedDict()
+        self._pinned_buffer_bytes = 0
+        self._pending_event = None
         self._inputs = [self._describe(i) for i in range(self._engine.num_io_tensors)
                         if self._engine.get_tensor_mode(self._engine.get_tensor_name(i)) == trt.TensorIOMode.INPUT]
         self._outputs = [self._describe(i) for i in range(self._engine.num_io_tensors)
@@ -287,6 +348,27 @@ class TensorRTSession:
             self._pool_workers.append(self.worker_context())
         for worker in self._pool_workers:
             self._context_pool.put(worker)
+
+    def _create_execution_context(self):
+        try:
+            context = (self._engine.create_execution_context(self._runtime_config)
+                       if self._runtime_config is not None
+                       else self._engine.create_execution_context())
+            if context is None:
+                raise RuntimeError("TensorRT could not create an execution context")
+            return context
+        except Exception as exc:
+            if not getattr(self, "_cuda_graph_enabled", False):
+                raise
+            _warn_cuda_graph_once(f"context creation rejected graph capture: {type(exc).__name__}: {exc}")
+            self._cuda_graph_enabled = False
+            standard_config = self._engine.create_runtime_config()
+            standard_config.set_runtime_cache(self._runtime_cache)
+            self._runtime_config = standard_config
+            context = self._engine.create_execution_context(standard_config)
+            if context is None:
+                raise RuntimeError("TensorRT could not create a standard execution context")
+            return context
 
     def _prepare_graph(self):
         if self.precision == "FP32":
@@ -391,12 +473,14 @@ class TensorRTSession:
         model = onnx.load(str(self._model_for_build), load_external_data=False)
         initializers = {x.name for x in model.graph.initializer}
         profiles = {}
+        self._has_dynamic_input_shapes = False
         for value in model.graph.input:
             if value.name in initializers:
                 continue
             dims = []
             for dim in value.type.tensor_type.shape.dim:
                 dims.append(dim.dim_value if dim.dim_value > 0 else None)
+            self._has_dynamic_input_shapes |= any(x is None for x in dims)
             requested = self.input_shapes.get(value.name)
             # A profile cannot widen a dimension that the ONNX graph fixed.
             if not any(x is None for x in dims):
@@ -427,6 +511,15 @@ class TensorRTSession:
         if unknown:
             raise ValueError(f"Unknown input shape names: {sorted(unknown)}")
         return profiles
+
+    @property
+    def _profiles(self):
+        """Compatibility alias retained for older callers and regression tests."""
+        return self._input_profiles
+
+    @_profiles.setter
+    def _profiles(self, value):
+        self._input_profiles = value
 
     def _build(self):
         trt = self._trt
@@ -511,6 +604,20 @@ class TensorRTSession:
 
     def run_torch(self, output_names, inputs: Mapping[str, "torch.Tensor"]):
         """Zero-host-copy CUDA entry point; inputs and outputs are torch tensors."""
+        return self._run_cuda_queued(output_names, inputs)
+
+    def run_cuda(self, output_names, inputs: Mapping[str, "torch.Tensor"], *, stream=None):
+        """Run on CUDA tensors, optionally enqueueing asynchronously on `stream`.
+
+        When a stream is supplied, inputs are ordered after the current stream
+        and outputs are ready for subsequent work enqueued on the supplied stream.
+        The execution context is synchronized before that worker is reused.
+        """
+        return self._run_cuda_queued(
+            output_names, inputs, stream=stream, synchronize=stream is None,
+        )
+
+    def _run_cuda_queued(self, output_names, inputs, *, stream=None, synchronize=True):
         owner = self._pool_owner
         with owner._pool_condition:
             if owner._closed or owner._closing:
@@ -519,7 +626,9 @@ class TensorRTSession:
         worker = None
         try:
             worker = owner._context_pool.get()
-            return worker._run_torch_exclusive(output_names, inputs)
+            return worker._run_torch_exclusive(
+                output_names, inputs, stream=stream, synchronize=synchronize,
+            )
         finally:
             if worker is not None:
                 owner._context_pool.put(worker)
@@ -527,7 +636,8 @@ class TensorRTSession:
                 owner._active_runs -= 1
                 owner._pool_condition.notify_all()
 
-    def _run_torch_exclusive(self, output_names, inputs):
+    def _run_torch_exclusive(self, output_names, inputs, *, stream=None,
+                             synchronize=True, host_inputs=None, copy_outputs_to_host=False):
         torch = self._torch
         if output_names is None or len(output_names) == 0:
             wanted = [item.name for item in self._outputs]
@@ -536,10 +646,18 @@ class TensorRTSession:
         by_name = {item.name: item for item in self._inputs}
         if set(inputs) != set(by_name):
             raise ValueError(f"Expected inputs {sorted(by_name)}, got {sorted(inputs)}")
+        output_by_name = {item.name: item for item in self._outputs}
+        unknown_outputs = set(wanted) - set(output_by_name)
+        if unknown_outputs:
+            raise ValueError(f"Unknown outputs: {sorted(unknown_outputs)}")
         device = next(iter(inputs.values())).device
         if device.type != "cuda":
             raise ValueError("run_torch expects CUDA tensors")
         with self._lock:
+            pending_event = getattr(self, "_pending_event", None)
+            if pending_event is not None:
+                pending_event.synchronize()
+                self._pending_event = None
             for name, info in by_name.items():
                 tensor = inputs[name]
                 if not tensor.is_cuda or tensor.device != device or not tensor.is_contiguous():
@@ -567,22 +685,69 @@ class TensorRTSession:
                 if not self._context.set_tensor_address(info.name, tensor.data_ptr()):
                     raise RuntimeError(f"Could not bind output {info.name}")
                 outputs[info.name] = tensor
-            # Keep tensors pinned only while the stream is in flight; release
-            # references immediately after synchronize so idle workers don't hold VRAM.
-            self._buffer_set = {"inputs": dict(inputs), "outputs": outputs}
+            host_outputs = {}
+            if copy_outputs_to_host:
+                for name, tensor in outputs.items():
+                    np_dtype = self._numpy_dtype(self._engine.get_tensor_dtype(name))
+                    host_outputs[name] = self._pinned_host_buffer(
+                        f"output:{name}", tuple(tensor.shape), np_dtype,
+                    )
+            # Retain the in-flight buffers through synchronization and let the
+            # bounded pinned cache own reusable CPU allocations between calls.
+            self._buffer_set = {
+                "inputs": dict(inputs), "outputs": outputs,
+                "host_inputs": host_inputs or {}, "host_outputs": host_outputs,
+            }
             try:
                 caller_stream = torch.cuda.current_stream(device)
-                stream = self._stream
-                stream.wait_stream(caller_stream)
-                with torch.cuda.stream(stream):
-                    if not self._context.execute_async_v3(stream.cuda_stream):
+                execution_stream = stream or self._stream
+                execution_stream.wait_stream(caller_stream)
+                with torch.cuda.stream(execution_stream):
+                    for name, host_tensor in (host_inputs or {}).items():
+                        inputs[name].copy_(host_tensor, non_blocking=True)
+                    if not self._context.execute_async_v3(execution_stream.cuda_stream):
                         raise RuntimeError("TensorRT enqueue failed")
+                    for name, host_tensor in host_outputs.items():
+                        host_tensor.copy_(outputs[name], non_blocking=True)
                     for tensor in [*inputs.values(), *outputs.values()]:
-                        tensor.record_stream(stream)
-                stream.synchronize()
+                        tensor.record_stream(execution_stream)
+                if synchronize:
+                    execution_stream.synchronize()
+                else:
+                    self._pending_event = torch.cuda.Event()
+                    self._pending_event.record(execution_stream)
+                if host_outputs:
+                    return [host_outputs[name].numpy().copy() for name in wanted]
                 return [outputs[name] for name in wanted]
             finally:
                 self._buffer_set = {}
+
+    def _pinned_host_buffer(self, name, shape, numpy_dtype):
+        """Return a bounded, worker-local pinned CPU tensor for one I/O shape."""
+        import numpy as np
+
+        shape = tuple(shape)
+        numpy_dtype = np.dtype(numpy_dtype)
+        key = (name, shape, numpy_dtype)
+        cache = self._pinned_buffers
+        cached = cache.get(key)
+        if cached is not None:
+            cache.move_to_end(key)
+            return cached
+
+        tensor = self._torch.empty(
+            shape, dtype=self._torch_dtype(numpy_dtype), device="cpu", pin_memory=True,
+        )
+        size = tensor.numel() * tensor.element_size()
+        if size > _PINNED_CACHE_LIMIT:
+            return tensor
+        while cache and (len(cache) >= _PINNED_CACHE_MAX_ITEMS
+                         or self._pinned_buffer_bytes + size > _PINNED_CACHE_LIMIT):
+            _, removed = cache.popitem(last=False)
+            self._pinned_buffer_bytes -= removed.numel() * removed.element_size()
+        cache[key] = tensor
+        self._pinned_buffer_bytes += size
+        return tensor
 
     def save_runtime_cache(self):
         """Persist TensorRT-RTX's JIT cache after a completed inference."""
@@ -605,29 +770,55 @@ class TensorRTSession:
         return True
 
     def run(self, output_names, input_feed):
+        owner = self._pool_owner
+        with owner._pool_condition:
+            if owner._closed or owner._closing:
+                raise RuntimeError("TensorRT session is closed")
+            owner._active_runs += 1
+        worker = None
+        try:
+            worker = owner._context_pool.get()
+            return worker._run_numpy_exclusive(output_names, input_feed)
+        finally:
+            if worker is not None:
+                owner._context_pool.put(worker)
+            with owner._pool_condition:
+                owner._active_runs -= 1
+                owner._pool_condition.notify_all()
+
+    def _run_numpy_exclusive(self, output_names, input_feed):
         import numpy as np
+
         torch = self._torch
-        torch_inputs = {}
         by_name = {item.name: item for item in self._inputs}
         if set(input_feed) != set(by_name):
             raise ValueError(f"Expected inputs {sorted(by_name)}, got {sorted(input_feed)}")
-        for name, info in by_name.items():
-            value = np.asarray(input_feed[name])
-            dtype = self._torch_dtype(self._numpy_dtype(self._engine.get_tensor_dtype(name)))
-            torch_inputs[name] = torch.as_tensor(np.ascontiguousarray(value), dtype=dtype, device="cuda")
-        return [tensor.cpu().numpy() for tensor in self.run_torch(output_names, torch_inputs)]
+        torch_inputs, host_inputs = {}, {}
+        for name in by_name:
+            numpy_dtype = self._numpy_dtype(self._engine.get_tensor_dtype(name))
+            value = np.ascontiguousarray(np.asarray(input_feed[name], dtype=numpy_dtype))
+            host = self._pinned_host_buffer(f"input:{name}", value.shape, numpy_dtype)
+            host.copy_(torch.from_numpy(value))
+            host_inputs[name] = host
+            torch_inputs[name] = torch.empty(
+                value.shape, dtype=self._torch_dtype(numpy_dtype), device="cuda",
+            )
+        return self._run_torch_exclusive(
+            output_names, torch_inputs, synchronize=True, host_inputs=host_inputs,
+            copy_outputs_to_host=True,
+        )
 
     def worker_context(self):
         """Return a session with a separate execution context over the same engine."""
         worker = object.__new__(TensorRTSession)
         worker.__dict__ = self.__dict__.copy()
         worker._lock = threading.Lock()
-        worker._context = (self._engine.create_execution_context(self._runtime_config)
-                           if self._runtime_config is not None else self._engine.create_execution_context())
-        if worker._context is None:
-            raise RuntimeError("TensorRT could not create a worker execution context")
+        worker._context = worker._create_execution_context()
         worker._stream = self._torch.cuda.Stream(device=0)
         worker._buffer_set = {}
+        worker._pinned_buffers = OrderedDict()
+        worker._pinned_buffer_bytes = 0
+        worker._pending_event = None
         worker._pool_owner = getattr(self, "_pool_owner", self)
         return worker
 
@@ -651,6 +842,10 @@ class TensorRTSession:
         workers = list(self._pool_workers)
         for worker in workers:
             with worker._lock:
+                pending_event = getattr(worker, "_pending_event", None)
+                if pending_event is not None:
+                    pending_event.synchronize()
+                    worker._pending_event = None
                 worker._stream.synchronize()
         while True:
             try:
@@ -660,6 +855,8 @@ class TensorRTSession:
         self._pool_workers.clear()
         for worker in workers:
             worker._buffer_set.clear()
+            getattr(worker, "_pinned_buffers", {}).clear()
+            worker._pinned_buffer_bytes = 0
             worker._context = None
             worker._stream = None
         with self._pool_condition:

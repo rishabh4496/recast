@@ -34,9 +34,10 @@ def session(model_path, providers, make_plain, folder):
         from roop.trt import TensorRTSession  # Luna's native session; imported only here
         precision = ("FP32" if model_name.startswith("inswapper_128")
                      else getattr(roop.globals, "tensorrt_precision", "MIXED"))
+        pool_size = _pool_size(model_name)
         fast = TensorRTSession(model_path, precision=precision, package_dir=package_dir,
                                cache_dir=os.path.join(package_dir, "cache"), runtime_module=runtime_module,
-                               input_shapes=_input_shapes(model_path))
+                               input_shapes=_input_shapes(model_path), pool_size=pool_size)
     except Exception as exc:
         note = f"could not start: {exc}"
         print(f"[faster] {os.path.basename(model_path)} stays on CUDA: {exc!r}")
@@ -45,6 +46,24 @@ def session(model_path, providers, make_plain, folder):
         sys.path[:] = saved  # trt.py puts the folder first on sys.path; its packages must not shadow the app's
     note = "on"
     return _Fallback(fast, make_plain)
+
+
+def _pool_size(model_name):
+    """Scale context count with worker threads while keeping large models light."""
+    heavy_model = (model_name.startswith("gpen-bfr-1024")
+                   or "gfpgan" in model_name or "restoreformer" in model_name)
+    try:
+        threads = int(getattr(roop.globals, "execution_threads", 3))
+    except (TypeError, ValueError):
+        threads = 3
+    default = 2 if heavy_model else max(2, min(4, threads))
+    override = os.environ.get("RECAST_TRT_POOL_SIZE")
+    if override is None:
+        return default
+    try:
+        return max(1, min(4, int(override)))
+    except (TypeError, ValueError):
+        return default
 
 
 def _profile(minimum, optimum, maximum):
@@ -167,6 +186,47 @@ class _Fallback:
                 raise
             except Exception as exc:
                 self._fallback(fast, exc, "torch run")
+                raise
+
+    def run_cuda(self, output_names, inputs, *, stream=None):
+        fast = self.fast
+        if fast is None:
+            raise RuntimeError("TensorRT CUDA path is unavailable")
+        runner = getattr(fast, "run_cuda", None)
+        has_run_cuda = callable(runner)
+        if not has_run_cuda:
+            if stream is not None:
+                raise RuntimeError("TensorRT session does not accept a caller CUDA stream")
+            runner = getattr(fast, "run_torch", None)
+        if not callable(runner):
+            raise RuntimeError("TensorRT CUDA path is unavailable")
+        if self.supports_concurrent_runs:
+            try:
+                if has_run_cuda:
+                    return runner(output_names, inputs, stream=stream)
+                return runner(output_names, inputs)
+            except ValueError:
+                raise
+            except Exception as exc:
+                self._fallback(fast, exc, "CUDA run")
+                raise
+        with self.lock:
+            fast = self.fast
+            if fast is None:
+                raise RuntimeError("TensorRT CUDA path is unavailable")
+            runner = getattr(fast, "run_cuda", None)
+            if callable(runner):
+                call = lambda: runner(output_names, inputs, stream=stream)
+            elif stream is None and callable(getattr(fast, "run_torch", None)):
+                call = lambda: fast.run_torch(output_names, inputs)
+            else:
+                raise RuntimeError("TensorRT CUDA path is unavailable")
+            try:
+                return call()
+            except ValueError:
+                raise
+            except Exception as exc:
+                self._fallback(fast, exc, "CUDA run")
                 raise
 
     def run_with_iobinding(self, binding, run_options=None):
