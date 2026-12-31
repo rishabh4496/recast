@@ -24,6 +24,84 @@ const { api, ApiError, listen } = await import("../src/api/client.ts");
 const { expressionArrowIndex } = await import("../src/controls/Expression.tsx");
 const { handleModalKeyDown, trapTabWithin } = await import("../src/phone/modalFocus.ts");
 const { validStrokePoints, validStrokeSize } = await import("../src/paint/strokes.ts");
+const { finalizingStatus, isFinalizingJob, isJobStale, newestUnfinishedFailure } = await import("../src/jobs/job-status.ts");
+const { backupFromEvent } = await import("../src/settings/backup-events.ts");
+
+function job(overrides = {}) {
+  return {
+    id: "job", state: "running", message: "Swapping", done: 8, total: 10, progress: 0.8,
+    fps: 4, elapsed: 3, seconds_left: 0.5, targets: [], results: [], created: 1,
+    items: [], batch: null, kind: "swap", can_resume: false, kept: 0, can_cancel: true,
+    preview_frames: 0, partial_result: null, stages: null, stage: "swap", report: null,
+    ...overrides,
+  };
+}
+
+test("finalizing jobs suppress frame-based ETA and preview state", () => {
+  assert.equal(isFinalizingJob(job()), false);
+  assert.equal(isFinalizingJob(job({ stage: "finalize", can_cancel: false })), true);
+  assert.equal(isFinalizingJob(job({ done: 10, progress: 1 })), true);
+  assert.equal(finalizingStatus(job({ message: "Verifying the result", stage: "finalize" })), "Verifying the result");
+  assert.equal(finalizingStatus(job({ message: "Swapping", stage: "finalize" })), "Checking and saving the result");
+});
+
+test("a newer queued job does not hide the latest non-resumable failure", () => {
+  const failed = job({ id: "failed", state: "error", message: "Could not save output", created: 1 });
+  const newer = job({ id: "newer", state: "queued", created: 2 });
+  assert.equal(newestUnfinishedFailure([failed, newer]), failed);
+});
+
+test("a running job becomes stale only after two minutes without an update", () => {
+  assert.equal(isJobStale(100, 120_099), false);
+  assert.equal(isJobStale(100, 120_100), true);
+});
+
+test("starting a swap is visible until the server accepts it", async () => {
+  const priorStart = api.startJobs;
+  const prior = useStore.getState();
+  let complete;
+  api.startJobs = () => new Promise((resolve) => { complete = resolve; });
+  useStore.setState({
+    starting: false, playing: false,
+    sources: [{ id: "pending-start-face" }],
+    targets: [{ id: "pending-start-target" }],
+    shared: { options: { mode: "first" }, sourceId: "pending-start-face" },
+    setups: {}, trims: { "pending-start-target": [0, 1] }, jobs: [],
+  });
+  try {
+    const pending = useStore.getState().startBatch(["pending-start-target"]);
+    assert.equal(useStore.getState().starting, true);
+    assert.equal(typeof complete, "function");
+    complete([]);
+    assert.equal(await pending, true);
+    assert.equal(useStore.getState().starting, false);
+  } finally {
+    api.startJobs = priorStart;
+    useStore.setState({
+      starting: prior.starting, playing: prior.playing,
+      sources: prior.sources, targets: prior.targets, shared: prior.shared,
+      setups: prior.setups, trims: prior.trims, jobs: prior.jobs,
+    });
+  }
+});
+
+test("a timed out start request tells the user to check the queue before retrying", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new DOMException("request timed out", "TimeoutError"); };
+  try {
+    await assert.rejects(api.startJobs([]), /Check the queue before trying again/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a reconnect hello restores the current backup state", () => {
+  const backup = { id: "backup", kind: "make", state: "making" };
+  assert.equal(backupFromEvent({ type: "backup", backup }), backup);
+  assert.equal(backupFromEvent({ type: "hello", engine: {}, jobs: [], queue: {}, edits: [], backup }), backup);
+  assert.equal(backupFromEvent({ type: "hello", engine: {}, jobs: [], queue: {}, edits: [], backup: null }), null);
+  assert.equal(backupFromEvent({ type: "hello", engine: {}, jobs: [], queue: {}, edits: [] }), undefined);
+});
 
 test("preview leaves missing swap timing unknown", async () => {
   const originalFetch = globalThis.fetch;

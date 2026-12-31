@@ -3,6 +3,7 @@ import { api, backupFileUrl, listen } from "../api/client";
 import type { BackupCheck, BackupDamage, BackupJob, BackupPart, BackupResult, BackupState, BackupSummary } from "../api/types";
 import { useStore } from "../store";
 import { Button, Segmented } from "../ui/ui";
+import { backupFromEvent } from "./backup-events";
 import { errorText, formatBytes } from "./format";
 import "./backup.css";
 
@@ -106,10 +107,10 @@ export function BackupSection() {
     let alive = true;
     api.currentBackup().then((current) => { if (alive && current) setJob(current); }, () => undefined);
     const stop = listen((event) => {
-      if (event.type !== "backup") return;
-      const { backup } = event;
+      const backup = backupFromEvent(event);
+      if (backup === undefined) return;
       setJob(backup);
-      if (backup.state === "ready" && downloaded.current !== backup.id) {
+      if (backup?.state === "ready" && downloaded.current !== backup.id) {
         downloaded.current = backup.id;
         const made = Date.now();
         try { localStorage.setItem(LAST_KEY, String(made)); } catch { /* private windows may deny storage */ }

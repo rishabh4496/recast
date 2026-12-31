@@ -1,7 +1,7 @@
 # Recast repository audit
 
 **Audit date:** 2026-12-31
-**Revision audited:** follow-up changes based on `master` at `1abe704`
+**Revision audited:** `master` at `528086e` plus the UI fixes listed below
 **Result:** implemented and verified fixes across the backend, swap engine, model setup, React client, and Pinokio scripts. This is a broad engineering audit, not a proof that every possible input, control, device, or media file is bug-free.
 
 ## Scope
@@ -25,6 +25,8 @@ Three independent review passes covered backend behavior, frontend behavior, and
 - Pinned mutable Hugging Face model URLs to revisions and added SHA-256 verification for the supported downloads. Changed local PyTorch checkpoint loads to `weights_only=True`.
 - Updated the CUDA dependency pair to PyTorch 2.13.0 / torchvision 0.28.0 with CUDA 12.6, checked the exact installed build, pinned ONNX 1.22.0, and constrained `ml-dtypes` to preserve the engine’s NumPy 1.x stack.
 - Validated persisted paint strokes before use and improved keyboard focus containment and dismissal for phone dialogs and the result viewer.
+- Made the Studio and Batch views distinguish finalization from frame work, suppress the frame-based ETA once the frames are done, and keep the newest non-resumable failure visible when newer jobs exist.
+- Added visible start-request state and a 45-second start timeout, connection-loss and stale-update notices, confirmations before deleting clips or face sources, and backup-state resync from reconnect `hello` events. Clarified that the Studio pause control pauses the queue.
 - Made Pinokio updates use fast-forward-only pulls and invalidate setup readiness before an update, with restoration of the prior marker when the pull fails.
 - Migrated normal installs to Python 3.12 while retaining Python 3.10 only for an existing installation's update step. Added a locally built CPython 3.12 InsightFace wheel, runtime-specific dependency markers, an ABI-aware TensorRT check, and a Pinokio readiness marker that requires the new runtime.
 - Made TensorRT-only setup preserve the core readiness markers and retain cached TensorRT engine plans when refreshing the optional packages. Corrected the pipeline verification harness to select reference results and videos for the requested CUDA or TensorRT engine.
@@ -45,12 +47,13 @@ Three independent review passes covered backend behavior, frontend behavior, and
 
 - Server suite on Python 3.12 after the follow-up fixes: **549 tests passed** (163.797 seconds).
 - Engine suite on Python 3.12: **229 tests passed**.
-- Web suite: **60 tests passed**; TypeScript check and production build completed.
+- Web suite after the UI follow-up: **66 tests passed**; TypeScript check and production build completed.
 - `pip check` in the disposable Python 3.12 environment: no broken requirements.
 - CUDA/model runtime imports passed with `torch 2.13.0+cu126`, `torchvision 0.28.0+cu126`, `onnx 1.22.0`, `ml-dtypes 0.5.4`, and `numpy 1.26.4`.
 - `git diff --check` and JavaScript syntax checks for the Pinokio scripts passed.
 - `npm audit`: zero known web dependency vulnerabilities.
-- Browser check: the current React Studio and Settings pages rendered against the already-installed Pinokio backend. The pages showed no browser console or network errors during the check.
+- An earlier browser check rendered Studio and Settings against the already-installed Pinokio backend and reported no console or network errors. That backend was older than the audited source and did not exercise these latest UI changes.
+- A follow-up attempt to open the local Pinokio UI at port 8601 returned `ERR_EMPTY_RESPONSE` in both the shared preview and Playwright browsers. No visual screenshot of the latest UI changes was obtained.
 
 ## Remaining risks and limits
 
@@ -58,5 +61,6 @@ Three independent review passes covered backend behavior, frontend behavior, and
 - A short benchmark measured roughly **24.2–24.9 frames/second** on this machine; straight-line extrapolation to 55,348 frames is about **37–38 minutes**. This is not an end-to-end guarantee and does not reproduce the user’s reported 67-minute run. Scan/pre-pass, model startup, encode/finalize, output verification, and disk publication can add time. The installed Pinokio backend was older than the audited source and did not expose the audit timing endpoint, so the exact stage breakdown for that historical run could not be recovered.
 - The live UI check used the installed older backend because the current source backend was not running. It verifies current frontend rendering, but not a current-source, real-media, full-pipeline integration run. A 50,000-frame GPU job was not started: the existing Pinokio process was already using the GPU, and starting another heavy job would interfere with it.
 - The visual pass checked the Studio and Settings pages. It was not an exhaustive automated click-through of every control or a cross-device accessibility certification.
+- The desktop unauthorized WebSocket close path still has no dedicated recovery screen; the review found this is limited to the non-local-origin authorization case. Cancel and pause actions also do not yet have their own visible in-flight states.
 
 The CUDA wheel pair follows the [official PyTorch 2.13.0 installation matrix](https://pytorch.org/get-started/previous-versions/).

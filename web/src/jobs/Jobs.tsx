@@ -3,6 +3,7 @@ import { jobPreviewUrl, resultUrl } from "../api/client";
 import type { Job, Result, Target } from "../api/types";
 import { currentSelection, type Trim, useJobProgress, useStore, useTarget } from "../store";
 import { Button, Panel } from "../ui/ui";
+import { finalizingStatus, isFinalizingJob, newestUnfinishedFailure, useJobStale } from "./job-status";
 import { AuditHistory } from "./AuditHistory";
 import { StageReportSummary, StageSteps } from "./StageSteps";
 import "./jobs.css";
@@ -62,35 +63,36 @@ function Launch() {
   const trim = useStore((s) => (s.targetId ? s.trims[s.targetId] : undefined));
   const target = useTarget();
   const running = useStore((s) => s.jobs.some((job) => job.state === "running"));
+  const starting = useStore((s) => s.starting);
   const startJob = useStore((s) => s.startJob);
   const startDraft = useStore((s) => s.startDraft);
 
-  const canStart = ready && missing === null;
+  const canStart = ready && missing === null && !starting;
   const facts = useMemo(
     () => (target?.kind === "video" && target.fps > 0 && trim ? describeTrim(target, trim) : null),
     [target, trim],
   );
   const label = target?.kind === "video" ? "Swap this video" : target?.kind === "image" ? "Swap this photo" : "Start the swap";
-  const hint = missing ?? (running ? "Starts after this one" : facts ?? "Ready when you are");
+  const hint = starting ? "Starting your swap…" : missing ?? (running ? "Starts after this one" : facts ?? "Ready when you are");
 
   return (
     <div className={`job-launch-block${running ? " is-running" : ""}`}>
       <div className="job-launch-row">
         <Button look="solid" emoji="🚀" className="job-launch" disabled={!canStart} aria-describedby="job-launch-hint"
           onClick={() => void startJob("current")}>
-          {running ? "Queue another" : label}
+          {starting ? "Starting…" : running ? "Queue another" : label}
         </Button>
         {target?.kind === "video" && (
           <Button className="job-draft" emoji="⚡" disabled={!canStart} aria-describedby="job-launch-hint"
             title="Half the size, no enhancer, much faster. Good for checking who gets which face."
             aria-label="Quick draft. Half the size, no enhancer, much faster. Good for checking who gets which face."
             onClick={() => void startDraft()}>
-            Quick draft
+            {starting ? "Starting…" : "Quick draft"}
           </Button>
         )}
         {targetCount > 1 && (
           <Button emoji="🧺" disabled={!canStart} aria-describedby="job-launch-hint" onClick={() => void startJob("all")}>
-            Swap all {targetCount}
+            {starting ? "Starting…" : `Swap all ${targetCount}`}
           </Button>
         )}
       </div>
@@ -110,6 +112,8 @@ function describeTrim(target: Target, [start, end]: Trim) {
 function Running() {
   const jobId = useStore((s) => s.jobs.find((job) => job.state === "running")?.id ?? null);
   const job = useJobProgress(jobId);
+  const stale = useJobStale(job);
+  const connected = useStore((s) => s.connected);
   const targets = useStore((s) => s.targets);
   const cancelJob = useStore((s) => s.cancelJob);
   const setPaused = useStore((s) => s.setPaused);
@@ -118,14 +122,15 @@ function Running() {
   const progress = Math.min(1, Math.max(0, job.progress));
   const percent = Math.round(progress * 100);
   const photos = arePhotos(job, targets);
-  const finalizing = job.message === "Putting the partial video together";
+  const finalizing = isFinalizingJob(job);
   const stopping = job.message === "Stopping" || finalizing;
-  const status = !job.message || job.message === "Swapping" ? timeLeft(job.seconds_left) : job.message;
+  const status = finalizing ? finalizingStatus(job)
+    : !job.message || job.message === "Swapping" ? timeLeft(job.seconds_left) : job.message;
   return (
     <section className="job-running" aria-label="Swap in progress">
       <div className="job-running-top">
-        <h3>Swap in progress <span aria-hidden>🪄</span> {jobMark(job)}</h3>
-        <p className="job-percent">{percent}%</p>
+        <h3>{finalizing ? "Finishing your swap" : "Swap in progress"} <span aria-hidden>🪄</span> {jobMark(job)}</h3>
+        <p className="job-percent">{finalizing ? "Finishing…" : `${percent}%`}</p>
       </div>
       <div className="job-bar" role="progressbar" aria-label="Swap progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
         <span className="job-bar-fill" style={{ "--progress": progress } as CSSProperties} />
@@ -138,11 +143,16 @@ function Running() {
       <div className="job-running-foot">
         <span className="job-status">{status}</span>
         <Button look="soft" emoji="⏹️" disabled={stopping || job.can_cancel === false} onClick={() => void cancelJob(job.id)}>
-          {finalizing ? "Saving partial…" : stopping ? "Stopping" : job.can_cancel === false ? "Finishing…" : photos ? "Cancel" : "Stop"}
+          {finalizing && job.message === "Putting the partial video together" ? "Saving partial…" : stopping ? "Finishing…" : job.can_cancel === false ? "Finishing…" : photos ? "Cancel" : "Stop"}
         </Button>
       </div>
+      {!connected ? (
+        <p className="job-stale is-offline" role="status">Connection to Recast was lost. This is the last reported progress; the job may still be running in Pinokio.</p>
+      ) : stale ? (
+        <p className="job-stale" role="status">No job update has arrived for two minutes. Model loading or finalization can take longer; check Pinokio before stopping it.</p>
+      ) : null}
       {!photos && <Button look="ghost" onClick={() => void setPaused(true, true)} disabled={stopping || job.can_cancel === false}
-        title={job.can_cancel === false ? "The running clip is finishing, so it cannot be stopped now." : undefined}>Pause now</Button>}
+        title={job.can_cancel === false ? "The running clip is finishing, so it cannot be stopped now." : "Stops this clip and pauses the queue. It can continue later from its saved frames."}>Pause queue now</Button>}
       <JobPreview job={job} />
     </section>
   );
@@ -159,11 +169,6 @@ function Finalizing() {
     </section>
   );
 }
-
-const FINALIZE_MESSAGES = new Set(["Putting the partial video together", "Finishing the result", "Putting it together"]);
-/** True once the result is being assembled or finished. The preview must be closed by then, before the server moves the file. */
-const isFinalizingJob = (job: Job) =>
-  job.state === "done" || job.stage === "finalize" || job.can_cancel === false || FINALIZE_MESSAGES.has(job.message) || (job.total > 0 && job.done >= job.total);
 
 /** Checkpoint preview. Loads only when the user asks, so a long swap does not re-mux a multi-GB file on every tick. */
 function JobPreview({ job }: { job: Job }) {
@@ -323,11 +328,8 @@ function UnfinishedRow({ job }: { job: Job }) {
 /** Shows the newest job only when it failed and is not already listed as unfinished. */
 function Failure() {
   const jobs = useStore((s) => s.jobs);
-  const latest = useMemo(
-    () => jobs.reduce<Job | null>((newest, job) => (!newest || job.created > newest.created ? job : newest), null),
-    [jobs],
-  );
-  if (latest?.state !== "error" || isResumable(latest)) return null;
+  const latest = useMemo(() => newestUnfinishedFailure(jobs), [jobs]);
+  if (!latest) return null;
 
   return (
     <section className="job-alert">

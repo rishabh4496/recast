@@ -5,6 +5,7 @@ import { useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
 import { isVideoFileName } from "../convert/helpers";
 import { StageReportSummary, StageSteps } from "../jobs/StageSteps";
+import { finalizingStatus, isFinalizingJob, useJobStale } from "../jobs/job-status";
 import { Overnight } from "./Overnight";
 
 const JOB_DRAG = "application/x-recast-batch-job";
@@ -21,6 +22,7 @@ function unfinishedReason(job: Job) {
 export function Queue() {
   const jobs = useStore((s) => s.jobs);
   const queue = useStore((s) => s.queue);
+  const connected = useStore((s) => s.connected);
   const moveJob = useStore((s) => s.moveJob);
   const setPaused = useStore((s) => s.setPaused);
   const forgetJob = useStore((s) => s.forgetJob);
@@ -44,6 +46,7 @@ export function Queue() {
     return [...groups.entries()].sort(([, a], [, b]) => (turn(a) === turn(b) ? b.created - a.created : turn(a) - turn(b)));
   }, [jobs, waitingPosition]);
   const running = useMemo(() => jobs.find((job) => job.state === "running") ?? null, [jobs]);
+  const stale = useJobStale(running);
   const activeKey = running ? groupKey(running) : queued[0] ? groupKey(queued[0]) : null;
   const activeGroup = activeKey ? grouped.find(([key]) => key === activeKey)?.[1] ?? null : null;
   const doneCount = jobs.filter((job) => job.state === "done").length;
@@ -53,7 +56,8 @@ export function Queue() {
   const doneFrames = activeGroup?.jobs.reduce((sum, job) =>
     sum + (job.state === "done" ? job.total : job.state === "running" ? job.total * job.progress : (job.state === "queued" || isResumable(job)) ? job.kept : 0), 0) ?? 0;
   const progress = totalFrames ? Math.min(1, doneFrames / totalFrames) : 0;
-  const eta = running ? running.seconds_left : null;
+  const finalizing = running ? isFinalizingJob(running) : false;
+  const eta = running && !finalizing ? running.seconds_left : null;
   const waitingFrames = activeGroup?.jobs.filter((job) => job.state === "queued").reduce((sum, job) => sum + Math.max(0, job.total - job.kept), 0) ?? 0;
   const etaSeconds = eta === null ? null : eta + (running?.fps ? waitingFrames / running.fps : 0);
   const pauseAfter = () => void setPaused(true);
@@ -91,12 +95,17 @@ export function Queue() {
       </header>
       {!queue.paused && running && <p className="bat-pause-help">After this clip: the running clip finishes first. Now: it stops at once, keeps its finished frames and goes on later.</p>}
       {queue.paused && <p className="bat-pause-note" role="status">{pauseNote}</p>}
+      {running && !connected ? (
+        <p className="bat-job-stale is-offline" role="status">Connection to Recast was lost. This is the last reported progress; the job may still be running in Pinokio.</p>
+      ) : running && stale ? (
+        <p className="bat-job-stale" role="status">No job update has arrived for two minutes. Model loading or finalization can take longer; check Pinokio before stopping it.</p>
+      ) : null}
       <Overnight />
       {activeGroup && (
         <section className="bat-batch-progress" aria-label="Running batch progress">
           <div className="bat-batch-progress-top">
             <strong>{activeGroup.title}</strong>
-            <span>{Math.round(progress * 100)}% · {timeLeft(etaSeconds, Boolean(waitingFrames))}</span>
+            <span>{Math.round(progress * 100)}% · {finalizing && running ? finalizingStatus(running) : timeLeft(etaSeconds, Boolean(waitingFrames))}</span>
           </div>
           <div className="bat-progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}>
             <span style={{ width: `${progress * 100}%` }} />
@@ -150,10 +159,10 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
 
   const resumable = isResumable(job);
   const percent = keptPercent(job);
-  const finalizing = job.message === "Putting the partial video together";
+  const finalizing = job.state === "running" && isFinalizingJob(job);
   const name = job.items[0]?.name ?? (job.targets.join(", ") || "Clip");
   const paused = job.state === "queued" && job.message === "Paused";
-  const stateLabel = finalizing ? "Saving partial video"
+  const stateLabel = finalizing ? job.message === "Putting the partial video together" ? "Saving partial video" : "Finalizing"
     : resumable
     ? `Stopped at ${percent}%`
     : paused ? "Paused"
@@ -197,7 +206,7 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
               <span style={{ width: `${Math.min(100, Math.max(0, job.progress * 100))}%` }} />
             </div>
             <StageSteps stages={job.stages} current={job.stage} />
-            <p className="bat-job-meta">{finalizing ? job.message : `${Math.round(job.progress * 100)}% · ${job.done.toLocaleString()} of ${job.total.toLocaleString()} ${unit}${job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}`}</p>
+            <p className="bat-job-meta">{finalizing ? finalizingStatus(job) : `${Math.round(job.progress * 100)}% · ${job.done.toLocaleString()} of ${job.total.toLocaleString()} ${unit}${job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}`}</p>
           </>
         ) : job.state === "queued" ? (
           <p className="bat-job-meta">{paused && "Paused · "}{job.kept > 0
@@ -233,7 +242,7 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
             <Button look="ghost" emoji="⏹️" onClick={() => void cancelJob(job.id)}>Cancel</Button>
           </>}
           {job.state === "running" && <Button look="ghost" emoji="⏹️" disabled={finalizing || job.can_cancel === false} onClick={() => void cancelJob(job.id)}>
-            {finalizing ? "Saving partial…" : job.can_cancel === false ? "Finishing…" : "Cancel clip"}
+            {finalizing && job.message === "Putting the partial video together" ? "Saving partial…" : job.can_cancel === false ? "Finishing…" : "Cancel clip"}
           </Button>}
           {resumable && <>
             <Button look="solid" emoji="▶️" onClick={() => void resumeJob(job.id)}>Carry on</Button>
@@ -263,10 +272,6 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
     </li>
   );
 }
-
-const FINALIZE_MESSAGES = new Set(["Putting the partial video together", "Finishing the result", "Putting it together"]);
-const isFinalizingJob = (job: Job) =>
-  job.state === "done" || job.stage === "finalize" || job.can_cancel === false || FINALIZE_MESSAGES.has(job.message) || (job.total > 0 && job.done >= job.total);
 
 function BatchJobPreview({ job }: { job: Job }) {
   const [loaded, setLoaded] = useState<{ jobId: string; version: number } | null>(null);

@@ -73,7 +73,7 @@ type State = {
   phonesChanged: number; // counts up when something about the phones is new
   jobs: Job[]; results: Result[]; viewing: string | null; // result shown on the stage instead of the target
   converts: ConvertJob[]; convertSource: { kind: "target" | "result"; id: string } | null;
-  uploading: "sources" | "targets" | null; findingFaces: boolean;
+  uploading: "sources" | "targets" | null; findingFaces: boolean; starting: boolean;
   themeId: ThemeId; calm: boolean; // calm: little or no motion
   toasts: Toast[];
 };
@@ -768,7 +768,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     options: null, shared: null, setups: {}, skipped: {},
     presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio",
     prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, scrubbing: false, preview: NO_PREVIEW,
-    night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, converts: [], convertSource: null, uploading: null, findingFaces: false,
+    night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, converts: [], convertSource: null, uploading: null, findingFaces: false, starting: false,
     themeId: themes.some((t) => t.id === savedTheme) ? savedTheme : themes[0].id,
     calm: saved("calm", matchMedia("(prefers-reduced-motion: reduce)").matches),
     toasts: [],
@@ -1302,11 +1302,12 @@ export const useStore = create<State & Actions>()((set, get) => {
       // Leave it out of the key so the second click still matches the first submission.
       const key = JSON.stringify([name?.trim() || null, Boolean(draft), jobs.map(({ batch: _batch, ...job }) => job)]);
       return oncePerClick(`start:${key}`, async () => {
-        set({ playing: false });
+        set({ playing: false, starting: true });
         try {
           (await api.startJobs(jobs)).forEach((job) => updateJob(job, true));
           return true;
         } catch (error) { fail(error); return false; }
+        finally { set({ starting: false }); }
       });
     },
     async startJob(scope) {

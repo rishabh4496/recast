@@ -36,6 +36,8 @@
 .lib-card-meta { font-size: 12px; line-height: 1.3; color: var(--ink-2); }
 .lib-card-tools { display: flex; justify-content: space-between; }
 .lib-card .lib-tool { flex: 1 1 0; min-width: 0; padding: 0; font-size: 14px; } .lib-card .lib-tool .word { letter-spacing: -0.03em; }
+.lib-card-remove-confirm, .lib-remove-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; padding: 4px 6px; border: 1px solid var(--bad); border-radius: var(--radius-s); color: var(--ink); font-size: 11px; }
+.lib-card-remove-confirm .btn, .lib-remove-confirm .btn { min-height: 27px; padding-inline: 6px; font-size: 11px; }
 .lib-num {
   position: absolute; top: -9px; left: -7px; z-index: 2; display: grid; place-items: center; width: 24px; height: 24px;
   border-radius: 50%; background: var(--accent); color: var(--accent-ink); font: 700 12px/1 var(--font-mono);

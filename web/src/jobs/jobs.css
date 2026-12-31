@@ -40,6 +40,8 @@
 .job-running { display: grid; gap: 7px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); }
 .job-finalizing { display: grid; gap: 5px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: var(--radius-s); background: color-mix(in srgb, var(--accent) 9%, var(--raise)); }
 .job-finalizing p { color: var(--ink-2); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.job-stale { padding: 8px 10px; border-left: 2px solid var(--hot); border-radius: var(--radius-s); background: color-mix(in srgb, var(--hot) 12%, var(--raise)); color: var(--ink-2); font-size: 12px; line-height: 1.4; }
+.job-stale.is-offline { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, var(--raise)); }
 .job-running-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 8px; }
 .job-running-top h3 { white-space: nowrap; }
 .job-percent { font: 600 26px/1 var(--font-display); font-variant-numeric: tabular-nums; }

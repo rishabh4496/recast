@@ -148,6 +148,7 @@ type FaceCardProps = {
 };
 
 function FaceCard({ source, index, count, selected, numbered, links, showLinks, over, onPick, onMove, onRemove, onTarget, onDropHere }: FaceCardProps) {
+  const [confirmRemoval, setConfirmRemoval] = useState(false);
   const notes = [
     source.pictures > 1 && `🗂️ ${source.pictures} pictures`,
     showLinks && links > 0 && `🔗 ${links} ${links === 1 ? "person" : "people"}`,
@@ -209,7 +210,15 @@ function FaceCard({ source, index, count, selected, numbered, links, showLinks, 
       <div className="lib-card-tools">
         <IconButton className="lib-tool" emoji="⬅️" text="Back" label={`Move ${source.name} earlier`} disabled={index === 0} onClick={() => onMove(index - 1)} />
         <IconButton className="lib-tool" emoji="➡️" text="Next" label={`Move ${source.name} later`} disabled={index === count - 1} onClick={() => onMove(index + 1)} />
-        <IconButton className="lib-tool" emoji="🗑️" text="Drop" label={`Remove ${source.name}`} onClick={onRemove} />
+        {confirmRemoval ? (
+          <span className="lib-card-remove-confirm" role="group" aria-label={`Remove ${source.name}?`}>
+            <span>Remove this face?</span>
+            <Button look="ghost" onClick={() => { setConfirmRemoval(false); onRemove(); }}>Remove for good</Button>
+            <Button look="ghost" onClick={() => setConfirmRemoval(false)}>Keep</Button>
+          </span>
+        ) : (
+          <IconButton className="lib-tool" emoji="🗑️" text="Drop" label={`Remove ${source.name}`} onClick={() => setConfirmRemoval(true)} />
+        )}
       </div>
     </li>
   );
@@ -430,6 +439,7 @@ function Media() {
   const addTargets = useStore((s) => s.addTargets);
   const selectTarget = useStore((s) => s.selectTarget);
   const removeTarget = useStore((s) => s.removeTarget);
+  const [confirmRemoval, setConfirmRemoval] = useState<string | null>(null);
   const toast = useStore((s) => s.toast);
   const conversions = useHdrStore((s) => s.conversions);
   const addMedia = (files: File[]) => {
@@ -466,8 +476,16 @@ function Media() {
                 <div className="lib-row-tools">
                   <IconButton className="lib-tool" emoji="✂️" text="Edit" label={`Edit ${target.name}`}
                     onClick={() => useEditor.getState().open(target.id)} />
-                  <IconButton className="lib-tool" emoji="🗑️" text="Remove" label={`Remove ${target.name}`}
-                    onClick={() => void removeTarget(target.id)} />
+                  {confirmRemoval === target.id ? (
+                    <span className="lib-remove-confirm" role="group" aria-label={`Remove ${target.name}?`}>
+                      <span>Delete this clip and its saved settings?</span>
+                      <Button look="ghost" onClick={() => { setConfirmRemoval(null); void removeTarget(target.id); }}>Delete for good</Button>
+                      <Button look="ghost" onClick={() => setConfirmRemoval(null)}>Keep</Button>
+                    </span>
+                  ) : (
+                    <IconButton className="lib-tool" emoji="🗑️" text="Remove" label={`Remove ${target.name}`}
+                      onClick={() => setConfirmRemoval(target.id)} />
+                  )}
                 </div>
               </li>
             ))}

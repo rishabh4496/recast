@@ -29,6 +29,9 @@ async function request(url: string, init?: RequestInit) {
   try {
     response = await fetch(url, init);
   } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new ApiError("The server did not accept the swap within 45 seconds. Check the queue before trying again.", 0);
+    }
     if (error instanceof Error && error.name === "AbortError") throw error;
     throw new ApiError("Recast's engine is not answering. Is it still running?", 0);
   }
@@ -38,8 +41,8 @@ async function request(url: string, init?: RequestInit) {
 }
 
 const get = <T>(url: string) => request(url).then((r) => r.json() as Promise<T>);
-const send = <T>(method: string, url: string, body?: unknown) =>
-  request(url, body === undefined ? { method } : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+const send = <T>(method: string, url: string, body?: unknown, signal?: AbortSignal) =>
+  request(url, body === undefined ? { method, signal } : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal })
     .then((r) => (r.status === 204 ? undefined : r.json()) as Promise<T>);
 const upload = <T>(url: string, files: File[]) => {
   const body = new FormData();
@@ -175,7 +178,7 @@ export const api = {
   },
   jobs: () => get<Job[]>("/api/jobs"),
   /** All of the jobs are added, or none. */
-  startJobs: (jobs: JobRequest[]) => send<Job[]>("POST", "/api/jobs/batch", { jobs }),
+  startJobs: (jobs: JobRequest[]) => send<Job[]>("POST", "/api/jobs/batch", { jobs }, AbortSignal.timeout(45_000)),
   retryJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/retry`),
   /** Go on with a stopped or failed job after the frames that are done. */
   resumeJob: (id: string) => send<Job>("POST", `/api/jobs/${id}/resume`),

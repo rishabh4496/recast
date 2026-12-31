@@ -12,6 +12,7 @@ export function Batch() {
   const [name, setName] = useState("Batch swap");
   const targets = useStore((s) => s.targets);
   const skipped = useStore((s) => s.skipped);
+  const starting = useStore((s) => s.starting);
   const trims = useStore((s) => s.trims);
   const startBatch = useStore((s) => s.startBatch);
   useEffect(() => {
@@ -38,7 +39,7 @@ export function Batch() {
   const firstBlocked = useStore((state) => state.targets.find((target) =>
     !state.skipped[target.id] && Boolean(missingFor(state, target.id)))?.id ?? null);
   const working = useStore((s) => s.jobs.some((job) => job.state === "running" || job.state === "queued"));
-  const canStart = activeTargets.length > 0 && blocker === null;
+  const canStart = activeTargets.length > 0 && blocker === null && !starting;
 
   const run = () => {
     if (!canStart) return;
@@ -68,7 +69,7 @@ export function Batch() {
             </label>
             <div className="bat-launch-main">
               <Button look="solid" emoji="🚀" className="bat-start" disabled={!canStart} onClick={run}>
-                Swap {activeTargets.length} {activeTargets.length === 1 ? "clip" : "clips"}
+                {starting ? "Starting…" : `Swap ${activeTargets.length} ${activeTargets.length === 1 ? "clip" : "clips"}`}
               </Button>
               <span className="bat-total">{totalFrames.toLocaleString()} {totalFrames === 1 ? "frame" : "frames"}</span>
             </div>
