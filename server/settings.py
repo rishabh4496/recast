@@ -72,11 +72,30 @@ def read_json(path: Path, fallback):
         return fallback
 
 
+def tensorrt_ready() -> bool:
+    """Return whether this checkout has a completed TensorRT RTX install."""
+    root = Path(__file__).resolve().parent.parent
+    target = root / "app" / "optional" / "tensorrt-rtx"
+    try:
+        from .setup import tensorrt_satisfied
+        return tensorrt_satisfied(target)
+    except Exception:
+        # Setup can be unavailable in stripped-down/embedded installs. The
+        # success marker is the conservative fallback those installs provide.
+        try:
+            return (target / ".recast-setup-tensorrt.json").is_file()
+        except OSError:
+            return False
+
+
 class Store:
     def __init__(self, folder: Path):
         self.folder, self.lock = folder, threading.Lock()
         try:
-            found = read_json(folder / "settings.json", {})
+            settings_path = folder / "settings.json"
+            found = read_json(settings_path, {})
+            if settings_path.is_file() and isinstance(found, dict) and "engine" not in found and tensorrt_ready():
+                found = {**found, "engine": "tensorrt"}
             # a file of before: its 2 threads were the default then, and are not now
             if isinstance(found, dict) and "version" not in found and found.get("threads") == 2:
                 found = {**found, "threads": 3}

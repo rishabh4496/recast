@@ -8,6 +8,10 @@ import lzma
 import logging
 import mimetypes
 import os
+
+for _thread_env in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+    os.environ.setdefault(_thread_env, '2')
+
 import shutil
 import sys
 import threading
@@ -195,6 +199,10 @@ class Engine:
     def start(self):
         self._cancel.clear()
         try:
+            # Establish process-wide library caps before core initializes ORT models.
+            from roop.utilities import configure_cpu_threads, disable_windows_eco_qos
+            configure_cpu_threads()
+            disable_windows_eco_qos()
             with self.lock:
                 self.runtime_settings = {
                     "engine_choice": self.engine_choice,
@@ -767,6 +775,13 @@ class Engine:
             self._pipeline_manager = None
             with self._batch_turn():
                 self._apply(options, face_sets, target_faces)
+                # Settings may have changed after startup. _apply restores other
+                # runtime settings, so sync the requested thread count here.
+                requested_threads = max(1, int(self.threads))
+                thread_cap = getattr(core, 'suggest_execution_threads', lambda: 8)()
+                if isinstance(thread_cap, int) and thread_cap > 0:
+                    requested_threads = min(requested_threads, thread_cap)
+                g.execution_threads = requested_threads
                 g.output_path, g.draft = str(output_dir), draft
                 try:
                     core.batch_process_regular(

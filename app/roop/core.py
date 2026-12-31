@@ -3,15 +3,26 @@
 import os
 import sys
 import shutil
-# single thread doubles cuda performance - needs to be set before torch import
-if any(arg.startswith('--execution-provider') for arg in sys.argv):
-    os.environ['OMP_NUM_THREADS'] = '1'
+
+# Keep math libraries from creating a CPU-sized worker pool before the pipeline
+# starts its own workers. setdefault preserves explicit user tuning.
+for _thread_env in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+    os.environ.setdefault(_thread_env, '2')
 
 import warnings
 from typing import List
 import platform
 import threading
 import torch
+
+try:
+    torch.set_num_threads(min(4, max(1, (os.cpu_count() or 4) // 4)))
+except RuntimeError:
+    pass  # PyTorch has already started parallel work.
+try:
+    torch.set_num_interop_threads(1)
+except RuntimeError:
+    pass  # PyTorch only allows this before its first parallel operation.
 
 try:
     import tensorrt  # registers TensorRT DLL paths on Windows so onnxruntime can find them
@@ -34,6 +45,8 @@ from roop.ProcessMgr import ProcessMgr, _gpu_turn
 from roop.ProcessOptions import ProcessOptions
 from roop.parts import Parts
 from roop.capturer import get_video_frame_total
+
+util.configure_cpu_threads()
 
 
 process_mgr = None
@@ -302,6 +315,7 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
 
 
 def batch_process(files:list[ProcessEntry]) -> None:
+    util.disable_windows_eco_qos()
     roop.globals.processing = True
 
     # limit threads for some providers

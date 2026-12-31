@@ -4,6 +4,10 @@ import platform
 import ssl
 import threading
 import time
+
+for _thread_env in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+    os.environ.setdefault(_thread_env, '2')
+
 import torch
 import cv2
 
@@ -22,6 +26,54 @@ import roop.globals
 # monkey patch ssl for mac
 if platform.system().lower() == "darwin":
     ssl._create_default_https_context = ssl._create_unverified_context
+
+
+def configure_cpu_threads() -> None:
+    """Bound library worker pools so pipeline workers do not oversubscribe CPUs."""
+    try:
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+    try:
+        cv2.ocl.setUseOpenCL(False)
+    except Exception:
+        pass
+    try:
+        torch.set_num_threads(min(4, max(1, (os.cpu_count() or 4) // 4)))
+    except RuntimeError:
+        pass  # PyTorch has already started parallel work.
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # PyTorch only allows this before its first parallel operation.
+
+
+def disable_windows_eco_qos() -> None:
+    """Opt this process out of Windows execution-speed throttling when available."""
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PowerThrottlingState(ctypes.Structure):
+            _fields_ = [
+                ('Version', ctypes.c_ulong),
+                ('ControlMask', ctypes.c_ulong),
+                ('StateMask', ctypes.c_ulong),
+            ]
+
+        state = PowerThrottlingState(1, 0x1, 0)
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        get_current_process = kernel32.GetCurrentProcess
+        get_current_process.argtypes = []
+        get_current_process.restype = wintypes.HANDLE
+        set_process_information = kernel32.SetProcessInformation
+        set_process_information.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        set_process_information.restype = wintypes.BOOL
+        set_process_information(get_current_process(), 4, ctypes.byref(state), ctypes.sizeof(state))
+    except Exception:
+        pass  # Older Windows releases and nonstandard runtimes may lack the API.
 
 
 # https://github.com/facefusion/facefusion/blob/master/facefusion
@@ -198,7 +250,9 @@ def _max_batch_for(session, arrays):
         if shape and isinstance(shape[0], int) and shape[0] > 0:
             limit = shape[0] if limit is None else min(limit, shape[0])
     target = getattr(session, 'fast', None) or session
-    profiles = getattr(target, '_profiles', None)
+    profiles = getattr(target, '_input_profiles', None)
+    if not isinstance(profiles, dict):
+        profiles = getattr(target, '_profiles', None)
     if isinstance(profiles, dict):
         for name, profile in profiles.items():
             if name not in arrays or not arrays[name].ndim:
@@ -249,8 +303,47 @@ def create_inference_session(model_path: str, sess_options, providers) -> Any:
     from roop import faster
     if getattr(getattr(roop.globals, 'CFG', None), 'force_cpu', False):
         providers = ['CPUExecutionProvider']
+    providers = _configure_cuda_provider_options(providers)
+    sess_options = onnx_session_options(sess_options, providers)
     folder = resolve_relative_path('../optional/tensorrt-rtx')
     return faster.session(model_path, providers, lambda: _plain_session(model_path, sess_options, providers), folder)
+
+
+def _provider_name(provider) -> str:
+    return provider[0] if isinstance(provider, tuple) else provider
+
+
+def _configure_cuda_provider_options(providers):
+    """Add the bounded CUDA arena strategy while retaining caller options."""
+    if providers is None:
+        return providers
+    configured = []
+    for provider in providers:
+        if _provider_name(provider) != 'CUDAExecutionProvider':
+            configured.append(provider)
+            continue
+        options = dict(provider[1]) if isinstance(provider, tuple) and len(provider) > 1 and provider[1] else {}
+        options.setdefault('arena_extend_strategy', 'kSameAsRequested')
+        configured.append(('CUDAExecutionProvider', options))
+    return configured
+
+
+def onnx_session_options(sess_options=None, providers=None):
+    """Set conservative ORT CPU scheduling for GPU-backed sessions."""
+    names = {_provider_name(provider) for provider in (providers or ())}
+    if not names.intersection({
+            'CUDAExecutionProvider', 'TensorrtExecutionProvider',
+            'ROCMExecutionProvider', 'DmlExecutionProvider', 'CoreMLExecutionProvider'}):
+        return sess_options
+
+    import onnxruntime
+
+    options = sess_options if sess_options is not None else onnxruntime.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+    options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+    return options
 
 
 def _plain_session(model_path: str, sess_options, providers) -> Any:
