@@ -5,8 +5,10 @@ module.exports = {
   icon: "icon.png",
   menu: async (kernel, info) => {
     // The web page is built after the Python packages, so a stopped install does not count as installed.
+    let python312Ready = info.exists("app/env/.recast-python312.json")
     let installed = info.exists("app/env/.recast-setup-state.json") &&
-      info.exists("app/env/.recast-python312.json") && info.exists("web/dist/index.html")
+      python312Ready && info.exists("web/dist/index.html")
+    let needsPython312 = info.exists("app/env/Scripts/python.exe") && !python312Ready
     let running = {
       install: info.running("install.js"),
       start: info.running("start.js"),
@@ -39,7 +41,7 @@ module.exports = {
       return [{
         default: true,
         icon: "fa-solid fa-plug",
-        text: "Install",
+        text: needsPython312 ? "Install Python 3.12" : "Install",
         href: "install.js",
       }]
     } else if (running.start) {

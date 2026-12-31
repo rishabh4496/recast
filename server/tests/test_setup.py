@@ -140,6 +140,43 @@ class FingerprintTests(SetupFixture):
             ):
                 self.assertFalse(setup.python_packages_satisfy(self.root, "torch"))
 
+
+class PreflightTests(SetupFixture):
+    def test_preflight_checks_disk_node_npm_and_ffmpeg_without_mutating_the_environment(self):
+        runner = self.runner()
+        with mock.patch.object(runner, "_space") as check_space, \
+                mock.patch.object(runner, "_node_version", return_value="v22.12.0"), \
+                mock.patch.object(setup.shutil, "which", side_effect=lambda name: name):
+            runner.preflight()
+        check_space.assert_called_once_with(self.root / "app/env", setup.TORCH_MINIMUM_FREE)
+        self.assertFalse((self.root / "app/env/.recast-setup-state.json").exists())
+
+    def test_preflight_rejects_low_disk_before_other_checks(self):
+        runner = self.runner()
+        with mock.patch.object(runner, "_space", side_effect=setup.SetupFailure("Not enough free space")), \
+                mock.patch.object(runner, "_node_version") as node_version:
+            with self.assertRaisesRegex(setup.SetupFailure, "Not enough free space"):
+                runner.preflight()
+        node_version.assert_not_called()
+
+    def test_preflight_rejects_old_node(self):
+        runner = self.runner()
+        with mock.patch.object(runner, "_space"), \
+                mock.patch.object(runner, "_node_version", return_value="v20.19.0"):
+            with self.assertRaisesRegex(setup.SetupFailure, "Node.js 22 or newer"):
+                runner.preflight()
+
+    def test_preflight_can_check_node_without_a_setup_log(self):
+        runner = setup.Setup(
+            self.root,
+            screen=QuietScreen(),
+            executor=lambda command, cwd: setup.CommandResult(0, ["v22.12.0"]),
+        )
+        with mock.patch.object(runner, "_space"), \
+                mock.patch.object(setup.shutil, "which", side_effect=lambda name: f"{name}.exe"):
+            runner.preflight()
+        self.assertEqual(runner.node_ver, "v22.12.0")
+
     def test_npm_hidden_lock_proves_installed_package_versions(self):
         package = {"name": "page", "dependencies": {"react": "^1.0.0"}}
         root = {"name": "page", "dependencies": {"react": "^1.0.0"}}
@@ -266,8 +303,33 @@ class CommandTests(SetupFixture):
 
 
 class RunTests(SetupFixture):
+    def test_python_310_update_explains_the_required_install_without_running_setup(self):
+        output = io.StringIO()
+        with mock.patch.object(setup, "python_version", return_value=(3, 10)), \
+                mock.patch.object(setup, "Setup") as constructor, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(setup.main([]), 0)
+        constructor.assert_not_called()
+        self.assertIn("click Install Python 3.12", output.getvalue())
+
+    def test_preflight_flag_routes_to_the_read_only_check(self):
+        with mock.patch.object(setup, "Setup") as constructor, \
+                contextlib.redirect_stdout(io.StringIO()):
+            constructor.return_value.preflight.return_value = None
+            self.assertEqual(setup.main(["--preflight"]), 0)
+        constructor.return_value.preflight.assert_called_once_with()
+
+    def test_install_all_uses_an_installing_panel_title(self):
+        with mock.patch.object(setup, "python_version", return_value=(3, 12)), \
+                mock.patch.object(setup, "choose_screen") as choose_screen, \
+                mock.patch.object(setup, "Setup") as constructor:
+            constructor.return_value.run.return_value = 0
+            self.assertEqual(setup.main(["--all"]), 0)
+        self.assertEqual(choose_screen.call_args.args[1], "Installing Recast")
+
     def test_all_flag_requests_repair_mode(self):
-        with mock.patch.object(setup, "Setup") as constructor:
+        with mock.patch.object(setup, "python_version", return_value=(3, 12)), \
+                mock.patch.object(setup, "Setup") as constructor:
             constructor.return_value.run.return_value = 0
             self.assertEqual(setup.main(["--all"]), 0)
         constructor.return_value.run.assert_called_once_with(True)

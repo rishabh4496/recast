@@ -5,7 +5,7 @@ Swap faces in pictures and videos, on your own computer. Recast finds every face
 
 For personal use. Only swap faces of people who agree to it.
 
-**Needs:** Windows, an NVIDIA graphics card (tested on an RTX 4070 with 12 GB) and about 10 GB of free space.
+**Needs:** Windows, an NVIDIA graphics card (tested on an RTX 4070 with 12 GB) and at least 12 GiB of free disk space (about 13 GB) when the PyTorch setup step starts. Model downloads use about 2 GB.
 
 ## Install and start
 
@@ -14,11 +14,11 @@ For personal use. Only swap faces of people who agree to it.
 1. In Pinokio, choose **Download from URL** and paste `https://github.com/rishabh4496/recast`.
    The repository is private, so Pinokio must be signed in to a GitHub account that can see it.
 2. Click **Install**. It sets up Python, builds the web page and downloads the models (about 2 GB).
-3. Click **Start**, then **Open Recast** if it does not open by itself.
+3. Click **Start**, then **Open in Pinokio** or **Open in browser** if Recast does not open by itself.
 
 | Button | What it does |
 |---|---|
-| Update | Gets the newest version, shows what is new and installs only what changed. When nothing changed, this takes a few seconds |
+| Update | Gets the newest version and shows what is new. If you are upgrading an existing Python 3.10 install, click **Install Python 3.12** afterward to rebuild the app environment |
 | Install again | Repairs the installation |
 | Reset | Removes the installed packages. Results, face sets, settings and models stay |
 

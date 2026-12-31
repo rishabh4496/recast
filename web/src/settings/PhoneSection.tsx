@@ -202,7 +202,7 @@ export function PhoneSection() {
           <Toggle emoji="📱" label="Use Recast on my phone" checked={access?.on ?? false}
             disabled={loading || switching || access?.available === false} onChange={(on) => void switchAccess(on)} />
           <p className="set-hint">The connection is encrypted and requires pairing. Paired phones can use Recast and browse the folders you share; remove a phone here to revoke its access. Some VPNs also count as private networks.</p>
-          {access?.available === false && <p className="set-warn" role="status"><span aria-hidden>⚠️</span><span>Recast needs an update. Stop it, update it, then start it again in Pinokio.</span></p>}
+          {access?.available === false && <p className="set-warn" role="status"><span aria-hidden>⚠️</span><span>Stop Recast in Pinokio and click Update. If Pinokio then shows Install Python 3.12, click it to rebuild Recast before starting again.</span></p>}
           {access?.error && <p className="set-error" role="alert"><span aria-hidden>⚠️</span><span>{access.error}</span></p>}
           {showWifiHint && access?.on && <p className="set-note phone-wifi-hint" role="status"><span aria-hidden>💡</span><span>Windows may ask whether Python may use the network. Allow it for private networks.</span><Button look="ghost" onClick={() => setShowWifiHint(false)}>Got it</Button></p>}
         </div>

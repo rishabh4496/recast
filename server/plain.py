@@ -59,7 +59,7 @@ def _exception(kind, msg):
         return None
     missing = re.search(r"No module named '?([\w.]+)", msg)
     if kind in ("ModuleNotFoundError", "ImportError") and missing:
-        return ("bad", f"A part of Recast is missing ({missing.group(1)}). Reinstalling Recast may fix it")
+        return ("bad", f"A part of Recast is missing ({missing.group(1)}). In Pinokio, click Install or Install again to repair the app environment")
     if kind == "FileNotFoundError" or "no such file" in low or "cannot find the file" in low:
         return ("bad", "A file could not be found")
     if kind == "PermissionError" or "permission denied" in low:
@@ -162,7 +162,7 @@ RULES = [
     (r"^Running ffmpeg$|^FFmpeg output:", HIDE),
     (r"^ffmpeg failed:", _fixed("bad", "The video tool could not make this file. The details are in the log")),
     (r"^ffmpeg is not installed", _fixed("bad", "The video tool (ffmpeg) is not installed. Videos cannot be read or saved until it is")),
-    (r"^Python version is not supported", _fixed("bad", "This Python version is too old for Recast. Please upgrade it")),
+    (r"^Python version is not supported", _fixed("bad", "Recast needs Python 3.12. In Pinokio, click Install to rebuild the app environment")),
     (r"^Processing .* took [\d.]+ secs", HIDE),
     (r"^Sorting videos/images|^Processing image\(s\)|^Creating .* FPS|^Creating final GIF", HIDE),
     (r"The sound could not be restored", _fixed("warn", "The sound could not be put back, so the video was saved without it")),

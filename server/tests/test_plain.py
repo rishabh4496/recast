@@ -92,7 +92,7 @@ MESSAGES = [
     ("Error: no free port found", True, ("bad", "No free port was found for Recast")),
     ("Error: boom at start", True, ("bad", "Something went wrong: boom at start")),
     ("The sound could not be restored, saving the video without it.", False, ("warn", "The sound could not be put back, so the video was saved without it")),
-    ("Python version is not supported - please upgrade to 3.9 or higher.", False, ("bad", "This Python version is too old for Recast. Please upgrade it")),
+    ("Python version is not supported - please upgrade to 3.9 or higher.", False, ("bad", "Recast needs Python 3.12. In Pinokio, click Install to rebuild the app environment")),
     ("Processing a.mp4 took 12.34 secs, 4.56 frames/s", False, None),
     ("Creating a_swap.mp4 with 24.0 FPS...", False, None),
     ("Failed processing a.mp4!", False, ("warn", "Failed processing a.mp4!")),
@@ -200,7 +200,7 @@ class Tracebacks(unittest.TestCase):
         t = Translator()
         t.line("Traceback (most recent call last):")
         self.assertEqual(t.line("ModuleNotFoundError: No module named 'insightface'", is_error=True),
-                         ("bad", "A part of Recast is missing (insightface). Reinstalling Recast may fix it"))
+                         ("bad", "A part of Recast is missing (insightface). In Pinokio, click Install or Install again to repair the app environment"))
 
     def test_a_chained_traceback_is_one_joint_and_one_last_line(self):
         t = Translator()

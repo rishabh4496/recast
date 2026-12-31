@@ -470,11 +470,14 @@ class Setup:
         self.tensorrt = False  # True: install or repair the optional faster engine
 
     def _log_command(self, command, cwd):
-        self.log.write("$ " + subprocess.list2cmdline(command) + "\n")
-        self.log.flush()
-        def log_line(line):
-            self.log.write(line + "\n")
+        if self.log:
+            self.log.write("$ " + subprocess.list2cmdline(command) + "\n")
             self.log.flush()
+
+        def log_line(line):
+            if self.log:
+                self.log.write(line + "\n")
+                self.log.flush()
             if self.now:
                 self.screen.running(self.now, line)
 
@@ -539,6 +542,20 @@ class Setup:
                 raise SetupFailure("Node.js did not report its version.", result.lines)
             self.node_ver = "\n".join(result.lines).strip()
         return self.node_ver
+
+    def preflight(self):
+        """Check local prerequisites before Pinokio replaces the current environment."""
+        if not insightface_wheel():
+            raise SetupFailure("Install preflight supports Python 3.10 for migration and Python 3.12 for normal use.")
+        self._space(self.root / "app/env", TORCH_MINIMUM_FREE)
+        node_version = self._node_version()
+        match = re.match(r"v?(\d+)(?:\.|$)", node_version)
+        if not match or int(match.group(1)) < 22:
+            raise SetupFailure("Node.js 22 or newer is required.")
+        if not shutil.which("npm"):
+            raise SetupFailure("npm was not found on PATH.")
+        if not shutil.which("ffmpeg"):
+            raise SetupFailure("ffmpeg was not found on PATH.")
 
     def _steps(self):
         version = python_version()
@@ -767,14 +784,33 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Set up only the parts of Recast that changed.")
     parser.add_argument("--all", action="store_true", help="repair every setup step")
+    parser.add_argument("--preflight", action="store_true", help="check local install requirements without changing files")
     parser.add_argument("--tensorrt", action="store_true", help="install or repair the optional faster engine")
     parser.add_argument("--remove-tensorrt", action="store_true", help="delete the optional faster engine")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
     if args.remove_tensorrt:
         return remove_tensorrt(root)
+    if args.preflight:
+        try:
+            Setup(root).preflight()
+        except SetupFailure as exc:
+            print(f"Error: {exc}", flush=True)
+            return 1
+        print("✔ Install preflight passed.", flush=True)
+        return 0
+    runtime = python_version()
+    if runtime != (3, 12) and not args.tensorrt:
+        print(
+            f"This setup is running under Python {runtime[0]}.{runtime[1]}. "
+            "Recast's normal install uses Python 3.12. In Pinokio, click "
+            "Install Python 3.12 to rebuild the app environment.",
+            flush=True,
+        )
+        return 0
     fresh = not (root / "web/dist/index.html").is_file()
-    runner = Setup(root, choose_screen(root, "Installing Recast" if fresh else "Updating Recast"))
+    title = "Installing Recast" if args.all or fresh else "Updating Recast"
+    runner = Setup(root, choose_screen(root, title))
     runner.tensorrt = args.tensorrt
     return runner.run(args.all)
 
