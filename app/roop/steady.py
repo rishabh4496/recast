@@ -14,6 +14,9 @@ from threading import Event, local
 
 import cv2
 import numpy as np
+import torch
+
+from roop.gpu_composite import gaussian_blur_torch, gpu_composite_available, remap_torch, resize_torch
 
 KEEP = 0.8          # most of the average that stays from one frame to the next
 WORK = 256          # size in pixels of the face in which motion is measured
@@ -31,11 +34,12 @@ class Link:
 
     def __init__(self, before=None):
         self.before = before
-        self.small = self.change = None
+        self.small = self.gray = self.change = None
         self._seen, self._done = Event(), Event()
 
     def show(self, small):
         self.small = small
+        self.gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         self._seen.set()
 
     def finish(self, change=None):
@@ -47,20 +51,51 @@ class Link:
             self._done.set()
 
 
-def _motion(now, before):
+def _motion(now, before, now_gray=None, before_gray=None):
     if not hasattr(_mine, 'flow'):      # cannot be shared between threads
         _mine.flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
-    return _mine.flow.calc(cv2.cvtColor(now, cv2.COLOR_BGR2GRAY), cv2.cvtColor(before, cv2.COLOR_BGR2GRAY), None)
+    now_gray = cv2.cvtColor(now, cv2.COLOR_BGR2GRAY) if now_gray is None else now_gray
+    before_gray = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY) if before_gray is None else before_gray
+    return _mine.flow.calc(now_gray, before_gray, None)
 
 
-def _follow(now, before):
+def _follow(now, before, now_gray=None, before_gray=None):
     """Where each pixel was in the frame before, and how far that can be trusted (0-1)."""
-    there, back = _motion(now, before), _motion(before, now)
+    now_gray = cv2.cvtColor(now, cv2.COLOR_BGR2GRAY) if now_gray is None else now_gray
+    before_gray = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY) if before_gray is None else before_gray
+    there = _motion(now, before, now_gray, before_gray)
+    back = _motion(before, now, before_gray, now_gray)
     where = _grid + there
     found = cv2.remap(before, where, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     off = cv2.GaussianBlur(cv2.absdiff(found, now).astype(np.float32).mean(2), (0, 0), 2)
     loop = there + cv2.remap(back, where, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     return where, np.exp(-(off / MATCH) ** 2 - (loop ** 2).sum(2) / LOOP ** 2)
+
+
+def _steady_tensor(original, change, old, where, trust, size, device=None):
+    """GPU implementation of the size-dependent blend in ``steady``."""
+    device = torch.device('cuda') if device is None else torch.device(device)
+    factor = size / WORK
+    with torch.inference_mode():
+        old_t = torch.as_tensor(np.ascontiguousarray(old), device=device).permute(2, 0, 1)[None]
+        if old_t.shape[-2:] != (size, size):
+            old_t = resize_torch(old_t, (size, size), 'bilinear')
+        old_t = old_t.to(torch.float32)
+        change_t = torch.as_tensor(np.ascontiguousarray(change), device=device, dtype=torch.float32).permute(2, 0, 1)[None]
+        where_t = torch.as_tensor(np.ascontiguousarray(where), device=device, dtype=torch.float32)
+        where_t = resize_torch(where_t.permute(2, 0, 1)[None], (size, size), 'bilinear')[0]
+        where_t = where_t * factor + (factor - 1) / 2
+        warped = remap_torch(old_t, where_t.permute(1, 2, 0), mode='bicubic', padding_mode='border').round()
+        apart = resize_torch((warped - change_t).abs(), (WORK, WORK), 'area').round().mean(1, keepdim=True) / FINE
+        apart = gaussian_blur_torch(apart, 0, 2)[0, 0]
+        trust_t = torch.as_tensor(np.ascontiguousarray(trust), device=device, dtype=torch.float32)
+        stay = (KEEP * trust_t * torch.exp(-((apart / CHANGE) ** 2))).unsqueeze(0).unsqueeze(0)
+        stay = resize_torch(stay, (size, size), 'bilinear')
+        blended = (warped * stay + change_t * (1 - stay)) / (stay + (1 - stay) + 1e-5)
+        blended = blended.round().clamp(-32768, 32767).to(torch.int16)
+        original_t = torch.as_tensor(np.ascontiguousarray(original), device=device, dtype=torch.float32).permute(2, 0, 1)
+        result = (original_t + blended[0] / FINE).round().clamp(0, 255).to(torch.uint8)
+        return result.permute(1, 2, 0).cpu().numpy()
 
 
 def steady(face, original, link):
@@ -74,21 +109,24 @@ def steady(face, original, link):
     if before is not None:
         before._seen.wait()
         if before.small is not None:
-            where, trust = _follow(small, before.small)
+            where, trust = _follow(small, before.small, link.gray, before.gray)
             before._done.wait()
             if before.change is not None:
                 old = before.change
-                if old.shape[0] != size:
-                    old = cv2.resize(old, (size, size), interpolation=cv2.INTER_LINEAR)
-                factor = size / WORK
-                where = cv2.resize(where, (size, size), interpolation=cv2.INTER_LINEAR) * factor + (factor - 1) / 2
-                old = cv2.remap(old, where, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-                apart = cv2.resize(cv2.absdiff(old, change), (WORK, WORK), interpolation=cv2.INTER_AREA)
-                apart = cv2.GaussianBlur(apart.astype(np.float32).mean(2) / FINE, (0, 0), 2)
-                stay = KEEP * trust * np.exp(-(apart / CHANGE) ** 2)
-                stay = cv2.resize(stay.astype(np.float32), (size, size), interpolation=cv2.INTER_LINEAR)
-                change = cv2.blendLinear(old.astype(np.float32), change.astype(np.float32), stay, 1 - stay)
-                change = np.rint(change, out=change).astype(np.int16)
-                face = cv2.addWeighted(original, 1, change, 1 / FINE, 0, dtype=cv2.CV_8U)
+                if size >= 256 and gpu_composite_available():
+                    face = _steady_tensor(original, change, old, where, trust, size)
+                else:
+                    if old.shape[0] != size:
+                        old = cv2.resize(old, (size, size), interpolation=cv2.INTER_LINEAR)
+                    factor = size / WORK
+                    where = cv2.resize(where, (size, size), interpolation=cv2.INTER_LINEAR) * factor + (factor - 1) / 2
+                    old = cv2.remap(old, where, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+                    apart = cv2.resize(cv2.absdiff(old, change), (WORK, WORK), interpolation=cv2.INTER_AREA)
+                    apart = cv2.GaussianBlur(apart.astype(np.float32).mean(2) / FINE, (0, 0), 2)
+                    stay = KEEP * trust * np.exp(-(apart / CHANGE) ** 2)
+                    stay = cv2.resize(stay.astype(np.float32), (size, size), interpolation=cv2.INTER_LINEAR)
+                    change = cv2.blendLinear(old.astype(np.float32), change.astype(np.float32), stay, 1 - stay)
+                    change = np.rint(change, out=change).astype(np.int16)
+                    face = cv2.addWeighted(original, 1, change, 1 / FINE, 0, dtype=cv2.CV_8U)
     link.finish(change)
     return face
