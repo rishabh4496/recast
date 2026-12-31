@@ -2,7 +2,7 @@
 param(
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$AssetsRoot = $RepoRoot,
-    [string]$FfmpegBinDir = "D:\ffmpeg\bin",
+    [string]$FfmpegBinDir = "",
     [string]$ClipCacheDir = (Join-Path $RepoRoot "app\models\CLIP"),
     [string]$WheelhouseDir = "",
     [string]$TauriExePath = "",
@@ -33,6 +33,17 @@ if (-not $UvPath -or -not (Test-Path -LiteralPath $UvPath -PathType Leaf)) {
 }
 if (-not [string]::IsNullOrWhiteSpace($WheelhouseDir) -and -not (Test-Path -LiteralPath $WheelhouseDir -PathType Container)) {
     throw "Wheelhouse directory does not exist: $WheelhouseDir"
+}
+if ([string]::IsNullOrWhiteSpace($FfmpegBinDir)) {
+    if ($env:RECAST_FFMPEG_DIR -and (Test-Path -LiteralPath (Join-Path $env:RECAST_FFMPEG_DIR "ffmpeg.exe") -PathType Leaf)) {
+        $FfmpegBinDir = $env:RECAST_FFMPEG_DIR
+    } else {
+        $ffCmd = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
+        if ($ffCmd) { $FfmpegBinDir = Split-Path -Parent $ffCmd.Source }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($FfmpegBinDir) -or -not (Test-Path -LiteralPath (Join-Path $FfmpegBinDir "ffmpeg.exe") -PathType Leaf)) {
+    throw "FFmpeg directory not found. Pass -FfmpegBinDir or add ffmpeg.exe to PATH."
 }
 
 function Invoke-Checked {
@@ -363,7 +374,7 @@ try {
     $env:PYTHONDONTWRITEBYTECODE = "1"
     Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
     Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
-    $verificationOutput = & $RuntimePython -B -c $verifyCode $RecastRoot $trtTarget
+    $verificationOutput = $verifyCode | & $RuntimePython -B - $RecastRoot $trtTarget
     $verificationExitCode = $LASTEXITCODE
 } finally {
     if ($null -eq $oldPythonNoUserSite) { Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue }
