@@ -50,8 +50,9 @@ def session(model_path, providers, make_plain, folder):
 
 def _pool_size(model_name):
     """Scale context count with worker threads while keeping large models light."""
-    heavy_model = (model_name.startswith("gpen-bfr-1024")
-                   or "gfpgan" in model_name or "restoreformer" in model_name)
+    heavy_model = (model_name.startswith(("gpen-bfr-1024", "gpen-bfr-512"))
+                   or "gfpgan" in model_name or "restoreformer" in model_name
+                   or "codeformer" in model_name)
     try:
         threads = int(getattr(roop.globals, "execution_threads", 3))
     except (TypeError, ValueError):

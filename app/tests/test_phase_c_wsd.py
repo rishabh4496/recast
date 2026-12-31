@@ -138,7 +138,7 @@ class PhaseCWSd(unittest.TestCase):
 
         for worker in owner._pool_workers:
             worker._buffer_set = {}
-            worker._run_torch_exclusive = lambda names, inputs, w=worker: execute(w, names, inputs)
+            worker._run_torch_exclusive = lambda names, inputs, w=worker, **_: execute(w, names, inputs)
             owner._context_pool.put(worker)
         self.assertEqual(len(owner._pool_workers), 2)
         self.assertIsNot(owner._pool_workers[0]._context, owner._pool_workers[1]._context)

@@ -29,7 +29,7 @@ _CUDA_GRAPH_WARNED = set()
 _CUDA_GRAPH_WARN_LOCK = threading.Lock()
 _GRAPH_REWRITE_VERSION = 7
 _PINNED_CACHE_LIMIT = 32 << 20
-_PINNED_CACHE_MAX_ITEMS = 8
+_PINNED_CACHE_MAX_ITEMS = 16
 
 
 def _warn_cuda_graph_once(reason):
@@ -70,7 +70,7 @@ def _configure_cuda_graph(runtime_config, trt, *, enabled):
                 raise RuntimeError("runtime config rejected whole-graph capture")
         else:
             runtime_config.cuda_graph_strategy = whole_graph
-            configured = getattr(runtime_config, "cuda_graph_strategy", whole_graph)
+            configured = getattr(runtime_config, "cuda_graph_strategy", None)
             if configured != whole_graph:
                 raise RuntimeError("runtime config did not retain whole-graph capture")
         return True
@@ -698,11 +698,13 @@ class TensorRTSession:
                 "inputs": dict(inputs), "outputs": outputs,
                 "host_inputs": host_inputs or {}, "host_outputs": host_outputs,
             }
+            enqueued = False
+            execution_stream = stream or self._stream
             try:
                 caller_stream = torch.cuda.current_stream(device)
-                execution_stream = stream or self._stream
                 execution_stream.wait_stream(caller_stream)
                 with torch.cuda.stream(execution_stream):
+                    enqueued = True
                     for name, host_tensor in (host_inputs or {}).items():
                         inputs[name].copy_(host_tensor, non_blocking=True)
                     if not self._context.execute_async_v3(execution_stream.cuda_stream):
@@ -719,6 +721,14 @@ class TensorRTSession:
                 if host_outputs:
                     return [host_outputs[name].numpy().copy() for name in wanted]
                 return [outputs[name] for name in wanted]
+            except BaseException:
+                if enqueued:
+                    try:
+                        execution_stream.synchronize()
+                    except Exception:
+                        pass
+                self._pending_event = None
+                raise
             finally:
                 self._buffer_set = {}
 

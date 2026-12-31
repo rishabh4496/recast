@@ -131,12 +131,20 @@ class FakeContext:
 
 
 class TensorRTPerfTests(unittest.TestCase):
+    def setUp(self):
+        self._saved_note = faster.note
+
+    def tearDown(self):
+        faster.note = self._saved_note
+
     def test_pool_size_scales_and_heavy_models_stay_at_two(self):
         with mock.patch.object(roop_globals, "execution_threads", 6, create=True), \
                 mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RECAST_TRT_POOL_SIZE", None)
             self.assertEqual(faster._pool_size("inswapper_128.onnx"), 4)
             self.assertEqual(faster._pool_size("gpen-bfr-1024.v2.onnx"), 2)
+            self.assertEqual(faster._pool_size("gpen-bfr-512.v2.onnx"), 2)
+            self.assertEqual(faster._pool_size("codeformerv0.1.onnx"), 2)
             self.assertEqual(faster._pool_size("gfpganv1.4.onnx"), 2)
             self.assertEqual(faster._pool_size("restoreformer_plus_plus.onnx"), 2)
         with mock.patch.dict(os.environ, {"RECAST_TRT_POOL_SIZE": "3"}):
@@ -233,9 +241,9 @@ class TensorRTPerfTests(unittest.TestCase):
         self.assertIn(True, session._context.addresses["x"].copy_flags)
         host_output = session._pinned_buffers[("output:y", (2,), np.dtype("float32"))]
         self.assertIn(True, host_output.copy_flags)
-        for index in range(12):
+        for index in range(20):
             session._pinned_host_buffer(f"extra:{index}", (2,), np.dtype("float32"))
-        self.assertLessEqual(len(session._pinned_buffers), 8)
+        self.assertLessEqual(len(session._pinned_buffers), 16)
         self.assertLessEqual(session._pinned_buffer_bytes, 32 << 20)
 
     def test_run_cuda_forwards_the_callers_stream_and_fallback_wrapper(self):
