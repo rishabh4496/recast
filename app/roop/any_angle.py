@@ -192,6 +192,7 @@ def measure(analyser, frame, points, threshold, skip=(), cancelled=None,
     model = analyser.det_model
     seed_points = np.asarray(points, dtype=np.float64).copy()
     enough = max(threshold * CONFIRM, min(threshold, LEAST))
+    multiple_in_crop = False
     for attempt in range(3):
         if cancelled is not None and cancelled():
             return None
@@ -199,7 +200,10 @@ def measure(analyser, frame, points, threshold, skip=(), cancelled=None,
         if not 1e-3 < scale_of(matrix) < 100:
             return None
         crop = warp_shrinking(frame, matrix, (CROP, CROP))
-        hits = [hit for hit in _detect(model, crop, enough)
+        raw_hits = _detect(model, crop, enough)
+        if len(raw_hits) > 1:
+            multiple_in_crop = True
+        hits = [hit for hit in raw_hits
                 if _same_place(hit[2], _CROP_TEMPLATE)]
         if cancelled is not None and cancelled():
             return None
@@ -218,11 +222,11 @@ def measure(analyser, frame, points, threshold, skip=(), cancelled=None,
     # A canonical, high-confidence frontal result is already a strong confirmation.
     # Keep the mirrored check for profiles, tilt, low confidence and asymmetry.
     candidate_yaw = _kps_yaw(found)
-    mirror_is_redundant = _mirror_is_redundant(score, found)
+    mirror_is_redundant = _mirror_is_redundant(score, found, threshold)
     mirrored = None if mirror_is_redundant else _with_mirror(model, crop, found, enough)
     if cancelled is not None and cancelled():
         return None
-    if mirrored is None and score < TURNED_MIN_SCORE * threshold / 0.5:
+    if not mirror_is_redundant and mirrored is None and score < TURNED_MIN_SCORE * threshold / 0.5:
         return None     # an ear or a hand looks like a face from one side only
     found = found if mirrored is None else mirrored
     visible = _visible(found)
@@ -249,15 +253,18 @@ def measure(analyser, frame, points, threshold, skip=(), cancelled=None,
     if skip_recognition and cached_embedding is not None:
         expected = float(expected_score) if expected_score is not None else None
         confidence_drop = expected is not None and score < expected * 0.8
-        input_scale = scale_of(similarity(seed_points, TEMPLATE))
-        output_scale = scale_of(similarity(points, TEMPLATE))
+        input_align = similarity(seed_points, TEMPLATE)
+        output_align = similarity(points, TEMPLATE)
+        input_scale = scale_of(input_align)
+        output_scale = scale_of(output_align)
         expected_size = 112 / max(input_scale, 1e-6)
         observed_size = 112 / max(output_scale, 1e-6)
         area_jump = abs((observed_size / max(expected_size, 1e-6)) ** 2 - 1) > 0.25
         position_jump = np.hypot(*(points.mean(0) - seed_points.mean(0))) > 0.25 * expected_size
+        roll_jump = abs((roll_of(output_align) - roll_of(input_align) + 180.0) % 360.0 - 180.0) > 12.0
         pose_yaw = max(candidate_yaw, _kps_yaw(found),
                        abs(yaw_of(outline)) if outline is not None else 0.0)
-        if confidence_drop or area_jump or position_jump or pose_yaw >= 18.0:
+        if multiple_in_crop or confidence_drop or area_jump or position_jump or roll_jump or pose_yaw >= 18.0:
             skip_recognition = False
     if not skip_recognition:
         skip_names.discard('recognition')
@@ -288,9 +295,9 @@ def measure(analyser, frame, points, threshold, skip=(), cancelled=None,
     return face
 
 
-def _mirror_is_redundant(score, found):
+def _mirror_is_redundant(score, found, threshold=0.5):
     """Whether the crop detector has an exceptionally clear frontal result."""
-    if score < MIRROR_SKIP_SCORE:
+    if score < max(MIRROR_SKIP_SCORE, TURNED_MIN_SCORE * threshold / 0.5):
         return False
     align = similarity(found, _CROP_TEMPLATE)
     if abs(roll_of(align)) > MIRROR_SKIP_ROLL or _kps_yaw(found) > MIRROR_SKIP_YAW:
@@ -514,12 +521,12 @@ def _with_close_up(analyser, frame, faces, threshold, skip, side_by_side=map, ca
     if max(np.ptp(face.bbox.reshape(2, 2), 0).max() for face in faces) >= room:
         return faces
     if cancelled is None:
-        strong, _ = _scan(_UprightFirst(analyser.det_model), frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN)
+        strong, _ = _scan(analyser.det_model, frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN)
         large_faces = _measured(analyser, frame, strong, threshold, skip, side_by_side)
     else:
         if cancelled():
             return []
-        strong, _ = _scan(_UprightFirst(analyser.det_model), frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN, cancelled=cancelled)
+        strong, _ = _scan(analyser.det_model, frame, CLOSE_UP_BORDER, threshold, CLOSE_UP_SCAN, cancelled=cancelled)
         if cancelled():
             return []
         large_faces = _measured(analyser, frame, strong, threshold, skip, side_by_side, cancelled=cancelled)

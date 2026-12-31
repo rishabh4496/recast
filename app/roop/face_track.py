@@ -200,7 +200,8 @@ class Tracker:
         if self.research is None:
             return ahead
         for track in self.tracks:
-            if track.number not in ahead and index - track.last <= self.lag and track.unsure < MAX_UNSURE:
+            if (track.number not in ahead and (track.ended is None or index < track.ended)
+                    and index - track.last <= self.lag and track.unsure < MAX_UNSURE):
                 points = self._points(track, index)
                 ahead[track.number] = (points, submit(self.research, picture, points))
         return ahead
@@ -234,7 +235,10 @@ class Tracker:
             for number, (_, future) in ahead.items():
                 if number not in used:
                     future.cancel()
-        measured = iter(self.side_by_side(lambda track: self._look(track, index, picture), fresh))
+        prepared = [self._look_points(track, index) for track in fresh]
+        measured = iter(self.side_by_side(
+            lambda pts: None if pts is None else self.research(picture, pts), prepared,
+        ))
         for track in need:
             face = reused[track.number].result() if track.number in reused else next(measured)
             if face is not None and not any(_overlap(face, other) for other, _ in found):
@@ -272,8 +276,8 @@ class Tracker:
                 return True
         return False
 
-    def _look(self, track, index, picture):
-        """The face where this track expects it."""
+    def _look_points(self, track, index):
+        """Snapshot the crop points (and optional cached embedding) on the Tracker thread."""
         if self.research is None:
             return None
         points = self._points(track, index)
@@ -283,7 +287,12 @@ class Tracker:
                 'normed_embedding': track.normed_embedding,
                 'det_score': track.last_det_score,
             })
-        return self.research(picture, points)
+        return points
+
+    def _look(self, track, index, picture):
+        """The face where this track expects it."""
+        points = self._look_points(track, index)
+        return None if points is None else self.research(picture, points)
 
     def _can_skip_recognition(self, track, index):
         if (track.embedding is None or track.normed_embedding is None
@@ -309,8 +318,9 @@ class Tracker:
                 continue
             other_pose = other.predict(index)
             other_size = 112 * np.exp(other_pose[3])
-            # Both boxes grow by 25%; any expanded overlap forces a fresh identity.
-            reach = 0.625 * (size + other_size)
+            # Both boxes grow by 25%, plus extra uncertainty for occluded tracks.
+            missed = max(0, index - other.last - 1)
+            reach = 0.625 * (size + other_size) + 0.25 * missed * other_size
             if abs(pose[0] - other_pose[0]) < reach and abs(pose[1] - other_pose[1]) < reach:
                 return True
         return False

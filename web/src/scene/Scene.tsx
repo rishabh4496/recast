@@ -124,7 +124,8 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
   // are ignored until the job ends, leaving the engine alone with the graphics card.
   const paint = useCallback(() => {
     if (busy) {
-      if (!busyFramePainted.current) advance(performance.now(), false);
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (!busyFramePainted.current) advance(0, false);
       return;
     }
     busyFramePainted.current = false;
@@ -133,6 +134,7 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
 
   // Switch active effect without dropping the previous one until the new lazy chunk mounts.
   useEffect(() => {
+    busyFramePainted.current = false;
     setSlots((prev) => {
       const current = prev.find((slot) => slot.role === "in" || slot.role === "loading");
       if (current && current.id === effectId) return prev;
@@ -177,7 +179,9 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
   useFrame((_, delta) => {
     syncEnv();
     if (busy) {
-      busyFramePainted.current = true;
+      if (slotsRef.current.some((slot) => slot.ready)) {
+        busyFramePainted.current = true;
+      }
       return;
     }
     const env = envRef.current;

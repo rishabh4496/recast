@@ -317,9 +317,10 @@ export function AuditHistory({ compact = false }: { compact?: boolean }) {
     return () => window.clearInterval(timer);
   }, [refresh, running, visible]);
 
-  // A terminal job transition asks for a fresh audit in case the server saves slightly later.
+  // A terminal job transition refreshes immediately, with a 1500 ms backstop.
   useEffect(() => {
     if (!visible || !finishedIds.length) return;
+    void refresh();
     const soon = window.setTimeout(() => void refresh(), 1500);
     return () => window.clearTimeout(soon);
   }, [finishedIds.length, refresh, visible]);

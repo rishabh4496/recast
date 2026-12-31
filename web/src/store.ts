@@ -439,6 +439,7 @@ const sameJobProgress = (before: Job, after: Job) =>
   before.elapsed === after.elapsed &&
   before.seconds_left === after.seconds_left &&
   before.kept === after.kept &&
+  before.preview_frames === after.preview_frames &&
   sameStageProgress(before.stages, after.stages);
 const subscribeJobProgress = (listener: () => void) => {
   jobProgressListeners.add(listener);

@@ -269,7 +269,7 @@ class FFMPEG_VideoWriter:
         limit = 65536
         while True:
             chunk = read(4096)
-            if not chunk:
+            if not isinstance(chunk, (bytes, bytearray)) or not chunk:
                 return
             with self._stderr_lock:
                 self._stderr_parts.append(chunk)

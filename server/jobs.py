@@ -690,23 +690,24 @@ class JobQueue:
         job.stages = Stages(job.has_video)
         last_progress_published = [None]
 
-        def tell_progress():
+        def tell_progress(force=False):
             now = time.monotonic()
             last = last_progress_published[0]
-            if last is not None and now - last < PROGRESS_PUBLISH_SECONDS:
+            if not force and last is not None and now - last < PROGRESS_PUBLISH_SECONDS:
                 return
             last_progress_published[0] = now
             self._tell(job)
 
         def stage(name, state, progress=None, detail="", stats=None, done=None, total=None):
-            job.stages.set(name, state, progress, detail, stats, done=done, total=total)
+            changed = bool(job.stages.set(name, state, progress, detail, stats, done=done, total=total))
             if state == "running":
                 job.stages.set_preparing("")
-            tell_progress()
+            tell_progress(force=changed)
 
         def preparing(text):
             job.message = str(text or "Preparing models")
             job.stages.set_preparing(job.message)
+            last_progress_published[0] = time.monotonic()
             self._tell(job)
 
         def metrics_changed(metrics):
