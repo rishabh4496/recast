@@ -10,7 +10,9 @@ import mimetypes
 import os
 
 for _thread_env in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
-    os.environ.setdefault(_thread_env, '2')
+    os.environ.setdefault(_thread_env, '1')
+os.environ.setdefault('KMP_BLOCKTIME', '0')
+os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
 
 import shutil
 import sys
@@ -402,7 +404,28 @@ class Engine:
             inputs[arg.name] = np.zeros(shape, dtype=dtype)
         if not inputs:
             raise EngineError("Cannot warm a model with no inputs")
-        session.run(None, inputs)
+        runs = max(1, len(getattr(native, "_pool_workers", ())))
+        for _ in range(runs):
+            session.run(None, inputs)
+        if profile_name == "opt" and profiles:
+            max_inputs = {}
+            needs_max = False
+            for arg in session.get_inputs():
+                dtype = types[arg.type]
+                spec = profiles.get(arg.name)
+                shape = spec["max"] if spec else inputs[arg.name].shape
+                if spec and spec["max"] != spec["opt"] and spec["max"][0] == 1:
+                    needs_max = True
+                max_inputs[arg.name] = np.zeros(shape, dtype=dtype)
+            if needs_max:
+                for _ in range(runs):
+                    session.run(None, max_inputs)
+        save_cache = getattr(native, "save_runtime_cache", None)
+        if callable(save_cache):
+            try:
+                save_cache()
+            except Exception:
+                pass
 
     def require_ready(self):
         if self.state != "ready":

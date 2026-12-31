@@ -142,7 +142,7 @@ class TensorRTPerfTests(unittest.TestCase):
         with mock.patch.object(roop_globals, "execution_threads", 6, create=True), \
                 mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RECAST_TRT_POOL_SIZE", None)
-            self.assertEqual(faster._pool_size("inswapper_128.onnx"), 4)
+            self.assertEqual(faster._pool_size("inswapper_128.onnx"), 2)
             self.assertEqual(faster._pool_size("hyperswap_zero_256.onnx"), 2)
             self.assertEqual(faster._pool_size("alphaface_256.onnx"), 2)
             self.assertEqual(faster._pool_size("1k3d68.onnx"), 1)
@@ -154,6 +154,8 @@ class TensorRTPerfTests(unittest.TestCase):
             self.assertEqual(faster._pool_size("restoreformer_plus_plus.onnx"), 2)
         with mock.patch.dict(os.environ, {"RECAST_TRT_POOL_SIZE": "3"}):
             self.assertEqual(faster._pool_size("gpen-bfr-1024.onnx"), 3)
+        with mock.patch.dict(os.environ, {"RECAST_TRT_POOL_SIZE": "4"}):
+            self.assertEqual(faster._pool_size("inswapper_128.onnx"), 4)
 
     def test_session_passes_derived_pool_size_to_tensor_rt(self):
         import tempfile
@@ -169,7 +171,8 @@ class TensorRTPerfTests(unittest.TestCase):
                     "model.onnx", ["CUDAExecutionProvider"], lambda: object(), folder,
                 )
         self.assertIsInstance(session, faster._Fallback)
-        self.assertEqual(create.call_args.kwargs["pool_size"], 4)
+        self.assertEqual(create.call_args.kwargs["pool_size"], 2)
+        self.assertTrue(str(create.call_args.kwargs["runtime_cache_path"]).endswith(".rcache"))
 
     def test_profiles_alias_tracks_input_profiles_both_ways(self):
         session = object.__new__(TensorRTSession)

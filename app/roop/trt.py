@@ -863,7 +863,7 @@ class TensorRTSession:
             numpy_dtype = self._numpy_dtype(self._engine.get_tensor_dtype(name))
             value = np.ascontiguousarray(np.asarray(input_feed[name], dtype=numpy_dtype))
             host = self._pinned_host_buffer(f"input:{name}", value.shape, numpy_dtype)
-            host.copy_(torch.from_numpy(value))
+            np.copyto(host.numpy(), value)
             host_inputs[name] = host
             torch_inputs[name] = self._device_buffer(
                 f"input:{name}", value.shape, self._torch_dtype(numpy_dtype), "cuda",

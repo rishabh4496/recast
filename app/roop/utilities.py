@@ -6,7 +6,9 @@ import threading
 import time
 
 for _thread_env in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
-    os.environ.setdefault(_thread_env, '2')
+    os.environ.setdefault(_thread_env, '1')
+os.environ.setdefault('KMP_BLOCKTIME', '0')
+os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
 
 import torch
 import cv2
@@ -39,7 +41,7 @@ def configure_cpu_threads() -> None:
     except Exception:
         pass
     try:
-        torch.set_num_threads(min(4, max(1, (os.cpu_count() or 4) // 4)))
+        torch.set_num_threads(1)
     except RuntimeError:
         pass  # PyTorch has already started parallel work.
     try:

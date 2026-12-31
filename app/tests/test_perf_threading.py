@@ -19,7 +19,7 @@ class PerfThreadingTests(unittest.TestCase):
             utilities.configure_cpu_threads()
         cv2.setNumThreads.assert_called_once_with(1)
         cv2.ocl.setUseOpenCL.assert_called_once_with(False)
-        torch.set_num_threads.assert_called_once_with(3)
+        torch.set_num_threads.assert_called_once_with(1)
         torch.set_num_interop_threads.assert_called_once_with(1)
 
     def test_gpu_session_options_and_cuda_arena_are_bounded(self):

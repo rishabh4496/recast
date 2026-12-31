@@ -235,6 +235,7 @@ class SteadyParityTest(unittest.TestCase):
         where = np.dstack((xx, yy))
         trust = np.full((256, 256), 0.7, np.float32)
         with mock.patch.object(steady_module, "_follow", return_value=(where, trust)), \
+                mock.patch.object(steady_module, "STEADY_GPU_MIN_SIZE", 256), \
                 mock.patch.object(steady_module, "gpu_composite_available", return_value=True), \
                 mock.patch.object(steady_module, "_steady_tensor", side_effect=RuntimeError("CUDA OOM")):
             out = steady(face.copy(), original, link)

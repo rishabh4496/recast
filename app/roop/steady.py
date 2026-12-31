@@ -24,6 +24,7 @@ MATCH = 8.0         # colour difference (0-255) of the original at which the ave
 LOOP = 1.0          # error in pixels of motion followed there and back at which it lets go
 CHANGE = 14.0       # difference (0-255) between change and average at which it lets go
 FINE = 16           # steps per colour value, or small changes would never fade away
+STEADY_GPU_MIN_SIZE = 1024  # smaller crops stay in CPU L2 cache and avoid default-stream syncs
 
 _mine = local()
 _grid = np.dstack(np.meshgrid(np.arange(WORK, dtype=np.float32), np.arange(WORK, dtype=np.float32)))
@@ -76,7 +77,15 @@ def _steady_tensor(original, change, old, where, trust, size, device=None):
     """GPU implementation of the size-dependent blend in ``steady``."""
     device = torch.device('cuda') if device is None else torch.device(device)
     factor = size / WORK
-    with torch.inference_mode():
+    stream_ctx = None
+    if device.type == 'cuda':
+        stream = getattr(_mine, 'cuda_stream', None)
+        if stream is None:
+            stream = torch.cuda.Stream(device=device)
+            _mine.cuda_stream = stream
+        stream_ctx = torch.cuda.stream(stream)
+    from contextlib import nullcontext
+    with (stream_ctx or nullcontext()), torch.inference_mode():
         old_t = torch.as_tensor(np.ascontiguousarray(old), device=device).permute(2, 0, 1)[None]
         if old_t.shape[-2:] != (size, size):
             old_t = resize_torch(old_t, (size, size), 'bilinear')
@@ -95,10 +104,9 @@ def _steady_tensor(original, change, old, where, trust, size, device=None):
         blended = blended.round().clamp(-32768, 32767).to(torch.int16)
         original_t = torch.as_tensor(np.ascontiguousarray(original), device=device, dtype=torch.float32).permute(2, 0, 1)
         result = (original_t + blended[0] / FINE).round().clamp(0, 255).to(torch.uint8)
-        return (
-            result.permute(1, 2, 0).cpu().numpy(),
-            blended[0].permute(1, 2, 0).cpu().numpy(),
-        )
+        out_face = result.permute(1, 2, 0).cpu().numpy()
+        out_change = blended[0].permute(1, 2, 0).cpu().numpy()
+    return out_face, out_change
 
 
 def steady(face, original, link):
@@ -119,7 +127,7 @@ def steady(face, original, link):
                 if before.change is not None:
                     old = before.change
                     used_gpu = False
-                    if size >= 256 and gpu_composite_available():
+                    if size >= STEADY_GPU_MIN_SIZE and gpu_composite_available():
                         try:
                             face, change = _steady_tensor(original, change, old, where, trust, size)
                             used_gpu = True

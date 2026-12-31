@@ -6,6 +6,8 @@ lie in the same upright square, so their skin can be compared place by place.
 Only the broad differences are taken over, as a gain for each colour, which is
 how light works: texture, make-up and the shape of the new face stay.
 """
+import threading
+
 import cv2
 import numpy as np
 import torch
@@ -18,6 +20,8 @@ ODD = 0.45              # how far (natural logarithm) from the skin around it a 
 MOST = 0.75             # largest change (natural logarithm) of a colour
 DARK = 8.0              # added to colours (0-255), or noise in the dark would count as a large difference
 NO_COLOUR = 0.04, 0.065     # how much the colour varies in a face: below the first it is a film without colour
+LIGHT_GPU_MIN_SIZE = 1024   # smaller NumPy crops run faster on CPU without default-stream syncs
+_tls = threading.local()
 
 
 def _broad(picture):
@@ -112,16 +116,21 @@ def match_light(face, original, matte, amount):
     `matte` (0-1) tells where the new face goes, `amount` (0-1) how much changes."""
     if amount <= 0:
         return face
-    if face.shape[0] >= 256 and gpu_composite_available():
+    if face.shape[0] >= LIGHT_GPU_MIN_SIZE and gpu_composite_available():
         try:
             device = torch.device("cuda")
-            face_t = torch.from_numpy(np.ascontiguousarray(face.transpose(2, 0, 1))).to(device)
-            original_t = torch.from_numpy(np.ascontiguousarray(original.transpose(2, 0, 1))).to(device)
-            matte_t = torch.from_numpy(np.ascontiguousarray(matte)).to(device)
-            out_t = match_light_torch(face_t, original_t, matte_t, amount)
-            if out_t is face_t:
-                return face
-            return out_t.permute(1, 2, 0).cpu().numpy()
+            stream = getattr(_tls, "cuda_stream", None)
+            if stream is None:
+                stream = torch.cuda.Stream(device=device)
+                _tls.cuda_stream = stream
+            with torch.cuda.stream(stream), torch.inference_mode():
+                face_t = torch.from_numpy(np.ascontiguousarray(face.transpose(2, 0, 1))).to(device)
+                original_t = torch.from_numpy(np.ascontiguousarray(original.transpose(2, 0, 1))).to(device)
+                matte_t = torch.from_numpy(np.ascontiguousarray(matte)).to(device)
+                out_t = match_light_torch(face_t, original_t, matte_t, amount)
+                if out_t is face_t:
+                    return face
+                return out_t.permute(1, 2, 0).cpu().numpy()
         except RuntimeError:
             pass
 

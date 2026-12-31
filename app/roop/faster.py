@@ -35,9 +35,13 @@ def session(model_path, providers, make_plain, folder):
         precision = ("FP32" if model_name.startswith("inswapper_128")
                      else getattr(roop.globals, "tensorrt_precision", "MIXED"))
         pool_size = _pool_size(model_name)
+        cache_dir = os.path.join(package_dir, "cache")
+        stem = os.path.splitext(os.path.basename(model_path))[0]
+        runtime_cache_path = os.path.join(cache_dir, f"{stem}.{precision.lower()}.rcache")
         fast = TensorRTSession(model_path, precision=precision, package_dir=package_dir,
-                               cache_dir=os.path.join(package_dir, "cache"), runtime_module=runtime_module,
-                               input_shapes=_input_shapes(model_path), pool_size=pool_size)
+                               cache_dir=cache_dir, runtime_module=runtime_module,
+                               input_shapes=_input_shapes(model_path), pool_size=pool_size,
+                               runtime_cache_path=runtime_cache_path)
     except Exception as exc:
         note = f"could not start: {exc}"
         print(f"[faster] {os.path.basename(model_path)} stays on CUDA: {exc!r}")
@@ -49,23 +53,11 @@ def session(model_path, providers, make_plain, folder):
 
 
 def _pool_size(model_name):
-    """Scale context count with worker threads while keeping large/unused models light."""
+    """Use double-buffered contexts for active models and 1 for unused landmarks."""
     unused_landmark = model_name.startswith(("1k3d68", "2d106det"))
-    heavy_model = (model_name.startswith(("gpen-bfr-1024", "gpen-bfr-512", "hyperswap", "alphaface"))
-                   or "gfpgan" in model_name or "restoreformer" in model_name
-                   or "codeformer" in model_name)
-    try:
-        threads = int(getattr(roop.globals, "execution_threads", 3))
-    except (TypeError, ValueError):
-        threads = 3
-    if unused_landmark:
-        default = 1
-    elif heavy_model:
-        default = 2
-    else:
-        default = max(2, min(4, threads))
+    default = 1 if unused_landmark else 2
     override = os.environ.get("RECAST_TRT_POOL_SIZE")
-    if override is None:
+    if override is None or not str(override).strip():
         return default
     try:
         return max(1, min(4, int(override)))

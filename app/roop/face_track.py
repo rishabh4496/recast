@@ -202,7 +202,7 @@ class Tracker:
         for track in self.tracks:
             if (track.number not in ahead and (track.ended is None or index < track.ended)
                     and index - track.last <= self.lag and track.unsure < MAX_UNSURE):
-                points = self._points(track, index)
+                points = self._look_points(track, index, lookahead=True)
                 ahead[track.number] = (points, submit(self.research, picture, points))
         return ahead
 
@@ -276,12 +276,12 @@ class Tracker:
                 return True
         return False
 
-    def _look_points(self, track, index):
+    def _look_points(self, track, index, *, lookahead=False):
         """Snapshot the crop points (and optional cached embedding) on the Tracker thread."""
         if self.research is None:
             return None
         points = self._points(track, index)
-        if self._can_skip_recognition(track, index):
+        if self._can_skip_recognition(track, index, lookahead=lookahead):
             points = _TrackPoints(points, {
                 'embedding': track.embedding,
                 'normed_embedding': track.normed_embedding,
@@ -294,11 +294,15 @@ class Tracker:
         points = self._look_points(track, index)
         return None if points is None else self.research(picture, points)
 
-    def _can_skip_recognition(self, track, index):
+    def _can_skip_recognition(self, track, index, *, lookahead=False):
         if (track.embedding is None or track.normed_embedding is None
                 or track.last_recognition is None or track.acquired is None):
             return False
-        if index - track.acquired <= 2 or index - track.last != 1:
+        contiguous = (
+            track.last == self.count - 1 and 1 <= index - track.last <= 3
+            if lookahead else index - track.last == 1
+        )
+        if index - track.acquired <= 2 or not contiguous:
             return False                    # acquisition, recovery and backward research
         if index - track.last_recognition >= RECOG_EVERY or track.unsure:
             return False                    # periodic refresh or a weak tracking result
