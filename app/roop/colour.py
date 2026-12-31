@@ -68,6 +68,15 @@ class Video:
         self._video = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, threads]) if threads else None
         if self._video is None or not self._video.isOpened():
             self._video = cv2.VideoCapture(str(path))
+        # OpenCV 4.11's bundled FFmpeg backend reports display-matrix rotation but
+        # leaves autorotation disabled by default.  Keep seeks and sequential reads
+        # in the same upright orientation as FFmpeg's frame-decode fast path.
+        orientation_auto = getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", None)
+        if orientation_auto is not None:
+            try:
+                self._video.set(orientation_auto, 1)
+            except cv2.error:
+                pass  # Other VideoCapture backends may not implement this property.
         self._fix = fix_of(path) if colour else None
 
     def __getattr__(self, name):
