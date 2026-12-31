@@ -286,25 +286,38 @@ class PlanBuilder:
 
     def __init__(self, frame_start: int, frame_end: int, kx, fps: float,
                  mode: SpliceMode, reason: str = "", min_copy_s: float = 2.0):
-        self.frame_start = frame_start
-        self.frame_end = frame_end
+        self.frame_start = int(frame_start)
+        self.frame_end = int(frame_end)
         self.kx = kx
         self.fps = fps
         self.mode = mode
         self.reason = reason
         self.min_copy_s = min_copy_s
         self._prefix = np.zeros(0, dtype=bool)
-        self._emitted_until = int(frame_start)
+        self._emitted_until = self.frame_start
+        self._emitted: list[Segment] = []
         safe = np.asarray(kx.safe, dtype=np.int64)
-        points = np.concatenate(([frame_start], safe[(safe > frame_start) & (safe < frame_end)], [frame_end]))
-        self._max_gop = int(np.diff(points).max()) if len(points) > 1 else max(0, frame_end - frame_start)
+        points = np.concatenate(([self.frame_start], safe[(safe > self.frame_start) & (safe < self.frame_end)], [self.frame_end]))
+        self._max_gop = int(np.diff(points).max()) if len(points) > 1 else max(0, self.frame_end - self.frame_start)
 
-    def feed(self, mask_prefix, decided_until: int) -> list[Segment]:
-        prefix = np.asarray(mask_prefix, dtype=bool).reshape(-1)
+    @property
+    def emitted_until(self) -> int:
+        return self._emitted_until
+
+    @property
+    def emitted_segments(self) -> tuple[Segment, ...]:
+        return tuple(self._emitted)
+
+    def feed(self, mask_prefix, decided_until: int | None = None) -> list[Segment]:
+        total = max(0, self.frame_end - self.frame_start)
+        prefix = np.asarray(mask_prefix, dtype=bool).reshape(-1)[:total]
         if len(prefix) < len(self._prefix):
             raise ValueError("mask_prefix cannot shrink")
         self._prefix = prefix.copy()
-        cutoff = min(self.frame_end, int(decided_until) - max(0, round(self.min_copy_s * self.fps)) - self._max_gop)
+        frontier = self.frame_start + len(self._prefix)
+        if decided_until is not None:
+            frontier = min(frontier, int(decided_until))
+        cutoff = min(self.frame_end, frontier - max(0, round(self.min_copy_s * self.fps)) - self._max_gop)
         if cutoff <= self._emitted_until:
             return []
         plan = build_plan(self._prefix, self.frame_start, self.frame_end, self.kx,
@@ -312,9 +325,25 @@ class PlanBuilder:
         emitted = [segment for segment in plan.segments
                    if segment.first >= self._emitted_until and segment.end <= cutoff]
         if emitted:
+            self._emitted.extend(emitted)
             self._emitted_until = emitted[-1].end
         return emitted
 
-    def finish(self, full_mask) -> Plan:
-        return build_plan(full_mask, self.frame_start, self.frame_end, self.kx,
+    def finish_with_tail(self, full_mask) -> tuple[Plan, list[Segment]]:
+        total = max(0, self.frame_end - self.frame_start)
+        full = np.asarray(full_mask, dtype=bool).reshape(-1)[:total]
+        if len(full) < len(self._prefix) or not np.array_equal(full[:len(self._prefix)], self._prefix):
+            raise ValueError("full_mask does not match previously fed mask_prefix")
+        plan = build_plan(full, self.frame_start, self.frame_end, self.kx,
                           self.fps, self.mode, self.reason, self.min_copy_s)
+        prior = len(self._emitted)
+        if list(plan.segments[:prior]) != self._emitted:
+            raise AssertionError("final plan diverged from already-emitted streaming segments")
+        tail = list(plan.segments[prior:])
+        self._emitted.extend(tail)
+        self._emitted_until = self.frame_end
+        return plan, tail
+
+    def finish(self, full_mask) -> Plan:
+        plan, _ = self.finish_with_tail(full_mask)
+        return plan

@@ -9,10 +9,124 @@ own shot, found nobody. When in doubt a frame stays in.
 """
 from dataclasses import dataclass, field
 from bisect import bisect_left, bisect_right
+import json
+import os
+from pathlib import Path
+import threading
+import time
 import numpy as np
 
 from roop import shots
 from roop.splice_plan import decode_rle, encode_rle
+
+
+SCAN_PROGRESS_FILE = "scan_progress.json"
+
+
+def source_fingerprint(path) -> dict:
+    """File size + nanosecond mtime fingerprint matching Smart-Splice plan.json."""
+    stat = os.stat(path)
+    return {"size": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)}
+
+
+@dataclass(frozen=True)
+class ScanProgress:
+    """Incremental stable Stage 1 scan prefix keyed by source fingerprint + range."""
+    source: dict
+    frame_start: int
+    frame_end: int
+    decided_until: int
+    mask: np.ndarray
+    cuts: list[int] = field(default_factory=list)
+    mode: str = ""
+    safe_keys_digest: str = ""
+    fps: float = 0.0
+
+    def to_json(self) -> dict:
+        decided = min(max(0, int(self.decided_until)), int(len(self.mask)))
+        return {
+            "version": 1,
+            "source": {
+                "size": int(self.source["size"]),
+                "mtime_ns": int(self.source["mtime_ns"]),
+            },
+            "frame_start": int(self.frame_start),
+            "frame_end": int(self.frame_end),
+            "fps": round(float(self.fps or 0.0), 6),
+            "mode": str(self.mode or ""),
+            "safe_keys_digest": str(self.safe_keys_digest or ""),
+            "decided_until": decided,
+            "mask_rle": encode_rle(self.mask[:decided]),
+            "cuts": [int(c) for c in self.cuts if 0 < int(c) <= decided],
+        }
+
+    @classmethod
+    def from_json(cls, data: dict) -> "ScanProgress":
+        decided = max(0, int(data.get("decided_until") or 0))
+        mask = decode_rle(data.get("mask_rle") or (), decided)
+        cuts = [int(c) for c in (data.get("cuts") or ()) if 0 < int(c) <= decided]
+        src = data.get("source") or {}
+        return cls(
+            source={"size": int(src["size"]), "mtime_ns": int(src["mtime_ns"])},
+            frame_start=int(data["frame_start"]),
+            frame_end=int(data["frame_end"]),
+            decided_until=decided,
+            mask=mask,
+            cuts=cuts,
+            mode=str(data.get("mode") or ""),
+            safe_keys_digest=str(data.get("safe_keys_digest") or ""),
+            fps=float(data.get("fps") or 0.0),
+        )
+
+
+def save_scan_progress(path, progress: ScanProgress) -> None:
+    """Atomically persist an incremental stable scan prefix to *path*."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    payload = json.dumps(progress.to_json(), separators=(",", ":"))
+    try:
+        temporary.write_text(payload, encoding="utf-8")
+        for attempt in range(20):
+            try:
+                os.replace(temporary, target)
+                return
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.02)
+    finally:
+        if temporary.exists():
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+
+
+def load_scan_progress(path, *, source: dict, frame_start: int, frame_end: int,
+                       mode: str = "", safe_keys_digest: str = "") -> ScanProgress | None:
+    """Load persisted scan progress if its source fingerprint and range match."""
+    target = Path(path)
+    try:
+        data = json.loads(target.read_text("utf-8"))
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return None
+        expected_source = {"size": int(source["size"]), "mtime_ns": int(source["mtime_ns"])}
+        if data.get("source") != expected_source:
+            return None
+        if int(data.get("frame_start", -1)) != int(frame_start) or int(data.get("frame_end", -1)) != int(frame_end):
+            return None
+        if mode and data.get("mode") and str(data.get("mode")) != str(mode):
+            return None
+        if safe_keys_digest and data.get("safe_keys_digest") and str(data.get("safe_keys_digest")) != str(safe_keys_digest):
+            return None
+        total = max(0, int(frame_end) - int(frame_start))
+        decided = int(data.get("decided_until", 0))
+        if decided <= 0 or decided > total or not isinstance(data.get("mask_rle"), list):
+            return None
+        return ScanProgress.from_json(data)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -209,6 +323,10 @@ def scan(frames, has_face, total, fps, stopped=lambda: False, progress=None, cut
     last_decided_frame = -250
     for number, picture in enumerate(frames):
         if stopped():
+            if decided and seen:
+                sure = min(cuts.known, max(seen)) - margin
+                if sure > incremental.told:
+                    decided(incremental.update(cuts, count, sure))
             return None
         cuts.add(shots.small(picture))
         if number >= due:
@@ -224,6 +342,12 @@ def scan(frames, has_face, total, fps, stopped=lambda: False, progress=None, cut
                 if sure > incremental.told:
                     decided(incremental.update(cuts, count, sure))
                     last_decided_frame = number
+    if stopped():
+        if decided and seen:
+            sure = min(cuts.known, max(seen)) - margin
+            if sure > incremental.told:
+                decided(incremental.update(cuts, count, sure))
+        return None
     if not count:
         return np.zeros(0, dtype=bool), []
     if count - 1 not in seen:

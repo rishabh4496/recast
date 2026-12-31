@@ -973,8 +973,110 @@ class ProcessMgr():
         os.replace(temporary, path)
 
 
-    def _splice_plan(self, source_video, target_video, frame_start, frame_end, fps, kx):
-        """Return a persisted or newly built plan; stub interfaces cleanly select legacy mode."""
+    class _SpliceScanStream:
+        """Background Stage 1 prescan feeding finalised segments to Stage 2/3."""
+
+        def __init__(self, *, frame_start, frame_end, mode, reason, gate, resume_count, total_frames, start_fn):
+            self.frame_start = int(frame_start)
+            self.frame_end = int(frame_end)
+            self.mode = mode
+            self.reason = reason
+            self.gate = gate
+            self.resume_count = int(resume_count)
+            self.total_frames = int(total_frames)
+            self._start_fn = start_fn
+            self._cond = Condition()
+            self._queue = deque()
+            self._done = False
+            self.plan = None
+            self.error = None
+            self._thread = None
+
+        def push(self, segments):
+            if not segments:
+                return
+            with self._cond:
+                self._queue.extend(segments)
+                self._cond.notify_all()
+
+        def finish(self, plan=None, tail_segments=(), error=None):
+            with self._cond:
+                if tail_segments:
+                    self._queue.extend(tail_segments)
+                if plan is not None:
+                    self.plan = plan
+                if error is not None and self.error is None:
+                    self.error = error
+                self._done = True
+                self._cond.notify_all()
+
+        def start(self):
+            if self._thread is None:
+                self._thread = Thread(target=self._start_fn, args=(self, True), name="splice-scan", daemon=True)
+                self._thread.start()
+
+        def run_sync(self):
+            self._start_fn(self, False)
+
+        def iter_segments(self, stopped):
+            while True:
+                with self._cond:
+                    while not self._queue and not self._done and not stopped():
+                        self._cond.wait(0.2)
+                    if stopped() or self.error is not None:
+                        return
+                    if self._queue:
+                        segment = self._queue.popleft()
+                    else:
+                        return
+                yield segment
+
+        def join(self):
+            if self._thread is not None:
+                self._thread.join()
+
+
+    def _is_stopped(self) -> bool:
+        if not roop.globals.processing:
+            return True
+        check = getattr(self, "is_cancelled", None) or getattr(roop.globals, "is_cancelled", None)
+        if callable(check):
+            if check():
+                roop.globals.processing = False
+                return True
+            return False
+        if check:
+            roop.globals.processing = False
+            return True
+        return False
+
+
+    @staticmethod
+    def _plan_ai_mask(plan) -> np.ndarray:
+        total = max(0, int(plan.frame_end) - int(plan.frame_start))
+        if hasattr(plan, "encode_segments"):
+            ai_mask = np.zeros(total, dtype=bool)
+            for seg in plan.encode_segments():
+                for a, b in seg.ai:
+                    lo = max(0, int(a) - int(plan.frame_start))
+                    hi = min(total, int(b) - int(plan.frame_start))
+                    if lo < hi:
+                        ai_mask[lo:hi] = True
+            return ai_mask
+        return np.asarray([plan.is_ai(index) for index in range(plan.frame_start, plan.frame_end)], dtype=bool)
+
+
+    def _clear_splice_context(self):
+        self._active_plan = None
+        self._active_key_index = None
+        self._segment_state_root = None
+        self.gate = None
+        self._scan_running = False
+        self._progress_offset = 0
+
+
+    def _splice_plan(self, source_video, target_video, frame_start, frame_end, fps, kx, *, stream=False):
+        """Return a persisted, newly built, or streaming plan; stub interfaces cleanly select legacy mode."""
         if (kx is None or kx.count <= 0 or not self._may_skip_faceless()
                 or roop.globals.no_face_action not in (eNoFaceAction.USE_ORIGINAL_FRAME, eNoFaceAction.RETRY_ROTATED)
                 or source_video.lower().endswith((".gif", ".webp"))):
@@ -995,9 +1097,9 @@ class ProcessMgr():
 
         root = Path(os.path.dirname(target_video)) / "parts" / Path(source_video).stem
         plan_path = root / "plan.json"
+        progress_path = root / prescan.SCAN_PROGRESS_FILE
         try:
-            stat = os.stat(source_video)
-            source_info = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+            source_info = prescan.source_fingerprint(source_video)
         except OSError:
             return None
 
@@ -1009,21 +1111,26 @@ class ProcessMgr():
         except NotImplementedError:
             encoder = None
 
+        safe_bytes = np.asarray(kx.safe, dtype=np.int64).tobytes()
+        safe_keys_digest = hashlib.sha256(safe_bytes).hexdigest()
+        total_frames = max(0, frame_end - frame_start)
+
         resume_mask, resume_cuts = np.zeros(0, dtype=bool), []
         saved_valid = False
         try:
             saved = json.loads(plan_path.read_text("utf-8"))
             if not isinstance(saved, dict):
                 raise ValueError("plan.json must be an object")
+            digest_ok = saved.get("safe_keys_digest") in (None, "", safe_keys_digest)
             valid = (saved.get("version") == 2 and saved.get("source") == source_info
                      and saved.get("frame_start") == frame_start and saved.get("frame_end") == frame_end
-                     and saved.get("mode") == mode)
+                     and saved.get("mode") == mode and digest_ok)
             if valid:
-                decided = min(frame_end - frame_start, max(0, int(saved.get("decided_until", 0))))
-                saved_valid = (decided >= frame_end - frame_start
+                decided = min(total_frames, max(0, int(saved.get("decided_until", 0))))
+                saved_valid = (decided >= total_frames
                                or (decided > 0 and saved.get("mask_rle") is not None))
                 plan_data = saved.get("plan") or saved
-                if decided >= frame_end - frame_start:
+                if decided >= total_frames:
                     plan = splice_plan.Plan.from_json(plan_data)
                     if encoder is None and saved.get("encoder"):
                         encoder = splice_merge.EncoderSettings.from_json(saved["encoder"])
@@ -1032,84 +1139,203 @@ class ProcessMgr():
                         return plan, encoder
                 elif decided and saved.get("mask_rle") is not None:
                     resume_mask = splice_plan.decode_rle(saved["mask_rle"], decided)
-                    resume_cuts = list(saved.get("cuts") or ())
+                    resume_cuts = [int(c) for c in (saved.get("cuts") or ()) if 0 < int(c) <= decided]
         except (OSError, ValueError, TypeError, KeyError):
             saved_valid = False
             resume_mask, resume_cuts = np.zeros(0, dtype=bool), []
 
+        saved_progress = prescan.load_scan_progress(
+            progress_path, source=source_info, frame_start=frame_start, frame_end=frame_end,
+            mode=mode, safe_keys_digest=safe_keys_digest)
+        if saved_progress is not None:
+            saved_valid = True
+            if saved_progress.decided_until > len(resume_mask):
+                resume_mask = saved_progress.mask
+                resume_cuts = list(saved_progress.cuts)
+
         if not saved_valid:
-            # Segment checkpoints belong to the exact source and plan recorded
-            # in plan.json. A changed source or range must start cleanly.
+            # Segment checkpoints and partial scan prefixes belong to the exact
+            # source and range signature. A mismatch must restart cleanly.
             for child in root.glob("seg-*"):
                 shutil.rmtree(child, ignore_errors=True)
+            progress_path.unlink(missing_ok=True)
+            plan_path.unlink(missing_ok=True)
             if (root / "state.json").exists():
                 self._write_segment_state(root, 0)
 
         if encoder is None:
             return None
-        total_frames = max(0, frame_end - frame_start)
-        self._stage("scan", "running", 0, done=0, total=total_frames)
-        scan_result = None
-        scan_start = frame_start + len(resume_mask)
-        try:
-            scan_result = prescan.scan_video(
-                source_video, scan_start, frame_end, fps, self._face_probe(),
-                stopped=lambda: not roop.globals.processing,
-                progress=lambda done, total: self._stage(
-                    "scan", "running", done / max(total, 1),
-                    f"Scanned {done:,} / {total:,} frames ({max(0, total - done):,} left)",
-                    done=done, total=total),
-                cuts=Cuts(turn=_gpu_turn))
-        except NotImplementedError:
-            scan_result = None
-        if scan_result is None:
-            found = prescan.scan(
-                (frame for frame, _ in self._frames(source_video, scan_start, frame_end, colour=False)),
-                self._face_probe(), frame_end - scan_start, fps,
-                stopped=lambda: not roop.globals.processing,
-                progress=lambda done, total: self._stage(
-                    "scan", "running", done / max(total, 1),
-                    f"Scanned {done:,} / {total:,} frames ({max(0, total - done):,} left)",
-                    done=done, total=total),
-                cuts=Cuts(turn=_gpu_turn))
-            if found is None:
-                return None
-            mask, cuts = found
-            scan_result = prescan.ScanResult(np.asarray(mask, dtype=bool), list(cuts), {})
-        tail_mask = np.asarray(scan_result.mask, dtype=bool)
-        mask = np.concatenate((resume_mask, tail_mask))
-        # scan_video owns its path decoder; a complete mask gives the stable
-        # count exposed by the benchmark for this stage.
-        self.stage_decode_counts["scan"] = len(tail_mask)
-        cuts = resume_cuts + [len(resume_mask) + int(cut) for cut in scan_result.cuts]
-        if not roop.globals.processing:
+
+        gate = Gate()
+        builder = (splice_plan.PlanBuilder(frame_start, frame_end, kx, fps, mode, reason=reason)
+                   if stream else None)
+
+        def scan_worker(active_stream, in_background):
+            cur_resume_mask = resume_mask.copy()
+            cur_resume_cuts = list(resume_cuts)
+            latest_mask = cur_resume_mask
+            latest_cuts = cur_resume_cuts
+            scan_start = frame_start + len(cur_resume_mask)
+            decoded_tail = [0]
+
+            def persist_prefix(combined_mask, combined_cuts):
+                nonlocal latest_mask, latest_cuts
+                prescan.save_scan_progress(progress_path, prescan.ScanProgress(
+                    source=source_info, frame_start=frame_start, frame_end=frame_end,
+                    decided_until=len(combined_mask), mask=combined_mask, cuts=combined_cuts,
+                    mode=mode, safe_keys_digest=safe_keys_digest, fps=fps))
+                latest_mask, latest_cuts = combined_mask, combined_cuts
+                gate.decided(combined_mask)
+                if builder is not None and mode == "copy":
+                    active_stream.push(builder.feed(combined_mask, frame_start + len(combined_mask)))
+
+            try:
+                if scan_start < frame_end:
+                    cuts_tracker = [Cuts(turn=_gpu_turn)]
+
+                    def on_progress(done, _total):
+                        decoded_tail[0] = max(decoded_tail[0], int(done))
+                        overall_done = min(total_frames, len(cur_resume_mask) + int(done))
+                        self._stage(
+                            "scan", "running", overall_done / max(total_frames, 1),
+                            f"Scanned {overall_done:,} / {total_frames:,} frames ({max(0, total_frames - overall_done):,} left)",
+                            done=overall_done, total=total_frames)
+
+                    def on_decided(tail_prefix):
+                        tail_arr = np.asarray(tail_prefix, dtype=bool).reshape(-1)
+                        combined_mask = (np.concatenate((cur_resume_mask, tail_arr))
+                                         if len(cur_resume_mask) else tail_arr.copy())[:total_frames]
+                        if len(combined_mask) <= len(latest_mask):
+                            return
+                        tail_cuts = [len(cur_resume_mask) + int(c)
+                                     for c in cuts_tracker[0].starts() if 0 < int(c) <= len(tail_arr)]
+                        persist_prefix(combined_mask, cur_resume_cuts + tail_cuts)
+
+                    scan_result = None
+                    fallback_needed = False
+                    try:
+                        scan_result = prescan.scan_video(
+                            source_video, scan_start, frame_end, fps, self._face_probe(),
+                            stopped=self._is_stopped, progress=on_progress,
+                            cuts=cuts_tracker[0], decided=on_decided)
+                    except NotImplementedError:
+                        fallback_needed = True
+
+                    if fallback_needed or (scan_result is None and not self._is_stopped()):
+                        cur_resume_mask, cur_resume_cuts = latest_mask, latest_cuts
+                        scan_start = frame_start + len(cur_resume_mask)
+                        cuts_tracker[0] = Cuts(turn=_gpu_turn)
+                        found = prescan.scan(
+                            (frame for frame, _ in self._frames(source_video, scan_start, frame_end, colour=False)),
+                            self._face_probe(), frame_end - scan_start, fps,
+                            stopped=self._is_stopped, progress=on_progress,
+                            cuts=cuts_tracker[0], decided=on_decided)
+                        if found is not None:
+                            f_mask, f_cuts = found
+                            scan_result = prescan.ScanResult(np.asarray(f_mask, dtype=bool), list(f_cuts), {})
+
+                    if scan_result is None:
+                        with self.lock:
+                            self.stage_decode_counts["scan"] = max(
+                                self.stage_decode_counts.get("scan", 0),
+                                decoded_tail[0],
+                                max(0, len(latest_mask) - len(resume_mask)))
+                        active_stream.finish()
+                        return
+
+                    tail_mask = np.asarray(scan_result.mask, dtype=bool).reshape(-1)
+                    mask = (np.concatenate((cur_resume_mask, tail_mask))
+                            if len(cur_resume_mask) else tail_mask)
+                    if total_frames:
+                        mask = mask[:total_frames]
+                    with self.lock:
+                        self.stage_decode_counts["scan"] = (
+                            len(tail_mask) + max(0, len(cur_resume_mask) - len(resume_mask)))
+                    cuts = cur_resume_cuts + [len(cur_resume_mask) + int(cut) for cut in scan_result.cuts]
+                else:
+                    mask = cur_resume_mask[:total_frames]
+                    cuts = list(cur_resume_cuts)
+                    with self.lock:
+                        self.stage_decode_counts["scan"] = 0
+
+                if len(mask) > len(latest_mask):
+                    prescan.save_scan_progress(progress_path, prescan.ScanProgress(
+                        source=source_info, frame_start=frame_start, frame_end=frame_end,
+                        decided_until=len(mask), mask=mask, cuts=cuts,
+                        mode=mode, safe_keys_digest=safe_keys_digest, fps=fps))
+                    latest_mask, latest_cuts = mask, cuts
+
+                if self._is_stopped():
+                    active_stream.finish()
+                    return
+
+                if builder is not None:
+                    if mode == "copy":
+                        final_plan, tail_segments = builder.finish_with_tail(mask)
+                    else:
+                        final_plan = builder.finish(mask)
+                        tail_segments = ()
+                else:
+                    final_plan = splice_plan.build_plan(mask, frame_start, frame_end, kx, fps, mode, reason=reason)
+                    tail_segments = ()
+
+                gate.decided(self._plan_ai_mask(final_plan))
+                gate.finish()
+
+                record = {
+                    "version": 2,
+                    "source": source_info,
+                    "frame_start": frame_start,
+                    "frame_end": frame_end,
+                    "mode": mode,
+                    "reason": reason,
+                    "decided_until": len(mask),
+                    "mask_rle": splice_plan.encode_rle(mask),
+                    "cuts": [int(cut) for cut in cuts],
+                    "safe_keys_digest": safe_keys_digest,
+                    "encoder": encoder.to_json(),
+                    "plan": final_plan.to_json(),
+                }
+                self._atomic_json(plan_path, record)
+                self._scan_completed = True
+                self._stage("scan", "done", 1, f"Built {len(final_plan.encode_segments())} encode segment(s)",
+                            done=total_frames, total=total_frames)
+                active_stream.finish(plan=final_plan, tail_segments=tail_segments)
+            except NotImplementedError as exc:
+                active_stream.finish(error=exc)
+            except Exception as exc:
+                if in_background:
+                    self._fail(exc)
+                    self._stage("scan", "failed", detail=str(exc))
+                active_stream.finish(error=exc)
+            finally:
+                self._scan_running = False
+                gate.finish()
+                active_stream.finish()
+
+        scan_stream = self._SpliceScanStream(
+            frame_start=frame_start, frame_end=frame_end, mode=mode, reason=reason,
+            gate=gate, resume_count=len(resume_mask), total_frames=total_frames, start_fn=scan_worker)
+        if len(resume_mask):
+            gate.decided(resume_mask.copy())
+            if builder is not None and mode == "copy":
+                scan_stream.push(builder.feed(resume_mask, frame_start + len(resume_mask)))
+        if stream and mode == "transcode" and total_frames > 0:
+            scan_stream.push([splice_plan.Segment("encode", frame_start, frame_end)])
+
+        if stream:
+            return scan_stream, encoder
+
+        self._stage("scan", "running", len(resume_mask) / max(total_frames, 1),
+                    done=len(resume_mask), total=total_frames)
+        scan_stream.run_sync()
+        if isinstance(scan_stream.error, NotImplementedError):
             return None
-        try:
-            plan = splice_plan.build_plan(mask, frame_start, frame_end, kx, fps, mode, reason=reason)
-        except NotImplementedError:
+        if scan_stream.error is not None:
+            raise scan_stream.error
+        if scan_stream.plan is None:
             return None
-        if encoder is None:
-            return None
-        safe_bytes = np.asarray(kx.safe, dtype=np.int64).tobytes()
-        record = {
-            "version": 2,
-            "source": source_info,
-            "frame_start": frame_start,
-            "frame_end": frame_end,
-            "mode": mode,
-            "reason": reason,
-            "decided_until": len(mask),
-            "mask_rle": splice_plan.encode_rle(mask),
-            "cuts": [int(cut) for cut in cuts],
-            "safe_keys_digest": hashlib.sha256(safe_bytes).hexdigest(),
-            "encoder": encoder.to_json(),
-            "plan": plan.to_json(),
-        }
-        self._atomic_json(plan_path, record)
-        self._scan_completed = True
-        self._stage("scan", "done", 1, f"Built {len(plan.encode_segments())} encode segment(s)",
-                    done=total_frames, total=total_frames)
-        return plan, encoder
+        return scan_stream.plan, encoder
 
 
     def _segment_writer(self, path, size, fps, encoder):
@@ -1140,94 +1366,123 @@ class ProcessMgr():
                              skip_audio, paints, plan, encoder, kx, size):
         root = Path(os.path.dirname(target_video)) / "parts" / Path(source_video).stem
         root.mkdir(parents=True, exist_ok=True)
+        streaming = isinstance(plan, self._SpliceScanStream)
+        stream = plan if streaming else None
         self._active_plan, self._active_key_index = plan, kx
         self._segment_state_root = root
         self.mask_start = frame_start
-        self.gate = Gate()
-        self.gate.decided(np.asarray([plan.is_ai(index) for index in range(frame_start, frame_end)], dtype=bool))
-        self.gate.finish()
+        if streaming:
+            self.gate = stream.gate
+            self._scan_running = True
+        else:
+            self.gate = Gate()
+            self.gate.decided(self._plan_ai_mask(plan))
+            self.gate.finish()
         self.last_splice_report = None
+        existing_kept = 0
+        try:
+            saved_state = json.loads((root / "state.json").read_text("utf-8"))
+            if isinstance(saved_state, dict) and not saved_state.get("done"):
+                existing_kept = max(0, int(saved_state.get("frames", 0)))
+        except (OSError, ValueError, TypeError):
+            existing_kept = 0
         segment_parts, prefix = {}, 0
         all_complete = True
-        for segment in plan.segments:
-            if not roop.globals.processing:
-                all_complete = False
-                break
-            if segment.kind == "copy":
-                prefix += segment.length
-                self._write_segment_state(root, prefix)
-                if self.progress_gradio is not None:
-                    self.progress_gradio((self.frames_before + prefix, self.total_frames),
-                                         desc="Processing", total=self.total_frames, unit="frames")
-                continue
-
-            stem = f"{Path(source_video).stem}/seg-{segment.first:08d}"
-            parts = Parts(os.path.dirname(target_video), stem,
-                          lambda path: self._segment_writer(path, size, fps, encoder))
-            before = prefix
-            if parts.frames < segment.length and roop.globals.processing:
-                self._progress_offset = before
-                self._swap_rest(parts, source_video, segment.first, segment.end, threads, paints, segment_mode=True)
-            else:
-                parts.close()
-            local_done = min(parts.frames, segment.length)
-            prefix += local_done
-            if local_done == segment.length:
-                segment_parts[segment.first] = [parts.folder / part["file"] for part in parts.state["parts"] if part.get("file")]
-                last = parts.last()
-                if last:
-                    self.met_before = [{**person, "identity": np.float32(person["identity"])}
-                                       for person in last.get("people", ()) if person.get("identity") is not None]
-            else:
-                all_complete = False
-            self._write_segment_state(root, prefix)
-            if local_done < segment.length:
-                break
-
-        self._progress_offset = 0
-        if not all_complete or prefix != frame_end - frame_start:
-            self._active_plan = None
-            self._active_key_index = None
-            self._segment_state_root = None
-            self.gate = None
-            return True
         try:
-            self._stage("swap", "done", 1.0,
-                        f"Swapped {self.total_frames:,} / {self.total_frames:,} frames")
-            self._stage("finalize", "running", 0.0, "Assembling swapped segments...")
-            report, spans = splice_merge.merge(
-                source_video, plan, segment_parts, target_video, kx, encoder,
-                keep_audio=False, quality=roop.globals.video_quality, work_dir=root,
-                on_progress=lambda done, total, detail: self._stage(
-                    "finalize", "running", done / max(1, total) * 0.85,
-                    detail, done=done, total=total))
-        except NotImplementedError:
-            # Day-0 compatibility: discard segment checkpoints and let the
-            # established full-frame writer produce the output.
-            self._active_plan = None
-            self._active_key_index = None
-            self._segment_state_root = None
-            self.gate = None
-            for child in root.glob("seg-*"):
-                shutil.rmtree(child, ignore_errors=True)
-            (root / "plan.json").unlink(missing_ok=True)
-            self._write_segment_state(root, 0)
-            return False
-        self.last_splice_report = report
-        self.sound_spans = list(spans or [])
-        self.skipped_frame_indices = []
-        self._write_segment_state(root, frame_end - frame_start, done=True)
-        report_data = report.to_json() if hasattr(report, "to_json") else report
-        roop.globals.last_splice_report = report_data
-        self._stage("finalize", "running", 0.85, "Merged video; checking output...", report_data)
-        # Server jobs verify the joined output after Engine.run returns, so keep
-        # the checkpoints until that verification accepts or rejects the file.
-        self._cleanup_completed_segments(root, os.path.dirname(target_video))
-        self._active_plan = None
-        self._active_key_index = None
-        self._segment_state_root = None
-        self.gate = None
-        return True
+            try:
+                if streaming:
+                    self._stage("scan", "running",
+                                stream.resume_count / max(stream.total_frames, 1),
+                                done=stream.resume_count, total=stream.total_frames)
+                    stream.start()
+                segments_iter = stream.iter_segments(self._is_stopped) if streaming else iter(plan.segments)
+                for segment in segments_iter:
+                    if self._is_stopped():
+                        all_complete = False
+                        break
+                    if segment.kind == "copy":
+                        prefix += segment.length
+                        self._write_segment_state(root, max(existing_kept, prefix))
+                        if self.progress_gradio is not None:
+                            self.progress_gradio((self.frames_before + prefix, self.total_frames),
+                                                 desc="Processing", total=self.total_frames, unit="frames")
+                        continue
+
+                    stem = f"{Path(source_video).stem}/seg-{segment.first:08d}"
+                    parts = Parts(os.path.dirname(target_video), stem,
+                                  lambda path: self._segment_writer(path, size, fps, encoder))
+                    before = prefix
+                    if parts.frames < segment.length and not self._is_stopped():
+                        self._progress_offset = before
+                        self._swap_rest(parts, source_video, segment.first, segment.end, threads, paints, segment_mode=True)
+                    else:
+                        parts.close()
+                    local_done = min(parts.frames, segment.length)
+                    prefix += local_done
+                    if local_done == segment.length:
+                        segment_parts[segment.first] = [parts.folder / part["file"] for part in parts.state["parts"] if part.get("file")]
+                        last = parts.last()
+                        if last:
+                            self.met_before = [{**person, "identity": np.float32(person["identity"])}
+                                               for person in last.get("people", ()) if person.get("identity") is not None]
+                    else:
+                        all_complete = False
+                    self._write_segment_state(root, max(existing_kept, prefix))
+                    if local_done < segment.length:
+                        break
+            finally:
+                self._progress_offset = 0
+                if streaming:
+                    stream.join()
+                self._scan_running = False
+
+            if streaming and isinstance(stream.error, NotImplementedError):
+                for child in root.glob("seg-*"):
+                    shutil.rmtree(child, ignore_errors=True)
+                (root / "plan.json").unlink(missing_ok=True)
+                (root / prescan.SCAN_PROGRESS_FILE).unlink(missing_ok=True)
+                self._write_segment_state(root, 0)
+                return False
+
+            err = (stream.error if streaming and stream.error is not None else self.worker_error)
+            if err is not None:
+                raise RuntimeError(f"Video processing failed: {err}") from err
+
+            final_plan = stream.plan if streaming else plan
+            if self._is_stopped() or final_plan is None or not all_complete or prefix != frame_end - frame_start:
+                return True
+            try:
+                self._stage("swap", "done", 1.0,
+                            f"Swapped {self.total_frames:,} / {self.total_frames:,} frames")
+                self._stage("finalize", "running", 0.0, "Assembling swapped segments...")
+                report, spans = splice_merge.merge(
+                    source_video, final_plan, segment_parts, target_video, kx, encoder,
+                    keep_audio=False, quality=roop.globals.video_quality, work_dir=root,
+                    on_progress=lambda done, total, detail: self._stage(
+                        "finalize", "running", done / max(1, total) * 0.85,
+                        detail, done=done, total=total))
+            except NotImplementedError:
+                # Day-0 compatibility: discard segment checkpoints and let the
+                # established full-frame writer produce the output.
+                for child in root.glob("seg-*"):
+                    shutil.rmtree(child, ignore_errors=True)
+                (root / "plan.json").unlink(missing_ok=True)
+                (root / prescan.SCAN_PROGRESS_FILE).unlink(missing_ok=True)
+                self._write_segment_state(root, 0)
+                return False
+            self.last_splice_report = report
+            self.sound_spans = list(spans or [])
+            self.skipped_frame_indices = []
+            self._write_segment_state(root, frame_end - frame_start, done=True)
+            report_data = report.to_json() if hasattr(report, "to_json") else report
+            roop.globals.last_splice_report = report_data
+            self._stage("finalize", "running", 0.85, "Merged video; checking output...", report_data)
+            # Server jobs verify the joined output after Engine.run returns, so keep
+            # the checkpoints until that verification accepts or rejects the file.
+            self._cleanup_completed_segments(root, os.path.dirname(target_video))
+            return True
+        finally:
+            self._clear_splice_context()
 
 
     def run_batch_inmem(self, source_video, target_video, frame_start, frame_end, fps, threads:int = 1, skip_audio=False, paints=()):
@@ -1268,7 +1523,10 @@ class ProcessMgr():
 
         self.total_frames = frame_count
         self.num_threads = threads
-        context = self._splice_plan(source_video, target_video, frame_start, frame_end, fps, kx)
+        splice_params = inspect.signature(self._splice_plan).parameters
+        context = (self._splice_plan(source_video, target_video, frame_start, frame_end, fps, kx, stream=True)
+                   if "stream" in splice_params else
+                   self._splice_plan(source_video, target_video, frame_start, frame_end, fps, kx))
         if context is not None:
             plan, encoder = context
             if self._run_splice_segments(source_video, target_video, frame_start, frame_end, fps, threads,
@@ -1310,7 +1568,7 @@ class ProcessMgr():
             self.gate = Gate()
             scanner = Thread(target=self._scan_faceless, args=(source_video, frame_start, frame_end, self.gate))
         elif self._active_plan is not None:
-            if not self._scan_completed:
+            if not self._scan_completed and not getattr(self, "_scan_running", False):
                 self._stage('scan', 'skipped', detail='Using the persisted segment plan')
         else:
             self._stage('scan', 'skipped', detail='Every frame is searched')
