@@ -301,6 +301,107 @@ class SaveResultTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_windows_drive_letters_select_copy_even_when_device_ids_match(self):
+        original_abspath = os.path.abspath
+        original_replace = os.replace
+        promotions = []
+
+        def abspath(path):
+            if Path(path) == self.source:
+                return r"F:\jobs\source.mp4"
+            if Path(path) == self.target_folder:
+                return r"G:\results"
+            return original_abspath(path)
+
+        def replace(temporary, target):
+            promotions.append((Path(temporary), Path(target)))
+            return original_replace(temporary, target)
+
+        with mock.patch("server.media.os.path.abspath", side_effect=abspath), \
+                mock.patch("server.media.os.replace", side_effect=replace):
+            result = save_result(self.source, self.target_folder, "result.mp4")
+
+        self.assertEqual(result.read_bytes(), b"verified output")
+        self.assertFalse(self.source.exists())
+        self.assertEqual(len(promotions), 1)
+        temporary, target = promotions[0]
+        self.assertNotEqual(temporary, self.source)
+        self.assertEqual(temporary.parent, self.target_folder)
+        self.assertEqual(target, result)
+
+    def test_default_publish_falls_back_to_copy_after_sharing_violation(self):
+        original_replace = os.replace
+        source_attempts = []
+
+        def replace(source, target):
+            if Path(source) == self.source:
+                source_attempts.append(Path(source))
+                raise PermissionError(32, "sharing violation", str(source))
+            return original_replace(source, target)
+
+        with mock.patch("server.media.os.replace", side_effect=replace), \
+                mock.patch("server.media.time.sleep"):
+            result = save_result(self.source, self.target_folder, "result.mp4")
+
+        self.assertEqual(result.read_bytes(), b"verified output")
+        self.assertFalse(self.source.exists())
+        self.assertEqual(len(source_attempts), 4)
+
+    def test_destination_promotion_retries_a_transient_sharing_violation(self):
+        source_attempts, temporary_attempts = [], []
+
+        def publish(source, target):
+            source = Path(source)
+            if source == self.source:
+                source_attempts.append(source)
+                raise PermissionError(32, "sharing violation", str(source))
+            temporary_attempts.append(source)
+            if len(temporary_attempts) < 3:
+                raise PermissionError(32, "sharing violation", str(source))
+            return promote(source, target)
+
+        with mock.patch("server.media.time.sleep"):
+            result = save_result(self.source, self.target_folder, "result.mp4", promote=publish)
+
+        self.assertEqual(result.read_bytes(), b"verified output")
+        self.assertFalse(self.source.exists())
+        self.assertEqual(len(source_attempts), 4)
+        self.assertEqual(len(temporary_attempts), 3)
+
+    def test_concurrent_saves_reserve_distinct_names(self):
+        second_source = self.folder / "second.mp4"
+        second_source.write_bytes(b"second output")
+        first_started, release_first = threading.Event(), threading.Event()
+        results, failures = [], []
+
+        def publish(source, target):
+            if Path(source) == self.source:
+                first_started.set()
+                if not release_first.wait(5):
+                    raise TimeoutError("The test did not release the first publish")
+            return promote(source, target)
+
+        def save(source):
+            try:
+                results.append(save_result(source, self.target_folder, "result.mp4", promote=publish))
+            except Exception as exc:
+                failures.append(exc)
+
+        first = threading.Thread(target=save, args=(self.source,))
+        first.start()
+        self.assertTrue(first_started.wait(5))
+        second = threading.Thread(target=save, args=(second_source,))
+        second.start()
+        second.join(5)
+        release_first.set()
+        first.join(5)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual({path.name for path in results}, {"result.mp4", "result (2).mp4"})
+        self.assertEqual({path.read_bytes() for path in results}, {b"verified output", b"second output"})
+
     def test_cross_drive_copy_publishes_even_when_locked_source_cannot_be_removed(self):
         original_stat = os.stat
         original_unlink = Path.unlink

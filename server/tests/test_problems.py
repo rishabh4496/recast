@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -191,7 +192,11 @@ class ScanTest(ApiCase):
         swapped = paint_frames(count=24, size=(120, 80), changed=True)
         for index in range(8, 13):
             swapped[index] = original[index]
-        write_mp4(Path(self.dir.name, "output", old_name), swapped)
+        old_result = Path(self.dir.name, "output", old_name)
+        write_mp4(old_result, swapped)
+        with_audio = old_result.with_name("with-audio.mp4")
+        self.assertEqual(encode_with_beep(old_result, with_audio, "libx264").returncode, 0)
+        with_audio.replace(old_result)
         self.client.post(f"/api/results/{old_name}/problems")
         for _ in range(500):
             scan = self.client.get(f"/api/results/{old_name}/problems").json()
@@ -205,7 +210,7 @@ class ScanTest(ApiCase):
         for skipping in ("skip", "skip_if_other_person"):
             self.assertEqual(redo(no_face=skipping).status_code, 422, "frames would be missing")
         self.client.put("/api/queue", json={"paused": True})
-        response = redo()
+        response = redo(keep_audio=False, video_codec="libx264", video_quality=27)
         self.assertEqual(response.status_code, 202, response.text)
         self.assertEqual(response.json()["kind"], "redo")
         # stopped before it began, then tried again after all
@@ -227,10 +232,28 @@ class ScanTest(ApiCase):
             time.sleep(0.01)
         self.engine.release.set()
         self.client.put("/api/queue", json={"paused": False})
-        finished = self.wait(response.json())
+        with mock.patch("server.finalize.verify_output", return_value={
+            "verified": False, "errors": ["bad frame count"], "warnings": [], "checks": {},
+            "wall_s": 0, "output_bytes": 0, "sha256": None, "splice": None,
+        }):
+            failed = self.wait(response.json())
+        self.assertEqual(failed["state"], "error", failed)
+        self.assertEqual(failed["results"], [])
+        self.assertFalse(failed["report"]["finalize"]["verified"])
+        self.assertEqual(next(stage for stage in failed["stages"] if stage["id"] == "finalize")["state"], "failed")
+        retry = self.client.post(f"/api/jobs/{failed['id']}/retry")
+        self.assertEqual(retry.status_code, 202, retry.text)
+        finished = self.wait(retry.json())
         self.assertEqual(finished["state"], "done", finished["message"])
         self.assertEqual(len(finished["results"]), 1)
         self.assertNotEqual(finished["results"][0], old_name)
+        self.assertTrue(finished["report"]["finalize"]["verified"], finished["report"])
+        self.assertEqual(next(stage for stage in finished["stages"] if stage["id"] == "finalize")["state"], "done")
+        probe = run(["ffprobe", "-v", "error", "-show_streams", "-of", "json",
+                     str(Path(self.dir.name, "output", finished["results"][0]))])
+        streams = json.loads(probe.stdout)["streams"]
+        self.assertFalse(any(stream["codec_type"] == "audio" for stream in streams))
+        self.assertEqual(next(stream for stream in streams if stream["codec_type"] == "video")["codec_name"], "h264")
         names = {result["name"] for result in self.client.get("/api/results").json()}
         self.assertIn(old_name, names)
         self.assertIn(finished["results"][0], names)
@@ -245,6 +268,23 @@ class ScanTest(ApiCase):
         self.assertEqual(rescanned["state"], "done", rescanned)
         self.assertTrue(rescanned["compared"])
         self.assertTrue(rescanned["can_redo"], rescanned["why_not"])
+
+        with mock.patch("server.problems.save_result", side_effect=PermissionError(32, "file in use")):
+            publish_failed = redo()
+            self.assertEqual(publish_failed.status_code, 202, publish_failed.text)
+            publish_failed = self.wait(publish_failed.json())
+        self.assertEqual(publish_failed["state"], "error", publish_failed)
+        self.assertEqual(publish_failed["results"], [])
+        self.assertFalse(publish_failed["can_resume"])
+        self.assertTrue(publish_failed["report"]["finalize"]["verified"])
+        self.assertEqual(next(stage for stage in publish_failed["stages"] if stage["id"] == "finalize")["state"], "failed")
+        self.assertIn("retry this result", publish_failed["message"])
+        self.assertNotIn("Carry on", publish_failed["message"])
+        publish_retry = self.client.post(f"/api/jobs/{publish_failed['id']}/retry")
+        self.assertEqual(publish_retry.status_code, 202, publish_retry.text)
+        recovered = self.wait(publish_retry.json())
+        self.assertEqual(recovered["state"], "done", recovered["message"])
+        self.assertEqual(len(recovered["results"]), 1)
 
     def test_only_real_drafts_are_called_drafts(self):
         options = SimpleNamespace(no_face="keep")

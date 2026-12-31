@@ -8,6 +8,7 @@ Its set.json also keeps what the user added: favourite, tags, note, when it was 
 import hashlib
 import io
 import json
+import lzma
 import math
 import os
 import re
@@ -17,6 +18,7 @@ import threading
 import time
 import uuid
 import zipfile
+import zlib
 from pathlib import Path
 
 import cv2
@@ -160,7 +162,11 @@ def fsz_files(filename, file):
         if not entries:
             raise EngineError("No .fsz face set in this zip file")
         for info in entries:
-            data = archive.open(info).read(MAX_FSZ_BYTES + 1)
+            try:
+                data = archive.open(info).read(MAX_FSZ_BYTES + 1)
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError,
+                    EOFError, ValueError, lzma.LZMAError, zlib.error) as error:
+                raise EngineError("A faceset in this zip cannot be read") from error
             if len(data) > MAX_FSZ_BYTES:
                 raise EngineError("A faceset in this zip is too large")
             yield clean_name(info.filename.split("/")[-1])[0] + ".fsz", data

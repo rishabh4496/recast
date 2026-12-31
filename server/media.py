@@ -741,8 +741,21 @@ class Target:
 def open_target(target_id, name, path: Path, publish=None, workspace=None):
     """Check that an uploaded file really is a picture or video we can read."""
     from roop.utilities import detect_fps, is_animated_webp
-    ext = path.suffix
+    ext = path.suffix.lower()
     if ext in IMAGES and not is_animated_webp(str(path)):
+        from PIL import Image
+        from roop.image import ImageTooLargeError, open_image
+
+        expected = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}[ext]
+        try:
+            with open_image(path, formats=(expected,)) as picture:
+                picture.verify()
+        except ImageTooLargeError:
+            raise MediaError(f"{name} is too large to read safely") from None
+        except MediaError:
+            raise
+        except (Image.DecompressionBombError, OSError, SyntaxError, ValueError):
+            raise MediaError(f"{name} is not a readable picture") from None
         frame = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
             raise MediaError(f"{name} is not a readable picture")
@@ -781,11 +794,17 @@ def open_target(target_id, name, path: Path, publish=None, workspace=None):
     return target
 
 
-def save_result(source: Path, folder: Path, name: str, promote=None):
+def save_result(source: Path, folder: Path, name: str, promote=None, before_publish=None):
     """Move a finished file to `folder` as `name`, never replacing another one."""
     source = Path(source)
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
+
+    def atomic_publish(temporary, target):
+        os.replace(temporary, target)
+        return Path(target)
+
+    publish = promote or atomic_publish
 
     def copy_and_promote(target):
         handle, temporary_name = tempfile.mkstemp(
@@ -800,7 +819,14 @@ def save_result(source: Path, folder: Path, name: str, promote=None):
             with temporary.open("rb+") as copied:
                 copied.flush()
                 os.fsync(copied.fileno())
-            promote(temporary, target)
+            for attempt in range(4):
+                try:
+                    publish(temporary, target)
+                    break
+                except OSError as exc:
+                    if not _is_sharing_or_permission_error(exc) or attempt == 3:
+                        raise
+                    time.sleep((0.15, 0.3, 0.5)[attempt])
         finally:
             try:
                 temporary.unlink(missing_ok=True)
@@ -841,34 +867,48 @@ def save_result(source: Path, folder: Path, name: str, promote=None):
     for number in range(1, 10000):
         target = folder / (name if number == 1 else f"{stem} ({number}){ext}")
         if not target.exists():
-            if promote is None:
-                shutil.move(source, target)
-            elif different_volume:
-                copy_and_promote(target)
-            else:
-                move_error = None
-                for attempt in range(4):
-                    try:
-                        promote(source, target)
-                        move_error = None
-                        break
-                    except OSError as exc:
-                        if exc.errno == errno.EXDEV:
-                            move_error = exc
+            reservation = folder / f".{target.name}.recast-reserve"
+            try:
+                reservation_fd = os.open(reservation, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                continue
+            try:
+                # Serialize the name choice across queue/editor/converter workers.
+                # The lock file is separate so the output never appears before it is ready.
+                if target.exists():
+                    continue
+                if before_publish is not None:
+                    before_publish(target)
+                if different_volume:
+                    copy_and_promote(target)
+                else:
+                    move_error = None
+                    for attempt in range(4):
+                        try:
+                            publish(source, target)
+                            move_error = None
                             break
-                        if _is_sharing_or_permission_error(exc):
-                            move_error = exc
-                            if attempt < 3:
+                        except OSError as exc:
+                            if _is_sharing_or_permission_error(exc) and attempt < 3:
+                                move_error = exc
                                 time.sleep((0.15, 0.3, 0.5)[attempt])
                                 continue
+                            move_error = exc
                             break
-                        raise
-                if move_error is not None:
-                    if move_error.errno == errno.EXDEV or _is_sharing_or_permission_error(move_error):
-                        copy_and_promote(target)
-                    else:
-                        raise move_error
-            return target
+                    if move_error is not None:
+                        if move_error.errno == errno.EXDEV or _is_sharing_or_permission_error(move_error):
+                            copy_and_promote(target)
+                        else:
+                            raise move_error
+                return target
+            finally:
+                os.close(reservation_fd)
+                try:
+                    reservation.unlink(missing_ok=True)
+                except OSError as exc:
+                    logging.getLogger(__name__).warning(
+                        "Could not remove result reservation %s: %s", reservation, exc,
+                    )
     raise MediaError("Too many results with the same name")
 
 

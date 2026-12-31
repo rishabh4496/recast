@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 
 from roop.colour import Video
+from roop.image import open_image
 from roop.typing import Frame
 
 current_video_path = None
@@ -28,9 +29,8 @@ def _load_animated_webp(video_path: str):
     global _awebp_path, _awebp_frames
     if _awebp_path == video_path and _awebp_frames is not None:
         return
-    from PIL import Image
     frames = []
-    with Image.open(video_path) as img:
+    with open_image(video_path, formats=("WEBP",)) as img:
         for i in range(getattr(img, "n_frames", 1)):
             img.seek(i)
             frame_rgb = np.array(img.convert("RGB"))
@@ -40,12 +40,18 @@ def _load_animated_webp(video_path: str):
 
 
 def get_video_frame(video_path: str, frame_number: int = 0) -> Optional[Frame]:
-    global current_video_path, current_capture, current_frame_total
+    global current_video_path, current_capture, current_frame_total, _awebp_path, _awebp_frames
 
     with _capture_lock:
         # Animated WebP — use PIL-based reader (no FFmpeg involved)
         if video_path.lower().endswith(".webp"):
-            _load_animated_webp(video_path)
+            try:
+                _load_animated_webp(video_path)
+            except Exception:
+                # A corrupt or misnamed WebP should make the preview unavailable,
+                # not leak a decoder exception or reuse the prior file's frames.
+                _awebp_path, _awebp_frames = video_path, []
+                return None
             if _awebp_frames:
                 idx = max(0, min(len(_awebp_frames) - 1, frame_number - 1))
                 return _awebp_frames[idx]
@@ -87,8 +93,7 @@ def get_video_frame_total(video_path: str) -> int:
     # Animated WebP — use PIL
     if video_path.lower().endswith(".webp"):
         try:
-            from PIL import Image
-            with Image.open(video_path) as img:
+            with open_image(video_path, formats=("WEBP",)) as img:
                 return getattr(img, "n_frames", 1)
         except Exception:
             return 1

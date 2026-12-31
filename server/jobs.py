@@ -14,7 +14,7 @@ from .finalize import promote, verify_output
 from .stages import Stages
 from .media import clean_name, save_result
 from .options import SwapOptions
-from .unfinished import _parts, frame_counts, is_done, load, mark, prepare, result_of
+from .unfinished import _parts, frame_counts, is_done, load, mark, prepare, record_published, result_of
 
 
 def _cleanup_preview_artifacts(folder):
@@ -54,13 +54,14 @@ def _prune_preview_files(folder, keep):
             logger.warning("Could not remove older preview %s: %s", path.name, exc)
 
 
-def _failure_message(exc):
+def _failure_message(exc, can_resume=True):
     """Turn common finalization failures into concise instructions for the user."""
     if (isinstance(exc, PermissionError) or
             isinstance(exc, OSError) and
             (getattr(exc, "winerror", None) in (5, 32) or exc.errno in (errno.EACCES, errno.EPERM))):
+        next_step = "click Carry on." if can_resume else "retry this result."
         return ("Could not save the finished file because Windows reported it is in use by another program. "
-                "Close any preview or media player and click Carry on.")
+                f"Close any preview or media player, then {next_step}")
     if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
         return "Not enough free disk space to save the finished file."
 
@@ -177,6 +178,7 @@ class Job:
     partial_result: str | None = None
     preview_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     made: list = field(default_factory=list)  # [(result name, target id, start, end)]
+    published_reports: dict = field(default_factory=dict, repr=False)  # verified target id -> per-output report
     report: dict = field(default_factory=dict)
     audit_saved: bool = field(default=False, repr=False)
     stages: Stages = field(default_factory=Stages, repr=False)
@@ -225,6 +227,13 @@ class Job:
 class JobQueue:
     def __init__(self, engine, work_dir: Path, store, publish, restored=()):
         self.engine, self.work_dir, self.store, self.publish = engine, work_dir, store, publish
+        for job in restored:
+            job.made = [(name, target_id, start, end) for name, target_id, start, end in job.made
+                        if (store.output / name).is_file()]
+            job.results = [name for name, *_ in job.made]
+            published_ids = {target_id for _, target_id, *_ in job.made}
+            job.published_reports = {target_id: report for target_id, report in job.published_reports.items()
+                                     if target_id in published_ids and isinstance(report, dict)}
         self.jobs = {job.id: job for job in restored}
         self.waiting = []  # in the order they will run
         self.paused = self.closing = False
@@ -520,14 +529,16 @@ class JobQueue:
             try:
                 try:
                     splice_result(target.path, replacements, output,
-                                  codec=job.options.video_codec, quality=job.options.video_quality)
+                                  codec=job.options.video_codec, quality=job.options.video_quality,
+                                  keep_audio=job.options.keep_audio)
                 except RuntimeError:
                     if not job.options.video_codec.endswith("_nvenc") or job.options.video_format == "webm":
                         raise
                     output.unlink(missing_ok=True)
                     # A queued stop may overlap another job's encoder session.
                     splice_result(target.path, replacements, output,
-                                  codec="libx264", quality=job.options.video_quality)
+                                  codec="libx264", quality=job.options.video_quality,
+                                  keep_audio=job.options.keep_audio)
                 saved = save_result(output, self.store.output,
                                     f"{clean_name(target.name)[0]} partial recast {stamp}.{job.options.video_format}")
                 names.append(saved.name)
@@ -564,7 +575,7 @@ class JobQueue:
                 state, message = self._run(job, folder)
             except Exception as exc:
                 logging.getLogger(__name__).exception("Job %s failed", job.id)
-                message = _failure_message(exc)
+                message = _failure_message(exc, can_resume=job.lasts)
             finally:
                 self._record_job_metrics(job)
             if state == "error" and not job.cancelled:
@@ -742,6 +753,10 @@ class JobQueue:
             return "done", "Finished"
         word = "draft" if job.kind == "draft" else "recast"
         finalize_reports = []
+        published = {target_id for name, target_id, *_ in job.made
+                     if (self.store.output / name).is_file()}
+        job.published_reports = {target_id: report for target_id, report in job.published_reports.items()
+                                 if target_id in published and isinstance(report, dict)}
 
         def record_finalize(report):
             finalize_reports.append(report)
@@ -760,7 +775,28 @@ class JobQueue:
                 "outputs": finalize_reports,
             }
 
+        for previous in job.published_reports.values():
+            if isinstance(previous, dict) and "verified" in previous:
+                record_finalize(previous)
+
+        def remember_published(target, target_path, target_report=None):
+            if (folder / "job.json").is_file():
+                rows_by_target = {}
+                for name, target_id, *_ in job.made:
+                    row = {"name": name, "target_id": target_id}
+                    if target_id in job.published_reports:
+                        row["finalize"] = job.published_reports[target_id]
+                    rows_by_target[target_id] = row
+                row = {"name": target_path.name, "target_id": target.id}
+                if target_report is not None:
+                    row["finalize"] = target_report
+                rows_by_target[target.id] = row
+                record_published(folder, list(rows_by_target.values()))
+
         for target, start, end, _ in job.items:
+            if target.id in published:
+                continue
+            target_report = None
             made = result_of(target, folder)
             if made is None:
                 if target.id not in handed_out:
@@ -813,13 +849,21 @@ class JobQueue:
                     stage("finalize", "failed", detail="The result did not pass its checks.")
                     job.report.update(job.stages.report(job.total, time.time() - job.started, job.report["finalize"]))
                     return "error", "The result did not pass its checks. Try this file again."
+                target_report = report
                 record_finalize(report)
                 result = save_result(
                     made, self.store.output, f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}", promote,
+                    before_publish=lambda target_path: remember_published(target, target_path, target_report),
                 )
             else:
                 result = save_result(made, self.store.output,
-                                     f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}")
+                                     f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}",
+                                     before_publish=lambda target_path: remember_published(target, target_path, target_report))
+            if target_report is not None:
+                job.published_reports[target.id] = target_report
+            previous_names = {name for name, target_id, *_ in job.made if target_id == target.id}
+            job.results = [name for name in job.results if name not in previous_names]
+            job.made = [item for item in job.made if item[1] != target.id]
             job.results.append(result.name)
             job.made.append((result.name, target.id, start, end))
         if missing:

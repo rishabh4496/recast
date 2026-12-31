@@ -15,5 +15,10 @@ module.exports = {
     params: {
       path: "web/dist"
     }
+  }, {
+    method: "fs.rm",
+    params: {
+      path: "app/optional/tensorrt-rtx"
+    }
   }]
 }

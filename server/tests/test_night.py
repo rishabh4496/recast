@@ -227,10 +227,10 @@ class PausingNowTest(NightCase):
         saving, go_on = threading.Event(), threading.Event()
         save = jobs.save_result
 
-        def slowly(*args):
+        def slowly(*args, **kwargs):
             saving.set()
             go_on.wait(5)
-            return save(*args)
+            return save(*args, **kwargs)
         with mock.patch.object(jobs, "save_result", slowly):
             first = self.job(self.photo())
             second = self.job(self.photo())

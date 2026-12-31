@@ -74,7 +74,7 @@ class Writer:
         return self.process.wait()
 
 
-def splice_result(old, replacements, output, codec="", quality=14):
+def splice_result(old, replacements, output, codec="", quality=14, keep_audio=True):
     """Merge stream-copy ranges and rendered replacement segments when boundaries align.
 
     The older frame-by-frame merger remains the compatibility path for codecs
@@ -123,15 +123,16 @@ def splice_result(old, replacements, output, codec="", quality=14):
                 preferred = codec or ("hevc_nvenc" if probe.get("codec_name") == "hevc" else "h264_nvenc")
                 settings = encoder_settings(old, output, preferred, quality=quality)
                 try:
-                    merge(old, plan, parts, output, kx, settings, keep_audio=True, quality=quality,
+                    merge(old, plan, parts, output, kx, settings, keep_audio=keep_audio, quality=quality,
                           work_dir=output.parent)
                     return
                 except (OSError, RuntimeError, ValueError):
                     output.unlink(missing_ok=True)
-    return _legacy_splice_result(old, replacements, output, codec=codec, quality=quality)
+    return _legacy_splice_result(old, replacements, output, codec=codec, quality=quality, keep_audio=keep_audio)
 
 
-def _legacy_splice_result(old, replacements, output, codec="", quality=14, frame_start=0, frame_end=None):
+def _legacy_splice_result(old, replacements, output, codec="", quality=14, frame_start=0, frame_end=None,
+                          keep_audio=True):
     """Writes `output`: the video `old` with other pictures in some places. `replacements` is
     [(first frame, end, video with just these frames)] or, for sparse output,
     [(first frame, end, video, frame numbers represented by its frames)]. The whole video is
@@ -209,7 +210,7 @@ def _legacy_splice_result(old, replacements, output, codec="", quality=14, frame
         spans = parts.join(run_ffmpeg, str(silent), fps, first_frame)
         if output.suffix.lower() == ".gif":
             create_gif_from_video(str(silent), str(output), target_fps=fps)
-        elif not restore_audio(str(silent), str(old), spans, str(output)):
+        elif not keep_audio or not restore_audio(str(silent), str(old), spans, str(output)):
             os.replace(silent, output)      # better without sound than not at all, as after a swap
         if not output.is_file():
             raise RuntimeError("ffmpeg could not put the video together")

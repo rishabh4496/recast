@@ -15,8 +15,9 @@ from pathlib import Path
 
 
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
-TORCH_LINE = "torch==2.7.0 torchvision==0.22.0"
-TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
+TORCH_LINE = "torch==2.13.0 torchvision==0.28.0"
+TORCH_INDEX = "https://download.pytorch.org/whl/cu126"
+TORCH_MINIMUM_FREE = 12 * 1024 ** 3  # the 2.6 GB wheel needs room for unpacking and installation
 INSIGHTFACE_WHEEL = "app/vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl"
 # The optional faster engine (TensorRT RTX). Its own folder, so app/env and its onnxruntime are never touched.
 TENSORRT_STEP = "TensorRT RTX"
@@ -311,7 +312,9 @@ def python_packages_satisfy(root, kind):
     if kind == "torch":
         torch = package_version("torch") or ""
         torchvision = package_version("torchvision") or ""
-        return torch.split("+", 1)[0] == "2.7.0" and torchvision.split("+", 1)[0] == "0.22.0"
+        # Setup installs these exact CUDA 12.6 wheels. A CPU wheel or another
+        # CUDA build has the same public version but cannot satisfy this step.
+        return torch == "2.13.0+cu126" and torchvision == "0.28.0+cu126"
     if not (Path(root) / INSIGHTFACE_WHEEL).is_file():
         return False
     for name, specifiers in requirement_lines(root):
@@ -494,9 +497,9 @@ class Setup:
                 fingerprint(self.root, [], (TORCH_LINE, TORCH_INDEX, version)),
                 env / ".recast-setup-torch.json",
                 env,
-                4 * 1024 ** 3,
+                TORCH_MINIMUM_FREE,
                 lambda: python_packages_satisfy(self.root, "torch"),
-                lambda: self._commands("Python packages", [(pip_install() + ["torch==2.7.0", "torchvision==0.22.0", "--index-url", TORCH_INDEX], self.root)]),
+                lambda: self._commands("Python packages", [(pip_install() + ["torch==2.13.0", "torchvision==0.28.0", "--index-url", TORCH_INDEX], self.root)]),
                 lambda: python_packages_satisfy(self.root, "torch"),
             ),
             Step(
@@ -597,10 +600,18 @@ class Setup:
         try:
             self._rotate_log()
             state_path = self.root / "app/env/.recast-setup-state.json"
+            previous_state_path = state_path.with_name(".recast-setup-state.previous.json")
             try:
                 old_state = json.loads(state_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                old_state = {}
+                try:
+                    old_state = json.loads(previous_state_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    old_state = {}
+            # Keep the previous revision for the update summary, but do not let
+            # Pinokio launch this environment if the new setup fails midway.
+            state_path.unlink(missing_ok=True)
+            previous_state_path.unlink(missing_ok=True)
             revision = self._revision()
             steps = self._steps()
             if self.tensorrt or (self.root / TENSORRT_DIR).is_dir():

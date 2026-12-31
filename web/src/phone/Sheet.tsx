@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { useBackClose } from "./history";
+import { handleModalKeyDown, useModalFocus } from "./modalFocus";
 
 type SheetProps = {
   open: boolean;
@@ -18,23 +19,11 @@ export function Sheet({ open, onClose, title, emoji, full = false, children }: S
   const [dragY, setDragY] = useState(0);
 
   useBackClose(open, onClose);
+  useModalFocus(panelRef, open);
 
   useEffect(() => {
-    if (!open) {
-      setDragY(0);
-      return;
-    }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    const prevFocus = document.activeElement as HTMLElement | null;
-    panelRef.current?.focus();
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      prevFocus?.focus?.();
-    };
-  }, [open, onClose]);
+    if (!open) setDragY(0);
+  }, [open]);
 
   if (!open) return null;
 
@@ -67,6 +56,7 @@ export function Sheet({ open, onClose, title, emoji, full = false, children }: S
         className={`ph-sheet${full ? " ph-sheet-full" : ""}`}
         style={dragY ? { transform: `translateY(${dragY}px)`, transition: "none" } : undefined}
         onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => panelRef.current && handleModalKeyDown(event, panelRef.current, onClose)}
       >
         {!full && (
           <div className="ph-sheet-grip" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}>

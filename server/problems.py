@@ -1,5 +1,6 @@
 """Finds the frames of a finished swap that went wrong, and swaps only those again."""
 import copy
+import logging
 import os
 import re
 import shutil
@@ -288,6 +289,7 @@ def add_routes(ctx):
 
             def finish(redo_job, files):
                 from .splice import splice_result       # it needs the engine, which takes a while to load
+                from .finalize import verify_output
                 stamp = time.strftime("%Y%m%d-%H%M%S")
                 stem = re.sub(r" (?:recast|draft|edited) \d{8}-\d{6}(?: \(\d+\))?$", "", Path(name).stem)
                 joined = folder / f"joined{result.path.suffix}"
@@ -298,8 +300,37 @@ def add_routes(ctx):
                         raise RuntimeError("A replacement stretch was not finished")
                     local_first, local_end = groups[target.id]
                     replacements.append((local_first, local_end, segment))
-                splice_result(result.path, replacements, joined, job.options.video_codec, job.options.video_quality)
-                saved = save_result(joined, ctx.saved.output, f"{stem} recast {stamp}{result.path.suffix}")
+                redo_job.stages.set("finalize", "running", 0, detail="Assembling result")
+                splice_result(result.path, replacements, joined,
+                              redo_job.options.video_codec, redo_job.options.video_quality,
+                              keep_audio=redo_job.options.keep_audio)
+                report = verify_output(
+                    result.path, joined, 0, result.frames, redo_job.options.keep_audio,
+                    result.fps or original.fps,
+                )
+                if not report["verified"]:
+                    logging.getLogger(__name__).error(
+                        "Redo verification failed for %s: %s", name,
+                        "; ".join(report["errors"]) or "output did not pass verification",
+                    )
+                    public_report = {**report, "errors": ["The result did not pass its checks."]}
+                    redo_job.report["finalize"] = public_report
+                    redo_job.stages.set("finalize", "failed", detail="The result did not pass its checks.")
+                    redo_job.report.update(redo_job.stages.report(
+                        redo_job.total, time.time() - redo_job.started, public_report,
+                    ))
+                    raise RuntimeError("The result did not pass its checks. Try this file again.")
+                redo_job.report["finalize"] = report
+                try:
+                    saved = save_result(joined, ctx.saved.output, f"{stem} recast {stamp}{result.path.suffix}")
+                except Exception:
+                    redo_job.stages.set("finalize", "failed", detail="Could not save the checked result.")
+                    redo_job.report.update(redo_job.stages.report(
+                        redo_job.total, time.time() - redo_job.started, report,
+                    ))
+                    raise
+                redo_job.stages.set("finalize", "done", 1, detail="Checked")
+                redo_job.report.update(redo_job.stages.report(redo_job.total, time.time() - redo_job.started, report))
                 # Keep the original upload discoverable for scans of this new result.
                 # JobQueue's custom finish path does not populate made itself.
                 with ctx.jobs.lock:

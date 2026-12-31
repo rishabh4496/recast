@@ -132,7 +132,7 @@ class Enhance_DMDNet():
         fetch_files('DMDNet.pth')
         self.torchdevice = torch.device(devicename)
         model_dmdnet = DMDNet().to(self.torchdevice)
-        weights = torch.load(resolve_relative_path('../models/DMDNet.pth'))
+        weights = torch.load(resolve_relative_path('../models/DMDNet.pth'), weights_only=True)
         model_dmdnet.load_state_dict(weights, strict=True)
 
         model_dmdnet.eval()

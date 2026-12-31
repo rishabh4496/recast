@@ -113,6 +113,15 @@ class ModelsTest(unittest.TestCase):
                     "DMDNet.pth": 576, "inswapper_128.onnx": 529, "xseg.onnx": 67, "xseg_2.onnx": 67}
         self.assertEqual({name: model_files.SIZES_MB[name] for name in expected}, expected)
 
+    def test_huggingface_onnx_assets_are_commit_pinned_and_hashed(self):
+        revision = "ee7d0fe0c284700192ff11e14ecdab5b40185204"
+        files = ("inswapper_128.onnx", "GPEN-BFR-512.onnx", "GFPGANv1.4.onnx",
+                 "CodeFormer/CodeFormerv0.1.onnx", "restoreformer_plus_plus.onnx", "xseg.onnx")
+        for name in files:
+            with self.subTest(name=name):
+                self.assertIn(f"/resolve/{revision}/", model_files.URLS[name])
+                self.assertRegex(model_files.SHA256[name], r"^[0-9a-f]{64}$")
+
     def test_catalogue_order_standard_and_shared_file_impact(self):
         body = self.client.get("/api/models").json()
         self.assertEqual([model["kind"] for model in body["models"][:4]], ["swappers"] * 4)
@@ -173,7 +182,8 @@ class ModelsTest(unittest.TestCase):
 
     def test_download_runs_and_reports_a_readable_failure(self):
         url = self.base + "/ok"
-        with mock.patch.dict(model_files.URLS, {"GFPGANv1.4.onnx": url}):
+        with mock.patch.dict(model_files.URLS, {"GFPGANv1.4.onnx": url}), \
+             mock.patch.dict(model_files.SHA256, {"GFPGANv1.4.onnx": hashlib.sha256(BODY).hexdigest()}):
             answer = self.client.post("/api/models/enhancers/gfpgan/download")
             self.assertEqual(answer.status_code, 202)
             self.wait_for(lambda: (self.models_dir / "GFPGANv1.4.onnx").is_file())

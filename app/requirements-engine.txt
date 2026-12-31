@@ -1,11 +1,14 @@
 # What the swap engine (roop/) needs, without the legacy Gradio UI.
-# PyTorch comes first and from its own index (NVIDIA, CUDA 12.8):
-#   pip install torch==2.7.0 torchvision==0.22.0 --index-url https://download.pytorch.org/whl/cu128
+# PyTorch comes first and from its own index (NVIDIA, CUDA 12.6):
+#   pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu126
 # On Windows, install the vendored wheel next (PyPI has none for insightface 0.7.3):
 #   pip install vendor/insightface-0.7.3-cp310-cp310-win_amd64.whl -r requirements-engine.txt
 numpy>=1.26,<2.0
 opencv-python==4.9.0.80
-onnx==1.16.0
+setuptools>=84.1.0
+onnx==1.22.0
+# ONNX needs ml-dtypes; 0.5.x keeps the NumPy 1.x ABI used by this engine.
+ml-dtypes>=0.5.4,<0.6
 onnxruntime-gpu==1.19.0
 insightface==0.7.3
 albucore==0.0.16

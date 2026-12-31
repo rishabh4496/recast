@@ -221,7 +221,8 @@ def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output
                         replacements.append((segment.first, segment.first + count, Path(value)))
                     _legacy_splice_result(source_path, replacements, output_path,
                                           codec=encoder.codec, quality=quality,
-                                          frame_start=plan.frame_start, frame_end=plan.frame_end)
+                                          frame_start=plan.frame_start, frame_end=plan.frame_end,
+                                          keep_audio=keep_audio)
                     legacy_done = True
                     report.mode = "legacy"
                     report.copied_frames = 0

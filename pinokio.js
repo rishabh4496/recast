@@ -5,7 +5,7 @@ module.exports = {
   icon: "icon.png",
   menu: async (kernel, info) => {
     // The web page is built after the Python packages, so a stopped install does not count as installed.
-    let installed = info.exists("app/env") && info.exists("web/dist/index.html")
+    let installed = info.exists("app/env/.recast-setup-state.json") && info.exists("web/dist/index.html")
     let running = {
       install: info.running("install.js"),
       start: info.running("start.js"),

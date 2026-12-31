@@ -9,8 +9,24 @@ type Affine = TargetFace["to_face"];
 export const MAX_STROKES = 500; // per mask
 export const MAX_KEYS = 500; // masks per person
 const MAX_POINTS = 2000;
+export const MIN_STROKE_SIZE = 0.01;
+export const MAX_STROKE_SIZE = 0.5;
 // Far outside the square nothing shows, and the server takes no larger numbers.
 const tidy = (value: number) => Math.round(Math.min(4, Math.max(-4, value)) * 10000) / 10000;
+
+/** Validate untrusted saved/imported stroke coordinates before SVG rendering. */
+export function validStrokePoints(points: unknown): points is Point[] {
+  return Array.isArray(points) && points.length > 0 && points.length <= MAX_POINTS &&
+    Array.from(points).every((point) => Array.isArray(point) && point.length === 2 &&
+      typeof point[0] === "number" && Number.isFinite(point[0]) &&
+      typeof point[1] === "number" && Number.isFinite(point[1]) &&
+      point[0] >= -4 && point[0] <= 4 && point[1] >= -4 && point[1] <= 4);
+}
+
+/** Persisted brush sizes must stay within the range exposed by the editor. */
+export function validStrokeSize(size: unknown): size is number {
+  return typeof size === "number" && Number.isFinite(size) && size >= MIN_STROKE_SIZE && size <= MAX_STROKE_SIZE;
+}
 
 /** Picture pixels to face units. */
 export const toFace = ([a, b, c, d, e, f]: Affine, [x, y]: Point): Point => [a * x + b * y + c, d * x + e * y + f];

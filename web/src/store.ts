@@ -4,7 +4,7 @@ import { api, ApiError, listen } from "./api/client";
 import type {
   Catalogue, ConvertJob, ConvertRequest, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, PreviewTimings, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, SettingsPatch, Source, Stroke, SwapOptions, Target, TargetFace,
 } from "./api/types";
-import { usefulPaint } from "./paint/strokes";
+import { usefulPaint, validStrokePoints, validStrokeSize } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
 import { LAYOUT, type LayoutSizes } from "./layout/sizes";
 import { themes, type ThemeId } from "./theme/themes";
@@ -302,8 +302,8 @@ function readProjectPage(raw: unknown, sources: Source[], targets: Target[], def
       if (!isRecord(item) || !isHexId(item.person) || !knownPeople.get(targetId)?.has(item.person) || !Array.isArray(item.keys)) return false;
       return item.keys.every((key) => isRecord(key) && typeof key.frame === "number" && Number.isInteger(key.frame) && key.frame >= 0 &&
         Array.isArray(key.strokes) && key.strokes.every((stroke) => isRecord(stroke) &&
-          ["original", "swapped", "erase"].includes(String(stroke.kind)) && typeof stroke.size === "number" &&
-          Number.isFinite(stroke.size) && Array.isArray(stroke.points)));
+          ["original", "swapped", "erase"].includes(String(stroke.kind)) && validStrokeSize(stroke.size) &&
+          validStrokePoints(stroke.points)));
     });
     return valid.length ? [[targetId, valid]] : [];
   }));

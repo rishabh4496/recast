@@ -10,6 +10,16 @@ import { ConvertSheet } from "./ConvertSheet";
 import { stageLabel } from "../convert/helpers";
 import { timeAgo } from "./format";
 import { useBackClose } from "./history";
+import { trapTabWithin, useModalFocus } from "./modalFocus";
+
+export function resultViewerKeyAction(key: string, defaultPrevented: boolean, targetIsControl: boolean) {
+  if (defaultPrevented) return null;
+  if (key === "Escape") return "close";
+  if (targetIsControl) return null;
+  if (key === "ArrowLeft") return "previous";
+  if (key === "ArrowRight") return "next";
+  return null;
+}
 
 export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   onOpenSwap: () => void;
@@ -205,14 +215,20 @@ function ResultViewer({
   onCompress: () => void;
 }) {
   useBackClose(true, onClose);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocus(dialogRef);
   const swipeStart = useRef<{ x: number; y: number } | null>(null);
   const shareAvailable = canShareFiles();
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-      else if (event.key === "ArrowLeft" && onPrev) onPrev();
-      else if (event.key === "ArrowRight" && onNext) onNext();
+      const target = event.target;
+      const targetIsControl = target instanceof HTMLElement &&
+        Boolean(target.closest('video, input, textarea, select, [contenteditable="true"], [role="slider"]'));
+      const action = resultViewerKeyAction(event.key, event.defaultPrevented, targetIsControl);
+      if (action === "close") onClose();
+      else if (action === "previous" && onPrev) onPrev();
+      else if (action === "next" && onNext) onNext();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -234,7 +250,8 @@ function ResultViewer({
   };
 
   return (
-    <div className="ph-viewer-overlay" role="dialog" aria-modal="true" aria-label={result.name}>
+    <div ref={dialogRef} tabIndex={-1} className="ph-viewer-overlay" role="dialog" aria-modal="true" aria-label={result.name}
+      onKeyDown={(event) => dialogRef.current && trapTabWithin(event, dialogRef.current)}>
       <header className="ph-viewer-top">
         <div className="ph-viewer-title">
           <strong>{result.name}</strong>

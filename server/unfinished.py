@@ -60,6 +60,7 @@ def prepare(job, folder):
     _write(folder / FACES_FILE, lambda file: _Pickler(file, pickle.HIGHEST_PROTOCOL).dump(faces))
     info = {"id": job.id, "created": job.created, "batch": job.batch, "kind": job.kind, "message": "Did not start yet",
             "options": job.options.model_dump(mode="json"),
+            "published": [],
             "items": [{"file": target.path.name, "start": start, "end": end, **{name: getattr(target, name) for name in TARGET}}
                       for target, start, end, _ in items]}
     _write(folder / JOB_FILE, lambda file: json.dump(info, file), "w")
@@ -75,6 +76,19 @@ def mark(folder, message, **changes):
             _write(path, lambda file: json.dump({**info, "message": message, **changes}, file), "w")
     except (OSError, ValueError):
         traceback.print_exc()
+
+
+def record_published(folder, rows):
+    """Durably record intended names before publishing output files.
+
+    On restart, only rows whose output file exists are considered complete. This
+    ordering closes the crash window between publishing a file and recording it.
+    """
+    path = folder / JOB_FILE
+    info = json.loads(path.read_text("utf-8"))
+    if not isinstance(info, dict):
+        raise ValueError("Saved job metadata is not an object")
+    _write(path, lambda file: json.dump({**info, "published": rows}, file), "w")
 
 
 def load(job):
@@ -168,6 +182,26 @@ def _restore(folder):
     job = Job(items, SwapOptions.model_validate(info["options"]), [], [], info["batch"], info.get("kind", "swap"), id=info["id"], state="cancelled",
               message=info["message"], created=info["created"], folder=folder,
               partial_result=info.get("partial_result"))
+    item_by_id = {target.id: (target, start, end) for target, start, end, _ in items}
+    published = info.get("published", [])
+    if isinstance(published, list):
+        latest = {}
+        for row in published:
+            if not isinstance(row, dict):
+                continue
+            name, target_id = row.get("name"), row.get("target_id")
+            if (not isinstance(name, str) or not name or name in (".", "..") or "\x00" in name or
+                    Path(name).name != name or PureWindowsPath(name).name != name or
+                    not isinstance(target_id, str) or target_id not in item_by_id):
+                continue
+            latest[target_id] = row
+        for target_id, row in latest.items():
+            name = row["name"]
+            target, start, end = item_by_id[target_id]
+            job.made.append((name, target_id, start, end))
+            if isinstance(row.get("finalize"), dict) and "verified" in row["finalize"]:
+                job.published_reports[target_id] = row["finalize"]
+        job.results = [name for name, *_ in job.made]
     job.kept, job.preview_frames = frame_counts(job, folder)
     job.done = job.kept
     return job

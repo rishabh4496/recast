@@ -322,7 +322,7 @@ class TextMask(unittest.TestCase):
         seen = []
         model = mock.MagicMock(side_effect=lambda img, words: (seen.append(img), [torch.zeros(1, 1, 256, 256)])[1])
         with mock.patch.object(clip2seg, "CLIPDensePredT", return_value=model), \
-                mock.patch.object(clip2seg, "conditional_download"), \
+                mock.patch.object(clip2seg, "fetch"), \
                 mock.patch.object(clip2seg.torch, "load") as load:
             mask = clip2seg.Mask_Clip2Seg()
             mask.Initialize({"devicename": "cpu"})

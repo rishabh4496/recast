@@ -15,8 +15,10 @@ if APP not in sys.path:
 
 from server import jobs
 from server.jobs import Job, JobQueue
+from server.media import Target
 from server.options import SwapOptions
 from server.stages import Stages
+from server.unfinished import _restore, prepare, record_published
 
 
 class JobFinalizeTest(unittest.TestCase):
@@ -165,6 +167,177 @@ class JobFinalizeTest(unittest.TestCase):
         self.assertFalse((folder / "preview-7.mp4").exists())
         self.assertFalse((folder / "splice-seg-00000000.mp4").exists())
 
+    def test_resume_does_not_publish_a_target_that_was_already_saved(self):
+        folder = self.root / "job"
+        folder.mkdir()
+        output = self.root / "results"
+        output.mkdir()
+        prior = output / "clip recast 20261231-000000.mp4"
+        prior.write_bytes(b"already published")
+
+        class CarryOnEngine:
+            on_stage = None
+            on_status = None
+            on_metrics = None
+            g = None
+
+            def run(self, items, output_dir, *args, **kwargs):
+                Path(output_dir, "clip.mp4").write_bytes(b"finished output")
+                return 0
+
+        job = self.make_job(folder)
+        job.results = [prior.name]
+        job.made = [(prior.name, self.target.id, 0, 4)]
+        queue = self.make_queue(CarryOnEngine())
+
+        with mock.patch("server.jobs.save_result", side_effect=AssertionError("must not publish twice")), \
+                mock.patch("server.jobs.verify_output", side_effect=AssertionError("already published")):
+            state, message = queue._run(job, folder)
+
+        self.assertEqual((state, message), ("done", "Finished"))
+        self.assertEqual(job.results, [prior.name])
+        self.assertEqual(len(job.made), 1)
+
+    def test_restart_remembers_published_target_and_finishes_the_rest(self):
+        folder = self.root / "jobs" / ("a" * 32)
+        output = self.root / "results"
+        output.mkdir()
+        first_path, second_path = self.root / "first.mp4", self.root / "second.mp4"
+        first_path.write_bytes(b"input one")
+        second_path.write_bytes(b"input two")
+        first = Target("first-id", "first.mp4", first_path, "video", 64, 48, 4, 25)
+        second = Target("second-id", "second.mp4", second_path, "video", 64, 48, 4, 25)
+        original = Job([(first, 0, 4, None), (second, 0, 4, None)], SwapOptions(), [], [], id="a" * 32)
+        prepare(original, folder)
+
+        already_saved = output / "first recast 20261231-000000.mp4"
+        already_saved.write_bytes(b"published before restart")
+        first_report = {"verified": True, "errors": [], "warnings": [], "checks": {"frame_count": True},
+                        "wall_s": 0.01, "output_bytes": 24, "sha256": "first-digest"}
+        interrupted_report = {"verified": False, "errors": ["never published"], "warnings": [], "checks": {},
+                              "wall_s": 0.01, "output_bytes": 0, "sha256": "discard-this-digest"}
+        record_published(folder, [
+            {"name": already_saved.name, "target_id": first.id, "finalize": first_report},
+            {"name": "missing interrupted publication.mp4", "target_id": second.id,
+             "finalize": interrupted_report},
+        ])
+        restored = _restore(folder)
+
+        class FinishEngine:
+            on_stage = on_status = on_metrics = g = None
+
+            def run(self, items, output_dir, *args, **kwargs):
+                for path, *_ in items:
+                    Path(output_dir, path.name).write_bytes(b"finished " + path.name.encode())
+                return 0
+
+        queue = JobQueue(FinishEngine(), self.root / "jobs", SimpleNamespace(output=output), lambda _: None,
+                         restored=[restored])
+        queue.close()
+        self.assertEqual(restored.made, [(already_saved.name, first.id, 0, 4)])
+        report = {"verified": True, "errors": [], "warnings": [], "checks": {"frame_count": True},
+                  "wall_s": 0.01, "output_bytes": 8, "sha256": "second-digest"}
+        with mock.patch("server.jobs.verify_output", return_value=report):
+            state, message = queue._run(restored, folder)
+
+        self.assertEqual((state, message), ("done", "Finished"))
+        self.assertEqual(sum(path.name.startswith("first recast") for path in output.iterdir()), 1)
+        self.assertEqual(len([path for path in output.iterdir() if path.name.startswith("second recast")]), 1)
+        saved = json.loads((folder / "job.json").read_text("utf-8"))["published"]
+        self.assertEqual([row["target_id"] for row in saved], [first.id, second.id])
+        final_report = restored.report["finalize"]
+        self.assertEqual([item["sha256"] for item in final_report["outputs"]], ["first-digest", "second-digest"])
+
+    def test_deleted_published_result_is_replaced_once_across_restart(self):
+        folder = self.root / "jobs" / ("b" * 32)
+        output = self.root / "results"
+        output.mkdir()
+        target = Target("clip-id", "clip.mp4", self.source, "video", 64, 48, 4, 25)
+        job = Job([(target, 0, 4, None)], SwapOptions(), [], [], id="b" * 32)
+        prepare(job, folder)
+        old_name = "clip recast 20261231-000000.mp4"
+        old_path = output / old_name
+        old_path.write_bytes(b"old published output")
+        old_report = {"verified": True, "errors": [], "warnings": [], "checks": {"frame_count": True},
+                      "wall_s": 0.01, "output_bytes": old_path.stat().st_size, "sha256": "old-digest"}
+        record_published(folder, [{"name": old_name, "target_id": target.id, "finalize": old_report}])
+        restored = _restore(folder)
+
+        class RebuildEngine:
+            on_stage = on_status = on_metrics = g = None
+
+            def run(self, items, output_dir, *args, **kwargs):
+                Path(output_dir, "clip.mp4").write_bytes(b"replacement output")
+                return 0
+
+        queue = self.make_queue(RebuildEngine())
+        queue.store.output = output
+        old_path.unlink()  # Mimic deleting a published item after the job was restored.
+        new_report = {"verified": True, "errors": [], "warnings": [], "checks": {"frame_count": True},
+                      "wall_s": 0.02, "output_bytes": 18, "sha256": "new-digest"}
+        with mock.patch("server.jobs.verify_output", return_value=new_report), \
+             mock.patch("server.jobs._parts", return_value={"parts": []}), \
+             mock.patch("server.jobs._v2_splice", return_value=None):
+            state, message = queue._run(restored, folder)
+
+        self.assertEqual((state, message), ("done", "Finished"))
+        self.assertEqual(len(restored.made), 1)
+        self.assertEqual(len(restored.results), 1)
+        saved_rows = json.loads((folder / "job.json").read_text("utf-8"))["published"]
+        self.assertEqual(len(saved_rows), 1)
+        self.assertEqual(saved_rows[0]["target_id"], target.id)
+        self.assertNotEqual(saved_rows[0]["name"], old_name)
+        self.assertEqual(restored.report["finalize"]["sha256"], "new-digest")
+
+        restarted_again = _restore(folder)
+        self.assertEqual(restarted_again.made, restored.made)
+        self.assertEqual(restarted_again.published_reports[target.id]["sha256"], "new-digest")
+
+    def test_restore_uses_latest_duplicate_publication_row(self):
+        folder = self.root / ("c" * 32)
+        target = Target("clip-id", "clip.mp4", self.source, "video", 64, 48, 4, 25)
+        job = Job([(target, 0, 4, None)], SwapOptions(), [], [], id="c" * 32)
+        prepare(job, folder)
+        latest_name = "clip recast replacement.mp4"
+        output = self.root / "results"
+        output.mkdir()
+        (output / latest_name).write_bytes(b"replacement")
+        record_published(folder, [
+            {"name": "deleted original.mp4", "target_id": target.id,
+             "finalize": {"verified": True, "sha256": "old-digest"}},
+            {"name": latest_name, "target_id": target.id,
+             "finalize": {"verified": True, "sha256": "new-digest"}},
+        ])
+
+        restored = _restore(folder)
+        self.assertEqual(restored.made, [(latest_name, target.id, 0, 4)])
+        self.assertEqual(restored.published_reports[target.id]["sha256"], "new-digest")
+
+    def test_carry_on_drops_an_unpublished_failed_verification_report(self):
+        folder = self.root / "job"
+
+        class OutputEngine:
+            on_stage = on_status = on_metrics = g = None
+
+            def run(self, items, output_dir, *args, **kwargs):
+                Path(output_dir, "clip.mp4").write_bytes(b"finished output")
+                return 0
+
+        job = self.make_job(folder)
+        queue = self.make_queue(OutputEngine())
+        failed = {"verified": False, "errors": ["bad first attempt"], "warnings": [], "checks": {},
+                  "wall_s": 0.01, "output_bytes": 16, "sha256": "failed-digest"}
+        passed = {"verified": True, "errors": [], "warnings": [], "checks": {"frame_count": True},
+                  "wall_s": 0.01, "output_bytes": 16, "sha256": "passed-digest"}
+        with mock.patch("server.jobs.verify_output", side_effect=[failed, passed]):
+            state, _ = queue._run(job, folder)
+            self.assertEqual(state, "error")
+            state, message = queue._run(job, folder)
+
+        self.assertEqual((state, message), ("done", "Finished"))
+        self.assertTrue(job.report["finalize"]["verified"])
+        self.assertEqual(job.report["finalize"]["sha256"], "passed-digest")
+
     def test_work_reports_file_lock_and_fails_finalize_stage(self):
         folder = self.root / "work"
 
@@ -192,7 +365,7 @@ class JobFinalizeTest(unittest.TestCase):
             queue._work()
 
         expected = ("Could not save the finished file because Windows reported it is in use by another program. "
-                    "Close any preview or media player and click Carry on.")
+                    "Close any preview or media player, then click Carry on.")
         self.assertEqual(job.state, "error")
         self.assertEqual(job.message, expected)
         stages = {step["id"]: step for step in job.stages.info()}
@@ -220,6 +393,13 @@ class JobFinalizeTest(unittest.TestCase):
     def test_failure_messages_cover_disk_space_and_safe_engine_errors(self):
         full = OSError(errno.ENOSPC, "disk full")
         self.assertEqual(jobs._failure_message(full), "Not enough free disk space to save the finished file.")
+        locked = PermissionError(errno.EACCES, "file in use")
+        locked.winerror = 32
+        self.assertEqual(
+            jobs._failure_message(locked, can_resume=False),
+            "Could not save the finished file because Windows reported it is in use by another program. "
+            "Close any preview or media player, then retry this result.",
+        )
         self.assertEqual(jobs._failure_message(RuntimeError("Encoder stopped")),
                          "This job could not be completed. Try again.")
         self.assertEqual(jobs._failure_message(RuntimeError(r"failed at C:\\private\\output.mp4")),

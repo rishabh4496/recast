@@ -240,6 +240,41 @@ class ImportTest(LibraryCase):
                 archive.writestr(name, data)
         return out.getvalue()
 
+    def test_unreadable_or_unsupported_faceset_members_are_controlled_errors(self):
+        class BrokenArchive:
+            def __init__(self, error, filename):
+                self.error, self.filename = error, filename
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def infolist(self):
+                return [type("Entry", (), {"filename": self.filename, "file_size": 1, "is_dir": lambda _: False})()]
+
+            def read(self, *_):
+                raise self.error("broken member")
+
+            def open(self, *_):
+                class Member:
+                    def read(inner, *_):
+                        raise self.error("broken member")
+                return Member()
+
+        for error in (RuntimeError, NotImplementedError):
+            with self.subTest(error=error.__name__):
+                archive = BrokenArchive(error, "face.png")
+                with mock.patch.object(engine_module.zipfile, "ZipFile", return_value=archive):
+                    with self.assertRaisesRegex(engine_module.EngineError, "picture in this faceset cannot be read"):
+                        engine_module.Engine.read_faceset(object.__new__(engine_module.Engine), io.BytesIO(b"archive"))
+
+                archive = BrokenArchive(error, "nested.fsz")
+                with mock.patch.object(module.zipfile, "ZipFile", return_value=archive):
+                    with self.assertRaisesRegex(module.EngineError, "faceset in this zip cannot be read"):
+                        list(module.fsz_files("bundle.zip", io.BytesIO(b"archive")))
+
     def test_many_files_keep_going_when_one_is_bad(self):
         good = self.fsz(self.make("Anna", PICTURE))
         bundle = self.zip_of([("Bea.fsz", good), ("notes.txt", b"hi"), ("Cy.fsz", good)])

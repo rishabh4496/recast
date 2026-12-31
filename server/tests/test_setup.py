@@ -93,9 +93,22 @@ class FingerprintTests(SetupFixture):
         self.assertNotEqual(first[1].fingerprint, second[1].fingerprint)
 
     def test_torch_cuda_local_versions_match_the_pinned_releases(self):
-        versions = {"torch": "2.7.0+cu128", "torchvision": "0.22.0+cu128"}
+        versions = {"torch": "2.13.0+cu126", "torchvision": "0.28.0+cu126"}
         with mock.patch.object(setup, "package_version", side_effect=lambda name: versions.get(name)):
             self.assertTrue(setup.python_packages_satisfy(self.root, "torch"))
+        self.assertEqual(setup.TORCH_MINIMUM_FREE, 12 * 1024 ** 3)
+
+    def test_torch_cpu_and_other_cuda_builds_do_not_satisfy_the_cuda_step(self):
+        for versions in (
+            {"torch": "2.13.0+cpu", "torchvision": "0.28.0+cpu"},
+            {"torch": "2.13.0+cu128", "torchvision": "0.28.0+cu128"},
+            {"torch": "2.13.0+cu126", "torchvision": "0.28.0+cu128"},
+            {"torch": "2.13.0", "torchvision": "0.28.0"},
+        ):
+            with self.subTest(versions=versions), mock.patch.object(
+                setup, "package_version", side_effect=lambda name, values=versions: values.get(name)
+            ):
+                self.assertFalse(setup.python_packages_satisfy(self.root, "torch"))
 
     def test_npm_hidden_lock_proves_installed_package_versions(self):
         package = {"name": "page", "dependencies": {"react": "^1.0.0"}}
@@ -321,6 +334,38 @@ class RunTests(SetupFixture):
         self.assertEqual(len(lines), 13)
         self.assertIn("and 2 more", lines[-1])
         self.assertNotIn("subject 12", "\n".join(lines))
+
+    def test_failed_setup_invalidates_readiness_after_recording_old_revision(self):
+        state_path = self.write("app/env/.recast-setup-state.json", json.dumps({"revision": "old"}))
+        runner = self.runner()
+        seen_revisions = []
+        with mock.patch.object(runner, "_revision", return_value="new"), \
+                mock.patch.object(runner, "_show_new_commits",
+                                  side_effect=lambda old, new: seen_revisions.append((old, new))), \
+                mock.patch.object(runner, "_apply", side_effect=setup.SetupFailure("step failed")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = runner.run()
+
+        self.assertEqual(result, 1)
+        self.assertFalse(state_path.exists())
+        self.assertEqual(seen_revisions, [("old", "new")])
+
+    def test_failed_setup_reads_previous_revision_after_pinokio_clears_readiness(self):
+        previous_path = self.write("app/env/.recast-setup-state.previous.json",
+                                   json.dumps({"revision": "old"}))
+        runner = self.runner()
+        seen_revisions = []
+        with mock.patch.object(runner, "_revision", return_value="new"), \
+                mock.patch.object(runner, "_show_new_commits",
+                                  side_effect=lambda old, new: seen_revisions.append((old, new))), \
+                mock.patch.object(runner, "_apply", side_effect=setup.SetupFailure("step failed")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = runner.run()
+
+        self.assertEqual(result, 1)
+        self.assertFalse((self.root / "app/env/.recast-setup-state.json").exists())
+        self.assertFalse(previous_path.exists())
+        self.assertEqual(seen_revisions, [("old", "new")])
 
 
 if __name__ == "__main__":

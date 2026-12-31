@@ -15,6 +15,7 @@ from roop.downloads import (DownloadStopped, _active_downloads, _active_download
                             download_listeners)
 
 import roop.template_parser as template_parser
+from roop.image import open_image
 
 import roop.globals
 
@@ -28,8 +29,7 @@ def detect_fps(target_path: str) -> float:
     # Animated WebP: OpenCV returns 0 FPS — derive from PIL frame durations instead
     if target_path and target_path.lower().endswith('.webp'):
         try:
-            from PIL import Image
-            with Image.open(target_path) as img:
+            with open_image(target_path, formats=("WEBP",)) as img:
                 n = getattr(img, 'n_frames', 1)
                 if n > 1:
                     durations = []
@@ -68,8 +68,7 @@ def detect_dimensions(target_path: str):
     # Animated WebP: OpenCV VideoCapture returns 0x0 — use PIL instead
     if target_path and target_path.lower().endswith('.webp') and is_animated_webp(target_path):
         try:
-            from PIL import Image
-            with Image.open(target_path) as img:
+            with open_image(target_path, formats=("WEBP",)) as img:
                 return img.width, img.height
         except Exception:
             return 0, 0
@@ -119,8 +118,7 @@ def is_animated_webp(image_path: str) -> bool:
     if not image_path or not image_path.lower().endswith(".webp"):
         return False
     try:
-        from PIL import Image
-        with Image.open(image_path) as img:
+        with open_image(image_path, formats=("WEBP",)) as img:
             return getattr(img, "n_frames", 1) > 1
     except Exception:
         return False
@@ -131,8 +129,7 @@ def is_animated_gif(image_path: str) -> bool:
     if not image_path or not image_path.lower().endswith(".gif"):
         return False
     try:
-        from PIL import Image
-        with Image.open(image_path) as img:
+        with open_image(image_path, formats=("GIF",)) as img:
             return getattr(img, "n_frames", 1) > 1
     except Exception:
         return False

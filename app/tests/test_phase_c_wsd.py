@@ -200,7 +200,8 @@ class PhaseCWSd(unittest.TestCase):
         shape = numpy_helper.from_array(np.array([1, 4], dtype=np.int64), "shape")
         model = helper.make_model(helper.make_graph(
             [helper.make_node("Reshape", ["face", "shape"], ["result"])],
-            "gpen", [face], [result], [shape]), opset_imports=[helper.make_opsetid("", 17)])
+            "gpen", [face], [result], [shape]),
+            opset_imports=[helper.make_opsetid("", 17)], ir_version=10)
         rewritten = fast_models._gpen_batch(model)
         self.assertEqual(rewritten.graph.input[0].type.tensor_type.shape.dim[0].dim_param, "faces")
         onnx.checker.check_model(rewritten)

@@ -22,6 +22,8 @@ globalThis.document = {
 const { useStore } = await import("../src/store.ts");
 const { api, ApiError, listen } = await import("../src/api/client.ts");
 const { expressionArrowIndex } = await import("../src/controls/Expression.tsx");
+const { handleModalKeyDown, trapTabWithin } = await import("../src/phone/modalFocus.ts");
+const { validStrokePoints, validStrokeSize } = await import("../src/paint/strokes.ts");
 
 test("preview leaves missing swap timing unknown", async () => {
   const originalFetch = globalThis.fetch;
@@ -102,6 +104,59 @@ test("expression arrow navigation stays within a partial final row", () => {
       assert.ok(next >= 0 && next < length, `${key} from item ${index} must stay in the choices`);
     }
   }
+});
+
+test("persisted paint points must be finite two-coordinate points", () => {
+  assert.equal(validStrokePoints([[0.1, 0.2], [-1, 4]]), true);
+  for (const points of [[1], [null], [[0.1]], [[0.1, 0.2, 0.3]], [[0, Number.NaN]], [[0, Infinity]],
+    [[4.01, 0]], [[0, -4.01]]]) {
+    assert.equal(validStrokePoints(points), false);
+  }
+  assert.equal(validStrokeSize(0.01), true);
+  assert.equal(validStrokeSize(0.5), true);
+  for (const size of [0, -0.1, 0.501, 2, 1e100, Number.NaN, Infinity, "0.1"]) {
+    assert.equal(validStrokeSize(size), false);
+  }
+});
+
+test("dialog Tab navigation wraps at both ends and contains a dialog with no controls", () => {
+  const first = { tabIndex: 0, focus() {}, hasAttribute: () => false, getAttribute: () => null };
+  const last = { tabIndex: 0, focus() {}, hasAttribute: () => false, getAttribute: () => null };
+  let selector;
+  const dialog = {
+    ownerDocument: { activeElement: first },
+    querySelectorAll: (value) => { selector = value; return [first, last]; },
+    contains: (item) => item === first || item === last,
+    focus() {},
+  };
+  let prevented = false;
+  trapTabWithin({ key: "Tab", shiftKey: true, preventDefault: () => { prevented = true; } }, dialog);
+  assert.match(selector, /video\[controls\]/);
+  assert.equal(prevented, true);
+  assert.equal(dialog.ownerDocument.activeElement, first);
+  let focused;
+  last.focus = () => { focused = last; dialog.ownerDocument.activeElement = last; };
+  trapTabWithin({ key: "Tab", shiftKey: true, preventDefault: () => {} }, dialog);
+  assert.equal(focused, last);
+  let focusedFirst;
+  first.focus = () => { focusedFirst = first; dialog.ownerDocument.activeElement = first; };
+  trapTabWithin({ key: "Tab", shiftKey: false, preventDefault: () => {} }, dialog);
+  assert.equal(focusedFirst, first);
+  dialog.querySelectorAll = () => [];
+  let emptyPrevented = false;
+  trapTabWithin({ key: "Tab", shiftKey: false, preventDefault: () => { emptyPrevented = true; } }, dialog);
+  assert.equal(emptyPrevented, true);
+});
+
+test("Escape closes the topmost sheet and does not reach the result viewer", () => {
+  const dialog = { querySelectorAll: () => [], focus() {}, contains: () => false };
+  let closed = false, stopped = false, prevented = false;
+  handleModalKeyDown({ key: "Escape", shiftKey: false,
+    preventDefault: () => { prevented = true; }, stopPropagation: () => { stopped = true; } },
+  dialog, () => { closed = true; });
+  assert.equal(closed, true);
+  assert.equal(stopped, true);
+  assert.equal(prevented, true);
 });
 
 test("a cancelled preview clears loading without becoming a persistent error", async () => {

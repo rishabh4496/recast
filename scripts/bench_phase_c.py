@@ -51,7 +51,7 @@ def _run(engine, source, face_path, output_root, mode, codec, quality):
                           splice_mode=mode)
     stage_times, started = {}, {}
 
-    def on_stage(stage, state, progress=None, detail="", stats=None):
+    def on_stage(stage, state, progress=None, detail="", stats=None, done=None, total=None):
         now = time.perf_counter()
         if state == "running":
             started.setdefault(stage, now)

@@ -183,15 +183,16 @@ class StagesTest(unittest.TestCase):
 
     def test_stage_info_has_counts_rate_remaining_and_eta(self):
         stages = Stages(video=True)
-        stages.set("scan", "running", 0.1, "Scanning", done=10, total=100)
-        time.sleep(0.01)
-        stages.set("scan", "running", 0.2, "Scanning", done=20, total=100)
-        scan_row = stages.info()[0]
+        with mock.patch("server.stages.time.monotonic", side_effect=(1.0, 1.1, 2.0, 2.1, 3.0)):
+            stages.set("scan", "running", 0.1, "Scanning", done=10, total=100)
+            stages.set("scan", "running", 0.2, "Scanning", done=20, total=100)
+            scan_row = stages.info()[0]
+            stages.set("scan", "done", 1, done=100, total=100)
+        finished_row = stages.info()[0]
         self.assertEqual((scan_row["done"], scan_row["total"], scan_row["remaining"]), (20, 100, 80))
         self.assertGreater(scan_row["rate"], 0)
         self.assertGreater(scan_row["eta_s"], 0)
-        stages.set("scan", "done", 1, done=100, total=100)
-        self.assertIsNone(stages.info()[0]["eta_s"])
+        self.assertIsNone(finished_row["eta_s"])
 
     def test_still_images_keep_model_metrics_without_video_stages(self):
         stages = Stages(video=False)

@@ -2,8 +2,17 @@ module.exports = {
   run: [{
     method: "shell.run",
     params: {
-      // A line that starts with "Error:" stops the script. The ^ keeps that word out of the command itself, which Pinokio shows too.
-      message: "git pull || echo Error^: the newest version could not be fetched, see the lines above"
+      // Keep the last good revision for setup, and hide Start before touching source.
+      // The conditional also resumes safely after an earlier interrupted update.
+      venv: "app/env",
+      venv_python: "3.10",
+      message: "python -c \"from pathlib import Path; p=Path('app/env/.recast-setup-state.json'); q=p.with_name('.recast-setup-state.previous.json'); p.is_file() and (q.unlink(missing_ok=True), p.replace(q))\""
+    }
+  }, {
+    method: "shell.run",
+    params: {
+      // Restore readiness on pull failure; a successfully pulled tree stays invalidated for setup.
+      message: "git pull --ff-only || (if exist app\\env\\.recast-setup-state.previous.json move /Y app\\env\\.recast-setup-state.previous.json app\\env\\.recast-setup-state.json >nul & echo Error^: the newest version could not be fetched, see the lines above & exit /b 1)"
     }
   }, {
     method: "shell.run",

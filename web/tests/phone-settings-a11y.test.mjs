@@ -16,7 +16,7 @@ const { SettingsTab } = await import("../src/phone/SettingsTab.tsx");
 const { PhoneLiteToggle } = await import("../src/phone/PhoneLiteToggle.tsx");
 const { Icon } = await import("../src/ui/Icons.tsx");
 const { pairErrorMessage } = await import("../src/phone/PairScreen.tsx");
-const { isPartial } = await import("../src/phone/ResultsTab.tsx");
+const { isPartial, resultViewerKeyAction } = await import("../src/phone/ResultsTab.tsx");
 const { NightCard } = await import("../src/phone/QueueTab.tsx");
 const { ApiError } = await import("../src/api/client.ts");
 const { SettingInfo } = await import("../src/ui/SettingInfo.tsx");
@@ -116,6 +116,13 @@ test("partial output detection follows the server's result file name", () => {
   assert.equal(isPartial("My partial recast notes.mp4"), false);
   assert.equal(isPartial("Clip recast 20260102-030405.mp4"), false);
   assert.equal(isPartial("Clip draft 20260102-030405.mp4"), false);
+});
+
+test("result viewer Escape always closes while arrow keys leave media controls alone", () => {
+  assert.equal(resultViewerKeyAction("Escape", false, true), "close");
+  assert.equal(resultViewerKeyAction("ArrowLeft", false, true), null);
+  assert.equal(resultViewerKeyAction("ArrowRight", false, false), "next");
+  assert.equal(resultViewerKeyAction("ArrowLeft", true, false), null);
 });
 
 test("overnight time fields show Off when empty and have readable names", () => {

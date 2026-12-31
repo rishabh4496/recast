@@ -325,7 +325,7 @@ export function AuditHistory({ compact = false }: { compact?: boolean }) {
       </header>
       {latest && (
         <p className="job-audit-callout" role="status">
-          <span aria-hidden>🧾</span> Latest completed swap: <b>{targetNames(latest)}</b> · {OUTCOME_LABELS[latest.outcome] ?? latest.outcome} · {formatTimestamp(latest.finished)}
+          <span aria-hidden>🧾</span> Latest swap: <b>{targetNames(latest)}</b> · {OUTCOME_LABELS[latest.outcome] ?? latest.outcome} · {formatTimestamp(latest.finished)}
         </p>
       )}
       {problem && <p className="job-audit-error" role="status">Audit history could not load: {problem}</p>}

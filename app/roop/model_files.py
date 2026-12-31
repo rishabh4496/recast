@@ -16,19 +16,20 @@ URLS = {
     'hyperswap_1a_256.onnx': ASSETS + 'models-3.3.0/hyperswap_1a_256.onnx',
     'hyperswap_1b_256.onnx': ASSETS + 'models-3.3.0/hyperswap_1b_256.onnx',
     'hyperswap_1c_256.onnx': ASSETS + 'models-3.3.0/hyperswap_1c_256.onnx',
-    'inswapper_128.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/main/inswapper_128.onnx',
+    'inswapper_128.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/inswapper_128.onnx',
     'alphaface_256.onnx': ASSETS + 'models-3.9.0/alphaface_256.onnx',
     'GPEN-BFR-256.onnx': ASSETS + 'models-3.0.0/gpen_bfr_256.onnx',
-    'GPEN-BFR-512.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/main/GPEN-BFR-512.onnx',
+    'GPEN-BFR-512.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/GPEN-BFR-512.onnx',
     'GPEN-BFR-1024.onnx': ASSETS + 'models-3.0.0/gpen_bfr_1024.onnx',
-    'GFPGANv1.4.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/main/GFPGANv1.4.onnx',
-    'CodeFormer/CodeFormerv0.1.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/main/CodeFormerv0.1.onnx',
-    'restoreformer_plus_plus.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/main/restoreformer_plus_plus.onnx',
+    'GFPGANv1.4.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/GFPGANv1.4.onnx',
+    'CodeFormer/CodeFormerv0.1.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/CodeFormerv0.1.onnx',
+    'restoreformer_plus_plus.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/restoreformer_plus_plus.onnx',
     'DMDNet.pth': 'https://github.com/csxmli2016/DMDNet/releases/download/v1/DMDNet.pth',
-    'xseg.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/main/xseg.onnx',
+    'xseg.onnx': 'https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/xseg.onnx',
     'xseg_2.onnx': ASSETS + 'models-3.1.0/xseg_2.onnx',
     # The 351 MB CLIP base model is kept in the user's cache. This is only the extra file in models/CLIP.
-    'CLIP/rd64-uni-refined.pth': 'https://huggingface.co/countfloyd/deepfake/resolve/main/rd64-uni-refined.pth',
+    'CLIP/rd64-uni-refined.pth': 'https://huggingface.co/countfloyd/deepfake/resolve/'
+                                '00b6100e5ca1ada078c97785965ef5b1c40e3e9d/rd64-uni-refined.pth',
 }
 
 SIZES_MB = {
@@ -54,7 +55,15 @@ SIZES_MB = {
 
 # Not every page that answers instead of a file says that something is wrong.
 SHA256 = {
+    'DMDNet.pth': '70daeb4b1fd10f241043b587d892a941f2651d7322db02f06ff64b166537f65c',
+    'CLIP/rd64-uni-refined.pth': 'a4956f9a7978a75630b08c9d6ec075b7c51cf43b4751b686e3a011d4012ddc9d',
     'scrfd_34g_gnkps.onnx': 'aa19f0e7f4d120d4cf990086639ab74a0136adceaebd232e0dc4745e0cfd4257',
+    'inswapper_128.onnx': 'e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af',
+    'GPEN-BFR-512.onnx': '0960f836488735444d508b588e44fb5dfd19c68fde9163ad7878aa24d1d5115e',
+    'GFPGANv1.4.onnx': '5060d6c8d84851bbb8da630bea59b56414b49923a2b9304fb08f72d4c98f0aeb',
+    'CodeFormer/CodeFormerv0.1.onnx': '9aa48fc4b21224d85784c9a58885201284ec8e590b988126db2c07495b421d36',
+    'restoreformer_plus_plus.onnx': 'f4db5a89902b6a2d452446f5721245a6f7185f699b6aec7b77285adb4d504337',
+    'xseg.onnx': '0b57328efcb839d85973164b617ceee9dfe6cfcb2c82e8a033bba9f4f09b27e5',
 }
 
 
@@ -86,5 +95,8 @@ def fetch(*files, folder=None, urls=None):
 def _is_right(file, path):
     if file not in SHA256:
         return True
+    digest = hashlib.sha256()
     with open(path, 'rb') as model:
-        return hashlib.sha256(model.read()).hexdigest() == SHA256[file]
+        for chunk in iter(lambda: model.read(4 * 1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest() == SHA256[file]
