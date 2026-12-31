@@ -14,8 +14,12 @@ Copyright (c) 2023 Janvarev Vladislav
 from __future__ import annotations
 
 import os
+import queue
 import subprocess as sp
+import threading
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 if TYPE_CHECKING:
     from .splice_merge import EncoderSettings
@@ -35,13 +39,14 @@ def quality_args(codec, quality, size=None):
     if not codec.endswith('_nvenc'):
         return ['-crf', str(quality)]
     top = 60 if size and size[0] * size[1] <= 1920 * 1088 else 160
-    return ['-preset', 'p7', '-tune', 'hq', '-rc', 'vbr', '-multipass', 'fullres', '-cq', str(quality),
+    return ['-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', str(quality),
             '-b:v', '0', '-maxrate', f'{top}M', '-bufsize', f'{2 * top}M']
 
 
 # the largest side that each of NVIDIA's encoders takes; below 160 they refuse the picture too
 NVENC_SIDES = {'h264_nvenc': 4096, 'hevc_nvenc': 8192}
 _encodes = {}
+_STOP_WRITER = object()
 
 
 def usable(codec, size=None):
@@ -124,6 +129,7 @@ class FFMPEG_VideoWriter:
         if encoder_settings is not None:
             codec = encoder_settings.codec
         self.codec = codec
+        self._frame_bytes = size[0] * size[1] * 3
         self.ext = self.filename.split(".")[-1]
         w = size[0] - 1 if size[0] % 2 != 0 else size[0]
         h = size[1] - 1 if size[1] % 2 != 0 else size[1]
@@ -142,8 +148,12 @@ class FFMPEG_VideoWriter:
             #'-pix_fmt', 'rgba' if withmask else 'rgb24',
             '-pix_fmt', 'bgr24',
             '-r', str(fps),
-            '-an', '-i', '-' 
+            '-an',
         ]
+        if codec in NVENC_SIDES:
+            cmd.extend(['-filter_threads', '2'])
+        # `-fflags nobuffer` drops the first rawvideo frames on some FFmpeg builds.
+        cmd.extend(['-i', '-'])
 
         if audiofile is not None:
             cmd.extend([
@@ -208,7 +218,9 @@ class FFMPEG_VideoWriter:
                 filters.append('setparams=' + ':'.join(params))
             cmd.extend(['-vf', ','.join(filters)])
 
-        if threads is not None:
+        if codec in NVENC_SIDES:
+            cmd.extend(['-threads', '2'])
+        elif threads is not None:
             cmd.extend(["-threads", str(threads)])
 
         cmd.extend(['-pix_fmt', encoder_settings.pix_fmt if encoder_settings is not None else 'yuv420p'])
@@ -228,7 +240,8 @@ class FFMPEG_VideoWriter:
 
         popen_params = {"stdout": DEVNULL,
                         "stderr": logfile,
-                        "stdin": sp.PIPE}
+                        "stdin": sp.PIPE,
+                        "bufsize": max(self._frame_bytes, 1 << 20)}
 
         # This was added so that no extra unwanted window opens on windows
         # when the child process is created
@@ -237,67 +250,133 @@ class FFMPEG_VideoWriter:
         
         self.proc = sp.Popen(cmd, **popen_params)
 
+        self._frames = queue.Queue(maxsize=8)
+        self._writer_error = None
+        self._writer_error_lock = threading.Lock()
+        self._stderr_parts = []
+        self._stderr_thread = None
+        if self.proc.stderr is not None:
+            self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+            self._stderr_thread.start()
+        self._writer_thread = threading.Thread(target=self._write_frames, daemon=True)
+        self._writer_thread.start()
+
+
+    def _drain_stderr(self):
+        stream = self.proc.stderr
+        read = getattr(stream, 'read1', stream.read)
+        while True:
+            chunk = read(4096)
+            if not chunk:
+                return
+            self._stderr_parts.append(chunk)
+
+
+    def _stderr_output(self):
+        return b''.join(self._stderr_parts)
+
+
+    def _get_writer_error(self):
+        with self._writer_error_lock:
+            return self._writer_error
+
+
+    def _store_writer_error(self, error):
+        with self._writer_error_lock:
+            if self._writer_error is None:
+                self._writer_error = error
+
+
+    def _write_frames(self):
+        while True:
+            frame = self._frames.get()
+            try:
+                if frame is _STOP_WRITER:
+                    return
+                remaining = frame
+                while remaining:
+                    written = self.proc.stdin.write(remaining)
+                    if written is None or written <= 0:
+                        raise BrokenPipeError('FFmpeg stdin stopped accepting frame data')
+                    remaining = remaining[written:]
+            except Exception as error:
+                self._store_writer_error(error)
+                # Release any producers waiting for queue capacity after a pipe failure.
+                while True:
+                    try:
+                        self._frames.get_nowait()
+                    except queue.Empty:
+                        break
+                    else:
+                        self._frames.task_done()
+                return
+            finally:
+                self._frames.task_done()
+
+
+    def _write_error_message(self, error):
+        ffmpeg_error = self._stderr_output()
+        message = (str(error) + ("\n\nroop unleashed error: FFMPEG encountered "
+                                  "the following error while writing file %s:"
+                                  "\n\n %s" % (self.filename, str(ffmpeg_error))))
+
+        if b"Unknown encoder" in ffmpeg_error:
+            message += ("\n\nThe video export failed because FFMPEG didn't find the specified "
+                        "codec for video encoding (%s). Please install this codec or change the "
+                        "codec when calling write_videofile. For instance:\n"
+                        "  >>> clip.write_videofile('myvid.webm', codec='libvpx')") % self.codec
+        elif b"incorrect codec parameters ?" in ffmpeg_error:
+            message += ("\n\nThe video export failed, possibly because the codec specified for the video "
+                        "(%s) is not compatible with the given extension (%s). Please specify a valid "
+                        "'codec' argument in write_videofile. This would be 'libx264' or 'mpeg4' for mp4, "
+                        "'libtheora' for ogv, 'libvpx for webm. Another possible reason is that the audio "
+                        "codec was not compatible with the video codec. For instance the video extensions "
+                        "'ogv' and 'webm' only allow 'libvorbis' (default) as a video codec.") % (self.codec, self.ext)
+        elif b"encoder setup failed" in ffmpeg_error:
+            message += ("\n\nThe video export failed, possibly because the bitrate you specified "
+                        "was too high or too low for the video codec.")
+        elif b"Invalid encoder type" in ffmpeg_error:
+            message += "\n\nThe video export failed because the codec or file extension you provided is not a video"
+        return IOError(message)
+
+
+    def _raise_writer_error(self):
+        error = self._get_writer_error()
+        if error is not None:
+            raise self._write_error_message(error) from error
+
 
     def write_frame(self, img_array):
         """ Writes one frame in the file."""
-        try:
-            #if PY3:
-            self.proc.stdin.write(img_array.tobytes())
-            # else:
-            #    self.proc.stdin.write(img_array.tostring())
-        except IOError as err:
-            _, ffmpeg_error = self.proc.communicate()
-            error = (str(err) + ("\n\nroop unleashed error: FFMPEG encountered "
-                                 "the following error while writing file %s:"
-                                 "\n\n %s" % (self.filename, str(ffmpeg_error))))
-
-            if b"Unknown encoder" in ffmpeg_error:
-
-                error = error+("\n\nThe video export "
-                  "failed because FFMPEG didn't find the specified "
-                  "codec for video encoding (%s). Please install "
-                  "this codec or change the codec when calling "
-                  "write_videofile. For instance:\n"
-                  "  >>> clip.write_videofile('myvid.webm', codec='libvpx')")%(self.codec)
-
-            elif b"incorrect codec parameters ?" in ffmpeg_error:
-
-                 error = error+("\n\nThe video export "
-                  "failed, possibly because the codec specified for "
-                  "the video (%s) is not compatible with the given "
-                  "extension (%s). Please specify a valid 'codec' "
-                  "argument in write_videofile. This would be 'libx264' "
-                  "or 'mpeg4' for mp4, 'libtheora' for ogv, 'libvpx for webm. "
-                  "Another possible reason is that the audio codec was not "
-                  "compatible with the video codec. For instance the video "
-                  "extensions 'ogv' and 'webm' only allow 'libvorbis' (default) as a"
-                  "video codec."
-                  )%(self.codec, self.ext)
-
-            elif  b"encoder setup failed" in ffmpeg_error:
-
-                error = error+("\n\nThe video export "
-                  "failed, possibly because the bitrate you specified "
-                  "was too high or too low for the video codec.")
-
-            elif b"Invalid encoder type" in ffmpeg_error:
-
-                error = error + ("\n\nThe video export failed because the codec "
-                  "or file extension you provided is not a video")
-
-
-            raise IOError(error)
+        self._raise_writer_error()
+        if self.proc is None:
+            raise ValueError('Cannot write a frame after the FFmpeg writer is closed')
+        frame = memoryview(np.ascontiguousarray(img_array)).cast('B')
+        self._frames.put(frame)
+        self._raise_writer_error()
 
     def close(self):
         """Finish the file and return ffmpeg's exit code."""
         return_code = 0
         if self.proc:
-            self.proc.stdin.close()
+            self._frames.put(_STOP_WRITER)
+            self._writer_thread.join()
+            try:
+                self.proc.stdin.flush()
+            except OSError as error:
+                self._store_writer_error(error)
+            try:
+                self.proc.stdin.close()
+            except OSError as error:
+                self._store_writer_error(error)
+            return_code = self.proc.wait()
+            if self._stderr_thread is not None:
+                self._stderr_thread.join()
             if self.proc.stderr is not None:
                 self.proc.stderr.close()
-            return_code = self.proc.wait()
 
         self.proc = None
+        self._raise_writer_error()
         return return_code
 
     # Support the Context Manager protocol, to ensure that resources are cleaned up.
