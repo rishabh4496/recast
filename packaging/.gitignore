@@ -1,0 +1,5 @@
+dist-win/
+out/
+*.bin
+*.exe
+*.7z*
