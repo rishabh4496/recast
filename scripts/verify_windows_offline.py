@@ -277,6 +277,7 @@ def _runtime_environment(bundle_root: Path, data_root: Path) -> dict[str, str]:
     env.update(
         PATH=os.pathsep.join(path_parts),
         PYTHONNOUSERSITE="1",
+        PYTHONDONTWRITEBYTECODE="1",
         RECAST_STANDALONE="1",
         RECAST_OFFLINE="1",
         RECAST_DATA=str(data_root / "data"),

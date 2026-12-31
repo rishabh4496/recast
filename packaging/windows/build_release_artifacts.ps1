@@ -58,6 +58,11 @@ Get-ChildItem -LiteralPath $OutputDir -File | Where-Object {
 } | Remove-Item -Force
 
 $portableMarker = Join-Path $SourceDir "portable.marker"
+# Ensure prior smoke tests never leave machine-specific bytecode in the release artifacts.
+Get-ChildItem -LiteralPath $SourceDir -Directory -Recurse -Force -Filter "__pycache__" -ErrorAction SilentlyContinue |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $SourceDir -File -Recurse -Force -Filter "*.pyc" -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 if (Test-Path -LiteralPath $portableMarker) {
     try {
         Remove-Item -LiteralPath $portableMarker -Force -ErrorAction Stop
