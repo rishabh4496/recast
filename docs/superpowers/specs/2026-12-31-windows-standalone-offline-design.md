@@ -68,7 +68,7 @@ Recast/
 ## 4. Pre-Release Verification Gates (Mandatory Before GitHub Release)
 
 - **G0:** All Python (`app/tests`, `server/tests`), Rust (`cargo test`), and Web (`npm test`, `tsc --noEmit`, `vite build`) suites green.
-- **G1 (Clean-Path Relocation):** Copy staged `Recast/` bundle to `C:\RecastClean`, launch with `PATH=C:\Windows\System32;C:\Windows`, verify `/api/models` reports 100% of Tier 1 catalog `installed: true`, run an end-to-end video swap, and confirm zero `F:\` or `rishr` path leaks in runtime files/logs.
+- **G1 (Clean-Path Relocation):** Copy staged `Recast/` bundle to `C:\RecastClean`, launch with `PATH=C:\Windows\System32;C:\Windows`, verify `/api/models` reports 100% of Tier 1 catalog `installed: true`, run an end-to-end video swap, and confirm zero host-path or username leaks in runtime files/logs.
 - **G2 (Air-Gap Offline Proof):** With `RECAST_OFFLINE=1`, `HF_HUB_OFFLINE=1`, and outbound firewall block / socket monitor active, run a full video swap (including TensorRT local JIT cache generation and CLIP offline load) and confirm only loopback (`127.0.0.1`) sockets exist.
 - **G3 (Zero-Change UI Parity):** Playwright screenshot + DOM comparison between baseline `web/dist` and packaged app (`0` layout/style changes, `0` console errors).
 - **G4 (Release Slice & Checksum Audit):** Build spanned Inno Setup installer + multi-volume Portable `.7z`, verify every single asset is `< 2,000,000,000` bytes (`< 2 GiB`), test silent install to a clean temp dir, and write `SHA256SUMS.txt`.

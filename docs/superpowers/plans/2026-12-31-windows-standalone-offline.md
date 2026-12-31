@@ -17,7 +17,7 @@
 - **Hard offline guarantee (`RECAST_OFFLINE=1`):** Neither `app/roop/downloads.py` nor `app/clip/clip.py` may open any network socket when `RECAST_OFFLINE=1`; missing assets raise `OSError` (`OfflineModeError`) immediately.
 - **Read-only install safety:** `app/models` and `app/optional/tensorrt-rtx` must never be written to when `RECAST_FAST_MODELS_DIR`, `RECAST_TRT_CACHE_DIR`, and `RECAST_DATA` point to writable directories (plus automatic fallback to `<RECAST_DATA>/fast_models` and `<RECAST_DATA>/trt-cache` on `PermissionError`/`OSError`).
 - **GitHub Releases size ceiling:** Every generated release file (`.exe`, `.bin`, `.7z.001..N`, `.apk`) MUST be strictly `< 2,000,000,000` bytes (`1.95 GiB` max slice target).
-- **No host-specific leaks:** Strip all `app/optional/tensorrt-rtx/cache/*.plan` and `*.rcache` files, `pyvenv.cfg` host paths, `__pycache__`, and local user paths (`F:\`, `rishr`) from the packaged bundle.
+- **No host-specific leaks:** Strip all `app/optional/tensorrt-rtx/cache/*.plan` and `*.rcache` files, `pyvenv.cfg` host paths, `__pycache__`, and local build/user paths from the packaged bundle.
 
 ## Review Focus
 
@@ -74,10 +74,10 @@
 - [ ] **Step 1: Write failing tests in `app/tests/test_offline_standalone.py` and `server/tests/test_standalone_paths.py`**
   Pin: (a) `RECAST_MODELS_DIR`, `RECAST_TRT_PACKAGE_DIR`, `RECAST_TRT_CACHE_DIR`, `RECAST_FAST_MODELS_DIR` resolution + read-only fallback; (b) `RECAST_OFFLINE=1` blocking `downloads._download_file` and `clip._download` before `urlopen` while succeeding when `ViT-B-16.pt` is in `<MODELS_DIR>/CLIP`; (c) `ffmpeg_executable` + `util_ffmpeg` / `ffmpeg_writer` / `scan_source` finding `ffmpeg.exe` & `ffprobe.exe` in `RECAST_FFMPEG_DIR` when `PATH` has no FFmpeg; (d) `/api/desktop/health`, `hello.engine.standalone`, dynamic `RECAST_MODELS_DIR` in `catalogue()` and `/api/models` (verifying `clip` checks both `CLIP/rd64-uni-refined.pth` and `CLIP/ViT-B-16.pt` or `~/.cache/clip/ViT-B-16.pt` when `RECAST_OFFLINE=1`).
 - [ ] **Step 2: Run the new tests and confirm they fail**
-  Run: `F:\Recast\app\env\Scripts\python.exe -m unittest app.tests.test_offline_standalone server.tests.test_standalone_paths -v`
+  Run: `app\env\Scripts\python.exe -m unittest app.tests.test_offline_standalone server.tests.test_standalone_paths -v`
 - [ ] **Step 3: Implement the path resolvers, offline guards, FFmpeg lookup, writable fallbacks, and `/api/desktop/health`**
 - [ ] **Step 4: Run focused and full affected Python test suites**
-  Run: `F:\Recast\app\env\Scripts\python.exe -m unittest app.tests.test_offline_standalone server.tests.test_standalone_paths server.tests.test_models server.tests.test_faster server.tests.test_plain server.tests.test_setup -v`
+  Run: `app\env\Scripts\python.exe -m unittest app.tests.test_offline_standalone server.tests.test_standalone_paths server.tests.test_models server.tests.test_faster server.tests.test_plain server.tests.test_setup -v`
   Expected: `OK` (`0` failures).
 - [ ] **Step 5: Commit in worktree**
 
@@ -151,9 +151,9 @@
 **Interfaces:**
 - Consumes:
   - `Recast.exe` built by Task 3 (`desktop/src-tauri/target/release/recast-desktop.exe`)
-  - Astral `python-build-standalone` CPython 3.12 (`uv python install 3.12` -> copied into `runtime\python`, verified to include `tkinter` + `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`, plus offline-installed `torch==2.13.0+cu126`, `torchvision==0.28.0+cu126`, `app/vendor/insightface-0.7.3-cp312-cp312-win_amd64.whl`, `app/requirements-engine.txt`, `server/requirements.txt`, reutilizing local pip wheel cache / wheels without mutating `F:\Recast\app\env`)
-  - `D:\ffmpeg\bin\ffmpeg.exe` and `D:\ffmpeg\bin\ffprobe.exe` -> `bin\`
-  - Tier 1 All-Catalog models from `F:\Recast\app\models` + `C:\Users\rishr\.cache\clip\ViT-B-16.pt` -> `app\models\CLIP\ViT-B-16.pt` (excluding leftover `buffalo_l.zip`, `.part` files, and machine-mtime `models\fast\*.onnx`)
+  - Astral `python-build-standalone` CPython 3.12 (`uv python install 3.12` -> copied into `runtime\python`, verified to include `tkinter` + `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`, plus offline-installed `torch==2.13.0+cu126`, `torchvision==0.28.0+cu126`, `app/vendor/insightface-0.7.3-cp312-cp312-win_amd64.whl`, `app/requirements-engine.txt`, `server/requirements.txt`, reutilizing local pip wheel cache / wheels without mutating `<REPO_ROOT>\app\env`)
+  - `<FFMPEG_BIN>\ffmpeg.exe` and `ffprobe.exe` -> `bin\`
+  - Tier 1 All-Catalog models from `<ASSETS_ROOT>\app\models` + `%USERPROFILE%\.cache\clip\ViT-B-16.pt` -> `app\models\CLIP\ViT-B-16.pt` (excluding leftover `buffalo_l.zip`, `.part` files, and machine-mtime `models\fast\*.onnx`)
   - Clean TensorRT-RTX 1.8.2.18 package into `app\optional\tensorrt-rtx\` (built for Python 3.12 via `tensorrt-rtx-cu12-libs==1.8.2.18`, `tensorrt-rtx-cu12-bindings==1.8.2.18`, `onnxconverter-common==1.16.0` + `.recast-setup-tensorrt.json`, **with `cache/` completely omitted** so zero host `.plan`/`.rcache` files ship!)
 - Produces:
   - Staged directory `<OutRoot>\Recast\`
@@ -178,18 +178,18 @@
 
 **Interfaces:**
 - Produces:
-  - Audit report confirming zero secrets, tokens, personal data, or unguarded hardcoded `F:\` / `C:\Users\rishr` paths exist in tracked repo files (note: `scripts/verify_pipeline.py` and `scripts/bench_soak.py` developer benchmark defaults are acceptable dev-only CLI defaults, verify zero in `app/`, `server/`, `web/`, `desktop/`, `packaging/`).
+  - Audit report confirming zero secrets, tokens, personal data, or unguarded hardcoded local drive/user paths exist in tracked repo files (verify zero in `app/`, `server/`, `web/`, `desktop/`, `packaging/`).
   - Clean `OFFLINE_README.md` (system requirements: Windows 10/11 x64 + NVIDIA RTX GPU with recent Game Ready / Studio driver, how to install from spanned `Recast-Setup-v0.4.4.exe` + `.bin` slices, how to run Portable `.7z.001` on the go from USB/external SSD, first-launch offline TensorRT engine compilation note, and LAN phone pairing with bundled `recast.apk`) and `THIRD_PARTY_NOTICES.md`.
 
 ---
 
 ### Task 6: Integration, Build & Sequential Verification Gates G0–G5 (Main Coordinator)
 
-- [ ] **Step 1: Cross-review Tasks 1–5 with independent reviewer subagents, resolve all findings, and merge into `F:\Recast` (`master`)**
+- [ ] **Step 1: Cross-review Tasks 1–5 with independent reviewer subagents, resolve all findings, and merge into `<REPO_ROOT>` (`master`)**
 - [ ] **Step 2: Gate G0 — Run full Python (`app/tests`, `server/tests`), Rust (`cargo test`), and Web (`npm test`, `tsc --noEmit`, `npm run build`) test suites**
 - [ ] **Step 3: Build `Recast.exe` and stage the complete Tier 1 offline bundle (`stage_offline_bundle.ps1`)**
 - [ ] **Step 4: Gate G1 — Clean-Path Relocation Test (`C:\RecastClean`) with `PATH=C:\Windows\System32;C:\Windows`**
-  Verify Python 3.12 + `tkinter` + CUDA + TensorRT-RTX + bundled FFmpeg + all Tier 1 catalog models (`installed: true`), run a real video swap from `F:\sample`, and confirm zero `F:\` / `Pinokio` runtime path leaks.
+  Verify Python 3.12 + `tkinter` + CUDA + TensorRT-RTX + bundled FFmpeg + all Tier 1 catalog models (`installed: true`), run a real video swap from `<SAMPLE_DIR>`, and confirm zero host-drive / `Pinokio` runtime path leaks.
 - [ ] **Step 5: Gate G2 — True Air-Gap Offline Swap Test**
   Enable temporary outbound Windows Firewall block rule on `C:\RecastClean\runtime\python\python.exe` & `C:\RecastClean\Recast.exe` (or run unprivileged socket monitor if non-elevated) + `RECAST_OFFLINE=1` + `HF_HUB_OFFLINE=1`, clear temp TensorRT cache to force a cold offline TensorRT JIT build + CLIP load + video swap, verify `127.0.0.1`-only connections, and remove any temporary test state.
 - [ ] **Step 6: Gate G3 — Playwright MCP Zero-Change UI Parity Check**
