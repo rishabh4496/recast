@@ -53,7 +53,7 @@ TEXT_SUFFIXES = {
 }
 HOST_PATH_PATTERNS = (
     re.compile(r"(?i)[a-z]:[/\\]users[/\\][^/\\]+(?:[/\\]|$)"),
-    re.compile(r"(?i)F:[/\\]Recast(?:[/\\]|$)"),
+    re.compile(r"(?i)F:[/\\]Recast(?:[/\\\"'\s]|$)"),
     re.compile(r"(?i)t3-worktrees(?:[/\\]|$)"),
 )
 SUM_LINE = re.compile(r"^([0-9a-fA-F]{64}) [ *](.+)$")
@@ -61,6 +61,24 @@ SUM_LINE = re.compile(r"^([0-9a-fA-F]{64}) [ *](.+)$")
 
 def _bundle_root(value: str | Path) -> Path:
     return Path(value).expanduser().resolve()
+
+
+def _host_path_scan_applies(relative: Path) -> bool:
+    """Return True when a bundle file must be scanned for build-machine paths.
+
+    Recast's own files are always scanned. Third-party Python sources under runtime/python and the
+    TensorRT package (for example docstrings showing C:\\Users\\example) are excluded, except the
+    install metadata and .pth files that can really redirect paths on the target machine.
+    """
+    parts = relative.parts
+    name = relative.name
+    if name in {"RECORD", "pyvenv.cfg", "direct_url.json"} or relative.suffix.lower() == ".pth":
+        return True
+    if parts[:2] == ("runtime", "python"):
+        return False
+    if parts[:3] == ("app", "optional", "tensorrt-rtx"):
+        return len(parts) == 4 and relative.suffix.lower() == ".json"
+    return True
 
 
 def audit_bundle(bundle_dir: str | Path) -> list[str]:
@@ -114,6 +132,8 @@ def audit_bundle(bundle_dir: str | Path) -> list[str]:
             if (lowered in {"pyvenv.cfg", "buffalo_l.zip"} or
                     path.suffix.lower() in {".plan", ".rcache", ".pyc"} or lowered.endswith(".part")):
                 failures.append(f"Forbidden bundle file: {path.relative_to(root).as_posix()}")
+                continue
+            if not _host_path_scan_applies(path.relative_to(root)):
                 continue
             is_small_pth_text = path.suffix.lower() == ".pth" and path.stat().st_size <= (1 << 20)
             if path.suffix.lower() not in TEXT_SUFFIXES and path.name != "RECORD" and not is_small_pth_text:

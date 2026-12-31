@@ -98,6 +98,27 @@ class WindowsBundleAuditTests(unittest.TestCase):
             failures = verify.audit_bundle(root)
             self.assertTrue(any("Machine path leak" in failure for failure in failures), failures)
 
+    def test_third_party_docstring_examples_are_not_host_path_leaks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "Recast"
+            _populate_bundle(root)
+            stdlib = root / "runtime" / "python" / "Lib" / "ntpath.py"
+            stdlib.parent.mkdir(parents=True)
+            stdlib.write_text('"""Example: C:\\\\Users\\\\example\\\\AppData"""\n', encoding="utf-8")
+            failures = verify.audit_bundle(root)
+            self.assertFalse(any("Machine path leak" in failure for failure in failures), failures)
+
+    def test_build_path_leaks_in_install_metadata_are_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "Recast"
+            _populate_bundle(root)
+            direct_url = root / "runtime" / "python" / "Lib" / "site-packages" / "pkg-1.0.dist-info" / "direct_url.json"
+            direct_url.parent.mkdir(parents=True)
+            direct_url.write_text('{"url":"file:///F:/Recast/wheels/pkg.whl"}', encoding="utf-8")
+            failures = verify.audit_bundle(root)
+            self.assertTrue(any("Machine path leak" in failure and "direct_url.json" in failure
+                                for failure in failures), failures)
+
     def test_python_bytecode_and_cache_directories_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "Recast"
@@ -169,6 +190,23 @@ class WindowsBundleAuditTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('"status": "passed"', result.stdout)
             self.assertEqual(report.read_text(encoding="utf-8"), result.stdout.rstrip() + "\n")
+
+    def test_strict_cli_returns_nonzero_when_gate_requires_manual_review(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary) / "bundle"
+            (bundle / "web" / "dist").mkdir(parents=True)
+            (bundle / "web" / "dist" / "index.html").write_text("<!doctype html>", encoding="utf-8")
+            command = [sys.executable, str(ROOT / "scripts" / "verify_windows_offline.py"),
+                       "--gates", "G3", "--bundle-dir", str(bundle)]
+            relaxed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(relaxed.returncode, 0, relaxed.stdout + relaxed.stderr)
+            self.assertIn('"manual_required"', relaxed.stdout)
+            self.assertIn('"failures": []', relaxed.stdout)
+
+            strict = subprocess.run([*command, "--strict"], cwd=ROOT, capture_output=True, text=True, check=False)
+            self.assertNotEqual(strict.returncode, 0, strict.stdout + strict.stderr)
+            self.assertIn('"manual_required"', strict.stdout)
+            self.assertIn('"failures": []', strict.stdout)
 
     def test_strict_cli_returns_nonzero_for_failing_g1_and_g4(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -31,6 +31,9 @@ $UvPath = if ($UvCommand) { $UvCommand.Source } else { $uvCandidates | Where-Obj
 if (-not $UvPath -or -not (Test-Path -LiteralPath $UvPath -PathType Leaf)) {
     throw "Astral uv was not found. Install uv or add uv.exe to PATH."
 }
+if (-not [string]::IsNullOrWhiteSpace($WheelhouseDir) -and -not (Test-Path -LiteralPath $WheelhouseDir -PathType Container)) {
+    throw "Wheelhouse directory does not exist: $WheelhouseDir"
+}
 
 function Invoke-Checked {
     param([string]$Program, [string[]]$Arguments)
@@ -43,8 +46,10 @@ function Invoke-CleanPython {
     $oldPythonNoUserSite = $env:PYTHONNOUSERSITE
     $oldPythonPath = $env:PYTHONPATH
     $oldPythonHome = $env:PYTHONHOME
+    $oldPythonDontWriteBytecode = $env:PYTHONDONTWRITEBYTECODE
     try {
         $env:PYTHONNOUSERSITE = "1"
+        $env:PYTHONDONTWRITEBYTECODE = "1"
         Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
         Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
         Invoke-Checked $Program $Arguments
@@ -55,6 +60,19 @@ function Invoke-CleanPython {
         else { $env:PYTHONPATH = $oldPythonPath }
         if ($null -eq $oldPythonHome) { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
         else { $env:PYTHONHOME = $oldPythonHome }
+        if ($null -eq $oldPythonDontWriteBytecode) { Remove-Item Env:PYTHONDONTWRITEBYTECODE -ErrorAction SilentlyContinue }
+        else { $env:PYTHONDONTWRITEBYTECODE = $oldPythonDontWriteBytecode }
+    }
+}
+
+function Remove-BytecodeArtifacts {
+    param([string[]]$Roots)
+    foreach ($root in $Roots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        Get-ChildItem -LiteralPath $root -Directory -Recurse -Force -Filter "__pycache__" -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force
+        Get-ChildItem -LiteralPath $root -File -Recurse -Force -Filter "*.pyc" -ErrorAction SilentlyContinue |
+            Remove-Item -Force
     }
 }
 
@@ -133,7 +151,7 @@ if (Test-Path -LiteralPath (Join-Path $RuntimeRoot "pyvenv.cfg")) {
     throw "runtime\python must be relocatable standalone CPython, not a virtual environment."
 }
 Ensure-MsvcRuntime $RuntimeRoot
-Invoke-CleanPython $RuntimePython @("-c", "import tkinter; print(tkinter.TkVersion)")
+Invoke-CleanPython $RuntimePython @("-B", "-c", "import tkinter; print(tkinter.TkVersion)")
 
 $insightfaceWheel = Join-Path $RepoRoot "app\vendor\insightface-0.7.3-cp312-cp312-win_amd64.whl"
 $requirementsEngine = Join-Path $RepoRoot "app\requirements-engine.txt"
@@ -142,7 +160,7 @@ Copy-RequiredFile $requirementsEngine (Join-Path $RecastRoot "app\requirements-e
 Copy-RequiredFile $requirementsServer (Join-Path $RecastRoot "server\requirements.txt")
 $wheelhouseInstallArgs = @()
 $torchIndexArgs = @()
-if ($WheelhouseDir -and (Test-Path -LiteralPath $WheelhouseDir -PathType Container)) {
+if (-not [string]::IsNullOrWhiteSpace($WheelhouseDir)) {
     $WheelhouseDir = [IO.Path]::GetFullPath($WheelhouseDir)
     $wheelhouseInstallArgs = @("--no-index", "--find-links", $WheelhouseDir, "--find-links", (Join-Path $RepoRoot "app\vendor"))
 } else {
@@ -255,34 +273,54 @@ foreach ($name in @("pip-cache", ".cache")) {
     $path = Join-Path $RuntimeRoot $name
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
 }
-foreach ($root in @($RuntimeRoot, $trtTarget, $serverTarget, (Join-Path $RecastRoot "app"))) {
-    Get-ChildItem -LiteralPath $root -Directory -Recurse -Force -Filter "__pycache__" -ErrorAction SilentlyContinue |
-        Remove-Item -Recurse -Force
-    Get-ChildItem -LiteralPath $root -File -Recurse -Force -Filter "*.pyc" -ErrorAction SilentlyContinue |
-        Remove-Item -Force
-}
+$bytecodeRoots = @($RuntimeRoot, $trtTarget, $serverTarget, (Join-Path $RecastRoot "app"))
+Remove-BytecodeArtifacts $bytecodeRoots
 Get-ChildItem -LiteralPath $trtTarget -File -Recurse -Force |
     Where-Object { $_.Extension -in @(".plan", ".rcache") } |
     Remove-Item -Force
 Get-ChildItem -LiteralPath $trtTarget -Directory -Recurse -Force -Filter "cache" |
     Remove-Item -Recurse -Force
 
+# pip wrappers in the standalone runtime are binary launchers that embed the build machine's
+# interpreter path; the bundle starts python.exe directly and never invokes them.
+$runtimeScripts = Join-Path $RuntimeRoot "Scripts"
+if (Test-Path -LiteralPath $runtimeScripts -PathType Container) {
+    Get-ChildItem -LiteralPath $runtimeScripts -File -Filter "*.exe" -Force | Remove-Item -Force
+}
+
 $profilePath = [Environment]::GetFolderPath("UserProfile")
 $hostLeakPattern = "(?i)(?:F:[/\\]|[a-z]:[/\\]{1,2}users[/\\]{1,2}[^/\\]+)"
 if ($profilePath) { $hostLeakPattern += "|" + [regex]::Escape($profilePath) }
-foreach ($packageRoot in @($RuntimeRoot, $trtTarget)) {
-    foreach ($file in Get-ChildItem -LiteralPath $packageRoot -File -Recurse -Force) {
-        if ($file.Name -eq "RECORD") {
-            $lines = [IO.File]::ReadAllLines($file.FullName)
-            $keptLines = @($lines | Where-Object { $_ -notmatch $hostLeakPattern })
-            if ($keptLines.Count -ne $lines.Count) {
-                [IO.File]::WriteAllText($file.FullName, (($keptLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
-            }
-            continue
-        }
-        if ($file.Extension -notin @(".bat", ".cfg", ".cmd", ".conf", ".html", ".ini", ".json", ".log", ".md", ".ps1", ".py", ".pyi", ".toml", ".txt", ".xml", ".yaml", ".yml")) { continue }
+$packageRoots = @($RuntimeRoot, $trtTarget)
+# Source files are never deleted here: docstrings in standard-library and PyPI sources legitimately
+# contain example host paths. Only install metadata that records the build machine is removed.
+$removedMetadata = @()
+foreach ($packageRoot in $packageRoots) {
+    foreach ($file in @(Get-ChildItem -LiteralPath $packageRoot -File -Recurse -Force)) {
+        if ($file.Name -notin @("direct_url.json", "INSTALLER")) { continue }
+        if ($file.Directory.Name -notlike "*.dist-info") { continue }
         $contents = [IO.File]::ReadAllText($file.FullName)
-        if ($contents -match $hostLeakPattern) { Remove-Item -LiteralPath $file.FullName -Force }
+        if ($contents -match $hostLeakPattern) {
+            $removedMetadata += "$($file.Directory.Name)/$($file.Name)"
+            Remove-Item -LiteralPath $file.FullName -Force
+        }
+    }
+}
+# RECORD rows: drop rows that name a host path or a metadata file removed above.
+foreach ($packageRoot in $packageRoots) {
+    foreach ($file in @(Get-ChildItem -LiteralPath $packageRoot -File -Recurse -Force -Filter "RECORD")) {
+        $lines = [IO.File]::ReadAllLines($file.FullName)
+        $keptLines = @($lines | Where-Object {
+            $rowPath = ($_ -split ",", 2)[0]
+            $dropRow = $_ -match $hostLeakPattern
+            foreach ($removed in $removedMetadata) {
+                if ($rowPath -eq $removed -or $rowPath.EndsWith("/" + $removed)) { $dropRow = $true }
+            }
+            -not $dropRow
+        })
+        if ($keptLines.Count -ne $lines.Count) {
+            [IO.File]::WriteAllText($file.FullName, (($keptLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+        }
     }
 }
 
@@ -315,11 +353,13 @@ print(json.dumps({
 $oldPythonNoUserSite = $env:PYTHONNOUSERSITE
 $oldPythonPath = $env:PYTHONPATH
 $oldPythonHome = $env:PYTHONHOME
+$oldPythonDontWriteBytecode = $env:PYTHONDONTWRITEBYTECODE
 try {
     $env:PYTHONNOUSERSITE = "1"
+    $env:PYTHONDONTWRITEBYTECODE = "1"
     Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
     Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
-    $verificationOutput = & $RuntimePython -c $verifyCode $RecastRoot $trtTarget
+    $verificationOutput = & $RuntimePython -B -c $verifyCode $RecastRoot $trtTarget
     $verificationExitCode = $LASTEXITCODE
 } finally {
     if ($null -eq $oldPythonNoUserSite) { Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue }
@@ -328,7 +368,11 @@ try {
     else { $env:PYTHONPATH = $oldPythonPath }
     if ($null -eq $oldPythonHome) { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
     else { $env:PYTHONHOME = $oldPythonHome }
+    if ($null -eq $oldPythonDontWriteBytecode) { Remove-Item Env:PYTHONDONTWRITEBYTECODE -ErrorAction SilentlyContinue }
+    else { $env:PYTHONDONTWRITEBYTECODE = $oldPythonDontWriteBytecode }
 }
+# Defense in depth: the verifier imports server.setup and the packages, so sweep again after it runs.
+Remove-BytecodeArtifacts $bytecodeRoots
 if ($verificationExitCode -ne 0) { throw "Runtime post-install verification failed with exit code $verificationExitCode." }
 $verification = ($verificationOutput -join "`n") | ConvertFrom-Json
 $markerJson = @{
