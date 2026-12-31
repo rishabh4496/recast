@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -249,13 +250,17 @@ class Metrics:
         self.calls = defaultdict(int)
         self.model_seconds = defaultdict(float)
         self.model_calls = defaultdict(int)
+        self.per_model_seconds = defaultdict(float)
+        self.per_model_calls = defaultdict(int)
+        self.per_model_stage = {}
         self.model_backends = defaultdict(lambda: defaultdict(int))
         self.model_fallbacks = []
         self.models = []
 
     def reset(self):
         with self.lock:
-            for table in (self.seconds, self.calls, self.model_seconds, self.model_calls, self.model_backends):
+            for table in (self.seconds, self.calls, self.model_seconds, self.model_calls,
+                          self.per_model_seconds, self.per_model_calls, self.per_model_stage, self.model_backends):
                 table.clear()
             self.model_fallbacks.clear()
 
@@ -272,6 +277,9 @@ class Metrics:
         with self.lock:
             self.model_seconds[stage] += elapsed
             self.model_calls[stage] += 1
+            self.per_model_seconds[model] += elapsed
+            self.per_model_calls[model] += 1
+            self.per_model_stage[model] = stage
             self.model_backends[model][backend] += 1
             if before.startswith("TensorRT") and not after.startswith("TensorRT"):
                 self.model_fallbacks.append({"model": model, "from": before, "to": after})
@@ -352,63 +360,288 @@ def query_gpu(fields: str) -> list[str] | None:
     return [part.strip() for part in lines[0].split(",")] if lines else None
 
 
-class ResourceMonitor:
-    """Samples whole-card GPU memory (nvidia-smi) and this process tree's RAM every 0.4 s."""
+GPU_TELEMETRY_FIELDS = "memory.used,utilization.gpu,utilization.memory,power.draw"
 
-    def __init__(self):
-        import psutil
-        self.process = psutil.Process(os.getpid())
+
+def _parse_float(value: str | None) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"n/a", "[n/a]", "[not supported]", "not supported"}:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _parse_int(value: str | None) -> int | None:
+    parsed = _parse_float(value)
+    return None if parsed is None else int(round(parsed))
+
+
+def _percentile(sorted_values: list[float], pct: float) -> float:
+    """Linear-interpolation percentile matching numpy.percentile."""
+    if not sorted_values:
+        raise ValueError("Cannot compute percentile of an empty series")
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    pos = (pct / 100.0) * (len(sorted_values) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_values) - 1)
+    frac = pos - lo
+    return float(sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * frac)
+
+
+def summarize_series(values: list[float | int | None], digits: int = 1) -> dict[str, float | None]:
+    """Compute mean, p50, p95, and max over valid numeric samples."""
+    clean = sorted(float(v) for v in values if v is not None and math.isfinite(float(v)))
+    if not clean:
+        return {"mean": None, "p50": None, "p95": None, "max": None}
+    return {
+        "mean": round(sum(clean) / len(clean), digits),
+        "p50": round(_percentile(clean, 50.0), digits),
+        "p95": round(_percentile(clean, 95.0), digits),
+        "max": round(clean[-1], digits),
+    }
+
+
+def summarize_telemetry(samples: list[dict]) -> dict:
+    """Aggregate GPU utilization/memory/power and system/process-tree CPU telemetry."""
+    return {
+        "sample_count": len(samples),
+        "gpu_util_pct": summarize_series([s.get("gpu_util_pct") for s in samples], digits=1),
+        "gpu_mem_util_pct": summarize_series([s.get("gpu_mem_util_pct") for s in samples], digits=1),
+        "gpu_power_w": summarize_series([s.get("gpu_power_w") for s in samples], digits=1),
+        "sys_cpu_pct": summarize_series([s.get("sys_cpu_pct") for s in samples], digits=1),
+        "proc_cpu_pct": summarize_series([s.get("proc_cpu_pct") for s in samples], digits=1),
+    }
+
+
+def projected_minutes(target_frames: int, fps: float | None) -> float | None:
+    """Project wall-clock minutes required to process target_frames at the given FPS."""
+    if fps is None or not math.isfinite(fps) or fps <= 0:
+        return None
+    return round((target_frames / fps) / 60.0, 2)
+
+
+def format_telemetry_line(label: str, telemetry: dict,
+                          projected_50k: float | None = None,
+                          projected_55k: float | None = None) -> str:
+    """Format a compact 1-line GPU/CPU telemetry summary for console output."""
+    def fmt_val(val: float | None, suffix: str = "") -> str:
+        return "n/a" if val is None else f"{val:.1f}{suffix}"
+
+    gpu = telemetry.get("gpu_util_pct") or {}
+    mem = telemetry.get("gpu_mem_util_pct") or {}
+    pwr = telemetry.get("gpu_power_w") or {}
+    sys_cpu = telemetry.get("sys_cpu_pct") or {}
+    proc_cpu = telemetry.get("proc_cpu_pct") or {}
+    parts = [
+        f"GPU util {fmt_val(gpu.get('mean'), '%')} (p50 {fmt_val(gpu.get('p50'), '%')}, "
+        f"p95 {fmt_val(gpu.get('p95'), '%')}, max {fmt_val(gpu.get('max'), '%')})",
+        f"mem {fmt_val(mem.get('mean'), '%')}",
+        f"power {fmt_val(pwr.get('mean'), 'W')} (max {fmt_val(pwr.get('max'), 'W')})",
+        f"sys CPU {fmt_val(sys_cpu.get('mean'), '%')} (max {fmt_val(sys_cpu.get('max'), '%')})",
+        f"proc CPU {fmt_val(proc_cpu.get('mean'), '%')} (max {fmt_val(proc_cpu.get('max'), '%')})",
+    ]
+    if projected_50k is not None or projected_55k is not None:
+        p50k = "n/a" if projected_50k is None else f"{projected_50k:.2f}"
+        p55k = "n/a" if projected_55k is None else f"{projected_55k:.2f}"
+        parts.append(f"proj 50k/55k: {p50k}/{p55k} min")
+    return f"[{label}] telemetry: " + " | ".join(parts)
+
+
+class ResourceMonitor:
+    """Samples GPU VRAM/util/power (nvidia-smi), system CPU %, and process-tree RAM/CPU every 0.4 s."""
+
+    def __init__(self, interval_s: float = 0.4, gpu_query=None, process=None,
+                 sys_cpu_fn=None, clock=None, wall_clock=None):
+        if process is None or sys_cpu_fn is None:
+            import psutil
+            if process is None:
+                process = psutil.Process(os.getpid())
+            if sys_cpu_fn is None:
+                sys_cpu_fn = psutil.cpu_percent
+        self.interval_s = max(0.05, float(interval_s))
+        self._gpu_query = gpu_query
+        self.process = process
+        self._sys_cpu_fn = sys_cpu_fn
+        self._clock = clock or time.monotonic
+        self._wall_clock = wall_clock or time.time
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
-        self.latest = {"gpu": None, "rss": 0.0, "tree": 0.0}
+        self.latest = {
+            "gpu": None,
+            "gpu_util_pct": None,
+            "gpu_mem_util_pct": None,
+            "gpu_power_w": None,
+            "sys_cpu_pct": None,
+            "proc_cpu_pct": None,
+            "rss": 0.0,
+            "tree": 0.0,
+        }
         self.gpu_peak = self.rss_peak = self.tree_peak = None
+        self._prev_proc_cpu_s: dict[tuple[int, float], float] | None = None
+        self._last_cpu_wall: float | None = None
+        self._last_wall_epoch: float | None = None
+        self._sys_cpu_primed = False
+        self._window_active = False
+        self._window_start_t: float | None = None
+        self._window_samples: list[dict] = []
+        self._last_window_samples: list[dict] = []
+        self._last_telemetry_summary: dict = summarize_telemetry([])
         self.thread = None
 
-    def sample(self):
-        gpu = query_gpu("memory.used")
-        gpu_mib = int(gpu[0]) if gpu and gpu[0].isdigit() else None
+    def _read_gpu(self) -> tuple[int | None, float | None, float | None, float | None]:
+        fetcher = self._gpu_query if self._gpu_query is not None else query_gpu
+        row = fetcher(GPU_TELEMETRY_FIELDS)
+        if not row:
+            return None, None, None, None
+        gpu_mib = _parse_int(row[0]) if len(row) > 0 else None
+        gpu_util = _parse_float(row[1]) if len(row) > 1 else None
+        gpu_mem_util = _parse_float(row[2]) if len(row) > 2 else None
+        gpu_power = _parse_float(row[3]) if len(row) > 3 else None
+        return gpu_mib, gpu_util, gpu_mem_util, gpu_power
+
+    def _read_process_tree(self) -> tuple[float, float, dict[tuple[int, float], float]]:
         rss = self.process.memory_info().rss / MIB
         tree = rss
+        cpu_times: dict[tuple[int, float], float] = {}
         try:
-            tree += sum(child.memory_info().rss for child in self.process.children(recursive=True)) / MIB
+            root_ct = self.process.cpu_times()
+            root_created = float(self.process.create_time()) if hasattr(self.process, "create_time") else 0.0
+            cpu_times[(int(self.process.pid), root_created)] = float(root_ct.user) + float(root_ct.system)
         except Exception:
             pass
+        try:
+            children = self.process.children(recursive=True)
+        except Exception:
+            children = []
+        for child in children:
+            try:
+                tree += child.memory_info().rss / MIB
+                ct = child.cpu_times()
+                created = float(child.create_time()) if hasattr(child, "create_time") else 0.0
+                cpu_times[(int(child.pid), created)] = float(ct.user) + float(ct.system)
+            except Exception:
+                continue
+        return rss, tree, cpu_times
+
+    def sample(self, record: bool = True):
+        now_mono = float(self._clock())
+        now_epoch = float(self._wall_clock())
+        gpu_mib, gpu_util, gpu_mem_util, gpu_power = self._read_gpu()
+        rss, tree, current_cpu_s = self._read_process_tree()
+        try:
+            sys_cpu_raw = self._sys_cpu_fn(interval=None)
+        except TypeError:
+            sys_cpu_raw = self._sys_cpu_fn()
+        except Exception:
+            sys_cpu_raw = None
+
         with self.lock:
-            self.latest = {"gpu": gpu_mib, "rss": rss, "tree": tree}
+            if not self._sys_cpu_primed:
+                self._sys_cpu_primed = True
+                sys_cpu_pct = None
+            else:
+                sys_cpu_pct = _parse_float(sys_cpu_raw)
+
+            proc_cpu_pct: float | None = None
+            if self._prev_proc_cpu_s is not None and self._last_cpu_wall is not None:
+                dt = now_mono - self._last_cpu_wall
+                if dt > 1e-6:
+                    delta_cpu = 0.0
+                    for key, total_s in current_cpu_s.items():
+                        if key in self._prev_proc_cpu_s:
+                            delta_cpu += max(0.0, total_s - self._prev_proc_cpu_s[key])
+                        else:
+                            created = key[1]
+                            if created > 0.0 and self._last_wall_epoch is not None and created >= self._last_wall_epoch - 0.05:
+                                delta_cpu += max(0.0, total_s)
+                    proc_cpu_pct = (delta_cpu / dt) * 100.0
+
+            self._prev_proc_cpu_s = current_cpu_s
+            self._last_cpu_wall = now_mono
+            self._last_wall_epoch = now_epoch
+
+            self.latest = {
+                "gpu": gpu_mib,
+                "gpu_util_pct": gpu_util,
+                "gpu_mem_util_pct": gpu_mem_util,
+                "gpu_power_w": gpu_power,
+                "sys_cpu_pct": sys_cpu_pct,
+                "proc_cpu_pct": proc_cpu_pct,
+                "rss": rss,
+                "tree": tree,
+            }
             if gpu_mib is not None:
                 self.gpu_peak = gpu_mib if self.gpu_peak is None else max(self.gpu_peak, gpu_mib)
             self.rss_peak = rss if self.rss_peak is None else max(self.rss_peak, rss)
             self.tree_peak = tree if self.tree_peak is None else max(self.tree_peak, tree)
+            if record and self._window_active:
+                t_s = 0.0 if self._window_start_t is None else max(0.0, now_mono - self._window_start_t)
+                self._window_samples.append({
+                    "t_s": round(t_s, 3),
+                    "gpu_used_mib": gpu_mib,
+                    "gpu_util_pct": None if gpu_util is None else round(gpu_util, 1),
+                    "gpu_mem_util_pct": None if gpu_mem_util is None else round(gpu_mem_util, 1),
+                    "gpu_power_w": None if gpu_power is None else round(gpu_power, 2),
+                    "sys_cpu_pct": None if sys_cpu_pct is None else round(sys_cpu_pct, 1),
+                    "proc_cpu_pct": None if proc_cpu_pct is None else round(proc_cpu_pct, 1),
+                    "process_rss_mib": round(rss, 1),
+                    "process_tree_rss_mib": round(tree, 1),
+                })
 
     def _loop(self):
         while not self.stop_event.is_set():
-            self.sample()
-            self.stop_event.wait(0.4)
+            self.sample(record=True)
+            self.stop_event.wait(self.interval_s)
 
     def start(self):
-        self.sample()
+        self.sample(record=False)
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
     def begin_window(self) -> dict:
-        self.sample()
+        self.sample(record=False)
         with self.lock:
             start = dict(self.latest)
             self.gpu_peak, self.rss_peak, self.tree_peak = start["gpu"], start["rss"], start["tree"]
+            self._window_samples = []
+            self._window_start_t = float(self._clock())
+            self._window_active = True
         return start
 
     def end_window(self, start: dict) -> dict:
-        self.sample()
+        self.sample(record=True)
         with self.lock:
+            self._window_active = False
             gpu_start = start["gpu"]
+            gpu_end = self.latest["gpu"]
+            samples = list(self._window_samples)
+            telemetry = summarize_telemetry(samples)
+            self._last_window_samples = samples
+            self._last_telemetry_summary = telemetry
             return {
                 "gpu_used_start_mib": gpu_start,
                 "gpu_used_peak_mib": self.gpu_peak,
+                "gpu_used_end_mib": gpu_end,
                 "gpu_used_delta_mib": None if self.gpu_peak is None or gpu_start is None else self.gpu_peak - gpu_start,
                 "process_rss_peak_mib": round(self.rss_peak, 1),
                 "process_tree_rss_peak_mib": round(self.tree_peak, 1),
                 "process_tree_rss_delta_mib": round(self.tree_peak - start["tree"], 1),
+                "telemetry_summary": telemetry,
             }
+
+    def last_window_samples(self) -> list[dict]:
+        with self.lock:
+            return list(self._last_window_samples)
+
+    def last_telemetry_summary(self) -> dict:
+        with self.lock:
+            return dict(self._last_telemetry_summary)
 
     def close(self):
         self.stop_event.set()
@@ -435,8 +668,8 @@ def install_stage_wrappers() -> None:
 
     original_frames = ProcessMgr._full_frames
 
-    def timed_frames(source_video, frame_start, frame_end, counted_from=None):
-        generator = original_frames(source_video, frame_start, frame_end, counted_from)
+    def timed_frames(*args, **kwargs):
+        generator = original_frames(*args, **kwargs)
         while True:
             started = time.perf_counter()
             try:
@@ -495,8 +728,12 @@ def stage_report(frame_count: int) -> dict:
         calls = dict(METRICS.calls)
         model_seconds = dict(METRICS.model_seconds)
         model_calls = dict(METRICS.model_calls)
+        per_model_seconds = dict(METRICS.per_model_seconds)
+        per_model_calls = dict(METRICS.per_model_calls)
+        per_model_stage = dict(METRICS.per_model_stage)
         fallbacks = list(METRICS.model_fallbacks)
         models = list(METRICS.models)
+    denom = frame_count if frame_count > 0 else 1
     for stage in ("detect", "landmarks_recognition"):
         seconds[stage] = model_seconds.get(stage, 0.0)
         calls[stage] = model_calls.get(stage, 0)
@@ -506,7 +743,7 @@ def stage_report(frame_count: int) -> dict:
         total = seconds.get(stage, 0.0)
         stages[stage] = {
             "total_ms": round(total * 1000, 3),
-            "ms_per_frame": round(total * 1000 / frame_count, 3),
+            "ms_per_frame": round(total * 1000 / denom, 3) if frame_count > 0 else 0.0,
             "share_of_summed_stage_time_pct": round(100 * total / summed, 2) if summed else 0,
             "calls": calls.get(stage, 0),
         }
@@ -526,8 +763,23 @@ def stage_report(frame_count: int) -> dict:
             "engine_build_s": round(getattr(raw, "build_seconds", 0.0), 3) if hasattr(raw, "build_seconds") else None,
             "engine_load_s": round(getattr(raw, "engine_load_seconds", 0.0), 3) if hasattr(raw, "engine_load_seconds") else None,
         }
+    summed_models = sum(per_model_seconds.values())
+    model_timings = {}
+    for model_name in sorted(set(per_model_seconds) | set(backends)):
+        total = per_model_seconds.get(model_name, 0.0)
+        model_timings[model_name] = {
+            "stage": per_model_stage.get(model_name, model_stage(model_name)),
+            "backend": backends.get(model_name),
+            "total_ms": round(total * 1000, 3),
+            "ms_per_frame": round(total * 1000 / denom, 3) if frame_count > 0 else 0.0,
+            "share_of_summed_model_time_pct": round(100 * total / summed_models, 2) if summed_models else 0.0,
+            "calls": per_model_calls.get(model_name, 0),
+        }
     return {
         "stages": stages,
+        "models": model_timings,
+        "summed_stage_ms_per_frame": round(summed * 1000 / denom, 3) if frame_count > 0 else 0.0,
+        "summed_model_ms_per_frame": round(summed_models * 1000 / denom, 3) if frame_count > 0 else 0.0,
         "model_backends_final": backends,
         "engine_metadata": engine_metadata,
         "silent_or_logged_cuda_fallbacks": fallbacks,
@@ -653,74 +905,83 @@ def run_engine(args, code: Path, assets: Path, work: Path, models_dir: Path) -> 
     install_stage_wrappers()
     monitor = ResourceMonitor()
     monitor.start()
+    try:
+        engine = Engine()
+        engine.engine_choice = args.engine
+        engine.precision = "mixed"
+        engine.threads = args.threads
+        engine.keep_models = True
 
-    engine = Engine()
-    engine.engine_choice = args.engine
-    engine.precision = "mixed"
-    engine.threads = args.threads
-    engine.keep_models = True
+        started = time.perf_counter()
+        engine.start()
+        engine_start_seconds = time.perf_counter() - started
+        patch_face_analysis_cuda_sessions(engine, models_dir)
 
-    started = time.perf_counter()
-    engine.start()
-    engine_start_seconds = time.perf_counter() - started
-    patch_face_analysis_cuda_sessions(engine, models_dir)
+        clip = assets / CLIP_REL
+        source_path = assets / SOURCE_REL
+        cap = cv2.VideoCapture(str(clip))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.release()
+        source_img = cv2.imread(str(source_path), cv2.IMREAD_COLOR)
+        sources = engine.source_from_pictures([source_img])
+        if not sources:
+            raise SetupError(f"{source_path} did not produce a usable source face")
+        face_sets = [sources[0][0]]
+        options = SwapOptions(keep_audio=False)
 
-    clip = assets / CLIP_REL
-    source_path = assets / SOURCE_REL
-    cap = cv2.VideoCapture(str(clip))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    cap.release()
-    source_img = cv2.imread(str(source_path), cv2.IMREAD_COLOR)
-    sources = engine.source_from_pictures([source_img])
-    if not sources:
-        raise SetupError(f"{source_path} did not produce a usable source face")
-    face_sets = [sources[0][0]]
-    options = SwapOptions(keep_audio=False)
-
-    runs = []
-    for label in ("cold", "warm"):
-        output_dir = work / "outputs" / label
-        output_dir.mkdir(parents=True, exist_ok=False)
-        METRICS.reset()
-        gpu_util = query_gpu("utilization.gpu")
-        window = monitor.begin_window()
-        gpu_util_before = int(gpu_util[0]) if gpu_util and gpu_util[0].isdigit() else None
-        METRICS.enabled = True
-        run_started = time.perf_counter()
-        failed = engine.run([(str(clip), 0, frame_count, fps, ())], str(output_dir), options,
-                            face_sets, [], lambda _position: None, draft=False)
-        METRICS.enabled = False
-        runtime = time.perf_counter() - run_started
-        resources = monitor.end_window(window)
-        output = output_dir / clip.name
-        if not output.is_file():
-            candidates = list(output_dir.glob("*.mp4"))
-            if len(candidates) != 1:
-                raise SetupError(f"Expected one output video in {output_dir}, found {candidates}")
-            output = candidates[0]
-        measured = stage_report(frame_count)
-        runs.append({
-            "label": label,
-            "engine_requested": args.engine,
-            "precision_requested": "mixed",
-            "threads_requested": args.threads,
-            "threads_used": engine.g.execution_threads,
-            "provider_setting": engine.provider,
-            "faster_note": __import__("roop.faster", fromlist=["note"]).note,
-            "engine_start_s": round(engine_start_seconds, 3),
-            "gpu_utilization_before_pct": gpu_util_before,
-            "runtime_s": round(runtime, 3),
-            "total_fps": round(frame_count / runtime, 3),
-            "input_frames": frame_count,
-            "failed_frames": failed,
-            "output_file": str(output),
-            "stage_measurements": measured,
-            "resources": resources,
-        })
-        print(f"[{label}] {frame_count / runtime:.3f} FPS, {runtime:.3f} s, failed frames {failed}, "
-              f"peak GPU {resources['gpu_used_peak_mib']} MiB", flush=True)
-    monitor.close()
+        runs = []
+        for label in ("cold", "warm"):
+            output_dir = work / "outputs" / label
+            output_dir.mkdir(parents=True, exist_ok=False)
+            METRICS.reset()
+            gpu_util = query_gpu("utilization.gpu")
+            window = monitor.begin_window()
+            gpu_util_before = _parse_int(gpu_util[0]) if gpu_util else None
+            METRICS.enabled = True
+            run_started = time.perf_counter()
+            failed = engine.run([(str(clip), 0, frame_count, fps, ())], str(output_dir), options,
+                                face_sets, [], lambda _position: None, draft=False)
+            METRICS.enabled = False
+            runtime = time.perf_counter() - run_started
+            resources = monitor.end_window(window)
+            output = output_dir / clip.name
+            if not output.is_file():
+                candidates = list(output_dir.glob("*.mp4"))
+                if len(candidates) != 1:
+                    raise SetupError(f"Expected one output video in {output_dir}, found {candidates}")
+                output = candidates[0]
+            measured = stage_report(frame_count)
+            total_fps = frame_count / runtime if runtime > 0 else 0.0
+            proj_50k = projected_minutes(50_000, total_fps)
+            proj_55k = projected_minutes(55_000, total_fps)
+            telemetry_summary = resources["telemetry_summary"]
+            runs.append({
+                "label": label,
+                "engine_requested": args.engine,
+                "precision_requested": "mixed",
+                "threads_requested": args.threads,
+                "threads_used": engine.g.execution_threads,
+                "provider_setting": engine.provider,
+                "faster_note": __import__("roop.faster", fromlist=["note"]).note,
+                "engine_start_s": round(engine_start_seconds, 3),
+                "gpu_utilization_before_pct": gpu_util_before,
+                "runtime_s": round(runtime, 3),
+                "total_fps": round(total_fps, 3),
+                "projected_50k_minutes": proj_50k,
+                "projected_55k_minutes": proj_55k,
+                "input_frames": frame_count,
+                "failed_frames": failed,
+                "output_file": str(output),
+                "stage_measurements": measured,
+                "resources": resources,
+                "telemetry_summary": telemetry_summary,
+            })
+            print(f"[{label}] {total_fps:.3f} FPS, {runtime:.3f} s, failed frames {failed}, "
+                  f"peak GPU {resources['gpu_used_peak_mib']} MiB", flush=True)
+            print(format_telemetry_line(label, telemetry_summary, proj_50k, proj_55k), flush=True)
+    finally:
+        monitor.close()
     return {"runs": runs, "engine_start_s": round(engine_start_seconds, 3), "input_frames": frame_count}
 
 
