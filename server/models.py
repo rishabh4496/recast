@@ -514,10 +514,11 @@ class Models:
             self.ctx.engine.lock.release()
 
     @staticmethod
-    def _remove(path):
+    def _remove(path, ignore_errors=False):
+        errors = (FileNotFoundError, PermissionError, OSError) if ignore_errors else (FileNotFoundError,)
         try:
             path.unlink()
-        except (FileNotFoundError, PermissionError, OSError):
+        except errors:
             pass
 
     def clean(self):
@@ -540,7 +541,7 @@ class Models:
                     target = self._fast_models_dir() / Path(*target.parts[1:])
                 else:
                     target = self.models_dir / target
-                self._remove(target)
+                self._remove(target, ignore_errors=True)
             self.snapshot_time = 0
             self._publish()
             return self.info(force=True)

@@ -1,6 +1,7 @@
 """Server model and health reporting behavior in a standalone install."""
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,10 +81,25 @@ class StandalonePathTests(unittest.TestCase):
 
     def test_remove_silently_skips_missing_or_read_only_files(self):
         path = Path("read-only-models", "weight.onnx")
-        for error in (FileNotFoundError(), PermissionError(), OSError()):
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=FileNotFoundError()):
+            Models._remove(path)
+            Models._remove(path, ignore_errors=True)
+        for error in (PermissionError(), OSError()):
             with self.subTest(error=type(error).__name__), \
                     mock.patch.object(Path, "unlink", autospec=True, side_effect=error):
-                Models._remove(path)
+                with self.assertRaises(type(error)):
+                    Models._remove(path)
+                Models._remove(path, ignore_errors=True)
+        ctx = SimpleNamespace(app=FastAPI(), engine=SimpleNamespace(lock=threading.Lock()),
+                              on_start=[], on_stop=[], publish=lambda _: None)
+        manager = Models(ctx, models_dir=Path("read-only-models"))
+        for error in (PermissionError(), OSError()):
+            with self.subTest(clean=type(error).__name__), \
+                    mock.patch.object(Models, "_disk", return_value={"leftovers": [("weight.onnx", 0)]}), \
+                    mock.patch.object(Path, "unlink", autospec=True, side_effect=error), \
+                    mock.patch.object(Models, "_publish"), \
+                    mock.patch.object(Models, "info", return_value={}):
+                manager.clean()
 
     def test_models_endpoint_checks_offline_clip_weights_from_resolved_dir(self):
         with tempfile.TemporaryDirectory() as folder:
