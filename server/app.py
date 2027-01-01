@@ -494,6 +494,7 @@ class FacesetChange(BaseModel):
     favourite: bool | None = None
     tags: list[str] | None = None  # up to 12 short tags, trimmed, no doubles
     note: Annotated[str, Field(max_length=500)] | None = None
+    in_cast: bool | None = None     # in the studio again at every start
 
     @field_validator("tags")
     @classmethod
@@ -632,6 +633,82 @@ def create_app(engine=None, data_dir=None, terminal=None):
             "report": report,
         })
 
+    cast_lock = threading.RLock()   # one change to the kept faces at a time
+
+    def publish_cast():
+        with table_lock:
+            current = [source.info() for source in sources.values()]
+        hub.publish({"type": "sources", "sources": current})
+        hub.publish({"type": "facesets"})
+
+    def restore_cast():
+        """Puts every face set that is kept in the cast into the studio, unless it is there already."""
+        if engine.state != "ready":
+            return
+        added = False
+        with cast_lock:
+            for key in facesets.kept():
+                with table_lock:
+                    if any(source.faceset_id == key for source in sources.values()):
+                        continue
+                try:
+                    source = Source(facesets.sets[key]["name"], *facesets.source(key), key)
+                except Exception:   # one damaged set must not keep the others out
+                    logging.getLogger(__name__).exception("Could not put the saved face %s into the cast", key)
+                    continue
+                with table_lock:
+                    sources[source.id] = source
+                added = True
+        if added:
+            publish_cast()
+
+    def drop_from_cast(keys):
+        """Takes the faces of these sets out of the studio, after the sets were deleted."""
+        with table_lock:
+            gone = [key for key, source in sources.items() if source.faceset_id in keys]
+            for key in gone:
+                del sources[key]
+        publish_cast()
+
+    def auto_convert(job):
+        """Hands the finished videos of a swap to the converter, which replaces them. Drafts stay as they are."""
+        converter_ = getattr(app.state, "converter", None)
+        if converter_ is None or job.state != "done" or job.kind == "draft" or not saved.settings.auto_convert:
+            return
+        for name in list(job.results):
+            if Path(name).suffix.lower() not in media.VIDEOS - {".gif"}:
+                continue
+            try:
+                converter_.add_replacement(name, saved.settings.converter_profile,
+                                           lambda outcome, job=job: record_conversion(job, outcome))
+            except Exception:   # the swap is there either way
+                logging.getLogger(__name__).exception("Could not start converting %s", name)
+
+    def record_conversion(job, outcome):
+        """Called by the converter before it deletes a swap that it has replaced."""
+        old, new = outcome["source"], outcome["result"]
+        if new != old:
+            with app.state.jobs.lock:
+                job.results = [new if name == old else name for name in job.results]
+                job.made = [(new if name == old else name, *rest) for name, *rest in job.made]
+        try:
+            record = audit_store.get(job.id)
+            if record is not None:
+                record["results"] = list(job.results)
+                record["conversion"] = [*record.get("conversion", []), outcome]
+                audit_store.save(record)
+        except (OSError, ValueError):
+            logging.getLogger(__name__).exception("Could not add the conversion to the audit of %s", job.id)
+        if new != old:
+            hub.publish({"type": "job", "job": job.info()})
+            hub.publish({"type": "result_replaced", "old": old, "new": new})
+
+    def finish_job(job):
+        try:
+            save_job_audit(job)
+        finally:
+            auto_convert(job)
+
     def apply_settings():
         engine.threads, engine.keep_models = saved.settings.threads, saved.settings.keep_models
         engine.engine_choice, engine.precision = saved.settings.engine, saved.settings.precision
@@ -655,7 +732,7 @@ def create_app(engine=None, data_dir=None, terminal=None):
         restored = restore_all(work)
         hub.loop = asyncio.get_running_loop()
         app.state.jobs = JobQueue(engine, work, saved, hub.publish, restored)
-        app.state.jobs.on_terminal = save_job_audit
+        app.state.jobs.on_terminal = finish_job
         app.state.audit_store = audit_store
         app.state.capture_jobs = capture_jobs
         app.state.editor = Editor(work, saved, hub.publish)
@@ -690,6 +767,7 @@ def create_app(engine=None, data_dir=None, terminal=None):
                 except OSError:
                     logging.getLogger(__name__).exception("Could not remove the consumed initial model picks file")
             hub.publish({"type": "engine", "engine": engine_info()})
+            restore_cast()
         threading.Thread(target=start, name="engine-start", daemon=True).start()
         yield
         app.state.launcher.stopping = True
@@ -903,6 +981,21 @@ def create_app(engine=None, data_dir=None, terminal=None):
         with table_lock:
             find(sources, source_id, "source face")
             del sources[source_id]
+
+    @app.post("/api/sources/{source_id}/keep")
+    def keep_source(source_id: str):
+        """Keeps a face of the cast for the next starts, as a face set in the data folder."""
+        with cast_lock:
+            source = find(sources, source_id, "source face")
+            key = source.faceset_id if source.faceset_id in facesets.sets else None
+            if key is None:
+                name = re.sub(r"\.(?:jpe?g|png|webp|bmp|tiff?|fsz)(?= · face \d+$|$)", "", source.name, flags=re.IGNORECASE)
+                name = name.strip()[:60] or "Saved face"
+                key = facesets.create(name, source.face_set.ref_images)
+                source.name, source.faceset_id = name, key
+            facesets.change(key, in_cast=True)
+        publish_cast()
+        return facesets.info(key)
 
     # ── targets ──────────────────────────────────────────────────────────────
     @app.get("/api/targets")
@@ -1163,6 +1256,20 @@ def create_app(engine=None, data_dir=None, terminal=None):
     @app.get("/api/audits")
     def list_swap_audits(limit: Annotated[int, Query(ge=0, le=500)] = 50):
         return app.state.audit_store.list(limit)
+
+    @app.post("/api/audits/{job_id}/export")
+    def export_swap_audit(job_id: str):
+        """Saves one audit as a file in the Downloads folder and shows it there. The desktop window gives no sign of
+        a download of its own."""
+        record = get_swap_audit(job_id)
+        folder = app.state.downloads
+        path = folder / f"recast-swap-audit-{record['id']}.json"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record, ensure_ascii=False, indent=2), "utf-8")
+        except OSError as exc:
+            raise HTTPException(500, f"Could not save the audit to {folder}") from exc
+        return {"path": str(path), "shown": media.show_in_folder(path)}
 
     @app.get("/api/audits/{job_id}")
     def get_swap_audit(job_id: str):
@@ -1508,12 +1615,32 @@ def create_app(engine=None, data_dir=None, terminal=None):
 
     @app.patch("/api/facesets/{key}")
     def change_faceset(key: str, change: FacesetChange):
-        facesets.change(faceset(key), change.name, change.pictures, change.favourite, change.tags, change.note)
+        facesets.change(faceset(key), change.name, change.pictures, change.favourite, change.tags, change.note,
+                        change.in_cast)
+        if change.name:
+            with table_lock:
+                for source in sources.values():
+                    if source.faceset_id == key:
+                        source.name = facesets.sets[key]["name"]
+            publish_cast()
+        if change.in_cast is not None:
+            restore_cast()
+            publish_cast()
         return facesets.info(key)
 
     @app.delete("/api/facesets/{key}", status_code=204)
     def delete_faceset(key: str):
-        facesets.delete(faceset(key))
+        kept = facesets.sets[faceset(key)]["in_cast"]
+        facesets.delete(key)
+        if kept:    # a saved face that is deleted leaves the cast too
+            drop_from_cast({key})
+
+    @app.post("/api/facesets/{key}/open", status_code=204)
+    def open_faceset_folder(key: str):
+        folder = data / "facesets" / faceset(key)
+        if not hasattr(os, "startfile"):
+            raise HTTPException(501, f"Open this folder yourself: {folder}")
+        os.startfile(folder)
 
     @app.post("/api/facesets/{key}/pictures")
     def add_faceset_pictures(key: str, files: list[UploadFile]):
@@ -1842,7 +1969,10 @@ def create_app(engine=None, data_dir=None, terminal=None):
     def change_many_facesets(change: FacesetMany):
         """One change to several sets: delete, tag, untag, favourite or unfavourite. Answers with the new list."""
         keys = [faceset(key) for key in dict.fromkeys(change.ids)]
+        kept = {key for key in keys if facesets.sets.get(key, {}).get("in_cast")}
         facesets.many(keys, change.do, change.tag)
+        if change.do == "delete" and kept:
+            drop_from_cast(kept)
         return facesets.list()
 
     @app.post("/api/facesets/export")
@@ -2044,6 +2174,8 @@ def create_app(engine=None, data_dir=None, terminal=None):
     ctx.table_lock = table_lock
     ctx.target_in_use = lambda target: bool(target_users.get(target.id, 0) or
                                             (getattr(app.state, "converter", None) and app.state.converter.uses(target)))
+    ctx.restore_cast = restore_cast
+    app.state.downloads = Path.home() / "Downloads"
     app.state.context = ctx     # for terminal.py
     for module in (quality, problems, night, files, remote, models, projects, backup, converter):
         module.add_routes(ctx)

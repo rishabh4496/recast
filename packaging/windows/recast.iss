@@ -73,6 +73,8 @@ Name: "{group}\Recast"; Filename: "{app}\Recast.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\Recast"; Filename: "{app}\Recast.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [UninstallDelete]
+; Saved faces are personal pictures: they go when the app is uninstalled. Upgrades and patches do not run this.
+Type: filesandordirs; Name: "{localappdata}\Recast\data\facesets"
 #if IncludeRuntime == "no"
 Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\bin"

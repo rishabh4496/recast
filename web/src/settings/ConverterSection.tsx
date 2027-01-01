@@ -3,6 +3,7 @@ import type { ConvertProfileId } from "../api/types";
 import { ConverterProfileDetails } from "../convert/ConverterProfileDetails";
 import { CONVERT_PROFILES } from "../convert/helpers";
 import { useStore } from "../store";
+import { Toggle } from "../ui/ui";
 
 export function ConverterSection() {
   const settings = useStore((state) => state.settings);
@@ -16,6 +17,12 @@ export function ConverterSection() {
         <h2 id="set-h-converter"><span aria-hidden>🗜️</span> Converter</h2>
         <p>Choose the video converter Recast starts with. You can still change any setting for a video.</p>
       </header>
+      <div className="set-block">
+        <h3 className="set-h3">After a swap</h3>
+        <Toggle emoji="🔁" label="Convert every finished swap" checked={settings?.auto_convert ?? true}
+          hint="The converter chosen below runs as soon as a swap is done. Once the new file is checked, the unconverted swap is deleted, so only one file stays. Drafts and photos are left alone."
+          onChange={(auto_convert) => void changeSettings({ auto_convert })} />
+      </div>
       <div className="set-block">
         <h3 className="set-h3">Default video converter</h3>
         <div className="set-converter-options" role="radiogroup" aria-label="Default video converter">

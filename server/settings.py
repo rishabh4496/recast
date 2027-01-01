@@ -21,6 +21,7 @@ class AppSettings(BaseModel):
     engine: Literal["cuda", "tensorrt"] = "cuda"  # tensorrt: the optional faster engine, once installed; applies after a restart
     precision: Literal["mixed", "fp32", "fp16"] = "mixed"  # of the faster engine
     converter_profile: Literal["a", "b", "c"] = "a"
+    auto_convert: bool = True  # after a swap, convert the video with that profile and delete the unconverted one
 
     @field_validator("output_dir")
     @classmethod

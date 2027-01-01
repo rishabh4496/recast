@@ -291,7 +291,7 @@ def add_routes(ctx):
                 from .splice import splice_result       # it needs the engine, which takes a while to load
                 from .finalize import verify_output
                 stamp = time.strftime("%Y%m%d-%H%M%S")
-                stem = re.sub(r" (?:recast|draft|edited) \d{8}-\d{6}(?: \(\d+\))?$", "", Path(name).stem)
+                stem = re.sub(r" (?:recast|draft|edited|compressed) \d{8}-\d{6}(?: \(\d+\))?$", "", Path(name).stem)
                 joined = folder / f"joined{result.path.suffix}"
                 replacements = []
                 for target, first, last, _ in redo_job.items:

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { api } from "../api/client";
 import type { JobState, SwapAudit } from "../api/types";
+import { onPhone } from "../phone/onPhone";
+import { formatBytes } from "../settings/format";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
 import "./jobs.css";
@@ -155,8 +157,15 @@ export function newestFinished(records: readonly SwapAudit[], finishedIds: reado
   return sortAudits(records).find((record) => ids.has(record.id)) ?? null;
 }
 
-function saveJson(record: SwapAudit) {
+/** A phone saves the file itself. On the computer the server saves it and shows it in Explorer: the desktop window
+ * downloads without any sign of it. Answers with the path of the saved file, if the server wrote it. */
+async function saveJson(record: SwapAudit): Promise<string | null> {
   try {
+    if (!onPhone()) {
+      const { path } = await api.exportSwapAudit(record.id);
+      useStore.getState().toast(`Audit saved to ${path}`, "success");
+      return path;
+    }
     const file = new Blob([JSON.stringify(record, null, 2)], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(file);
     const link = document.createElement("a");
@@ -172,6 +181,7 @@ function saveJson(record: SwapAudit) {
   } catch (error) {
     useStore.getState().toast(`Could not download this audit: ${error instanceof Error ? error.message : String(error)}`, "error");
   }
+  return null;
 }
 
 function ShareBar({ value }: { value: number }) {
@@ -191,6 +201,7 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
   const check = verificationOf(record.report ?? {});
   const results = record.results ?? [];
   const names = targetNames(record);
+  const [savedTo, setSavedTo] = useState("");
 
   return (
     <li className="job-audit-row" data-outcome={record.outcome}>
@@ -265,7 +276,15 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
             </ul>
           )}
           {results.length > 0 && <p className="job-audit-results"><b>Result files:</b> {results.join(", ")}</p>}
-          <Button look="soft" className="job-audit-download" onClick={() => saveJson(record)}>Download audit JSON</Button>
+          {(record.conversion ?? []).map((item) => (
+            <p key={item.source} className="job-audit-results">
+              <b>Converted:</b> {item.kept_original ? "kept the swap as it was, converting would not have made it smaller"
+                : `${formatBytes(item.input_bytes)} → ${formatBytes(item.output_bytes)}${item.encoder ? ` · ${item.encoder}` : ""}`}
+            </p>
+          ))}
+          <Button look="soft" className="job-audit-download"
+            onClick={() => void saveJson(record).then((path) => { if (path) setSavedTo(path); })}>Download audit JSON</Button>
+          {savedTo && <p className="job-audit-results job-audit-saved" role="status">Saved to {savedTo}</p>}
         </div>
       </details>
     </li>

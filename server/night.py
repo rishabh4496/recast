@@ -204,8 +204,10 @@ class Night:
     def _activity(self):
         """The ids of the swaps and edits that wait or run, and whether one runs now. Caller holds the queue lock."""
         jobs = list(self.ctx.jobs.jobs.values()) + list(self.ctx.app.state.editor.jobs.values())
-        active = {job.id for job in jobs if job.state in ("queued", "running")}
-        return active, any(job.state == "running" for job in jobs)
+        active = {job.id for job in jobs if job.state in ("queued", "running") or getattr(job, "wrapping_up", False)}
+        converter = getattr(self.ctx.app.state, "converter", None)
+        converting = set(converter.busy()) if converter else set()
+        return active | converting, bool(converting) or any(job.state == "running" for job in jobs)
 
     def _review(self):
         """Carries out what is due. Returns the action to take now, or None. Caller holds both locks."""

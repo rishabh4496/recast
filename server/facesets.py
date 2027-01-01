@@ -3,7 +3,8 @@
 A set is exported as a .fsz file, a zip of those pictures that roop-unleashed can also read. Next to them lies
 recast.json with the name and tags, which other programs leave alone. Files without it are read just as well:
 who the person is always comes from the pictures, with the method of today (roop/identity.py).
-Its set.json also keeps what the user added: favourite, tags, note, when it was last used, and the last picture check.
+Its set.json also keeps what the user added: favourite, tags, note, when it was last used, the last picture check, and whether it is kept in the cast: such a set
+is in the studio again at every start.
 """
 import hashlib
 import io
@@ -79,7 +80,7 @@ def meta(info):
              and isinstance(quality.get("fingerprint"), str) and isinstance(quality.get("checked"), (int, float)))
     return {
         "created": number(info.get("created")), "updated": number(info.get("updated")),
-        "favourite": info.get("favourite") is True, "tags": tags,
+        "favourite": info.get("favourite") is True, "in_cast": info.get("in_cast") is True, "tags": tags,
         "note": note[:MAX_NOTE] if isinstance(note, str) else "", "used": number(info.get("used")),
         "quality": {"score": number(quality["score"]), "grade": quality["grade"], "checked": number(quality["checked"]),
                     "fingerprint": quality["fingerprint"]} if valid else None,
@@ -198,7 +199,7 @@ class Facesets:
         data = self.sets[key]
         return {"id": key, "name": data["name"], "created": data["created"], "updated": data["updated"],
                 "favourite": data["favourite"], "tags": list(data["tags"]), "note": data["note"], "used": data["used"],
-                "quality": self._quality(data),
+                "quality": self._quality(data), "in_cast": data["in_cast"], "folder": str(self.folder / key),
                 "pictures": [{"id": p, "url": f"/api/facesets/{key}/pictures/{p}"} for p in data["pictures"]]}
 
     def _quality(self, data):
@@ -254,7 +255,7 @@ class Facesets:
                     self.file(key, picture).unlink(missing_ok=True)
                 raise
 
-    def change(self, key, name=None, pictures=None, favourite=None, tags=None, note=None):
+    def change(self, key, name=None, pictures=None, favourite=None, tags=None, note=None, in_cast=None):
         with self.lock:
             data = self.sets[key]
             touch = False
@@ -271,7 +272,15 @@ class Facesets:
                 data["tags"] = list(tags)
             if note is not None:
                 data["note"] = note.strip()
+            if in_cast is not None:
+                data["in_cast"] = in_cast
             self._save(key, touch)
+
+    def kept(self):
+        """The ids of the sets that belong to the cast, oldest first."""
+        with self.lock:
+            return sorted((key for key, data in self.sets.items() if data["in_cast"] and data["pictures"]),
+                          key=lambda key: (self.sets[key]["created"], key))
 
     def mark_used(self, key):
         with self.lock:

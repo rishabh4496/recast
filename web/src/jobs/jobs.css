@@ -204,3 +204,4 @@
 .audit-page-content > .job-audit-history { width: min(100%, 1100px); margin: 0 auto; }
 .ph-audit-page { display: grid; gap: 10px; padding: 12px; }
 .ph-audit-page .job-audit-history { gap: 12px; }
+.job-audit-saved { overflow-wrap: anywhere; user-select: text; }

@@ -140,6 +140,8 @@ export type Faceset = {
   id: string; name: string; created: number; updated: number; pictures: { id: string; url: string }[];
   favourite: boolean; tags: string[]; note: string;
   used: number; // Unix time of the last "use in the studio", 0 for never
+  in_cast: boolean; // kept: in the studio again at every start
+  folder: string; // where the pictures are on this computer
   quality: { score: number; grade: "good" | "ok" | "poor"; checked: number } | null; // the last picture check, while the pictures are the same
 };
 export type CaptureAnglesResult = {
@@ -191,6 +193,7 @@ export type SwapAudit = {
   timing_basis: string;
   stage_details: { id: string; label: string; state: string; progress: number; detail: string }[];
   results: string[];
+  conversion?: { source: string; result: string; input_bytes: number; output_bytes: number; encoder: string | null; kept_original: boolean }[];
   report: Record<string, unknown>;
   batch?: string | null;
   format?: string;
@@ -207,6 +210,7 @@ export type ServerSettings = {
   engine: "cuda" | "tensorrt"; // tensorrt: the optional faster engine, once installed; applies after a restart
   precision: "mixed" | "fp32" | "fp16"; // of the faster engine; applies after a restart
   converter_profile: ConvertProfileId;
+  auto_convert: boolean;
   faster_installed: boolean; // the faster engine files are in place
   faster_busy: boolean; // installing or removing right now
   faster_note: string; // "on", "off", or why the faster engine is not used
@@ -358,6 +362,7 @@ export type ConvertJob = {
   chosen_cq: number | null;
   warning: string | null;
   result: string | null;
+  replaces: string | null; // set for the conversion that follows a swap and takes its place
   created: number;
   elapsed: number;
 };
@@ -445,4 +450,7 @@ export type ServerEvent =
   | { type: "job"; job: Job }
   | { type: "backup"; backup: BackupJob }
   | { type: "convert_job"; job: ConvertJob }
+  | { type: "sources"; sources: Source[] } // the server changed the cast, for example with the saved faces
+  | { type: "facesets" }
+  | { type: "result_replaced"; old: string; new: string }
   | { type: "converting"; id: string; name: string; progress: number; status: "running" | "done" | "unavailable"; message?: string };

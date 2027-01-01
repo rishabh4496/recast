@@ -806,6 +806,17 @@ def paths_are_on_different_volumes(source: Path, folder: Path) -> bool:
         return False
 
 
+def show_in_folder(path: Path) -> bool:
+    """Opens Explorer with the file selected. False where that is not possible."""
+    if os.name != "nt":
+        return False
+    try:    # one string: Explorer does not read a quoted "/select,..." argument
+        subprocess.Popen(f'explorer /select,"{Path(path)}"')
+    except OSError:
+        return False
+    return True
+
+
 def save_result(source: Path, folder: Path, name: str, promote=None, before_publish=None):
     """Move a finished file to `folder` as `name`, never replacing another one."""
     source = Path(source)

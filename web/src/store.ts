@@ -109,6 +109,9 @@ type Actions = {
   setPrefs(patch: Partial<Prefs>): void;
   setLayout(patch: Partial<LayoutSizes>): void; // what you want; layout/sizes.ts fits it to the window
   addSources(files: File[]): Promise<void>;
+  keepSource(id: string): Promise<void>; // save a face of the cast for the next starts
+  facesetToOpen: string | null; // the set that the face set page shows first
+  editFaceset(id: string): void;
   removeSource(id: string): Promise<void>;
   selectSource(id: string): void;
   moveSource(id: string, to: number): Promise<void>;
@@ -422,11 +425,11 @@ const sameJobReport = (a: Job["report"], b: Job["report"]) => {
     a.skipped_frames_pct === b.skipped_frames_pct &&
     a.effective_fps === b.effective_fps &&
     a.verified === b.verified &&
-    a.wall_s.scan === b.wall_s.scan &&
-    a.wall_s.prepass === b.wall_s.prepass &&
-    a.wall_s.swap === b.wall_s.swap &&
-    a.wall_s.finalize === b.wall_s.finalize &&
-    sameStringList(a.warnings, b.warnings);
+    a.wall_s?.scan === b.wall_s?.scan &&
+    a.wall_s?.prepass === b.wall_s?.prepass &&
+    a.wall_s?.swap === b.wall_s?.swap &&
+    a.wall_s?.finalize === b.wall_s?.finalize &&
+    sameStringList(a.warnings ?? [], b.warnings ?? []);
 };
 const hasDiscreteJobChange = (before: Job, after: Job) =>
   before.state !== after.state ||
@@ -784,7 +787,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     people: {}, peopleFrame: {}, assignments: {},
     paint: {}, paintPast: {}, paintFuture: {}, paintMode: false, brush: { kind: "original", size: 0.08, visible: true }, paintFaces: null, paintPeople: {}, paintPerson: null,
     options: null, shared: null, setups: {}, skipped: {},
-    presets: [], facesets: null, settings: null, queue: { paused: false, order: [] }, page: "studio", settingsSection: "look",
+    presets: [], facesets: null, facesetToOpen: null, settings: null, queue: { paused: false, order: [] }, page: "studio", settingsSection: "look",
     updateStatus: null, updateError: null, updateBusy: false, updateLoading: false, dismissedUpdateVersion: readDismissedUpdateVersion(),
     prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, scrubbing: false, preview: NO_PREVIEW,
     night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, converts: [], convertSource: null, uploading: null, findingFaces: false, starting: false,
@@ -852,6 +855,16 @@ export const useStore = create<State & Actions>()((set, get) => {
           if (event.type === "problems") return set({ problems: { ...get().problems, [event.scan.result]: event.scan } });
           if (event.type === "problems_removed") return set({ problems: Object.fromEntries(Object.entries(get().problems).filter(([name]) => name !== event.result)) });
           if (event.type === "phone") return set({ phonesChanged: get().phonesChanged + 1 });
+          if (event.type === "sources") {
+            checkSources(event.sources);
+            touch();
+            return;
+          }
+          if (event.type === "facesets") return void (get().facesets && get().loadFacesets());
+          if (event.type === "result_replaced") {
+            const { old, new: name } = event;
+            return void api.results().then((results) => set({ results, ...(get().viewing === old ? { viewing: name } : {}) })).catch(fail);
+          }
           if (event.type === "models") return get().setModelsState(event.models);
           if (event.type === "job_removed") {
             pendingJobs.delete(event.id);
@@ -1089,6 +1102,16 @@ export const useStore = create<State & Actions>()((set, get) => {
         get().acceptSources(await api.addSources(files));
       } catch (error) { fail(error); } finally { set({ uploading: null }); }
     },
+    async keepSource(id) {
+      const saved = await get().changeFacesets(() => api.keepSource(id));
+      if (!saved) return;
+      checkSources(await api.sources());
+      get().toast(`${saved.name} is saved. It will be in the cast every time Recast starts.`, "success");
+    },
+    editFaceset(facesetToOpen) {
+      set({ facesetToOpen });
+      get().setPage("facesets");
+    },
     async removeSource(id) {
       try {
         await api.deleteSource(id);
@@ -1171,7 +1194,8 @@ export const useStore = create<State & Actions>()((set, get) => {
         const after = job.output_bytes;
         const ratio = after !== null && after > 0 ? ` (${formatConvertRatio(job.input_bytes, after)})` : "";
         const sizes = after !== null && after > 0 ? ` — ${formatBytes(job.input_bytes)} → ${formatBytes(after)}${ratio}` : "";
-        get().toast(`${job.name} compressed${sizes}`, "success");
+        if (job.replaces && job.result === job.replaces) get().toast(job.message, "info");
+        else get().toast(`${job.name} compressed${sizes}${job.message === "Finished" ? "" : `. ${job.message}`}`, "success");
         api.results().then((results) => set({ results })).catch(fail);
       } else if (job.state === "error" && before?.state !== "error") {
         get().toast(job.message || `${job.name} could not be compressed`, "error");

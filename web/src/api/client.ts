@@ -146,11 +146,15 @@ export const api = {
   status: () => get<Status>("/api/status"),
   swapAudits: (limit = 25) => get<SwapAudit[]>(`/api/audits?limit=${Math.max(0, Math.min(500, Math.trunc(limit)))}`),
   swapAudit: (id: string) => get<SwapAudit>(`/api/audits/${encodeURIComponent(id)}`),
+  /** Saves the audit into Downloads on the computer that runs Recast, and shows it there. Not for phones. */
+  exportSwapAudit: (id: string) => send<{ path: string; shown: boolean }>("POST", `/api/audits/${encodeURIComponent(id)}/export`),
   options: () => get<Catalogue>("/api/options"),
   sources: () => get<Source[]>("/api/sources"),
   addSources: (files: File[]) => upload<Source[]>("/api/sources", files),
   orderSources: (ids: string[]) => send<Source[]>("PUT", "/api/sources/order", { ids }),
   deleteSource: (id: string) => send<void>("DELETE", `/api/sources/${id}`),
+  /** Saves a face of the cast, so that it is there again at every start. */
+  keepSource: (id: string) => send<Faceset>("POST", `/api/sources/${id}/keep`),
   targets: () => get<Target[]>("/api/targets"),
   frameTimes: (id: string) => get<number[] | null>(`/api/targets/${id}/times`),
   addTargets: (files: File[]) => upload<Target[]>("/api/targets", files),
@@ -219,9 +223,11 @@ export const api = {
   importFacesets: (files: File[]) => upload<Faceset[]>("/api/facesets/import", files),
   /** `pictures`: the same ids in another order. */
   /** `pictures`: the same ids in another order. `tags` replace the old ones. */
-  changeFaceset: (id: string, change: { name?: string; pictures?: string[]; favourite?: boolean; tags?: string[]; note?: string }) =>
+  changeFaceset: (id: string, change: { name?: string; pictures?: string[]; favourite?: boolean; tags?: string[]; note?: string; in_cast?: boolean }) =>
     send<Faceset>("PATCH", `/api/facesets/${id}`, change),
   deleteFaceset: (id: string) => send<void>("DELETE", `/api/facesets/${id}`),
+  /** Opens the folder of a face set on the computer that runs Recast. */
+  openFacesetFolder: (id: string) => send<void>("POST", `/api/facesets/${id}/open`),
   /** Several .fsz files, or .zip files of them. A file that cannot be read is named in `failed`; the rest are made. */
   importFacesetFiles: (files: File[]) => upload<FacesetImport>("/api/facesets/import/many", files),
   /** One change to several sets. Answers with the whole list. */

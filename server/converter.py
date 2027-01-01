@@ -30,6 +30,39 @@ VIDEO_ENTRIES = (
 )
 
 
+# The converter choices of the settings, as web/src/convert/helpers.ts shows them.
+PROFILES = {
+    "a": {"preset": "everywhere", "goal": "auto", "max_shrink": False, "smooth_gradients": False},
+    "b": {"preset": "smallest", "goal": "auto", "max_shrink": False, "smooth_gradients": True},
+    "c": {"preset": "smallest", "goal": "max_quality", "max_shrink": True, "smooth_gradients": False},
+}
+MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac", "opus", "flac"}  # can go into an MP4 as they are
+
+
+def audio_codecs(path: Path) -> list[str]:
+    """The codec of every audio track."""
+    try:
+        found = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-select_streams", "a",
+                                "-show_entries", "stream=codec_name", str(path)],
+                               capture_output=True, text=True, timeout=20, check=True, **NO_WINDOW)
+        return [stream.get("codec_name") or "unknown" for stream in json.loads(found.stdout).get("streams", [])]
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("ffprobe could not inspect the sound of this video") from exc
+
+
+def check_replacement(source: Path, result: Path):
+    """Raises unless `result` has everything `source` has. Only then may `source` be deleted."""
+    before, after = probe_video(source), probe_video(result)
+    if abs(after["frames"] - before["frames"]) > 2:
+        raise RuntimeError(f"The converted video has {after['frames']} frames instead of {before['frames']}")
+    if abs(after["duration"] - before["duration"]) > 0.5:
+        raise RuntimeError("The converted video has another length")
+    if abs(after["width"] - before["width"]) > 1 or abs(after["height"] - before["height"]) > 1:
+        raise RuntimeError("The converted video has another picture size")
+    if len(audio_codecs(result)) != len(audio_codecs(source)):
+        raise RuntimeError("The converted video lost a sound track")
+
+
 class ConvertRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_kind: Literal["target", "result"]
@@ -224,7 +257,8 @@ def _video_filter(info: dict, smooth_gradients: bool) -> list[str]:
 
 
 def build_encoder_args(spec: EncoderSpec, info: dict, q: int | None = None, *, video_bps: int | None = None,
-                       audio_bps: int | None = None, smooth_gradients=False, preset="everywhere") -> list[str]:
+                       audio_bps: int | None = None, smooth_gradients=False, preset="everywhere",
+                       audio: str | None = None) -> list[str]:
     """Build the reviewed video/audio/container arguments for a final encode."""
     args = []
     filters = _video_filter(info, smooth_gradients)
@@ -265,8 +299,12 @@ def build_encoder_args(spec: EncoderSpec, info: dict, q: int | None = None, *, v
         args += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
     fps = info.get("fps") or 30.0
     args += ["-g", str(max(24, min(240, round(fps * 2))))]
-    args += ["-map", "0:v:0", "-map", "0:a:0?"]
-    if info.get("has_audio"):
+    args += ["-map", "0:v:0", "-map", "0:a:0?" if audio is None else "0:a?"]
+    if audio == "copy":     # every track, untouched
+        args += ["-c:a", "copy"]
+    elif audio == "aac":    # every track, with its own number of channels
+        args += ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "192000"]
+    elif info.get("has_audio"):
         rate = audio_bps if audio_bps is not None else 160_000
         args += ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(rate), "-ac", "2", "-ar", "48000"]
     args += ["-movflags", "+faststart"]
@@ -345,6 +383,9 @@ class ConvertJob:
     created: float = field(default_factory=time.time)
     finished: float | None = None
     cancelled: bool = False
+    replaces: str | None = None     # the result that this conversion takes the place of
+    audio: str | None = None        # how a replacement carries the sound: "copy" or "aac"
+    on_replaced: object = field(default=None, repr=False)   # told before the replaced file is deleted
 
     def info(self):
         return {
@@ -357,7 +398,7 @@ class ConvertJob:
             "progress": round(self.progress, 4), "input_bytes": self.input_bytes,
             "output_bytes": self.output_bytes, "vmaf": self.vmaf,
             "encoder": self.encoder_label, "chosen_cq": self.chosen_cq,
-            "warning": self.warning, "result": self.result, "created": self.created,
+            "warning": self.warning, "result": self.result, "replaces": self.replaces, "created": self.created,
             "elapsed": round(max(0.0, (self.finished or time.time()) - self.created), 2),
         }
 
@@ -402,7 +443,12 @@ class Converter:
             raise HTTPException(422, "Only videos can be compressed")
         return path, path.name, None
 
-    def add(self, req: ConvertRequest):
+    def add_replacement(self, name, profile, on_replaced):
+        """Converts the result `name` and, once the new file is checked, deletes the old one."""
+        return self.add(ConvertRequest(source_kind="result", source_id=name, **PROFILES[profile]),
+                        replaces=name, on_replaced=on_replaced)
+
+    def add(self, req: ConvertRequest, replaces=None, on_replaced=None):
         with self.ctx.keep:
             source, name, target_id = self.resolve(req)
             if source.suffix.lower() not in media.VIDEOS:
@@ -421,7 +467,10 @@ class Converter:
                 raise HTTPException(422, "Only videos can be compressed") from exc
             estimate_info = estimate(info, req, self.caps)
             job = ConvertJob(req, source, stem, target_id, size,
-                             encoder_label=estimate_info["encoder_label"], warning=estimate_info["warning"])
+                             encoder_label=estimate_info["encoder_label"], warning=estimate_info["warning"],
+                             replaces=replaces, on_replaced=on_replaced)
+            if replaces:
+                job.audio = "copy" if all(codec in MP4_AUDIO for codec in audio_codecs(source)) else "aac"
             with self.lock:
                 self.jobs[job.id] = job
                 self._prune_locked()
@@ -564,14 +613,14 @@ class Converter:
             args += ["-map", "0:v:0", "-an"]
             video_args = build_encoder_args(spec, info, q, video_bps=video_bps, audio_bps=audio_bps,
                                             smooth_gradients=job.request.smooth_gradients,
-                                            preset=job.request.preset)
+                                            preset=job.request.preset, audio=job.audio)
             # Sample files have no audio and are MKV, so omit stream maps, AAC and MP4-only flags.
             end = video_args.index("-map")
             args += video_args[:end] + [str(output)]
         else:
             args += build_encoder_args(spec, info, q, video_bps=video_bps, audio_bps=audio_bps,
                                        smooth_gradients=job.request.smooth_gradients,
-                                       preset=job.request.preset) + [str(output)]
+                                       preset=job.request.preset, audio=job.audio) + [str(output)]
         return args
 
     def _encode_with_fallback(self, job, source, output, info, spec, q=None, video_bps=None, audio_bps=None,
@@ -750,6 +799,31 @@ class Converter:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise RuntimeError("FFmpeg did not return a VMAF score") from exc
 
+    def _replace(self, job, saved, output_bytes):
+        """Points everything at the new file, then deletes the old one. Returns what to say when a file stays."""
+        replaced = saved != job.source
+        if replaced and not job.source.is_file():   # deleted by hand meanwhile: do not bring it back
+            saved.unlink(missing_ok=True)
+            raise Stopped
+        if job.on_replaced:
+            job.on_replaced({"source": job.replaces, "result": saved.name, "input_bytes": job.input_bytes,
+                             "output_bytes": output_bytes if replaced else job.input_bytes,
+                             "encoder": job.encoder_label,
+                             "kept_original": not replaced})
+        if not replaced:
+            return "Kept the swap as it was: converting would not have made it smaller"
+        for attempt in range(20):   # a player in the window may still be reading it
+            try:
+                job.source.unlink(missing_ok=True)
+                return None
+            except PermissionError:
+                time.sleep(0.5)
+        return f"Converted, but {job.replaces} is open elsewhere and could not be deleted"
+
+    def busy(self):
+        with self.lock:
+            return [job.id for job in self.jobs.values() if job.state in ("queued", "running")]
+
     def _work(self):
         while (job := self.waiting.get()) is not None:
             with self.lock:
@@ -765,20 +839,27 @@ class Converter:
                 folder.mkdir(parents=True, exist_ok=False)
                 result, output_bytes, vmaf = self._make(job, folder)
                 stamp = time.strftime("%Y%m%d-%H%M%S")
-                saved = save_result(result, self.ctx.saved.output,
-                                    f"{job.source_name} compressed {stamp}.mp4")
+                smaller = True
+                if job.replaces:
+                    check_replacement(job.source, result)
+                    smaller = output_bytes < job.input_bytes
+                saved = (save_result(result, self.ctx.saved.output, f"{job.source_name} compressed {stamp}.mp4")
+                         if smaller else job.source)
                 with self.lock:
                     if job.cancelled:
-                        saved.unlink(missing_ok=True)
+                        if smaller:
+                            saved.unlink(missing_ok=True)
                         raise Stopped
+                kept_note = self._replace(job, saved, output_bytes) if job.replaces else None
+                with self.lock:
                     job.result = saved.name
-                    job.output_bytes = output_bytes
-                    job.vmaf = vmaf
+                    job.output_bytes = output_bytes if smaller else job.input_bytes
+                    job.vmaf = vmaf if smaller else None
                     job.progress = 1.0
                     job.state = "done"
                     job.stage = "done"
                     job.finished = time.time()
-                    job.message = "Finished"
+                    job.message = kept_note or "Finished"
                     self._prune_locked()
                 status, message = "done", "Finished"
                 self.publish(job)
@@ -788,6 +869,8 @@ class Converter:
                 if not isinstance(exc, HTTPException):
                     traceback.print_exc()
                 message = str(exc) or type(exc).__name__
+                if job.replaces:
+                    message = f"{message}. The unconverted swap was kept"
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
             if status != "done":

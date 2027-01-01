@@ -86,6 +86,8 @@ class ApiCase(unittest.TestCase):
         self.engine = FakeEngine()
         self.client = TestClient(create_app(self.engine, self.dir.name), base_url=LOCAL)
         self.client.__enter__()
+        # The older tests look at the swap itself; test_cast.py covers the conversion that follows one.
+        self.client.app.state.context.saved.settings.auto_convert = False
         while self.engine.state == "starting":
             time.sleep(0.01)
 

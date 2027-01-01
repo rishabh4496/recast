@@ -19,6 +19,7 @@ class Context:
     add_sources: Callable   # add_sources(path, name) -> [Source.info()], the same for a picture or .fsz file
     result_path: Callable   # result_path(name) -> Path or a 404
     open_result: Callable   # open_result(name) -> media.Target of a result, kept for the next call
+    restore_cast: Callable = lambda: None   # puts the saved faces back into the cast
     on_start: list = field(default_factory=list)    # called when the server starts, may be async
     on_stop: list = field(default_factory=list)     # called when it stops, may be async
     hello: dict = field(default_factory=dict)       # name -> function; its answer goes to a page that connects

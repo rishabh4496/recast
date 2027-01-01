@@ -596,7 +596,10 @@ def _open(ctx, folder, info):
         for target in stale:
             target.close()
             shutil.rmtree(target.path.parent, ignore_errors=True)
-        return {"sources": [source.info() for source in source_rows], "targets": [target.info() for target in restored],
+        ctx.restore_cast()  # the saved faces stay, whatever the project brings
+        with ctx.table_lock:
+            shown = [source.info() for source in ctx.sources.values()]
+        return {"sources": shown, "targets": [target.info() for target in restored],
                 "state": info["state"], "name": info["name"], "id": info["id"]}
     except Exception:
         for path in moved:
@@ -721,4 +724,6 @@ def add_routes(ctx):
         for target in stale:
             target.close()
             shutil.rmtree(target.path.parent, ignore_errors=True)
-        return {"sources": [], "targets": []}
+        ctx.restore_cast()
+        with ctx.table_lock:
+            return {"sources": [source.info() for source in ctx.sources.values()], "targets": []}

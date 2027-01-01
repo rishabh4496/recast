@@ -18,7 +18,8 @@
   --rx: 0deg; --ry: 0deg; --gx: 50%; --gy: 50%; --lift: 0px; --shine: 0;
   position: relative; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 5px; min-width: 0; padding: 6px; border-radius: var(--radius-s);
   background: var(--raise); border: 1px solid var(--line); box-shadow: 0 6px 14px rgb(0 0 0 / 0.18);
-  transform-style: preserve-3d; transform: translateZ(var(--lift)) rotateX(var(--rx)) rotateY(var(--ry));
+  /* Flat on purpose: with preserve-3d, Chromium hands the release of a click on a tilted card to the row behind the button. */
+  transform: translateZ(var(--lift)) rotateX(var(--rx)) rotateY(var(--ry));
   transition: transform 0.25s var(--ease), box-shadow 0.3s, border-color 0.2s;
 }
 .lib-card::after {
@@ -39,6 +40,15 @@
 .lib-card .lib-tool { flex: 1 1 0; min-width: 0; padding: 0; font-size: 14px; } .lib-card .lib-tool .word { letter-spacing: -0.03em; }
 .lib-card-remove-confirm, .lib-remove-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; padding: 4px 6px; border: 1px solid var(--bad); border-radius: var(--radius-s); color: var(--ink); font-size: 11px; }
 .lib-card-remove-confirm .btn, .lib-remove-confirm .btn { min-height: 27px; padding-inline: 6px; font-size: 11px; }
+.lib-card .lib-keep { min-height: 26px; justify-content: center; padding-inline: 4px; font-size: 11px; }
+.lib-card .lib-card-remove-confirm { flex-direction: column; align-items: stretch; text-align: center; }
+.lib-library { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.lib-saved { display: grid; gap: 4px; min-width: 0; padding: 5px; border: 1px solid transparent; border-radius: var(--radius-s); background: var(--raise); }
+.lib-saved[data-active="true"] { border-color: var(--accent); }
+.lib-saved .lib-row-pick:disabled { cursor: default; opacity: 1; }
+.lib-saved-tools { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; }
+.lib-saved-tools .icon-btn { min-width: 0; padding-inline: 0; }
+.lib-saved-tools .icon-btn[aria-pressed="true"] { background: var(--raise-2); }
 .lib-num {
   position: absolute; top: -9px; left: -7px; z-index: 2; display: grid; place-items: center; width: 24px; height: 24px;
   border-radius: 50%; background: var(--accent); color: var(--accent-ink); font: 700 12px/1 var(--font-mono);

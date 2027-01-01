@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent } from "react";
 import { api, facesetFileUrl } from "../api/client";
 import type { Faceset, FacesetCheck, PictureCheck } from "../api/types";
+import { onPhone } from "../phone/onPhone";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
 import { CheckSummary, GradeBadge, PictureDetails } from "./Check";
@@ -219,6 +220,17 @@ function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
           onClick={() => void run(() => api.changeFaceset(set.id, { favourite: !set.favourite }))}>
           {set.favourite ? "Favourite" : "Make favourite"}
         </Button>
+        <Button look="soft" emoji="📌" aria-pressed={set.in_cast} disabled={busy || count === 0}
+          title="A face that is kept in the cast is in the studio every time Recast starts"
+          onClick={() => void run(() => api.changeFaceset(set.id, { in_cast: !set.in_cast }))}>
+          {set.in_cast ? "Kept in the cast" : "Keep in the cast"}
+        </Button>
+        {!onPhone() && (
+          <>
+            <Button look="soft" emoji="📂" onClick={() => void api.openFacesetFolder(set.id).catch((error: unknown) => toast(error instanceof Error ? error.message : String(error), "error"))}>Show folder</Button>
+            <p className="fs-hint fs-folder">Saved in {set.folder}</p>
+          </>
+        )}
       </div>
 
       <div className="fs-coach">

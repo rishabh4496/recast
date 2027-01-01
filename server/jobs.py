@@ -186,6 +186,7 @@ class Job:
     published_reports: dict = field(default_factory=dict, repr=False)  # verified target id -> per-output report
     report: dict = field(default_factory=dict)
     audit_saved: bool = field(default=False, repr=False)
+    wrapping_up: bool = field(default=False, repr=False)  # done, but what follows it has not started yet
     stages: Stages = field(default_factory=Stages, repr=False)
     pausing: bool = False  # stopped to pause the queue: it waits again at the front
     again: Callable | None = field(default=None, repr=False)  # makes this job anew, for one with files of its own
@@ -629,7 +630,11 @@ class JobQueue:
                 job.folder = None
             with self.lock:
                 job.state, job.message, job.finished, job.finishing = state, message, time.time(), False
-            self._save_audit(job)
+                job.wrapping_up = True
+            try:
+                self._save_audit(job)
+            finally:
+                job.wrapping_up = False
             self._tell(job)
 
     def _wait_again(self, job, folder):

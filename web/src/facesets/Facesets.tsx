@@ -9,9 +9,10 @@ import "./facesets.css";
 export function Facesets() {
   const facesets = useStore((s) => s.facesets);
   const loadFacesets = useStore((s) => s.loadFacesets);
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [openId, setOpenId] = useState<string | null>(() => useStore.getState().facesetToOpen);
   const [notice, setNotice] = useState<string | null>(null);
   const missing = facesets === null;
+  useEffect(() => { useStore.setState({ facesetToOpen: null }); }, []); // asked for once
   useEffect(() => {
     if (missing) void loadFacesets();
   }, [missing, loadFacesets]);

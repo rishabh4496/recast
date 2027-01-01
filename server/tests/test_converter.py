@@ -118,7 +118,7 @@ class ConverterRecipesTest(unittest.TestCase):
             "stage": str, "message": str, "progress": (int, float),
             "input_bytes": int, "output_bytes": (type(None), int), "vmaf": (type(None), float),
             "encoder": (type(None), str), "chosen_cq": (type(None), int),
-            "warning": (type(None), str), "result": (type(None), str),
+            "warning": (type(None), str), "result": (type(None), str), "replaces": (type(None), str),
             "created": (int, float), "elapsed": (int, float),
         }
         self.assertEqual(set(job_info), set(job_types))

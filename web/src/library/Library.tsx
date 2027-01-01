@@ -64,6 +64,7 @@ export function Library() {
     <Panel title="Cast" emoji="🎭" className="lib">
       <div className="lib-scroll">
         <Hand waiting={mode === "selected" ? waiting : null} onPicked={() => setWaiting(null)} />
+        <SavedFaces />
         <Modes />
         {mode === "selected" && <People waiting={waiting} onWait={setWaiting} />}
         <Media />
@@ -85,6 +86,9 @@ function Hand({ waiting, onPicked }: { waiting: string | null; onPicked(): void 
   const assign = useStore((s) => s.assign);
   const toast = useStore((s) => s.toast);
   const setPage = useStore((s) => s.setPage);
+  const facesets = useStore((s) => s.facesets);
+  const keepSource = useStore((s) => s.keepSource);
+  const saved = useMemo(() => new Set((facesets ?? []).filter((set) => set.in_cast).map((set) => set.id)), [facesets]);
   const [over, setOver] = useState<string | null>(null); // card a dragged card is over
   const addFaces = (files: File[]) => {
     const faces = files.filter(isFaceFile);
@@ -121,6 +125,8 @@ function Hand({ waiting, onPicked }: { waiting: string | null; onPicked(): void 
               <FaceCard key={source.id} source={source} index={index} count={sources.length} numbered={numbered}
                 selected={source.id === sourceId} links={linked[source.id] ?? 0} showLinks={mode === "selected"}
                 over={over === source.id}
+                kept={source.faceset_id !== null && saved.has(source.faceset_id)}
+                onKeep={() => void keepSource(source.id)}
                 onPick={() => pick(source.id)}
                 onMove={(to) => void moveSource(source.id, to)}
                 onRemove={() => void removeSource(source.id)}
@@ -142,12 +148,12 @@ function Hand({ waiting, onPicked }: { waiting: string | null; onPicked(): void 
 
 type FaceCardProps = {
   source: Source; index: number; count: number; selected: boolean; numbered: boolean;
-  links: number; showLinks: boolean; over: boolean;
-  onPick(): void; onMove(to: number): void; onRemove(): void;
+  links: number; showLinks: boolean; over: boolean; kept: boolean;
+  onKeep(): void; onPick(): void; onMove(to: number): void; onRemove(): void;
   onTarget(active: boolean): void; onDropHere(draggedId: string): void;
 };
 
-function FaceCard({ source, index, count, selected, numbered, links, showLinks, over, onPick, onMove, onRemove, onTarget, onDropHere }: FaceCardProps) {
+function FaceCard({ source, index, count, selected, numbered, links, showLinks, over, kept, onKeep, onPick, onMove, onRemove, onTarget, onDropHere }: FaceCardProps) {
   const [confirmRemoval, setConfirmRemoval] = useState(false);
   const notes = [
     source.pictures > 1 && `🗂️ ${source.pictures} pictures`,
@@ -207,20 +213,102 @@ function FaceCard({ source, index, count, selected, numbered, links, showLinks, 
         <span className="lib-card-name">{source.name}</span>
       </button>
       {notes && <span className="lib-card-meta">{notes}</span>}
-      <div className="lib-card-tools">
-        <IconButton className="lib-tool" emoji="⬅️" text="Back" label={`Move ${source.name} earlier`} disabled={index === 0} onClick={() => onMove(index - 1)} />
-        <IconButton className="lib-tool" emoji="➡️" text="Next" label={`Move ${source.name} later`} disabled={index === count - 1} onClick={() => onMove(index + 1)} />
-        {confirmRemoval ? (
-          <span className="lib-card-remove-confirm" role="group" aria-label={`Remove ${source.name}?`}>
-            <span>Remove this face?</span>
-            <Button look="ghost" onClick={() => { setConfirmRemoval(false); onRemove(); }}>Remove for good</Button>
-            <Button look="ghost" onClick={() => setConfirmRemoval(false)}>Keep</Button>
-          </span>
-        ) : (
-          <IconButton className="lib-tool" emoji="🗑️" text="Drop" label={`Remove ${source.name}`} onClick={() => setConfirmRemoval(true)} />
-        )}
-      </div>
+      {confirmRemoval ? (
+        <span className="lib-card-remove-confirm" role="group" aria-label={`Remove ${source.name}?`}>
+          <span>{kept ? "Take off the cast for now? It is back at the next start." : "Remove this face?"}</span>
+          <Button look="ghost" onClick={() => { setConfirmRemoval(false); onRemove(); }}>Remove</Button>
+          <Button look="ghost" onClick={() => setConfirmRemoval(false)}>Cancel</Button>
+        </span>
+      ) : (
+        <>
+          <div className="lib-card-tools">
+            <IconButton className="lib-tool" emoji="⬅️" text="Back" label={`Move ${source.name} earlier`} disabled={index === 0} onClick={() => onMove(index - 1)} />
+            <IconButton className="lib-tool" emoji="➡️" text="Next" label={`Move ${source.name} later`} disabled={index === count - 1} onClick={() => onMove(index + 1)} />
+            <IconButton className="lib-tool" emoji="🗑️" text="Drop" label={`Remove ${source.name}`} onClick={() => setConfirmRemoval(true)} />
+          </div>
+          <Button look="ghost" emoji={kept ? "✅" : "💾"} className="lib-keep" disabled={kept} onClick={onKeep}
+            title={kept ? "Saved: in the cast every time Recast starts" : "Save this face, so that it is here every time Recast starts"}>
+            {kept ? "Saved" : "Save"}
+          </Button>
+        </>
+      )}
     </li>
+  );
+}
+
+/** The face sets on this computer. The pinned ones are in the cast at every start. */
+function SavedFaces() {
+  const facesets = useStore((s) => s.facesets);
+  const sources = useStore((s) => s.sources);
+  const loadFacesets = useStore((s) => s.loadFacesets);
+  const changeFacesets = useStore((s) => s.changeFacesets);
+  const useFaceset = useStore((s) => s.useFaceset);
+  const editFaceset = useStore((s) => s.editFaceset);
+  const removeSource = useStore((s) => s.removeSource);
+  const toast = useStore((s) => s.toast);
+  const [asking, setAsking] = useState<string | null>(null);
+  const missing = facesets === null;
+  useEffect(() => {
+    if (missing) void loadFacesets();
+  }, [missing, loadFacesets]);
+  const ordered = useMemo(() => [...(facesets ?? [])].sort((a, b) =>
+    Number(b.in_cast) - Number(a.in_cast) || a.name.localeCompare(b.name, undefined, { sensitivity: "base" })), [facesets]);
+  const remove = async (set: Faceset) => {
+    setAsking(null);
+    const shown = sources.filter((source) => source.faceset_id === set.id);
+    if (await changeFacesets(() => api.deleteFaceset(set.id)) === null) return;
+    for (const source of shown) if (useStore.getState().sources.some((item) => item.id === source.id)) await removeSource(source.id);
+  };
+  const showFolder = (set: Faceset) => {
+    void api.openFacesetFolder(set.id)
+      .then(() => toast(`Opened ${set.folder}`, "info"))
+      .catch((error: unknown) => toast(error instanceof Error ? error.message : String(error), "error"));
+  };
+
+  return (
+    <section className="lib-section" aria-labelledby="lib-saved">
+      <div>
+        <h3 id="lib-saved"><span aria-hidden>📌</span> Face library</h3>
+        <p className="lib-hint">Saved on this computer. Pinned faces are in the cast every time Recast starts.</p>
+      </div>
+      {ordered.length === 0 ? (
+        <p className="lib-empty">Nothing saved yet. Press Save on a face card.</p>
+      ) : (
+        <ul className="lib-library">
+          {ordered.map((set) => {
+            const inStudio = sources.some((source) => source.faceset_id === set.id);
+            return (
+              <li key={set.id} className="lib-saved" data-active={set.in_cast}>
+                <button type="button" className="lib-row-pick" disabled={inStudio || !set.pictures.length}
+                  title={inStudio ? "Already in the cast" : `Add ${set.name} to the cast`} onClick={() => void useFaceset(set.id)}>
+                  {set.pictures[0] ? <img src={set.pictures[0].url} alt="" /> : <img alt="" />}
+                  <span className="lib-row-text">
+                    <strong title={set.name}>{set.name}</strong>
+                    <small>{set.pictures.length} {set.pictures.length === 1 ? "picture" : "pictures"}{inStudio ? " · in the cast" : ""}</small>
+                  </span>
+                </button>
+                {asking === set.id ? (
+                  <span className="lib-remove-confirm" role="group" aria-label={`Delete ${set.name}?`}>
+                    <span>Delete {set.name} and its pictures from this computer?</span>
+                    <Button look="ghost" onClick={() => void remove(set)}>Delete for good</Button>
+                    <Button look="ghost" onClick={() => setAsking(null)}>Cancel</Button>
+                  </span>
+                ) : (
+                  <div className="lib-saved-tools">
+                    <IconButton className="lib-tool" emoji="📌" text={set.in_cast ? "Pinned" : "Pin"} pressed={set.in_cast}
+                      label={set.in_cast ? `Do not put ${set.name} into the cast at start` : `Put ${set.name} into the cast at every start`}
+                      disabled={!set.pictures.length} onClick={() => void changeFacesets(() => api.changeFaceset(set.id, { in_cast: !set.in_cast }))} />
+                    <IconButton className="lib-tool" emoji="✏️" text="Edit" label={`Edit ${set.name}`} onClick={() => editFaceset(set.id)} />
+                    <IconButton className="lib-tool" emoji="📂" text="Folder" label={`Show the folder of ${set.name}`} onClick={() => showFolder(set)} />
+                    <IconButton className="lib-tool" emoji="🗑️" text="Delete" label={`Delete ${set.name}`} onClick={() => setAsking(set.id)} />
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
   );
 }
 

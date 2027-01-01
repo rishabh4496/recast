@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { jobPreviewUrl, resultUrl } from "../api/client";
+import { stageLabel } from "../convert/helpers";
 import type { Job, Result, Target } from "../api/types";
 import { isStandaloneMode, runtimeCopy } from "../standalone-copy";
 import { currentSelection, type Trim, useJobProgress, useStore, useTarget } from "../store";
@@ -17,6 +18,7 @@ export function Jobs() {
       <div className="job-body">
         <Running />
         <Finalizing />
+        <Converting />
         <Launch />
         <Queue />
         <Unfinished />
@@ -175,6 +177,31 @@ function Finalizing() {
     <section className="job-finalizing" role="status" aria-live="polite">
       <h3>Preparing partial video</h3>
       {jobs.map((job) => <p key={job.id}>{jobNames(job)}: Recast is combining the saved frames with the untouched part of the video.</p>)}
+    </section>
+  );
+}
+
+/** The conversion that follows a swap and takes the place of its result. */
+function Converting() {
+  const converts = useStore((s) => s.converts);
+  const cancelConvert = useStore((s) => s.cancelConvert);
+  const jobs = converts.filter((job) => job.replaces && (job.state === "queued" || job.state === "running"));
+  if (!jobs.length) return null;
+  return (
+    <section className="job-section" aria-label="Converting your swap">
+      <h3>Converting your swap</h3>
+      <ul className="job-list">
+        {jobs.map((job) => (
+          <li key={job.id} className="job-row">
+            <span aria-hidden>🗜️</span>
+            <span className="job-row-text">
+              <span className="job-row-name" title={job.name}>{job.name}</span>
+              <span className="job-row-note" role="status">{stageLabel(job)} {job.state === "running" ? `${Math.round(job.progress * 100)}%` : ""}</span>
+            </span>
+            <Button look="ghost" aria-label={`Keep ${job.name} unconverted`} onClick={() => void cancelConvert(job.id)}>Skip</Button>
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }
