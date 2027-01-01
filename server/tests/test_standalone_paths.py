@@ -203,13 +203,6 @@ class DesktopHealthTests(ApiCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["detail"], "The real update message")
 
-    def test_update_token_is_trimmed_before_length_validation(self):
-        from server.app import UpdateToken
-
-        token = "x" * 500 + "  "
-        self.assertEqual(UpdateToken(token=token).token, "x" * 500)
-
-
 class InitialModelPickStartupTests(unittest.TestCase):
     def test_picks_are_queued_and_file_consumed_only_after_successful_engine_start(self):
         from server.models import Models

@@ -39,8 +39,6 @@ class PhoneCase(ApiCase):
     def test_private_github_update_routes_are_not_exposed_to_phones(self):
         for method, path in (
             ("GET", "/api/updates"),
-            ("POST", "/api/updates/token"),
-            ("DELETE", "/api/updates/token"),
             ("POST", "/api/updates/check"),
             ("POST", "/api/updates/download"),
             ("POST", "/api/updates/install"),

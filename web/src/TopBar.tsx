@@ -74,14 +74,14 @@ function Build() {
     let timer: number | null = null;
     const recheck = async () => {
       const current = useStore.getState().updateStatus;
-      if (!active || !current || effectiveInstallMode(current) === "pinokio" || !current.configured) return;
+      if (!active || !current || effectiveInstallMode(current) === "pinokio") return;
       await loadUpdates(true, true);
     };
     const start = async () => {
       const status = await loadUpdates(false, true);
       if (!active || !status) return;
       if (effectiveInstallMode(status) === "pinokio") return;
-      if (status.configured) await loadUpdates(true, true);
+      await loadUpdates(true, true);
       if (!active) return;
       // Recheck while the app is open so a later release surfaces automatically without restarting.
       timer = window.setInterval(() => { void recheck(); }, 6 * 60 * 60 * 1000);

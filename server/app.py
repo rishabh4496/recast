@@ -536,15 +536,6 @@ class CaptureAngles(FoundFace):
     max_frames: Annotated[int, Field(ge=5, le=48)] = 24
 
 
-class UpdateToken(BaseModel):
-    token: Annotated[str, Field(min_length=20, max_length=500)]
-
-    @field_validator("token", mode="before")
-    @classmethod
-    def trim_token(cls, value):
-        return value.strip() if isinstance(value, str) else value
-
-
 def folder_size(folder):
     files = [f.stat().st_size for f in Path(folder).rglob("*") if f.is_file()] if Path(folder).is_dir() else []
     return {"count": len(files), "bytes": sum(files)}
@@ -2103,20 +2094,6 @@ def create_app(engine=None, data_dir=None, terminal=None):
     def update_status():
         try:
             return updates.status()
-        except UpdateError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.post("/api/updates/token")
-    def update_token(body: UpdateToken):
-        try:
-            return updates.save_token(body.token)
-        except UpdateError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.delete("/api/updates/token")
-    def delete_update_token():
-        try:
-            return updates.delete_token()
         except UpdateError as exc:
             raise HTTPException(400, str(exc)) from exc
 

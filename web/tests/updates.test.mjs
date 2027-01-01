@@ -48,7 +48,6 @@ function makeStatus(overrides = {}) {
     current_version: "0.5.0",
     install_mode: "standalone",
     can_install_in_app: true,
-    configured: true,
     checked_at: "2027-01-01T00:00:00Z",
     update: {
       version: "0.6.0",
@@ -301,7 +300,7 @@ test("AboutSection does not flash the token box while loading or on initial load
 test("AboutSection renders pinokio, portable, and standalone modes cleanly", () => {
   resetUpdateState();
   useStore.setState({
-    updateStatus: makeStatus({ install_mode: "pinokio", can_install_in_app: false, configured: false, update: null }),
+    updateStatus: makeStatus({ install_mode: "pinokio", can_install_in_app: false, update: null }),
   });
   const pinokioHtml = renderWithLiveStore(AboutSection);
   assert.match(pinokioHtml, /runs in Pinokio or from a source checkout/);
@@ -314,7 +313,6 @@ test("AboutSection renders pinokio, portable, and standalone modes cleanly", () 
     updateStatus: makeStatus({
       install_mode: "portable",
       can_install_in_app: false,
-      configured: true,
       update: { ...makeStatus().update, method: "portable", size: 0 },
     }),
   });
@@ -326,24 +324,17 @@ test("AboutSection renders pinokio, portable, and standalone modes cleanly", () 
   assert.doesNotMatch(portableHtml, /Download update/);
   assert.doesNotMatch(portableHtml, /Install verified update/);
 
-  useStore.setState({
-    updateStatus: makeStatus({ install_mode: "portable", can_install_in_app: false, configured: false, update: null }),
-  });
-  const portableUnconfiguredHtml = renderWithLiveStore(AboutSection);
-  assert.match(portableUnconfiguredHtml, /<form[^>]*update-credential/);
-  assert.match(portableUnconfiguredHtml, /type="submit"/);
-  assert.match(portableUnconfiguredHtml, /Check for updates/);
-  assert.match(portableUnconfiguredHtml, /disabled=""[^>]*title="Save a read-only GitHub token first to check for updates\."/);
-
-  // Standalone (also fallback when install_mode is omitted).
-  useStore.setState({
-    updateStatus: makeStatus({ install_mode: undefined, can_install_in_app: undefined, configured: false, update: null }),
-  });
-  const standaloneUnconfiguredHtml = renderWithLiveStore(AboutSection);
-  assert.match(standaloneUnconfiguredHtml, /<form[^>]*update-credential/);
-  assert.match(standaloneUnconfiguredHtml, /id="recast-github-token"/);
-  assert.match(standaloneUnconfiguredHtml, /type="submit"/);
-  assert.match(standaloneUnconfiguredHtml, /Save a read-only GitHub token first to check for updates\./);
+  // Nothing to set up: checking is available straight away, also when the install mode is omitted (standalone).
+  for (const install_mode of ["portable", undefined]) {
+    useStore.setState({
+      updateStatus: makeStatus({ install_mode, can_install_in_app: undefined, update: null }),
+    });
+    const freshHtml = renderWithLiveStore(AboutSection);
+    assert.match(freshHtml, /Check for updates/);
+    assert.doesNotMatch(freshHtml, /disabled=""[^>]*>(?:<[^>]*>[^<]*<\/[^>]*>)?Check for updates/);
+    assert.doesNotMatch(freshHtml, /<form|GitHub token/);
+    assert.match(freshHtml, /checks for updates when it starts/);
+  }
 
   useStore.setState({ updateStatus: makeStatus() });
   const standaloneUpdateHtml = renderWithLiveStore(AboutSection);
@@ -527,53 +518,6 @@ test("ModelsSection and FilesSection display models_dir when present", () => {
     assert.match(filesHtml, /D:\\AI\\RecastModels/);
   } finally {
     useStore.setState({ modelsState: priorModels });
-  }
-});
-
-test("AboutSection token form submits on Enter via form onSubmit", async () => {
-  resetUpdateState();
-  const priorSave = api.saveUpdateToken;
-  const savedTokens = [];
-  api.saveUpdateToken = async (token) => {
-    savedTokens.push(token);
-    return makeStatus({ configured: true });
-  };
-  useStore.setState({
-    updateStatus: makeStatus({ configured: false, update: null }),
-  });
-  const reactInternals = React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
-  const prevDispatcher = reactInternals.H;
-  let stateIndex = 0;
-  const stateValues = [null, null, true, "github_pat_1234567890_validtoken"];
-  reactInternals.H = {
-    useSyncExternalStore: (_sub, getSnap) => getSnap(),
-    useState: (init) => {
-      const idx = stateIndex++;
-      return [stateValues[idx] ?? (typeof init === "function" ? init() : init), (next) => { stateValues[idx] = next; }];
-    },
-    useEffect: () => {},
-    useLayoutEffect: () => {},
-    useCallback: (cb) => cb,
-    useMemo: (cb) => cb(),
-    useRef: (init) => ({ current: init }),
-    useId: () => "test-id",
-    useDebugValue: () => {},
-  };
-  try {
-    const tree = AboutSection();
-    const form = findElements(tree, (el) => el.type === "form")[0];
-    assert.ok(form, "token form found");
-    let prevented = false;
-    form.props.onSubmit({ preventDefault: () => { prevented = true; } });
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(prevented, true);
-    assert.deepEqual(savedTokens, ["github_pat_1234567890_validtoken"]);
-    assert.equal(useStore.getState().updateStatus?.configured, true);
-    assert.equal(stateValues[3], "");
-  } finally {
-    reactInternals.H = prevDispatcher;
-    api.saveUpdateToken = priorSave;
   }
 });
 

@@ -103,8 +103,6 @@ type Actions = {
   setUpdateError(error: string | null): void;
   dismissUpdateNotice(version: string): void;
   startUpdateDownload(): Promise<UpdateStatus | null>;
-  saveUpdateToken(token: string): Promise<UpdateStatus | null>;
-  deleteUpdateToken(): Promise<UpdateStatus | null>;
   installUpdate(): Promise<boolean>;
   setPrefs(patch: Partial<Prefs>): void;
   setLayout(patch: Partial<LayoutSizes>): void; // what you want; layout/sizes.ts fits it to the window
@@ -1035,36 +1033,6 @@ export const useStore = create<State & Actions>()((set, get) => {
         const message = errorText(caught);
         set({ updateError: message });
         get().toast(message, "error");
-        return null;
-      } finally {
-        set({ updateBusy: false });
-      }
-    },
-    async saveUpdateToken(token) {
-      if (get().updateBusy || !token.trim()) return null;
-      set({ updateBusy: true, updateError: null });
-      try {
-        const status = await api.saveUpdateToken(token.trim());
-        set({ updateStatus: status });
-        get().toast("GitHub update access saved for this Windows account", "success");
-        return status;
-      } catch (caught) {
-        set({ updateError: errorText(caught) });
-        return null;
-      } finally {
-        set({ updateBusy: false });
-      }
-    },
-    async deleteUpdateToken() {
-      if (get().updateBusy) return null;
-      set({ updateBusy: true, updateError: null });
-      try {
-        const status = await api.deleteUpdateToken();
-        set({ updateStatus: status });
-        get().toast("GitHub update access removed");
-        return status;
-      } catch (caught) {
-        set({ updateError: errorText(caught) });
         return null;
       } finally {
         set({ updateBusy: false });

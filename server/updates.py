@@ -1,4 +1,4 @@
-"""Private GitHub update checks and verified Windows installer downloads."""
+"""GitHub update checks and verified Windows installer downloads."""
 from __future__ import annotations
 
 import ctypes
@@ -518,86 +518,6 @@ def _portable_size(release: dict, version: str) -> int | None:
     return total if total <= MAX_UPDATE_BYTES else None
 
 
-def _dpapi(data: bytes, *, protect: bool) -> bytes:
-    if os.name != "nt":
-        raise UpdateError("Secure GitHub token storage is available in the Windows app.")
-
-    class DataBlob(ctypes.Structure):
-        _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
-
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    source_buffer = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
-    source = DataBlob(len(data), ctypes.cast(source_buffer, ctypes.POINTER(ctypes.c_ubyte)))
-    output = DataBlob()
-    if protect:
-        function = crypt32.CryptProtectData
-        function.argtypes = [ctypes.POINTER(DataBlob), ctypes.c_wchar_p, ctypes.POINTER(DataBlob),
-                             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(DataBlob)]
-        function.restype = ctypes.c_int
-        ok = function(ctypes.byref(source), "Recast GitHub update token", None, None, None, 1, ctypes.byref(output))
-    else:
-        function = crypt32.CryptUnprotectData
-        function.argtypes = [ctypes.POINTER(DataBlob), ctypes.POINTER(ctypes.c_wchar_p), ctypes.POINTER(DataBlob),
-                             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(DataBlob)]
-        function.restype = ctypes.c_int
-        ok = function(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(output))
-    if not ok:
-        raise OSError(ctypes.get_last_error(), "Windows Data Protection API failed")
-    try:
-        return ctypes.string_at(output.pbData, output.cbData)
-    finally:
-        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-        kernel32.LocalFree.restype = ctypes.c_void_p
-        kernel32.LocalFree(output.pbData)
-
-
-class TokenStore:
-    """DPAPI-protected per-Windows-user credential file; never stores plaintext."""
-
-    HEADER = b"RCUT1"
-
-    def __init__(self, data_dir: Path):
-        self.path = Path(data_dir) / "github-update-token.dpapi"
-
-    def save(self, token: str) -> None:
-        encrypted = self.HEADER + _dpapi(token.encode("utf-8"), protect=True)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".part")
-        try:
-            with temporary.open("wb") as file:
-                file.write(encrypted)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary, self.path)
-        finally:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
-
-    def load(self) -> str | None:
-        try:
-            encrypted = self.path.read_bytes()
-        except FileNotFoundError:
-            return None
-        if not encrypted.startswith(self.HEADER) or len(encrypted) <= len(self.HEADER):
-            raise UpdateError("The saved GitHub token could not be read. Save it again in Settings > About.")
-        try:
-            token = _dpapi(encrypted[len(self.HEADER):], protect=False).decode("utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise UpdateError("The saved GitHub token could not be decrypted. Save it again in Settings > About.") from exc
-        if not token or len(token) > 500:
-            raise UpdateError("The saved GitHub token is invalid. Save it again in Settings > About.")
-        return token
-
-    def delete(self) -> None:
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
-
-
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -609,7 +529,6 @@ class _GitHubAssetRedirect(urllib.request.HTTPRedirectHandler):
         if (parsed.scheme != "https" or parsed.hostname not in REDIRECT_HOSTS
                 or parsed.username or parsed.password or parsed.port not in (None, 443)):
             raise UpdateError("GitHub returned an unsafe installer download address.")
-        # Do not forward the private repository token to GitHub's signed asset host.
         return urllib.request.Request(newurl, headers={"Accept": "application/octet-stream", "User-Agent": "Recast-Windows-Updater"})
 
 
@@ -617,10 +536,9 @@ class GitHubReleaseClient:
     def _json_opener(self):
         return urllib.request.build_opener(_NoRedirect)
 
-    def latest_release(self, token: str) -> dict:
+    def latest_release(self) -> dict:
         request = urllib.request.Request(LATEST_RELEASE_URL, headers={
             "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
             "X-GitHub-Api-Version": API_VERSION,
             "User-Agent": "Recast-Windows-Updater",
         })
@@ -632,8 +550,9 @@ class GitHubReleaseClient:
                 if len(body) > MAX_RELEASE_JSON_BYTES:
                     raise UpdateError("GitHub's release information was too large to read safely.")
         except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403, 404):
-                raise UpdateError("GitHub denied access. Use a token that can read Contents for rishabh4496/recast.") from exc
+            # GitHub allows a limited number of unsigned requests per hour and network.
+            if exc.code in (403, 429):
+                raise UpdateError("GitHub is limiting requests from this network. Try again in an hour.") from exc
             raise UpdateError(f"GitHub update check failed (HTTP {exc.code}). Try again later.") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise UpdateError("Could not reach GitHub. Check the connection and try again.") from exc
@@ -645,10 +564,9 @@ class GitHubReleaseClient:
             raise UpdateError("GitHub returned invalid release information.")
         return release
 
-    def download_asset(self, asset: dict, token: str, destination: Path, progress) -> None:
+    def download_asset(self, asset: dict, destination: Path, progress) -> None:
         request = urllib.request.Request(asset["url"], headers={
             "Accept": "application/octet-stream",
-            "Authorization": f"Bearer {token}",
             "X-GitHub-Api-Version": API_VERSION,
             "User-Agent": "Recast-Windows-Updater",
         })
@@ -682,20 +600,15 @@ class GitHubReleaseClient:
                 pass
 
 
-class _DownloadCancelled(Exception):
-    pass
-
-
 class UpdateManager:
     PINOKIO_MESSAGE = "This copy of Recast runs in Pinokio. Use Pinokio's Update button to update it."
     PORTABLE_MESSAGE = "Portable copies update by downloading the new Portable archive from GitHub Releases."
 
-    def __init__(self, data_dir: Path, current_version: str, client=None, token_store=None, *,
+    def __init__(self, data_dir: Path, current_version: str, client=None, *,
                  allow_patch: bool = True, signature_verifier=None):
         self.data_dir = Path(data_dir)
         self.current_version = current_version
         self.client = client or GitHubReleaseClient()
-        self.token_store = token_store or TokenStore(self.data_dir)
         self.allow_patch = allow_patch
         self.signature_verifier = signature_verifier if signature_verifier is not None else verify_authenticode
         standalone = is_standalone()
@@ -703,68 +616,26 @@ class UpdateManager:
         self.install_mode = "standalone" if standalone and not portable else "portable" if standalone else "pinokio"
         self.can_install_in_app = self.install_mode == "standalone"
         self.lock = threading.RLock()
-        self.token_lock = threading.Lock()
         self.update = None
         self.state = {"state": "idle", "done": 0, "total": 0, "filename": None,
                       "message": None, "signature": None}
         self.installer_path = None
         self.thread = None
-        self.download_cancel = None
-        if self.install_mode == "pinokio":
-            self.configured = False
-        else:
-            try:
-                self.configured = self.token_store.load() is not None
-            except (UpdateError, OSError):
-                # Keep Settings able to offer removal when a saved token is damaged or locked.
-                self.configured = True
-
-    def _token(self) -> str | None:
-        with self.token_lock:
-            return self.token_store.load()
+        # Earlier versions saved a GitHub token here. Nothing reads it now, so do not keep it.
+        try:
+            (self.data_dir / "github-update-token.dpapi").unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def status(self) -> dict:
         with self.lock:
             return {
-                "configured": self.configured,
                 "current_version": self.current_version,
                 "install_mode": self.install_mode,
                 "can_install_in_app": self.can_install_in_app,
                 "update": self.update,
                 "download": dict(self.state),
             }
-
-    def save_token(self, token: str) -> dict:
-        if self.install_mode == "pinokio":
-            raise UpdateError(self.PINOKIO_MESSAGE)
-        token = token.strip()
-        if not 20 <= len(token) <= 500 or any(char.isspace() for char in token):
-            raise UpdateError("Enter a GitHub token with Contents: read access for rishabh4496/recast.")
-        # Keep network I/O outside both locks and validate the release payload
-        # before storing the token so an error never leaves a token saved.
-        release = self.client.latest_release(token)
-        candidate = self._candidate(release)
-        with self.token_lock:
-            self.token_store.save(token)
-            with self.lock:
-                self.configured = True
-        return self._apply_candidate(candidate)
-
-    def delete_token(self) -> dict:
-        if self.install_mode == "pinokio":
-            raise UpdateError(self.PINOKIO_MESSAGE)
-        with self.token_lock:
-            self.token_store.delete()
-            with self.lock:
-                self.configured = False
-                if self.download_cancel is not None:
-                    self.download_cancel.set()
-                self.update = None
-                self.installer_path = None
-                self.download_cancel = None
-                self.state = {"state": "idle", "done": 0, "total": 0, "filename": None,
-                              "message": None, "signature": None}
-        return self.status()
 
     def _candidate(self, release: dict) -> dict | None:
         if self.install_mode == "pinokio":
@@ -821,25 +692,13 @@ class UpdateManager:
             with self.lock:
                 self.update = None
                 return self.status()
-        token = self._token()
-        if token is None:
-            with self.lock:
-                self.update = None
-                self.installer_path = None
-                self.state = {"state": "idle", "done": 0, "total": 0,
-                              "filename": None, "message": None, "signature": None}
-            return self.status()
-        release = self.client.latest_release(token)
-        return self._apply_release(release)
+        return self._apply_release(self.client.latest_release())
 
     def start_download(self) -> dict:
         if self.install_mode == "pinokio":
             raise UpdateError(self.PINOKIO_MESSAGE)
         if self.install_mode == "portable":
             raise UpdateError(self.PORTABLE_MESSAGE)
-        token = self._token()
-        if token is None:
-            raise UpdateError("Save a GitHub read-only token before downloading updates.")
         with self.lock:
             if self.state["state"] == "downloading":
                 return self.status()
@@ -860,12 +719,10 @@ class UpdateManager:
             if free < update["size"] + 128 * 1024 * 1024:
                 raise UpdateError("There is not enough free space for this update and its installer files.")
             self._remove_old_installers(folder)
-            cancel = threading.Event()
-            self.download_cancel = cancel
             self.state = {"state": "downloading", "done": 0, "total": update["size"],
                           "filename": None, "message": None, "signature": None}
             self.installer_path = None
-            self.thread = threading.Thread(target=self._download_worker, args=(update, token, cancel),
+            self.thread = threading.Thread(target=self._download_worker, args=(update,),
                                            name="recast-update-download", daemon=True)
             self.thread.start()
         return self.status()
@@ -987,15 +844,13 @@ class UpdateManager:
     def _record_signature_failure(self, exc: _SignatureUpdateError) -> None:
         with self.lock:
             self.installer_path = None
-            self.download_cancel = None
             self.state = {
                 "state": "error", "done": 0, "total": self.state.get("total", 0),
                 "filename": self.state.get("filename"), "message": str(exc),
                 "signature": dict(exc.signature),
             }
 
-    def _download_worker(self, update: dict, token: str, cancel: threading.Event | None = None) -> None:
-        cancel = cancel or threading.Event()
+    def _download_worker(self, update: dict) -> None:
         folder = self.data_dir / "updates"
         try:
             folder.mkdir(parents=True, exist_ok=True)
@@ -1006,22 +861,16 @@ class UpdateManager:
             def progress(file_done, file_total, name):
                 nonlocal completed
                 with self.lock:
-                    if cancel.is_set():
-                        raise _DownloadCancelled()
                     self.state.update(done=completed + file_done, filename=name)
 
             for asset in update["assets"]:
-                if cancel.is_set():
-                    raise _DownloadCancelled()
                 name = asset["name"]
                 if not ASSET_NAME.fullmatch(name):
                     raise UpdateError("GitHub returned an unsafe installer file name.")
                 destination = folder / name
                 if destination.resolve().parent != base:
                     raise UpdateError("The installer download path escaped its update folder.")
-                self.client.download_asset(asset, token, destination, progress)
-                if cancel.is_set():
-                    raise _DownloadCancelled()
+                self.client.download_asset(asset, destination, progress)
                 verified_signature = None
                 if name == update["executable"]:
                     digest = hashlib.sha256()
@@ -1033,8 +882,6 @@ class UpdateManager:
                     verified_signature = self._verify_update_signature(destination)
                 completed += asset["size"]
                 with self.lock:
-                    if cancel.is_set():
-                        raise _DownloadCancelled()
                     self.state.update(done=completed, filename=name)
                 if name == update["executable"]:
                     exe_path = destination
@@ -1042,32 +889,15 @@ class UpdateManager:
             if exe_path is None or not exe_path.is_file():
                 raise UpdateError("The downloaded update has no setup executable.")
             with self.lock:
-                if cancel.is_set():
-                    raise _DownloadCancelled()
                 self.installer_path = exe_path
-                self.download_cancel = None
                 self.state = {"state": "ready", "done": update["size"], "total": update["size"],
                               "filename": exe_path.name, "message": "Installer downloaded and verified.",
                               "signature": exe_signature}
-        except _DownloadCancelled:
-            with self.lock:
-                if self.download_cancel is cancel:
-                    self.download_cancel = None
         except _SignatureUpdateError as exc:
-            if cancel.is_set():
-                with self.lock:
-                    if self.download_cancel is cancel:
-                        self.download_cancel = None
-                return
             self._record_signature_failure(exc)
         except Exception as exc:
             with self.lock:
-                if cancel.is_set():
-                    if self.download_cancel is cancel:
-                        self.download_cancel = None
-                    return
                 self.installer_path = None
-                self.download_cancel = None
                 self.state = {"state": "error", "done": 0, "total": self.state["total"],
                               "filename": self.state["filename"],
                               "message": str(exc) if isinstance(exc, UpdateError) else "The update download failed. Try again.",

@@ -20,7 +20,7 @@ The model-light installer is about 2.84 GiB across three files. It bundles the a
 3. Run `Recast-Setup-v0.4.5.exe`. It installs for your Windows user into `%LOCALAPPDATA%\Programs\Recast` and does not need Administrator rights.
 4. Choose the model folder and optional packs in setup, then start Recast from the Start menu or desktop shortcut.
 
-Keep both `.bin` files next to the `.exe` until setup finishes. Recast keeps your results, projects, face sets, and settings in `%LOCALAPPDATA%\Recast\data`. With GitHub release access configured in **Settings → About**, the app checks for updates and can download an eligible quick patch, such as `Recast-Patch-v0.4.5-from-v0.4.4.exe`, or the full setup installer.
+Keep both `.bin` files next to the `.exe` until setup finishes. Recast keeps your results, projects, face sets, and settings in `%LOCALAPPDATA%\Recast\data`. When it is online, the app checks GitHub for updates at startup and every six hours, and can download an eligible quick patch, such as `Recast-Patch-v0.4.5-from-v0.4.4.exe`, or the full setup installer.
 
 ## Windows Portable Offline Archive
 

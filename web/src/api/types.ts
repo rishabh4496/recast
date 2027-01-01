@@ -286,7 +286,6 @@ export type UpdateStatus = {
   current_version: string;
   install_mode?: InstallMode;
   can_install_in_app?: boolean;
-  configured: boolean;
   checked_at?: string | null;
   update: UpdateOffer | null;
   download: UpdateDownload;

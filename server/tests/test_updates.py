@@ -38,32 +38,17 @@ def release(version="0.4.5", assets=(), **extra):
     }
 
 
-class MemoryTokenStore:
-    def __init__(self, token=None):
-        self.value = token
-
-    def save(self, token):
-        self.value = token
-
-    def load(self):
-        return self.value
-
-    def delete(self):
-        self.value = None
-
-
 class FakeClient:
     def __init__(self, latest):
         self.latest = latest
         self.downloaded = []
         self.latest_calls = 0
 
-    def latest_release(self, token):
-        self.token_seen = token
+    def latest_release(self):
         self.latest_calls += 1
         return self.latest
 
-    def download_asset(self, item, token, destination, progress):
+    def download_asset(self, item, destination, progress):
         self.downloaded.append(item["name"])
         body = b"setup bytes"
         destination.write_bytes(body)
@@ -96,7 +81,6 @@ def manager_for_download(folder, signature_verifier):
     client = FakeClient(release(assets=[executable, part]))
     manager = updates.UpdateManager(
         Path(folder), "0.4.4", client=client,
-        token_store=MemoryTokenStore("github-read-only-token-value"),
         signature_verifier=signature_verifier,
     )
     manager.update = updates.select_update(client.latest, "0.4.4")
@@ -215,7 +199,6 @@ class UpdatePolicyTests(unittest.TestCase):
             old.write_bytes(b"old")
             manager = updates.UpdateManager(
                 Path(folder), "1.0.0", client=client,
-                token_store=MemoryTokenStore("github-read-only-token-value"),
                 signature_verifier=unsigned_signature,
             )
             manager.start_download()
@@ -237,28 +220,14 @@ class UpdatePolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(updates.UpdateError, "stable"):
             updates.select_update(release("0.4.5", prerelease=True), "0.4.4")
 
-    def test_token_file_is_dpapi_ciphertext_and_loads_only_through_protection_layer(self):
-        def fake_dpapi(value, *, protect):
-            return bytes(byte ^ 0xA5 for byte in value)
-
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(updates, "_dpapi", side_effect=fake_dpapi):
-            store = updates.TokenStore(Path(folder))
-            store.save("github-secret-token-value")
-            self.assertNotIn(b"github-secret-token-value", store.path.read_bytes())
-            self.assertEqual(store.load(), "github-secret-token-value")
-            store.delete()
-            self.assertIsNone(store.load())
-
-    def test_manager_validates_token_before_save_and_downloads_verified_asset_group(self):
+    def test_manager_checks_without_any_setup_and_downloads_verified_asset_group(self):
         setup = asset("Recast-Setup-v0.4.5.exe", 1, b"setup bytes")
         setup_part = asset("Recast-Setup-v0.4.5-1.bin", 2, b"setup bytes")
         client = FakeClient(release(assets=[setup, setup_part]))
-        store = MemoryTokenStore()
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
+            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client,
                                             signature_verifier=unsigned_signature)
-            status = manager.save_token("github-read-only-token-value")
-            self.assertTrue(status["configured"])
+            status = manager.check()
             self.assertTrue(status["update"]["available"])
             self.assertEqual(status["install_mode"], "standalone")
             self.assertTrue(status["can_install_in_app"])
@@ -279,31 +248,22 @@ class UpdatePolicyTests(unittest.TestCase):
             self.assertFalse(stale.exists())
             self.assertTrue(unrelated.is_file())
             self.assertEqual(client.downloaded, [setup["name"], setup_part["name"]])
-            self.assertEqual(client.token_seen, "github-read-only-token-value")
             checked = manager.check()
             self.assertEqual(checked["download"]["state"], "ready")
             self.assertTrue((Path(folder) / "updates" / setup["name"]).is_file())
             self.assertEqual(client.latest_calls, 2)
 
-    def test_saving_token_fails_before_persisting_when_github_denies_it(self):
-        class DeniedClient:
-            @staticmethod
-            def latest_release(_):
-                raise updates.UpdateError("denied")
-
-        store = MemoryTokenStore()
-        with mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path("unused"), "0.4.4", client=DeniedClient(), token_store=store,
-                                            signature_verifier=unsigned_signature)
-        with self.assertRaisesRegex(updates.UpdateError, "denied"):
-            manager.save_token("github-read-only-token-value")
-        self.assertIsNone(store.value)
+    def test_a_token_saved_by_an_earlier_version_is_removed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            saved = Path(folder, "github-update-token.dpapi")
+            saved.write_bytes(b"RCUT1 encrypted token")
+            updates.UpdateManager(Path(folder), "0.4.4")
+            self.assertFalse(saved.exists())
 
     def test_pinokio_mode_does_not_check_github_and_gates_download_and_install(self):
         client = mock.Mock()
-        store = MemoryTokenStore("github-read-only-token-value")
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "0", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
+            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client,
                                             signature_verifier=unsigned_signature)
             status = manager.check()
             self.assertEqual(status["install_mode"], "pinokio")
@@ -320,9 +280,8 @@ class UpdatePolicyTests(unittest.TestCase):
         setup = asset("Recast-Setup-v0.4.5.exe", 1, b"S" * 100)
         setup_part = asset("Recast-Setup-v0.4.5-1.bin", 2, b"S" * 100)
         client = FakeClient(release(assets=[setup, setup_part, portable]))
-        store = MemoryTokenStore("github-read-only-token-value")
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "1"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
+            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client,
                                             signature_verifier=unsigned_signature)
             status = manager.check()
             self.assertEqual(status["install_mode"], "portable")
@@ -336,61 +295,12 @@ class UpdatePolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(updates.UpdateError, "Portable copies update by downloading the new Portable archive"):
                 manager.launch_installer()
 
-    def test_status_uses_cached_configured_flag(self):
-        class CountingStore(MemoryTokenStore):
-            def __init__(self):
-                super().__init__("github-read-only-token-value")
-                self.loads = 0
-
-            def load(self):
-                self.loads += 1
-                return super().load()
-
-        store = CountingStore()
-        with mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path("unused"), "0.4.4", token_store=store,
-                                            signature_verifier=unsigned_signature)
-            for _ in range(5):
-                status = manager.status()
-                self.assertTrue(status["configured"])
-                self.assertIsNone(status["download"]["signature"])
-        self.assertEqual(store.loads, 1)
-
-    def test_delete_token_cancels_active_download_before_next_asset_or_ready_state(self):
-        exe = asset("Recast-Setup-v0.4.5.exe", 1, b"setup bytes")
-        part = asset("Recast-Setup-v0.4.5-1.bin", 2, b"setup part")
-        entered, release_event = threading.Event(), threading.Event()
-
-        class BlockingClient(FakeClient):
-            def download_asset(self, item, token, destination, progress):
-                self.downloaded.append(item["name"])
-                entered.set()
-                release_event.wait(3)
-                destination.write_bytes(b"setup bytes")
-                progress(destination.stat().st_size, item["size"], item["name"])
-
-        client = BlockingClient(release(assets=[exe, part]))
-        store = MemoryTokenStore("github-read-only-token-value")
-        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
-                                            signature_verifier=unsigned_signature)
-            manager.update = updates.select_update(client.latest, "0.4.4")
-            manager.start_download()
-            self.assertTrue(entered.wait(2))
-            self.assertEqual(manager.status()["download"]["signature"], None)
-            manager.delete_token()
-            release_event.set()
-            manager.thread.join(2)
-            self.assertEqual(manager.status()["download"]["state"], "idle")
-            self.assertIsNone(manager.installer_path)
-            self.assertEqual(client.downloaded, [exe["name"]])
-
     def test_download_failure_clears_progress_and_leaves_no_partial_file(self):
         exe = asset("Recast-Setup-v0.4.5.exe", 1, b"first asset")
         part = asset("Recast-Setup-v0.4.5-1.bin", 2, b"second asset")
 
         class FailingClient(FakeClient):
-            def download_asset(self, item, token, destination, progress):
+            def download_asset(self, item, destination, progress):
                 if item["extension"] == "exe":
                     destination.write_bytes(b"first asset")
                     progress(len(b"first asset"), item["size"], item["name"])
@@ -405,7 +315,6 @@ class UpdatePolicyTests(unittest.TestCase):
         client = FailingClient(release(assets=[exe, part]))
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
             manager = updates.UpdateManager(Path(folder), "0.4.4", client=client,
-                                            token_store=MemoryTokenStore("github-read-only-token-value"),
                                             signature_verifier=unsigned_signature)
             manager.update = updates.select_update(client.latest, "0.4.4")
             manager.start_download()
@@ -419,9 +328,8 @@ class UpdatePolicyTests(unittest.TestCase):
         setup = asset("Recast-Setup-v0.4.5.exe", 1)
         setup_part = asset("Recast-Setup-v0.4.5-1.bin", 2)
         client = FakeClient(release(assets=[setup]))
-        store = MemoryTokenStore("github-read-only-token-value")
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
+            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client,
                                             signature_verifier=unsigned_signature)
             client.latest = release(assets=[setup, setup_part])
             manager.update = updates.select_update(client.latest, "0.4.4")
@@ -440,9 +348,8 @@ class UpdatePolicyTests(unittest.TestCase):
         part = asset("Recast-Setup-v0.4.5-1.bin", 2, part_body)
         exe["sha256"] = exe["digest"].removeprefix("sha256:")
         part["sha256"] = part["digest"].removeprefix("sha256:")
-        store = MemoryTokenStore("github-read-only-token-value")
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", token_store=store,
+            manager = updates.UpdateManager(Path(folder), "0.4.4",
                                             signature_verifier=unsigned_signature)
             directory = Path(folder, "updates")
             directory.mkdir()
@@ -627,7 +534,7 @@ class UpdatePolicyTests(unittest.TestCase):
         }):
             manager = manager_for_download(folder, changing_verifier)
             manager_holder["manager"] = manager
-            manager._download_worker(manager.update, "github-read-only-token-value", threading.Event())
+            manager._download_worker(manager.update)
             downloaded = manager.status()["download"]
             self.assertEqual(downloaded["state"], "ready")
             self.assertEqual(downloaded["signature"]["status"], "valid")
@@ -698,6 +605,7 @@ class AuthenticodeWindowsIntegrationTests(unittest.TestCase):
 
 class LocalReleaseHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        self.server.authorizations.append(self.headers.get("Authorization"))
         if self.path.endswith("/releases/latest"):
             body = json.dumps(self.server.release_body).encode("utf-8")
         elif "/releases/assets/" in self.path:
@@ -730,6 +638,7 @@ class UpdateHttpIntegrationTests(unittest.TestCase):
         base = f"http://127.0.0.1:{local_server.server_port}/repos/{updates.OWNER}/{updates.REPOSITORY}"
         local_server.release_body = release(assets=[{**item, "url": f"{base}/releases/assets/{item['id']}"} for item in raw])
         local_server.asset_bodies = payloads
+        local_server.authorizations = []
         server_thread = threading.Thread(target=local_server.serve_forever, daemon=True)
         server_thread.start()
         try:
@@ -737,8 +646,7 @@ class UpdateHttpIntegrationTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}), \
                     mock.patch.object(updates, "API_ROOT", base), \
                     mock.patch.object(updates, "LATEST_RELEASE_URL", f"{base}/releases/latest"):
-                manager = updates.UpdateManager(Path(folder), "0.4.4", token_store=MemoryTokenStore("github-read-only-token-value"),
-                                                signature_verifier=unsigned_signature)
+                manager = updates.UpdateManager(Path(folder), "0.4.4", signature_verifier=unsigned_signature)
                 checked = manager.check()
                 self.assertEqual(checked["update"]["method"], "patch")
                 self.assertEqual([item["name"] for item in checked["update"]["assets"]],
@@ -757,6 +665,8 @@ class UpdateHttpIntegrationTests(unittest.TestCase):
                     path = Path(folder, "updates", item["name"])
                     self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), item["sha256"])
 
+                # Neither the check nor the downloads send a GitHub credential.
+                self.assertEqual(local_server.authorizations, [None, None, None])
                 part_path = Path(folder, "updates", ready["update"]["assets"][1]["name"])
                 part_path.write_bytes(b"tampered")
                 with mock.patch.object(updates.os, "name", "nt"):
