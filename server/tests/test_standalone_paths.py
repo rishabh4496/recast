@@ -11,7 +11,7 @@ from unittest import mock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from server import options
+from server import VERSION, options
 from server.app import create_app, parse_initial_model_picks
 from server.engine import Engine
 from server.models import Models, add_routes
@@ -174,7 +174,7 @@ class DesktopHealthTests(ApiCase):
             health = self.client.get("/api/desktop/health")
             self.assertEqual(health.status_code, 200, health.text)
             body = health.json()
-            self.assertEqual(body["version"], "1.0.0")
+            self.assertEqual(body["version"], VERSION)
             self.assertEqual(body["engine_state"], self.engine.state)
             self.assertTrue(body["standalone"])
             self.assertEqual(body["pid"], os.getpid())
