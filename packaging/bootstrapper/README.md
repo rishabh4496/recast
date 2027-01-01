@@ -18,7 +18,7 @@ After installation, setup verifies FFmpeg, PyTorch, ONNX Runtime, TensorRT RTX, 
 Run from the repository root (after building `web/dist` and `desktop/src-tauri`):
 
 ```powershell
-./packaging/bootstrapper/build.ps1 -Version 0.4.6
+./packaging/bootstrapper/build.ps1 -Version 1.0
 ```
 
 `build.ps1` compiles with the C# 5 compiler that ships with .NET Framework 4.8 (part of Windows 10 1903 and later), so the result has no dependencies. It uses the app icon from `desktop/src-tauri/icons/icon.ico` and `ui/app.manifest` (per-monitor DPI, runs without administrator rights).
@@ -46,15 +46,15 @@ The engine may report as often as it likes: `StatusInbox` keeps only what the ne
 To work on the window without installing anything:
 
 ```powershell
-Recast-Online-Setup-v0.4.6.exe --ui-demo                 # pretend install, nothing is downloaded or written
-Recast-Online-Setup-v0.4.6.exe --ui-demo=fail            # the same, failing once so you can try again
-Recast-Online-Setup-v0.4.6.exe --ui-shots=C:\Temp\shots  # saves every screen at 100, 150 and 200 % and at the smallest size
+Recast-Online-Setup-v1.0.exe --ui-demo                 # pretend install, nothing is downloaded or written
+Recast-Online-Setup-v1.0.exe --ui-demo=fail            # the same, failing once so you can try again
+Recast-Online-Setup-v1.0.exe --ui-shots=C:\Temp\shots  # saves every screen at 100, 150 and 200 % and at the smallest size
 ```
 
 ## Unattended / Automated CLI Mode
 
 ```powershell
-.\packaging\bootstrapper\dist\Recast-Online-Setup-v0.4.6.exe --unattended --app-dir="C:\Path\To\Recast" --temp-dir="C:\Path\To\Cache" --model-dir="C:\Path\To\Models" --no-launch
+.\packaging\bootstrapper\dist\Recast-Online-Setup-v1.0.exe --unattended --app-dir="C:\Path\To\Recast" --temp-dir="C:\Path\To\Cache" --model-dir="C:\Path\To\Models" --no-launch
 ```
 
 Other options: `--optional=swappers/inswapper,masks/clip` adds optional models (the keys are in `model-assets.json`), `--desktop-shortcut` adds a desktop shortcut and `--log=<file>` writes the progress to a file. The folders and free space are checked first, as in the window. The exit code is 0 on success and 1 on failure.

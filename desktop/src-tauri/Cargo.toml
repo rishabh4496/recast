@@ -1,6 +1,6 @@
 [package]
 name = "recast-desktop"
-version = "0.4.6"
+version = "1.0.0"
 description = "Native Windows desktop launcher for Recast"
 authors = ["Recast"]
 edition = "2021"
