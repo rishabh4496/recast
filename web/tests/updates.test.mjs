@@ -372,6 +372,136 @@ test("AboutSection renders pinokio, portable, and standalone modes cleanly", () 
   assert.doesNotMatch(noInAppHtml, /Download update/);
 });
 
+test("AboutSection displays Authenticode signature verification statuses", () => {
+  resetUpdateState();
+
+  // Valid signature with publisher and thumbprint.
+  useStore.setState({
+    updateStatus: makeStatus({
+      download: {
+        state: "ready",
+        done: 4 * 1024 * 1024,
+        total: 4 * 1024 * 1024,
+        filename: "Recast-Setup.exe",
+        message: null,
+        signature: {
+          status: "valid",
+          signed: true,
+          trusted: true,
+          publisher: "Recast Studio LLC",
+          thumbprint: "AABBCCDD11223344",
+          message: "Authenticode signature verified.",
+        },
+      },
+    }),
+  });
+  const validHtml = renderWithLiveStore(AboutSection);
+  assert.match(validHtml, /Verified signature · Recast Studio LLC/);
+  assert.match(validHtml, /title="Certificate SHA-256 fingerprint: AABBCCDD11223344"/);
+  assert.match(validHtml, /Install verified update/);
+
+  // Valid signature without publisher falls back to Trusted publisher.
+  useStore.setState({
+    updateStatus: makeStatus({
+      download: {
+        state: "ready",
+        done: 4 * 1024 * 1024,
+        total: 4 * 1024 * 1024,
+        filename: "Recast-Setup.exe",
+        message: null,
+        signature: {
+          status: "valid",
+          signed: true,
+          trusted: true,
+          publisher: null,
+          thumbprint: null,
+          message: "Authenticode signature verified.",
+        },
+      },
+    }),
+  });
+  const validFallbackHtml = renderWithLiveStore(AboutSection);
+  assert.match(validFallbackHtml, /Verified signature · Trusted publisher/);
+  assert.doesNotMatch(validFallbackHtml, /Certificate SHA-256 fingerprint:/);
+
+  // Unsigned build shows SHA-256 verification and SmartScreen note.
+  useStore.setState({
+    updateStatus: makeStatus({
+      download: {
+        state: "ready",
+        done: 4 * 1024 * 1024,
+        total: 4 * 1024 * 1024,
+        filename: "Recast-Setup.exe",
+        message: null,
+        signature: {
+          status: "unsigned",
+          signed: false,
+          trusted: false,
+          publisher: null,
+          thumbprint: null,
+          message: "Installer is unsigned.",
+        },
+      },
+    }),
+  });
+  const unsignedHtml = renderWithLiveStore(AboutSection);
+  assert.match(unsignedHtml, /Verified by GitHub SHA-256 \(unsigned build\)/);
+  assert.match(unsignedHtml, /Windows SmartScreen may ask you to confirm running an unsigned installer\./);
+  assert.match(unsignedHtml, /Install verified update/);
+
+  // Blocked mismatch signature avoids duplicating identical download.message.
+  const mismatchMsg = "Signer thumbprint does not match the expected publisher.";
+  useStore.setState({
+    updateStatus: makeStatus({
+      download: {
+        state: "error",
+        done: 4 * 1024 * 1024,
+        total: 4 * 1024 * 1024,
+        filename: "Recast-Setup.exe",
+        message: mismatchMsg,
+        signature: {
+          status: "mismatch",
+          signed: true,
+          trusted: true,
+          publisher: "Other Corp",
+          thumbprint: "DEADBEEF",
+          message: mismatchMsg,
+        },
+      },
+    }),
+  });
+  const mismatchHtml = renderWithLiveStore(AboutSection);
+  assert.match(mismatchHtml, /role="alert"/);
+  assert.match(mismatchHtml, /Signature verification failed/);
+  assert.equal(mismatchHtml.split(mismatchMsg).length - 1, 1);
+
+  // Blocked invalid signature shows signature.message and distinct download.message.
+  useStore.setState({
+    updateStatus: makeStatus({
+      download: {
+        state: "error",
+        done: 4 * 1024 * 1024,
+        total: 4 * 1024 * 1024,
+        filename: "Recast-Setup.exe",
+        message: "Update installation was blocked for safety.",
+        signature: {
+          status: "invalid",
+          signed: true,
+          trusted: false,
+          publisher: null,
+          thumbprint: null,
+          message: "The Authenticode signature is invalid or tampered.",
+        },
+      },
+    }),
+  });
+  const invalidHtml = renderWithLiveStore(AboutSection);
+  assert.match(invalidHtml, /role="alert"/);
+  assert.match(invalidHtml, /Signature verification failed/);
+  assert.match(invalidHtml, /The Authenticode signature is invalid or tampered\./);
+  assert.match(invalidHtml, /Update installation was blocked for safety\./);
+});
+
 test("ModelsSection and FilesSection display models_dir when present", () => {
   const priorModels = useStore.getState().modelsState;
   try {

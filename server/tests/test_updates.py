@@ -3,6 +3,7 @@ import hashlib
 import http.server
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import threading
@@ -69,7 +70,71 @@ class FakeClient:
         progress(len(body), len(body), item["name"])
 
 
+TEST_SHA256 = "A1" * 32
+TEST_SHA256_OTHER = "B2" * 32
+TEST_SHA1 = "C3" * 20
+
+
+def signature(status="unsigned", *, thumbprint=None, publisher="Example Publisher", message="test signature"):
+    return {
+        "status": status,
+        "signed": status != "unsigned",
+        "trusted": status == "valid",
+        "publisher": publisher if status == "valid" else None,
+        "thumbprint": thumbprint if status == "valid" else None,
+        "message": message,
+    }
+
+
+def unsigned_signature(_path):
+    return signature()
+
+
+def manager_for_download(folder, signature_verifier):
+    executable = asset("Recast-Setup-v0.4.5.exe", 1, b"setup bytes")
+    part = asset("Recast-Setup-v0.4.5-1.bin", 2, b"setup bytes")
+    client = FakeClient(release(assets=[executable, part]))
+    manager = updates.UpdateManager(
+        Path(folder), "0.4.4", client=client,
+        token_store=MemoryTokenStore("github-read-only-token-value"),
+        signature_verifier=signature_verifier,
+    )
+    manager.update = updates.select_update(client.latest, "0.4.4")
+    return manager
+
+
 class UpdatePolicyTests(unittest.TestCase):
+    def setUp(self):
+        environment = mock.patch.dict(os.environ, {
+            "RECAST_APP_ROOT": "", "RECAST_UPDATE_SIGNER_THUMBPRINT": "",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_wintrust_status_mapping_fails_closed_for_malformed_and_unknown_statuses(self):
+        self.assertEqual(updates._wintrust_status(0, 0), "valid")
+        self.assertEqual(updates._wintrust_status(0x800B0100, 0), "unsigned")
+        self.assertEqual(updates._wintrust_status(0x800B0100, 0x800B0100), "unsigned")
+        self.assertEqual(updates._wintrust_status(0x800B0100, 0x800B0003), "invalid")
+        self.assertEqual(updates._wintrust_status(0x800B0003, 0), "invalid")
+        self.assertEqual(updates._wintrust_status(0x800B0001, 0), "invalid")
+        self.assertEqual(updates._wintrust_status(0x80096010, 0), "invalid")
+        self.assertEqual(updates._wintrust_status(0x8009200D, 0), "invalid")
+        self.assertEqual(updates._wintrust_status(0x800B010C, 0), "revoked")
+        for status_code in (0x800B0109, 0x800B010A, 0x800B0101, 0x800B0114):
+            self.assertEqual(updates._wintrust_status(status_code, 0), "untrusted")
+        self.assertEqual(updates._wintrust_status(0x80070005, 0), "invalid")
+
+    def test_authenticode_verifier_returns_nonapplicable_result_without_windows(self):
+        path = Path("unused.exe")
+        with mock.patch.object(updates.os, "name", "posix"):
+            result = updates.verify_authenticode(path)
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(result["signed"])
+        self.assertFalse(result["trusted"])
+        self.assertIsNone(result["publisher"])
+        self.assertIsNone(result["thumbprint"])
+
     def test_numeric_versions_compare_missing_trailing_zeroes(self):
         self.assertEqual(updates.compare_versions("0.4.5", "0.4.5.0"), 0)
         self.assertGreater(updates.compare_versions("0.4.10", "0.4.9"), 0)
@@ -151,7 +216,8 @@ class UpdatePolicyTests(unittest.TestCase):
         client = FakeClient(release(assets=[setup, setup_part]))
         store = MemoryTokenStore()
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store)
+            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
+                                            signature_verifier=unsigned_signature)
             status = manager.save_token("github-read-only-token-value")
             self.assertTrue(status["configured"])
             self.assertTrue(status["update"]["available"])
@@ -188,7 +254,8 @@ class UpdatePolicyTests(unittest.TestCase):
 
         store = MemoryTokenStore()
         with mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path("unused"), "0.4.4", client=DeniedClient(), token_store=store)
+            manager = updates.UpdateManager(Path("unused"), "0.4.4", client=DeniedClient(), token_store=store,
+                                            signature_verifier=unsigned_signature)
         with self.assertRaisesRegex(updates.UpdateError, "denied"):
             manager.save_token("github-read-only-token-value")
         self.assertIsNone(store.value)
@@ -197,7 +264,8 @@ class UpdatePolicyTests(unittest.TestCase):
         client = mock.Mock()
         store = MemoryTokenStore("github-read-only-token-value")
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "0", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store)
+            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
+                                            signature_verifier=unsigned_signature)
             status = manager.check()
             self.assertEqual(status["install_mode"], "pinokio")
             self.assertFalse(status["can_install_in_app"])
@@ -215,7 +283,8 @@ class UpdatePolicyTests(unittest.TestCase):
         client = FakeClient(release(assets=[setup, setup_part, portable]))
         store = MemoryTokenStore("github-read-only-token-value")
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "1"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store)
+            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
+                                            signature_verifier=unsigned_signature)
             status = manager.check()
             self.assertEqual(status["install_mode"], "portable")
             self.assertFalse(status["can_install_in_app"])
@@ -240,9 +309,12 @@ class UpdatePolicyTests(unittest.TestCase):
 
         store = CountingStore()
         with mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path("unused"), "0.4.4", token_store=store)
+            manager = updates.UpdateManager(Path("unused"), "0.4.4", token_store=store,
+                                            signature_verifier=unsigned_signature)
             for _ in range(5):
-                self.assertTrue(manager.status()["configured"])
+                status = manager.status()
+                self.assertTrue(status["configured"])
+                self.assertIsNone(status["download"]["signature"])
         self.assertEqual(store.loads, 1)
 
     def test_delete_token_cancels_active_download_before_next_asset_or_ready_state(self):
@@ -261,10 +333,12 @@ class UpdatePolicyTests(unittest.TestCase):
         client = BlockingClient(release(assets=[exe, part]))
         store = MemoryTokenStore("github-read-only-token-value")
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store)
+            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
+                                            signature_verifier=unsigned_signature)
             manager.update = updates.select_update(client.latest, "0.4.4")
             manager.start_download()
             self.assertTrue(entered.wait(2))
+            self.assertEqual(manager.status()["download"]["signature"], None)
             manager.delete_token()
             release_event.set()
             manager.thread.join(2)
@@ -292,7 +366,8 @@ class UpdatePolicyTests(unittest.TestCase):
         client = FailingClient(release(assets=[exe, part]))
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
             manager = updates.UpdateManager(Path(folder), "0.4.4", client=client,
-                                            token_store=MemoryTokenStore("github-read-only-token-value"))
+                                            token_store=MemoryTokenStore("github-read-only-token-value"),
+                                            signature_verifier=unsigned_signature)
             manager.update = updates.select_update(client.latest, "0.4.4")
             manager.start_download()
             manager.thread.join(3)
@@ -307,7 +382,8 @@ class UpdatePolicyTests(unittest.TestCase):
         client = FakeClient(release(assets=[setup]))
         store = MemoryTokenStore("github-read-only-token-value")
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store)
+            manager = updates.UpdateManager(Path(folder), "0.4.4", client=client, token_store=store,
+                                            signature_verifier=unsigned_signature)
             client.latest = release(assets=[setup, setup_part])
             manager.update = updates.select_update(client.latest, "0.4.4")
             update_folder = Path(folder, "updates")
@@ -327,7 +403,8 @@ class UpdatePolicyTests(unittest.TestCase):
         part["sha256"] = part["digest"].removeprefix("sha256:")
         store = MemoryTokenStore("github-read-only-token-value")
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
-            manager = updates.UpdateManager(Path(folder), "0.4.4", token_store=store)
+            manager = updates.UpdateManager(Path(folder), "0.4.4", token_store=store,
+                                            signature_verifier=unsigned_signature)
             directory = Path(folder, "updates")
             directory.mkdir()
             exe_path, part_path = directory / exe["name"], directory / part["name"]
@@ -359,6 +436,225 @@ class UpdatePolicyTests(unittest.TestCase):
                     manager.launch_installer()
                     fallback_flags = expected_flags & ~breakaway
                     self.assertEqual(popen.call_args.kwargs["creationflags"], fallback_flags)
+
+    def _finish_download(self, manager):
+        manager.start_download()
+        manager.thread.join(3)
+        self.assertFalse(manager.thread.is_alive(), "download worker did not finish")
+        return manager.status()["download"]
+
+    def test_unsigned_build_accepts_unsigned_update_and_reports_github_hash(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
+            "RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0",
+            "RECAST_APP_ROOT": "", "RECAST_UPDATE_SIGNER_THUMBPRINT": "",
+        }):
+            manager = manager_for_download(folder, unsigned_signature)
+            status = self._finish_download(manager)
+            self.assertEqual(status["state"], "ready")
+            self.assertEqual(status["signature"]["status"], "unsigned")
+            self.assertIn("GitHub SHA-256", status["signature"]["message"])
+
+    def test_unsigned_build_accepts_a_validly_signed_update(self):
+        verifier = lambda _path: signature("valid", thumbprint=TEST_SHA256)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
+            "RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0",
+            "RECAST_APP_ROOT": "", "RECAST_UPDATE_SIGNER_THUMBPRINT": "",
+        }):
+            manager = manager_for_download(folder, verifier)
+            status = self._finish_download(manager)
+            self.assertEqual(status["state"], "ready")
+            self.assertEqual(status["signature"]["status"], "valid")
+            self.assertEqual(status["signature"]["thumbprint"], TEST_SHA256)
+            self.assertEqual(status["signature"]["message"], "Verified signature · Example Publisher")
+
+    def test_unsigned_build_rejects_invalid_revoked_and_untrusted_signatures(self):
+        for rejected_status in ("invalid", "revoked", "untrusted", "error"):
+            with self.subTest(status=rejected_status), tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.dict(os.environ, {
+                        "RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0",
+                        "RECAST_APP_ROOT": "", "RECAST_UPDATE_SIGNER_THUMBPRINT": "",
+                    }):
+                verifier = lambda _path, value=rejected_status: signature(value, message=f"{value} test")
+                manager = manager_for_download(folder, verifier)
+                status = self._finish_download(manager)
+                self.assertEqual(status["state"], "error")
+                self.assertEqual(status["signature"]["status"], rejected_status)
+                self.assertEqual(status["signature"]["message"], f"{rejected_status} test")
+
+    def test_signed_running_installation_pins_update_publisher_and_rejects_unsigned_or_different_signer(self):
+        for update_signature, expected_state, expected_signature in (
+            (signature("valid", thumbprint=TEST_SHA256), "ready", "valid"),
+            (signature(), "error", "unsigned"),
+            (signature("valid", thumbprint=TEST_SHA256_OTHER), "error", "mismatch"),
+        ):
+            with self.subTest(expected_signature=expected_signature), tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.dict(os.environ, {
+                        "RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0",
+                        "RECAST_APP_ROOT": str(Path(folder) / "app"),
+                        "RECAST_UPDATE_SIGNER_THUMBPRINT": "",
+                    }):
+                app_root = Path(folder) / "app"
+                app_root.mkdir()
+                running_exe = app_root / "Recast.exe"
+                running_exe.write_bytes(b"running app")
+
+                def verifier(path):
+                    if Path(path) == running_exe:
+                        return signature("valid", thumbprint=TEST_SHA256)
+                    return dict(update_signature)
+
+                manager = manager_for_download(folder, verifier)
+                status = self._finish_download(manager)
+                self.assertEqual(status["state"], expected_state)
+                self.assertEqual(status["signature"]["status"], expected_signature)
+                if expected_signature == "unsigned":
+                    self.assertIn("requires a signed update", status["message"])
+                if expected_signature == "mismatch":
+                    self.assertIn("different publisher", status["signature"]["message"])
+
+    def test_environment_signer_pins_support_comma_separated_sha1_sha256_rotation(self):
+        pin_list = f"{TEST_SHA256_OTHER.lower()}," + ":".join(TEST_SHA1.lower()[i:i + 4] for i in range(0, 40, 4))
+        verifier = lambda _path: signature("valid", thumbprint=TEST_SHA1)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
+            "RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0",
+            "RECAST_APP_ROOT": "", "RECAST_UPDATE_SIGNER_THUMBPRINT": pin_list,
+        }):
+            manager = manager_for_download(folder, verifier)
+            status = self._finish_download(manager)
+            self.assertEqual(status["state"], "ready")
+            self.assertEqual(status["signature"]["status"], "valid")
+
+    def test_tampered_running_executable_fails_closed(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
+            "RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0",
+            "RECAST_APP_ROOT": str(Path(folder) / "app"),
+            "RECAST_UPDATE_SIGNER_THUMBPRINT": "",
+        }):
+            app_root = Path(folder) / "app"
+            app_root.mkdir()
+            running_exe = app_root / "Recast.exe"
+            running_exe.write_bytes(b"tampered running app")
+
+            def verifier(path):
+                if Path(path) == running_exe:
+                    return signature("invalid", message="running app digest mismatch")
+                return signature("valid", thumbprint=TEST_SHA256)
+
+            manager = manager_for_download(folder, verifier)
+            status = self._finish_download(manager)
+            self.assertEqual(status["state"], "error")
+            self.assertEqual(status["signature"]["status"], "invalid")
+            self.assertIn("installed Recast executable", status["message"])
+
+    def test_unsigned_running_executable_keeps_unsigned_update_mode(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
+            "RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0",
+            "RECAST_APP_ROOT": str(Path(folder) / "app"),
+            "RECAST_UPDATE_SIGNER_THUMBPRINT": "",
+        }):
+            app_root = Path(folder) / "app"
+            app_root.mkdir()
+            running_exe = app_root / "Recast.exe"
+            running_exe.write_bytes(b"unsigned running app")
+
+            def verifier(path):
+                if Path(path) == running_exe:
+                    return signature()
+                return signature()
+
+            manager = manager_for_download(folder, verifier)
+            status = self._finish_download(manager)
+            self.assertEqual(status["state"], "ready")
+            self.assertEqual(status["signature"]["status"], "unsigned")
+
+    def test_launch_reverifies_signature_outside_lock_and_rejects_post_download_tampering(self):
+        calls = []
+        manager_holder = {}
+
+        def changing_verifier(_path):
+            manager = manager_holder["manager"]
+            acquired = manager.lock.acquire(blocking=False)
+            self.assertTrue(acquired, "signature verification ran while UpdateManager.lock was held")
+            if acquired:
+                manager.lock.release()
+            calls.append("verify")
+            if len(calls) == 1:
+                return signature("valid", thumbprint=TEST_SHA256)
+            return signature("invalid", message="signature changed after download")
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {
+            "RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0",
+            "RECAST_APP_ROOT": "", "RECAST_UPDATE_SIGNER_THUMBPRINT": "",
+        }):
+            manager = manager_for_download(folder, changing_verifier)
+            manager_holder["manager"] = manager
+            manager._download_worker(manager.update, "github-read-only-token-value", threading.Event())
+            downloaded = manager.status()["download"]
+            self.assertEqual(downloaded["state"], "ready")
+            self.assertEqual(downloaded["signature"]["status"], "valid")
+            with mock.patch.object(updates.os, "name", "nt"), mock.patch.object(updates.subprocess, "Popen") as popen:
+                with self.assertRaisesRegex(updates.UpdateError, "signature changed"):
+                    manager.launch_installer()
+                popen.assert_not_called()
+            final = manager.status()["download"]
+            self.assertEqual(final["state"], "error")
+            self.assertEqual(final["signature"]["status"], "invalid")
+            self.assertEqual(len(calls), 2)
+
+
+@unittest.skipUnless(os.name == "nt", "WinVerifyTrust is only available on Windows")
+class AuthenticodeWindowsIntegrationTests(unittest.TestCase):
+    @staticmethod
+    def _pe_certificate_entry(image):
+        pe_offset = struct.unpack_from("<I", image, 0x3C)[0]
+        if image[pe_offset:pe_offset + 4] != b"PE\0\0":
+            raise AssertionError("input is not a PE executable")
+        optional_offset = pe_offset + 24
+        magic = struct.unpack_from("<H", image, optional_offset)[0]
+        directories_offset = 96 if magic == 0x10B else 112 if magic == 0x20B else None
+        if directories_offset is None:
+            raise AssertionError("input has an unsupported PE optional header")
+        return optional_offset + directories_offset + 4 * 8
+
+    def test_real_signed_binary_unsigned_copy_and_tampered_copy(self):
+        system_root = Path(os.environ["SystemRoot"])
+        signed_binary = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+        if not signed_binary.is_file():
+            signed_binary = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+        if not signed_binary.is_file():
+            self.skipTest("No embedded Microsoft Authenticode-signed Windows executable was found for this integration test")
+        signed = updates.verify_authenticode(signed_binary)
+        self.assertEqual(signed["status"], "valid", signed)
+        self.assertTrue(signed["signed"])
+        self.assertTrue(signed["trusted"])
+        self.assertIn("Microsoft", signed["publisher"] or "")
+        self.assertRegex(signed["thumbprint"] or "", r"^[0-9A-F]{64}$")
+
+        original = bytearray(signed_binary.read_bytes())
+        certificate_entry = self._pe_certificate_entry(original)
+        certificate_offset, certificate_size = struct.unpack_from("<II", original, certificate_entry)
+        self.assertGreater(certificate_offset, 0)
+        self.assertGreater(certificate_size, 0)
+        with tempfile.TemporaryDirectory() as folder:
+            unsigned_path = Path(folder) / "Fresh-Unsigned.exe"
+            unsigned_image = bytearray(original)
+            struct.pack_into("<II", unsigned_image, certificate_entry, 0, 0)
+            unsigned_path.write_bytes(unsigned_image)
+            self.assertFalse(updates._pe_has_embedded_signature(unsigned_path))
+            unsigned = updates.verify_authenticode(unsigned_path)
+            self.assertEqual(unsigned["status"], "unsigned", unsigned)
+            self.assertFalse(unsigned["signed"])
+            self.assertFalse(unsigned["trusted"])
+
+            tampered_path = Path(folder) / "Tampered.exe"
+            tampered_image = bytearray(original)
+            changed_offset = certificate_offset - 1
+            tampered_image[changed_offset] ^= 0x01
+            tampered_path.write_bytes(tampered_image)
+            tampered = updates.verify_authenticode(tampered_path)
+            self.assertEqual(tampered["status"], "invalid", tampered)
+            self.assertTrue(tampered["signed"])
+            self.assertFalse(tampered["trusted"])
 
 
 class LocalReleaseHandler(http.server.BaseHTTPRequestHandler):
@@ -402,7 +698,8 @@ class UpdateHttpIntegrationTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}), \
                     mock.patch.object(updates, "API_ROOT", base), \
                     mock.patch.object(updates, "LATEST_RELEASE_URL", f"{base}/releases/latest"):
-                manager = updates.UpdateManager(Path(folder), "0.4.4", token_store=MemoryTokenStore("github-read-only-token-value"))
+                manager = updates.UpdateManager(Path(folder), "0.4.4", token_store=MemoryTokenStore("github-read-only-token-value"),
+                                                signature_verifier=unsigned_signature)
                 checked = manager.check()
                 self.assertEqual(checked["update"]["method"], "patch")
                 self.assertEqual([item["name"] for item in checked["update"]["assets"]],

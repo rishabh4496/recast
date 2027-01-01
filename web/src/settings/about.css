@@ -44,6 +44,47 @@
   accent-color: var(--accent);
 }
 
+.update-signature {
+  margin-top: 2px;
+}
+
+.update-signature-valid {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: color-mix(in srgb, var(--ok) 8%, var(--raise));
+  color: var(--ink);
+}
+
+.update-signature-valid > span:first-child {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.update-signature-unsigned {
+  border-color: color-mix(in srgb, var(--line) 85%, transparent);
+}
+
+.update-signature-blocked {
+  align-items: flex-start;
+}
+
+.update-signature-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.update-signature-copy p {
+  margin: 0;
+}
+
+.set-about .update-signature-blocked p {
+  color: var(--ink);
+}
+
+.set-about .update-signature-copy p.set-hint {
+  color: var(--ink-2);
+}
+
 @media (max-width: 680px) {
   .update-token-row {
     align-items: stretch;

@@ -241,12 +241,31 @@ export type BackupResult = { parts: Partial<Record<BackupPart, BackupOutcome>>; 
 export type Commit = { hash: string; date: string; title: string };
 export type About = { version: string; commit: Commit | null; python: string; torch: string | null; onnxruntime: string | null; provider: string | null };
 export type InstallMode = "standalone" | "portable" | "pinokio";
+export type UpdateSignatureStatus =
+  | "valid"
+  | "unsigned"
+  | "invalid"
+  | "untrusted"
+  | "revoked"
+  | "mismatch"
+  | "error";
+
+export interface UpdateSignature {
+  status: UpdateSignatureStatus;
+  signed: boolean;
+  trusted: boolean;
+  publisher: string | null;
+  thumbprint: string | null;
+  message: string;
+}
+
 export type UpdateDownload = {
   state: "idle" | "downloading" | "ready" | "error";
   done: number;
   total: number;
   filename: string | null;
   message: string | null;
+  signature?: UpdateSignature | null;
 };
 export type UpdateOffer = {
   available?: boolean;

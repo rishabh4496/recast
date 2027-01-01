@@ -7,7 +7,12 @@ param(
     [string]$AndroidVersionName = "",
     [string]$IsccPath = "",
     [string]$SevenZipPath = "",
-    [switch]$IncludeOfflineModels
+    [switch]$IncludeOfflineModels,
+    [string]$CertThumbprint = "",
+    [string]$PfxPath = "",
+    [string]$SignCommand = "",
+    [string]$TimestampUrl = "",
+    [switch]$RequireSigning
 )
 
 Set-StrictMode -Version Latest
@@ -25,6 +30,56 @@ $maxReleaseBytes = [long]2000000000
 $localAppData = [Environment]::GetFolderPath("LocalApplicationData")
 $programFiles = [Environment]::GetFolderPath("ProgramFiles")
 $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+$CertThumbprint = if ($CertThumbprint) { $CertThumbprint } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_THUMBPRINT") }
+$PfxPath = if ($PfxPath) { $PfxPath } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_PFX") }
+$SignCommand = if ($SignCommand) { $SignCommand } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_COMMAND") }
+$TimestampUrl = if ($TimestampUrl) { $TimestampUrl } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_TIMESTAMP_URL") }
+$signingModeCount = @(@($CertThumbprint, $PfxPath, $SignCommand) | Where-Object { $_ }).Count
+if ($signingModeCount -gt 1) { throw "Configure exactly one signing mode: certificate thumbprint, PFX, or sign command." }
+$signingConfigured = $signingModeCount -eq 1
+if ($RequireSigning -and -not $signingConfigured) {
+    throw "Signing is required, but no signing credentials were provided. Use -CertThumbprint, -PfxPath, -SignCommand, or RECAST_SIGN_* environment variables."
+}
+$SignScript = Join-Path $PSScriptRoot "sign_binary.ps1"
+if ($signingConfigured -and -not (Test-Path -LiteralPath $SignScript -PathType Leaf)) {
+    throw "The reusable signing script was not found: $SignScript"
+}
+
+function Invoke-WithSigningEnvironment([scriptblock]$Action) {
+    $names = @("RECAST_SIGN_THUMBPRINT", "RECAST_SIGN_PFX", "RECAST_SIGN_COMMAND", "RECAST_SIGN_TIMESTAMP_URL")
+    $oldValues = @{}
+    foreach ($name in $names) { $oldValues[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
+    try {
+        [Environment]::SetEnvironmentVariable("RECAST_SIGN_THUMBPRINT", $CertThumbprint, "Process")
+        [Environment]::SetEnvironmentVariable("RECAST_SIGN_PFX", $PfxPath, "Process")
+        [Environment]::SetEnvironmentVariable("RECAST_SIGN_COMMAND", $SignCommand, "Process")
+        [Environment]::SetEnvironmentVariable("RECAST_SIGN_TIMESTAMP_URL", $TimestampUrl, "Process")
+        & $Action
+    } finally {
+        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $oldValues[$name], "Process") }
+    }
+}
+
+function Invoke-SignBinary([string]$FilePath) {
+    Invoke-WithSigningEnvironment {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $SignScript -Path $FilePath
+        if ($LASTEXITCODE -ne 0) { throw "sign_binary.ps1 failed with exit code $LASTEXITCODE for $FilePath." }
+    }
+}
+
+function Get-ArtifactSignature([string]$FilePath) {
+    $result = Get-AuthenticodeSignature -LiteralPath $FilePath
+    $status = [string]$result.Status
+    $signed = $null -ne $result.SignerCertificate -and $status -ne "NotSigned" -and $status -ne "HashMismatch"
+    if ($signingConfigured -and -not $signed) { throw "Expected a signature on $FilePath, but Authenticode status was $status." }
+    if ($signingConfigured -and $status -ne "Valid") { throw "The signature on $FilePath is not trusted (status: $status)." }
+    return [ordered]@{
+        signed = [bool]$signed
+        status = $status
+        publisher = if ($result.SignerCertificate) { $result.SignerCertificate.Subject } else { $null }
+        thumbprint = if ($result.SignerCertificate) { $result.SignerCertificate.Thumbprint } else { $null }
+    }
+}
 
 if (-not $AndroidVersionName) {
     $androidGradlePath = Join-Path $RepoRoot "android\app\build.gradle.kts"
@@ -101,32 +156,38 @@ if (Test-Path -LiteralPath $leftoverCoreSourceDir) {
 }
 
 $InstallerSourceDir = $SourceDir
-if (-not $IncludeOfflineModels) {
+if (-not $IncludeOfflineModels -or $signingConfigured) {
     New-Item -ItemType Directory -Force -Path $CoreInstallerSourceDir | Out-Null
     foreach ($file in Get-ChildItem -LiteralPath $SourceDir -File -Recurse -Force) {
         $relative = Get-RelativePath $SourceDir $file.FullName
-        if ($relative -match '^app[\\/]models([\\/]|$)') { continue }
+        if (-not $IncludeOfflineModels -and $relative -match '^app[\\/]models([\\/]|$)') { continue }
         if ($relative -match '(^|[\\/])__pycache__([\\/]|$)' -or $relative -match '[.]pyc$') { continue }
         $destination = Join-Path $CoreInstallerSourceDir $relative
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-        try {
-            New-Item -ItemType HardLink -Path $destination -Target $file.FullName -ErrorAction Stop | Out-Null
-        } catch {
+        if ($signingConfigured -and $relative -ieq "Recast.exe") {
             Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
+        } else {
+            try {
+                New-Item -ItemType HardLink -Path $destination -Target $file.FullName -ErrorAction Stop | Out-Null
+            } catch {
+                Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
+            }
         }
     }
     $InstallerSourceDir = $CoreInstallerSourceDir
-    $modelDirectory = Join-Path $InstallerSourceDir "app\models"
-    if (Test-Path -LiteralPath $modelDirectory) {
-        $includedModelFiles = @(Get-ChildItem -LiteralPath $modelDirectory -File -Recurse -Force)
-        if ($includedModelFiles.Count -gt 0) {
-            throw "Compact installer source unexpectedly contains $($includedModelFiles.Count) model files."
+    if (-not $IncludeOfflineModels) {
+        $modelDirectory = Join-Path $InstallerSourceDir "app\models"
+        if (Test-Path -LiteralPath $modelDirectory) {
+            $includedModelFiles = @(Get-ChildItem -LiteralPath $modelDirectory -File -Recurse -Force)
+            if ($includedModelFiles.Count -gt 0) {
+                throw "Compact installer source unexpectedly contains $($includedModelFiles.Count) model files."
+            }
         }
-    }
-    $cacheDirectories = @(Get-ChildItem -LiteralPath $InstallerSourceDir -Directory -Recurse -Force -Filter "__pycache__")
-    $bytecodeFiles = @(Get-ChildItem -LiteralPath $InstallerSourceDir -File -Recurse -Force -Filter "*.pyc")
-    if ($cacheDirectories.Count -gt 0 -or $bytecodeFiles.Count -gt 0) {
-        throw "Compact installer source contains Python bytecode ($($cacheDirectories.Count) cache folders, $($bytecodeFiles.Count) files)."
+        $cacheDirectories = @(Get-ChildItem -LiteralPath $InstallerSourceDir -Directory -Recurse -Force -Filter "__pycache__")
+        $bytecodeFiles = @(Get-ChildItem -LiteralPath $InstallerSourceDir -File -Recurse -Force -Filter "*.pyc")
+        if ($cacheDirectories.Count -gt 0 -or $bytecodeFiles.Count -gt 0) {
+            throw "Compact installer source contains Python bytecode ($($cacheDirectories.Count) cache folders, $($bytecodeFiles.Count) files)."
+        }
     }
 }
 
@@ -154,9 +215,36 @@ $isccArgs = @(
     "/DIncludeOfflineModels=$(if ($IncludeOfflineModels) { 'yes' } else { 'no' })",
     $InstallerScript
 )
-& $IsccPath @isccArgs
-if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
-if (-not $IncludeOfflineModels) {
+if ($signingConfigured) {
+    $stagedExecutable = Join-Path $InstallerSourceDir "Recast.exe"
+    if (-not (Test-Path -LiteralPath $stagedExecutable -PathType Leaf)) { throw "The installer source is missing Recast.exe: $stagedExecutable" }
+    Invoke-SignBinary $stagedExecutable
+    $sourceExecutable = Join-Path $SourceDir "Recast.exe"
+    $signedSourceTemporary = Join-Path $SourceDir ("Recast.exe.signed-" + [guid]::NewGuid().ToString("N") + ".tmp")
+    try {
+        Copy-Item -LiteralPath $stagedExecutable -Destination $signedSourceTemporary -Force
+        $null = Get-ArtifactSignature $signedSourceTemporary
+        # Publish the fully verified signature to the portable source atomically.
+        [IO.File]::Replace($signedSourceTemporary, $sourceExecutable, $null)
+    } finally {
+        if (Test-Path -LiteralPath $signedSourceTemporary) { Remove-Item -LiteralPath $signedSourceTemporary -Force }
+    }
+    $isccArgs += @(
+        "/DSignedBuild=yes",
+        "/SRecastSign=powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$SignScript`" -Path `$f"
+    )
+}
+if ($signingConfigured) {
+    Invoke-WithSigningEnvironment {
+        & $IsccPath @isccArgs
+        if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
+    }
+} else {
+    & $IsccPath @isccArgs
+    if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
+}
+$appExecutableSignature = Get-ArtifactSignature (Join-Path $InstallerSourceDir "Recast.exe")
+if ($InstallerSourceDir -ne $SourceDir) {
     Remove-Item -LiteralPath $CoreSourceWorkspace -Recurse -Force
 }
 
@@ -205,13 +293,19 @@ $manifest = [ordered]@{
     version = $MyAppVersion
     platform = "win64"
     github_release_max_bytes = $maxReleaseBytes
+    app_executable = [ordered]@{
+        name = "Recast.exe"
+        signature = $appExecutableSignature
+    }
     assets = @(
         foreach ($file in $releaseFiles) {
-            [ordered]@{
+            $asset = [ordered]@{
                 name = $file.Name
                 size_bytes = $file.Length
                 sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             }
+            if ($file.Extension -ieq ".exe") { $asset.signature = Get-ArtifactSignature $file.FullName }
+            $asset
         }
     )
 }

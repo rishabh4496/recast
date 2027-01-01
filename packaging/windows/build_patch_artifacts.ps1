@@ -6,7 +6,12 @@ param(
     [Parameter(Mandatory = $true)][string]$TargetVersion,
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$OutputDir = "",
-    [string]$IsccPath = ""
+    [string]$IsccPath = "",
+    [string]$CertThumbprint = "",
+    [string]$PfxPath = "",
+    [string]$SignCommand = "",
+    [string]$TimestampUrl = "",
+    [switch]$RequireSigning
 )
 
 Set-StrictMode -Version Latest
@@ -19,6 +24,42 @@ $OutputDir = [IO.Path]::GetFullPath($OutputDir)
 $BaseRoot = Join-Path $BaseStageDir "Recast"
 $TargetRoot = Join-Path $TargetStageDir "Recast"
 $PatchRoot = Join-Path $OutputDir "patch-stage\Recast"
+$CertThumbprint = if ($CertThumbprint) { $CertThumbprint } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_THUMBPRINT") }
+$PfxPath = if ($PfxPath) { $PfxPath } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_PFX") }
+$SignCommand = if ($SignCommand) { $SignCommand } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_COMMAND") }
+$TimestampUrl = if ($TimestampUrl) { $TimestampUrl } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_TIMESTAMP_URL") }
+$signingModeCount = @(@($CertThumbprint, $PfxPath, $SignCommand) | Where-Object { $_ }).Count
+if ($signingModeCount -gt 1) { throw "Configure exactly one signing mode: certificate thumbprint, PFX, or sign command." }
+$signingConfigured = $signingModeCount -eq 1
+if ($RequireSigning -and -not $signingConfigured) {
+    throw "Signing is required, but no signing credentials were provided. Use -CertThumbprint, -PfxPath, -SignCommand, or RECAST_SIGN_* environment variables."
+}
+$SignScript = Join-Path $PSScriptRoot "sign_binary.ps1"
+if ($signingConfigured -and -not (Test-Path -LiteralPath $SignScript -PathType Leaf)) {
+    throw "The reusable signing script was not found: $SignScript"
+}
+
+function Invoke-WithSigningEnvironment([scriptblock]$Action) {
+    $names = @("RECAST_SIGN_THUMBPRINT", "RECAST_SIGN_PFX", "RECAST_SIGN_COMMAND", "RECAST_SIGN_TIMESTAMP_URL")
+    $oldValues = @{}
+    foreach ($name in $names) { $oldValues[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
+    try {
+        [Environment]::SetEnvironmentVariable("RECAST_SIGN_THUMBPRINT", $CertThumbprint, "Process")
+        [Environment]::SetEnvironmentVariable("RECAST_SIGN_PFX", $PfxPath, "Process")
+        [Environment]::SetEnvironmentVariable("RECAST_SIGN_COMMAND", $SignCommand, "Process")
+        [Environment]::SetEnvironmentVariable("RECAST_SIGN_TIMESTAMP_URL", $TimestampUrl, "Process")
+        & $Action
+    } finally {
+        foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $oldValues[$name], "Process") }
+    }
+}
+
+function Invoke-SignBinary([string]$FilePath) {
+    Invoke-WithSigningEnvironment {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $SignScript -Path $FilePath
+        if ($LASTEXITCODE -ne 0) { throw "sign_binary.ps1 failed with exit code $LASTEXITCODE for $FilePath." }
+    }
+}
 
 function Get-RelativePath([string]$Root, [string]$Path) {
     $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
@@ -50,6 +91,10 @@ if (-not $IsccPath) {
 }
 if (-not $IsccPath -or -not (Test-Path -LiteralPath $IsccPath -PathType Leaf)) {
     throw "ISCC.exe was not found."
+}
+
+if ($signingConfigured) {
+    Invoke-SignBinary (Join-Path $TargetRoot "Recast.exe")
 }
 
 if (Test-Path -LiteralPath (Join-Path $OutputDir "patch-stage")) {
@@ -125,8 +170,19 @@ $args = @(
     "/FRecast-Patch-v$TargetVersion-from-v$BaseVersion",
     $installerScript
 )
-& $IsccPath @args
-if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
+if ($signingConfigured) {
+    $args += @(
+        "/DSignedBuild=yes",
+        "/SRecastSign=powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$SignScript`" -Path `$f"
+    )
+    Invoke-WithSigningEnvironment {
+        & $IsccPath @args
+        if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
+    }
+} else {
+    & $IsccPath @args
+    if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
+}
 $patchExe = Join-Path $OutputDir "Recast-Patch-v$TargetVersion-from-v$BaseVersion.exe"
 if (-not (Test-Path -LiteralPath $patchExe -PathType Leaf)) { throw "The patch installer was not created: $patchExe" }
 Write-Host "Built exact-base patch $patchExe with $($changed.Count) changed files."

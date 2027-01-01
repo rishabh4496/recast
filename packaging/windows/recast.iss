@@ -16,6 +16,9 @@
 #ifndef PatchFromVersion
   #define PatchFromVersion ""
 #endif
+#ifndef SignedBuild
+  #define SignedBuild "no"
+#endif
 
 [Setup]
 AppId={{B4F43AE6-7FD5-4F59-8CA8-1D91DFF19B7E}
@@ -39,6 +42,10 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 DisableProgramGroupPage=yes
+#if SignedBuild == "yes"
+SignTool=RecastSign
+SignedUninstaller=yes
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
@@ -152,7 +159,7 @@ end;
 
 function DefaultModelDir: String;
 var
-  ConfigPath, ConfigValue: String;
+  AppDir, ConfigPath, ConfigValue: String;
   ConfigLines: TArrayOfString;
 begin
   ConfigPath := ExpandConstant('{localappdata}\Recast\data\models.path');
@@ -166,8 +173,12 @@ begin
     end;
   end;
 
+  AppDir := Trim(WizardDirValue);
+  if AppDir = '' then
+    AppDir := ExpandConstant('{localappdata}\Programs\Recast');
+
   // Compatibility with early standalone builds that kept this preference beside the app.
-  ConfigPath := ExpandConstant('{app}\models.path');
+  ConfigPath := AddBackslash(AppDir) + 'models.path';
   if FileExists(ConfigPath) and LoadStringsFromFile(ConfigPath, ConfigLines) then begin
     if GetArrayLength(ConfigLines) > 0 then begin
       ConfigValue := Trim(ConfigLines[0]);
@@ -179,8 +190,8 @@ begin
   end;
 
   // Keep weights from older releases where they were stored inside the app.
-  if DirectoryContainsFiles(ExpandConstant('{app}\app\models')) then begin
-    Result := ExpandConstant('{app}\app\models');
+  if DirectoryContainsFiles(AddBackslash(AppDir) + 'app\models') then begin
+    Result := AddBackslash(AppDir) + 'app\models';
     exit;
   end;
   Result := ExpandConstant('{localappdata}\Recast\data\models');

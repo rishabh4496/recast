@@ -356,6 +356,11 @@ where
     set_env(&mut environment, "NO_ALBUMENTATIONS_UPDATE", "1");
     set_env(&mut environment, "HF_HUB_OFFLINE", "1");
     set_env(&mut environment, "TRANSFORMERS_OFFLINE", "1");
+    set_env(
+        &mut environment,
+        "RECAST_APP_ROOT",
+        paths.install_root.as_os_str(),
+    );
     if let Ok(picks) = read_initial_model_picks(&paths.data_dir) {
         set_env(
             &mut environment,
@@ -1452,6 +1457,25 @@ mod tests {
         assert!(value("PATH")
             .unwrap()
             .starts_with(&root.path().join("bin").to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn child_environment_sets_app_root_and_overrides_inherited_value() {
+        let root = tempdir().expect("install root");
+        let local = tempdir().expect("local app data");
+        let paths = test_runtime_paths(root.path(), local.path(), true);
+        let environment = build_child_environment(
+            &paths,
+            [(
+                OsString::from("RECAST_APP_ROOT"),
+                OsString::from("C:\\inherited\\wrong-root"),
+            )],
+        );
+
+        assert_eq!(
+            environment.get(OsStr::new("RECAST_APP_ROOT")),
+            Some(&paths.install_root.as_os_str().to_os_string())
+        );
     }
 
     #[test]

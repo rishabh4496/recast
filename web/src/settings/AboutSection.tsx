@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api } from "../api/client";
-import type { About } from "../api/types";
+import type { About, UpdateSignatureStatus } from "../api/types";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
 import { canInstallInApp, effectiveInstallMode, formatUpdateSummary } from "../updates/helpers";
 import { commitTime, errorText, formatBytes } from "./format";
 import "./about.css";
+
+const BLOCKED_SIGNATURE_STATUSES = new Set<UpdateSignatureStatus>([
+  "invalid",
+  "untrusted",
+  "revoked",
+  "mismatch",
+  "error",
+]);
 
 function providerWord(provider: string | null): string {
   if (!provider) return "Not reported yet";
@@ -196,7 +204,45 @@ export function AboutSection() {
                             <progress max={Math.max(1, updates.download.total)} value={updates.download.done} />
                           </div>
                         )}
-                        {updates.download.state === "error" && <p className="set-error" role="alert"><span aria-hidden>⚠️</span> <span>{updates.download.message}</span></p>}
+                        {updates.download.state === "ready" && updates.download.signature?.status === "valid" && (
+                          <p
+                            className="set-note update-signature update-signature-valid"
+                            role="status"
+                            title={updates.download.signature.thumbprint ? `Certificate SHA-256 fingerprint: ${updates.download.signature.thumbprint}` : undefined}
+                          >
+                            <span aria-hidden>✓</span>
+                            <span>Verified signature · {updates.download.signature.publisher || "Trusted publisher"}</span>
+                          </p>
+                        )}
+                        {updates.download.state === "ready" && updates.download.signature?.status === "unsigned" && (
+                          <div className="set-note update-signature update-signature-unsigned" role="status">
+                            <span aria-hidden>ℹ️</span>
+                            <div className="update-signature-copy">
+                              <p>Verified by GitHub SHA-256 (unsigned build)</p>
+                              <p className="set-hint">Windows SmartScreen may ask you to confirm running an unsigned installer.</p>
+                            </div>
+                          </div>
+                        )}
+                        {updates.download.state === "error" && (() => {
+                          const sig = updates.download.signature;
+                          if (sig && BLOCKED_SIGNATURE_STATUSES.has(sig.status)) {
+                            const primary = sig.message || updates.download.message || "The downloaded update could not be verified.";
+                            const detail = updates.download.message && updates.download.message !== primary
+                              ? updates.download.message
+                              : null;
+                            return (
+                              <div className="set-error update-signature update-signature-blocked" role="alert">
+                                <span aria-hidden>⚠️</span>
+                                <div className="update-signature-copy">
+                                  <p><strong>Signature verification failed</strong></p>
+                                  <p>{primary}</p>
+                                  {detail && <p className="set-hint">{detail}</p>}
+                                </div>
+                              </div>
+                            );
+                          }
+                          return <p className="set-error" role="alert"><span aria-hidden>⚠️</span> <span>{updates.download.message}</span></p>;
+                        })()}
                         <div className="update-actions">
                           {updates.download.state === "ready" ? (
                             <Button look="solid" disabled={updateBusy} onClick={() => void installUpdate()}>Install verified update</Button>
