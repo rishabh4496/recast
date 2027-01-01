@@ -3,7 +3,7 @@ param(
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$StageDir = "",
     [string]$OutputDir = "",
-    [string]$MyAppVersion = "0.4.5",
+    [string]$MyAppVersion = "0.4.6",
     [string]$AndroidVersionName = "",
     [string]$IsccPath = "",
     [string]$SevenZipPath = "",

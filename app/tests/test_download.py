@@ -1,6 +1,7 @@
 """An interrupted model download must never look like a finished one."""
 import hashlib
 import http.server
+import json
 import os
 import sys
 import tempfile
@@ -78,6 +79,43 @@ class DownloadTest(unittest.TestCase):
             Path(self.dir.name, file).write_bytes(b"broken")     # a damaged one is fetched again
             fetch()
         self.assertEqual(Path(self.dir.name, file).read_bytes(), BODY)
+
+    def test_every_model_download_url_has_a_valid_pinned_sha256(self):
+        missing = sorted(set(model_files.URLS) - set(model_files.SHA256))
+        malformed = sorted(
+            file for file in model_files.URLS
+            if file in model_files.SHA256
+            and (len(model_files.SHA256[file]) != 64
+                 or any(character not in "0123456789abcdef" for character in model_files.SHA256[file]))
+        )
+        self.assertEqual(missing, [], f"model downloads without SHA-256 pins: {missing}")
+        self.assertEqual(malformed, [], f"model files with malformed SHA-256 pins: {malformed}")
+
+    def test_bootstrapper_manifest_matches_the_app_model_sources_and_checksums(self):
+        root = Path(__file__).resolve().parents[2]
+        manifest_path = root / "packaging" / "bootstrapper" / "model-assets.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assets = {asset["path"]: asset for asset in manifest["assets"]}
+
+        expected_paths = {
+            ("CLIP/ViT-B-16.pt" if file == "ViT-B-16.pt" else file)
+            for file in model_files.URLS
+        } | {"transnetv2.onnx"}
+        self.assertEqual(set(assets), expected_paths)
+        for file, url in model_files.URLS.items():
+            path = "CLIP/ViT-B-16.pt" if file == "ViT-B-16.pt" else file
+            self.assertEqual(assets[path]["url"], url, path)
+            self.assertEqual(assets[path]["sha256"], model_files.SHA256[file], path)
+            self.assertGreater(assets[path]["bytes"], 0, path)
+
+        from roop import shots
+        self.assertEqual(assets["transnetv2.onnx"]["url"], shots.URL)
+        self.assertEqual(assets["transnetv2.onnx"]["sha256"], shots.SHA256)
+        for file in manifest["recommended"]:
+            self.assertIn(file, assets)
+        for picks in manifest["optional"].values():
+            for file in picks:
+                self.assertIn(file, assets)
 
     def test_two_threads_share_one_download(self):
         errors = []

@@ -1,0 +1,181 @@
+{
+  "schemaVersion": 1,
+  "recommended": [
+    "buffalo_l.zip",
+    "hrffa.onnx",
+    "scrfd_34g_gnkps.onnx",
+    "hyperswap_1a_256.onnx",
+    "hyperswap_1b_256.onnx",
+    "hyperswap_1c_256.onnx",
+    "GPEN-BFR-256.onnx",
+    "GPEN-BFR-1024.onnx",
+    "xseg.onnx",
+    "xseg_2.onnx",
+    "transnetv2.onnx"
+  ],
+  "optional": {
+    "swappers/inswapper": ["inswapper_128.onnx"],
+    "swappers/alphaface": ["alphaface_256.onnx"],
+    "swappers/hyperswap": ["hyperswap_1a_256.onnx"],
+    "enhancers/gpen": ["GPEN-BFR-512.onnx"],
+    "enhancers/gfpgan": ["GFPGANv1.4.onnx"],
+    "enhancers/codeformer": ["CodeFormer/CodeFormerv0.1.onnx"],
+    "enhancers/restoreformer": ["restoreformer_plus_plus.onnx"],
+    "enhancers/dmdnet": ["DMDNet.pth"],
+    "masks/clip": ["CLIP/rd64-uni-refined.pth", "CLIP/ViT-B-16.pt"]
+  },
+  "postInstall": [
+    {
+      "path": "buffalo_l/1k3d68.onnx",
+      "bytes": 143607619,
+      "sha256": "df5c06b8a0c12e422b2ed8947b8869faa4105387f199c477af038aa01f9a45cc"
+    },
+    {
+      "path": "buffalo_l/2d106det.onnx",
+      "bytes": 5030888,
+      "sha256": "f001b856447c413801ef5c42091ed0cd516fcd21f2d6b79635b1e733a7109dbf"
+    },
+    {
+      "path": "buffalo_l/det_10g.onnx",
+      "bytes": 16923827,
+      "sha256": "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91"
+    },
+    {
+      "path": "buffalo_l/genderage.onnx",
+      "bytes": 1322532,
+      "sha256": "4fde69b1c810857b88c64a335084f1c3fe8f01246c9a191b48c7bb756d6652fb"
+    },
+    {
+      "path": "buffalo_l/w600k_r50.onnx",
+      "bytes": 174383860,
+      "sha256": "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43"
+    },
+    {
+      "path": "hyperswap_zero_256.onnx",
+      "bytes": 402742682,
+      "sha256": "844a4a44d084d35fe0ee57158b698c5168cd87f4dff1e299d13da73b0391f1c3"
+    }
+  ],
+  "assets": [
+    {
+      "path": "buffalo_l.zip",
+      "url": "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip",
+      "bytes": 288621354,
+      "sha256": "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f"
+    },
+    {
+      "path": "hrffa.onnx",
+      "url": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.9.0/hrffa.onnx",
+      "bytes": 35786177,
+      "sha256": "a81fa38e0faeea8bfc623728d730cd26ce6f3381eb59bf2261e8121f0e936f16"
+    },
+    {
+      "path": "scrfd_34g_gnkps.onnx",
+      "url": "https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/3d9a1b3bc9f8a50635817929118fb9184f5bc30b/34g_gnkps.onnx",
+      "bytes": 39424525,
+      "sha256": "aa19f0e7f4d120d4cf990086639ab74a0136adceaebd232e0dc4745e0cfd4257"
+    },
+    {
+      "path": "hyperswap_1a_256.onnx",
+      "url": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/hyperswap_1a_256.onnx",
+      "bytes": 402742682,
+      "sha256": "c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add"
+    },
+    {
+      "path": "hyperswap_1b_256.onnx",
+      "url": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/hyperswap_1b_256.onnx",
+      "bytes": 402742682,
+      "sha256": "5124031789c42f71b9558fb71954ef7aedb6da7ed9fac79293e23c61a792a73e"
+    },
+    {
+      "path": "hyperswap_1c_256.onnx",
+      "url": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.3.0/hyperswap_1c_256.onnx",
+      "bytes": 402742682,
+      "sha256": "5528c2d76fe9986c99d829278987ef9f3a630cb606db7628d02b57b330f406a5"
+    },
+    {
+      "path": "GPEN-BFR-256.onnx",
+      "url": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gpen_bfr_256.onnx",
+      "bytes": 75792988,
+      "sha256": "bad8bf0426873828df2dbf4e3b3d9ababba9da7965b8b72426569486f7ae5c25"
+    },
+    {
+      "path": "GPEN-BFR-1024.onnx",
+      "url": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gpen_bfr_1024.onnx",
+      "bytes": 285203703,
+      "sha256": "bcd31aa52110a2005efc96abbab4546d57e42482648f08715b552423d96b381b"
+    },
+    {
+      "path": "GPEN-BFR-512.onnx",
+      "url": "https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/GPEN-BFR-512.onnx",
+      "bytes": 284250449,
+      "sha256": "0960f836488735444d508b588e44fb5dfd19c68fde9163ad7878aa24d1d5115e"
+    },
+    {
+      "path": "GFPGANv1.4.onnx",
+      "url": "https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/GFPGANv1.4.onnx",
+      "bytes": 340256688,
+      "sha256": "5060d6c8d84851bbb8da630bea59b56414b49923a2b9304fb08f72d4c98f0aeb"
+    },
+    {
+      "path": "CodeFormer/CodeFormerv0.1.onnx",
+      "url": "https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/CodeFormerv0.1.onnx",
+      "bytes": 376821951,
+      "sha256": "9aa48fc4b21224d85784c9a58885201284ec8e590b988126db2c07495b421d36"
+    },
+    {
+      "path": "restoreformer_plus_plus.onnx",
+      "url": "https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/restoreformer_plus_plus.onnx",
+      "bytes": 294264812,
+      "sha256": "f4db5a89902b6a2d452446f5721245a6f7185f699b6aec7b77285adb4d504337"
+    },
+    {
+      "path": "DMDNet.pth",
+      "url": "https://github.com/csxmli2016/DMDNet/releases/download/v1/DMDNet.pth",
+      "bytes": 603684323,
+      "sha256": "70daeb4b1fd10f241043b587d892a941f2651d7322db02f06ff64b166537f65c"
+    },
+    {
+      "path": "xseg.onnx",
+      "url": "https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/xseg.onnx",
+      "bytes": 70327737,
+      "sha256": "0b57328efcb839d85973164b617ceee9dfe6cfcb2c82e8a033bba9f4f09b27e5"
+    },
+    {
+      "path": "xseg_2.onnx",
+      "url": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.1.0/xseg_2.onnx",
+      "bytes": 70324286,
+      "sha256": "cd9a0879eaf43841d765472cf1f8c330dbf9dcb03da0eace93e95f3bcc399042"
+    },
+    {
+      "path": "CLIP/rd64-uni-refined.pth",
+      "url": "https://huggingface.co/countfloyd/deepfake/resolve/00b6100e5ca1ada078c97785965ef5b1c40e3e9d/rd64-uni-refined.pth",
+      "bytes": 4720707,
+      "sha256": "a4956f9a7978a75630b08c9d6ec075b7c51cf43b4751b686e3a011d4012ddc9d"
+    },
+    {
+      "path": "CLIP/ViT-B-16.pt",
+      "url": "https://openaipublic.azureedge.net/clip/models/5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f/ViT-B-16.pt",
+      "bytes": 350837078,
+      "sha256": "5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f"
+    },
+    {
+      "path": "inswapper_128.onnx",
+      "url": "https://huggingface.co/countfloyd/deepfake/resolve/ee7d0fe0c284700192ff11e14ecdab5b40185204/inswapper_128.onnx",
+      "bytes": 554253681,
+      "sha256": "e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af"
+    },
+    {
+      "path": "alphaface_256.onnx",
+      "url": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.9.0/alphaface_256.onnx",
+      "bytes": 555624110,
+      "sha256": "efcca3ffa1c28b75a007f689b39f7d4716c02810e7fa72d892e175f0b058a2e2"
+    },
+    {
+      "path": "transnetv2.onnx",
+      "url": "https://huggingface.co/edgetools/transnetv2/resolve/4b2cef0e4f246904228785e9f0a693a2363e0a6b/transnetv2.onnx",
+      "bytes": 31250929,
+      "sha256": "c4d54a682bace32f25136ef83ca2c9d403e8f8193775efeb995172a0d95a8e0c"
+    }
+  ]
+}

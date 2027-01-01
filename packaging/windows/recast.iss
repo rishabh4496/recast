@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.5"
+  #define MyAppVersion "0.4.6"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\packaging\out\Recast"
@@ -9,6 +9,9 @@
 #endif
 #ifndef IncludeOfflineModels
   #define IncludeOfflineModels "no"
+#endif
+#ifndef IncludeRuntime
+  #define IncludeRuntime "yes"
 #endif
 #ifndef IsPatch
   #define IsPatch "no"
@@ -30,11 +33,17 @@ DefaultGroupName=Recast
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#if IncludeRuntime == "yes"
 DiskSpanning=yes
 DiskSliceSize=1950000000
 SlicesPerDisk=1
 Compression=lzma2/fast
 SolidCompression=no
+#else
+DiskSpanning=no
+Compression=lzma2/max
+SolidCompression=yes
+#endif
 OutputDir={#OutputDir}
 OutputBaseFilename=Recast-Setup-v{#MyAppVersion}
 UninstallDisplayIcon={app}\Recast.exe
@@ -51,7 +60,9 @@ SignedUninstaller=yes
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Files]
-#if IncludeOfflineModels == "yes"
+#if IncludeRuntime == "no"
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "app\models\*,runtime\*,bin\*,app\optional\*"
+#elif IncludeOfflineModels == "yes"
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 #else
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "app\models\*"
@@ -62,6 +73,11 @@ Name: "{group}\Recast"; Filename: "{app}\Recast.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\Recast"; Filename: "{app}\Recast.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [UninstallDelete]
+#if IncludeRuntime == "no"
+Type: filesandordirs; Name: "{app}\runtime"
+Type: filesandordirs; Name: "{app}\bin"
+Type: filesandordirs; Name: "{app}\app\optional"
+#endif
 Type: filesandordirs; Name: "{app}\runtime\python\__pycache__"
 Type: filesandordirs; Name: "{app}\app\optional\tensorrt-rtx\cache"
 Type: filesandordirs; Name: "{app}\app\models\fast"
@@ -197,6 +213,42 @@ begin
   Result := ExpandConstant('{localappdata}\Recast\data\models');
 end;
 
+function IsBootstrapMode: Boolean;
+begin
+  Result := ExpandConstant('{param:BOOTSTRAP|0}') = '1';
+end;
+
+#if IsPatch != "yes"
+function SelectedModelDir: String;
+begin
+  if IsBootstrapMode then
+    Result := Trim(ExpandConstant('{param:MODELDIR|}'))
+  else
+    Result := Trim(ModelDirPage.Values[0]);
+end;
+#endif
+
+#if IsPatch != "yes"
+function InitializeSetup(): Boolean;
+var
+  ModelDir: String;
+begin
+  Result := True;
+  if not IsBootstrapMode then
+    exit;
+  ModelDir := Trim(ExpandConstant('{param:MODELDIR|}'));
+  if not IsAbsoluteModelPath(ModelDir) then begin
+    MsgBox('Recast Setup did not receive a valid model folder from the online setup.', mbError, MB_OK);
+    Result := False;
+    exit;
+  end;
+  if not ForceDirectories(ModelDir) then begin
+    MsgBox('Recast Setup cannot create the selected model folder.', mbError, MB_OK);
+    Result := False;
+  end;
+end;
+#endif
+
 procedure InitializeWizard;
 begin
 #if IsPatch == "yes"
@@ -221,6 +273,15 @@ begin
   ModelPacksPage.Values[0] := False;
   ModelPacksPage.Values[1] := False;
   ModelPacksPage.Values[2] := False;
+#endif
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+#if IsPatch == "yes"
+  Result := False;
+#else
+  Result := IsBootstrapMode and ((PageID = ModelDirPage.ID) or (PageID = ModelPacksPage.ID));
 #endif
 end;
 
@@ -267,16 +328,16 @@ begin
       SaveStringToFile(ExpandConstant('{app}\allow-model-downloads.marker'), Utf8Encode('1' + #13#10), False);
 #else
     ForceDirectories(ExpandConstant('{localappdata}\Recast\data'));
-    SaveStringToFile(ExpandConstant('{localappdata}\Recast\data\models.path'), Utf8Encode(Trim(ModelDirPage.Values[0]) + #13#10), False);
+    SaveStringToFile(ExpandConstant('{localappdata}\Recast\data\models.path'), Utf8Encode(SelectedModelDir + #13#10), False);
     SaveStringToFile(ExpandConstant('{app}\allow-model-downloads.marker'), Utf8Encode('1' + #13#10), False);
 
     Picks := '';
-    if ModelPacksPage.Values[0] then
+    if not IsBootstrapMode and ModelPacksPage.Values[0] then
       Picks := Picks + 'swappers/inswapper' + #13#10 + 'swappers/alphaface' + #13#10;
-    if ModelPacksPage.Values[1] then
+    if not IsBootstrapMode and ModelPacksPage.Values[1] then
       Picks := Picks + 'enhancers/gfpgan' + #13#10 + 'enhancers/codeformer' + #13#10 +
         'enhancers/restoreformer' + #13#10 + 'enhancers/dmdnet' + #13#10;
-    if ModelPacksPage.Values[2] then
+    if not IsBootstrapMode and ModelPacksPage.Values[2] then
       Picks := Picks + 'masks/clip' + #13#10;
     ForceDirectories(ExpandConstant('{localappdata}\Recast\data'));
     if Picks <> '' then

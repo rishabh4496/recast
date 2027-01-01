@@ -17,6 +17,7 @@ import numpy as np
 from roop import model_files
 
 FILE = 'hyperswap_zero_256.onnx'
+OUTPUT_SHA256 = '844a4a44d084d35fe0ee57158b698c5168cd87f4dff1e299d13da73b0391f1c3'
 SOURCE = model_files.URLS['hyperswap_1a_256.onnx'].removesuffix('hyperswap_1a_256.onnx')
 # The blend is only right for exactly these files.
 PARTS = {
@@ -36,12 +37,22 @@ def _building(path, state):
 
 def make_hyperswap_zero(folder=None, source=SOURCE, parts=None) -> str:
     """Path of the blended model, made first if it is not there yet."""
-    folder = folder or model_files.MODELS_DIR
+    folder = os.path.abspath(folder or os.environ.get("RECAST_MODELS_DIR") or model_files.MODELS_DIR)
+    check_published_output = parts is None
     parts = PARTS if parts is None else parts
     path = os.path.join(folder, FILE)
     with _LOCK:
         if os.path.isfile(path):
-            return path
+            if check_published_output and _sha256(path) == OUTPUT_SHA256:
+                return path
+            if not check_published_output:
+                try:
+                    import onnx
+                    onnx.load(path)
+                    return path
+                except Exception:
+                    pass
+            os.remove(path)
         files = []
         names = list(parts)
         model_files.fetch(*names, folder=folder, urls={name: source + name for name in names})

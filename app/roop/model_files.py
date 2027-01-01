@@ -59,6 +59,15 @@ SIZES_MB = {
 
 # Not every page that answers instead of a file says that something is wrong.
 SHA256 = {
+    'buffalo_l.zip': '80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f',
+    'hrffa.onnx': 'a81fa38e0faeea8bfc623728d730cd26ce6f3381eb59bf2261e8121f0e936f16',
+    'hyperswap_1a_256.onnx': 'c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add',
+    'hyperswap_1b_256.onnx': '5124031789c42f71b9558fb71954ef7aedb6da7ed9fac79293e23c61a792a73e',
+    'hyperswap_1c_256.onnx': '5528c2d76fe9986c99d829278987ef9f3a630cb606db7628d02b57b330f406a5',
+    'alphaface_256.onnx': 'efcca3ffa1c28b75a007f689b39f7d4716c02810e7fa72d892e175f0b058a2e2',
+    'GPEN-BFR-256.onnx': 'bad8bf0426873828df2dbf4e3b3d9ababba9da7965b8b72426569486f7ae5c25',
+    'GPEN-BFR-1024.onnx': 'bcd31aa52110a2005efc96abbab4546d57e42482648f08715b552423d96b381b',
+    'xseg_2.onnx': 'cd9a0879eaf43841d765472cf1f8c330dbf9dcb03da0eace93e95f3bcc399042',
     'DMDNet.pth': '70daeb4b1fd10f241043b587d892a941f2651d7322db02f06ff64b166537f65c',
     'CLIP/rd64-uni-refined.pth': 'a4956f9a7978a75630b08c9d6ec075b7c51cf43b4751b686e3a011d4012ddc9d',
     'ViT-B-16.pt': '5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f',

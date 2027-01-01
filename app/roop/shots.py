@@ -16,7 +16,8 @@ import numpy as np
 from roop.downloads import conditional_download
 from roop.utilities import resolve_relative_path
 
-URL = 'https://huggingface.co/edgetools/transnetv2/resolve/main/transnetv2.onnx'
+URL = ('https://huggingface.co/edgetools/transnetv2/resolve/'
+       '4b2cef0e4f246904228785e9f0a693a2363e0a6b/transnetv2.onnx')
 SHA256 = 'c4d54a682bace32f25136ef83ca2c9d403e8f8193775efeb995172a0d95a8e0c'
 SIZE = (48, 27)
 WINDOW, STEP, EDGE = 100, 50, 25

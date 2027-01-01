@@ -174,7 +174,7 @@ class DesktopHealthTests(ApiCase):
             health = self.client.get("/api/desktop/health")
             self.assertEqual(health.status_code, 200, health.text)
             body = health.json()
-            self.assertEqual(body["version"], "0.4.5")
+            self.assertEqual(body["version"], "0.4.6")
             self.assertEqual(body["engine_state"], self.engine.state)
             self.assertTrue(body["standalone"])
             self.assertEqual(body["pid"], os.getpid())

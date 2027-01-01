@@ -56,33 +56,48 @@ class BlendTest(unittest.TestCase):
     def make(self):
         return blend.make_hyperswap_zero(str(self.models), f'http://127.0.0.1:{self.server.server_port}/', self.parts)
 
+    def make_with_test_checksums(self):
+        with mock.patch.dict(blend.model_files.SHA256, self.parts):
+            return self.make()
+
     def files(self):
         return sorted(os.listdir(self.models))
 
     def test_the_mean_is_made_once_and_the_spare_parts_go(self):
-        path = self.make()
+        path = self.make_with_test_checksums()
         out = onnxruntime.InferenceSession(path, providers=['CPUExecutionProvider']).run(None, {'x': np.ones((2, 3), np.float16)})[0]
         np.testing.assert_array_equal(out, np.full(6, 3, np.float16))
         self.assertEqual(self.files(), sorted([blend.FILE, blend.KEEP]))
-        self.assertEqual(self.make(), path)
+        self.assertEqual(self.make_with_test_checksums(), path)
         self.assertEqual(len(self.asked), 3)
 
     def test_a_file_that_is_there_is_not_downloaded_again(self):
         (self.models / blend.KEEP).write_bytes((self.web / blend.KEEP).read_bytes())
-        self.make()
+        self.make_with_test_checksums()
         self.assertEqual(sorted(self.asked), sorted(NAMES[1:]))
+
+    def test_a_corrupt_cached_blend_is_rebuilt_from_verified_parts(self):
+        (self.models / blend.FILE).write_bytes(b"corrupt cached model")
+        path = self.make_with_test_checksums()
+        try:
+            output = onnxruntime.InferenceSession(path, providers=['CPUExecutionProvider']).run(
+                None, {'x': np.ones((2, 3), np.float16)})[0]
+        except Exception as exc:
+            self.fail(f"a corrupt cached blend was returned instead of rebuilt: {exc}")
+        np.testing.assert_array_equal(output, np.full(6, 3, np.float16))
+        self.assertEqual(sorted(self.asked), sorted(NAMES))
 
     def test_a_wrong_file_is_refused(self):
         small_model(self.web / NAMES[2], 7)
         with self.assertRaisesRegex(IOError, NAMES[2]):
-            self.make()
+            self.make_with_test_checksums()
         self.assertNotIn(blend.FILE, self.files())
 
     def test_another_structure_is_refused(self):
         small_model(self.web / NAMES[1], 2, (3, 2))
         self.parts[NAMES[1]] = hashlib.sha256((self.web / NAMES[1]).read_bytes()).hexdigest()
         with self.assertRaises(ValueError):
-            self.make()
+            self.make_with_test_checksums()
         self.assertEqual(self.files(), sorted(NAMES))
 
     def test_a_stop_while_writing_leaves_no_model(self):
@@ -90,16 +105,27 @@ class BlendTest(unittest.TestCase):
             Path(destination).write_bytes(b'half')
             raise KeyboardInterrupt
         with mock.patch.object(blend, 'average', write_half), self.assertRaises(KeyboardInterrupt):
-            self.make()
+            self.make_with_test_checksums()
         self.assertEqual(self.files(), sorted(NAMES))
-        self.make()
+        self.make_with_test_checksums()
         self.assertIn(blend.FILE, self.files())
 
     def test_two_at_once_make_it_once(self):
-        with mock.patch.object(blend, 'average', wraps=blend.average) as average:
+        with mock.patch.dict(blend.model_files.SHA256, self.parts), \
+                mock.patch.object(blend, 'average', wraps=blend.average) as average:
             threads = [threading.Thread(target=self.make) for _ in range(3)]
             [t.start() for t in threads], [t.join() for t in threads]
         self.assertEqual(average.call_count, 1)
+
+    def test_default_model_folder_uses_selected_external_models_directory(self):
+        app_models = Path(self.dir.name, 'app-models')
+        source = f'http://127.0.0.1:{self.server.server_port}/'
+        with mock.patch.dict(os.environ, {'RECAST_MODELS_DIR': str(self.models)}), \
+                mock.patch.object(blend.model_files, 'MODELS_DIR', str(app_models)), \
+                mock.patch.dict(blend.model_files.SHA256, self.parts), \
+                mock.patch.object(blend, 'PARTS', self.parts):
+            path = blend.make_hyperswap_zero(source=source)
+        self.assertEqual(Path(path), self.models / blend.FILE)
 
 
 if __name__ == '__main__':

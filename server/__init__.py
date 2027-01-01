@@ -9,7 +9,7 @@ for _thread_env in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"
 os.environ.setdefault("KMP_BLOCKTIME", "0")
 os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 
-VERSION = "0.4.5"
+VERSION = "0.4.6"
 ROOT = Path(__file__).resolve().parent.parent
 
 

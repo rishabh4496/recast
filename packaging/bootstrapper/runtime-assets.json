@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "pythonVersion": "3.12",
+  "torchIndexUrl": "https://download.pytorch.org/whl/cu126",
+  "pypiIndexUrl": "https://pypi.org/simple",
+  "estimatedRuntimeBytes": 3050000000,
+  "uv": {
+    "name": "uv-x86_64-pc-windows-msvc.zip",
+    "url": "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip",
+    "bytes": 15809813,
+    "sha256": "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f",
+    "extractFiles": [
+      "uv.exe"
+    ]
+  },
+  "ffmpeg": {
+    "name": "ffmpeg-9.1-essentials_build.zip",
+    "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+    "bytes": 119467219,
+    "sha256": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+    "extractFiles": [
+      "ffmpeg.exe",
+      "ffprobe.exe"
+    ]
+  },
+  "torchPackages": [
+    "torch==2.13.0+cu126",
+    "torchvision==0.28.0+cu126",
+    "numpy>=1.26,<2.0"
+  ],
+  "insightfaceWheel": "app/vendor/insightface-0.7.3-cp312-cp312-win_amd64.whl",
+  "engineRequirements": "app/requirements-engine.txt",
+  "serverRequirements": "server/requirements.txt",
+  "tensorrtPackages": [
+    "onnxconverter-common==1.16.0",
+    "tensorrt-rtx-cu12-libs==1.8.2.18",
+    "tensorrt-rtx-cu12-bindings==1.8.2.18"
+  ]
+}

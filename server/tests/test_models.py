@@ -325,7 +325,8 @@ class ModelsTest(unittest.TestCase):
             release.wait(2)
             Path(destination).write_bytes(b"zero model")
 
-        with mock.patch.object(blend, "make_hyperswap_zero", side_effect=make), \
+        with mock.patch.dict(model_files.SHA256, checksums), \
+                mock.patch.object(blend, "make_hyperswap_zero", side_effect=make), \
                 mock.patch.object(blend, "average", side_effect=build):
             self.client.post("/api/models/swappers/hyperswap_zero/download")
             self.assertTrue(entered.wait(2), self.manager.errors)
