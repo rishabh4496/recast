@@ -28,7 +28,7 @@ MAX_UPDATE_BYTES = 16_000_000_000
 SHA256 = re.compile(r"^sha256:([0-9a-f]{64})$")
 VERSION = re.compile(r"^(\d+(?:\.\d+){1,3})$")
 ASSET_NAME = re.compile(
-    r"^Recast-(Setup|Patch)-v(\d+(?:\.\d+){1,3})"
+    r"^Recast-(Online-Setup|Setup|Patch)-v(\d+(?:\.\d+){1,3})"
     r"(?:-from-v(\d+(?:\.\d+){1,3}))?"
     r"(?:-(\d+))?\.(exe|bin)$",
     re.IGNORECASE,
@@ -437,7 +437,9 @@ def _group_assets(assets: list[dict]) -> list[dict]:
         parts = sorted((item for item in items if item["extension"] == "bin"), key=lambda item: item["part"])
         if len(executables) != 1:
             continue
-        if len(parts) < 1:
+        # The online installer is one file that fetches the rest itself. Every
+        # other installer comes with its slices, so none means a partial upload.
+        if bool(parts) == (kind == "online-setup"):
             continue
         if [item["part"] for item in parts] != list(range(1, len(parts) + 1)):
             continue
@@ -468,11 +470,14 @@ def select_update(release: dict, current_version: str, *, allow_patch: bool = Tr
     if not isinstance(raw_assets, list) or len(raw_assets) > 512:
         raise UpdateError("GitHub returned an invalid release asset list.")
     groups = _group_assets(raw_assets)
-    full = next((group for group in groups if group["kind"] == "setup" and group["version"] == version), None)
+    # A release named v1.1 may carry an installer named v1.1.0: compare numbers.
+    current = [group for group in groups if compare_versions(group["version"], version) == 0]
+    # A complete offline installer wins over the online one when both are there.
+    full = next((group for kind in ("setup", "online-setup") for group in current if group["kind"] == kind), None)
     if full is None:
         raise UpdateError(f"The release v{version} does not contain a complete Windows setup installer.")
-    patch = next((group for group in groups
-                  if group["kind"] == "patch" and group["version"] == version
+    patch = next((group for group in current
+                  if group["kind"] == "patch"
                   and parse_version(group["base_version"]) == parse_version(current_version)), None)
     chosen = patch if allow_patch and patch and patch["size"] <= int(full["size"] * 0.65) else full
     url = release.get("html_url")

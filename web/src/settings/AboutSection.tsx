@@ -3,7 +3,7 @@ import { api } from "../api/client";
 import type { About, UpdateSignatureStatus } from "../api/types";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
-import { canInstallInApp, effectiveInstallMode, formatUpdateSummary } from "../updates/helpers";
+import { canInstallInApp, effectiveInstallMode, formatUpdateSummary, isOnlineInstaller } from "../updates/helpers";
 import { commitTime, errorText, formatBytes } from "./format";
 import "./about.css";
 
@@ -252,7 +252,11 @@ export function AboutSection() {
                             </Button>
                           )}
                         </div>
-                        <p className="set-hint">Installing starts the Windows setup wizard. Save active work first; setup will ask before closing Recast.</p>
+                        <p className="set-hint">
+                          {isOnlineInstaller(updates.update)
+                            ? "Installing opens Recast Setup. Save active work and close Recast, then choose Update Recast there. It needs an internet connection."
+                            : "Installing starts the Windows setup wizard. Save active work first; setup will ask before closing Recast."}
+                        </p>
                       </>
                     ) : (
                       <>

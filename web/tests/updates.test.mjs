@@ -137,6 +137,10 @@ test("update helpers handle modes, dismissal, summaries, and note lines", () => 
   assert.equal(formatUpdateSummary(standalone.update), "Quick patch · 4.8 MB");
   assert.equal(formatUpdateSummary({ ...standalone.update, method: "full", size: 2.8 * 1024 ** 3 }), "Full update · 2.8 GB");
   assert.equal(formatUpdateSummary({ ...standalone.update, method: "portable", size: 0 }), "Portable release");
+  assert.equal(
+    formatUpdateSummary({ ...standalone.update, method: "full", size: 7 * 1024 ** 2, executable: "Recast-Online-Setup-v1.1.exe" }),
+    "Online installer · 7.0 MB",
+  );
   assert.equal(firstNoteLine("\n# Title line\nDetails"), "Title line");
   assert.equal(firstNoteLine("  - Fixed crash on exit\nMore"), "Fixed crash on exit");
 });

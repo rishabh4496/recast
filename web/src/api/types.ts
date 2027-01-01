@@ -276,6 +276,7 @@ export type UpdateOffer = {
   version: string;
   tag?: string;
   method: "patch" | "full" | "portable";
+  executable?: string; // the installer file; not there for portable copies
   size: number;
   release_url: string;
   notes: string;

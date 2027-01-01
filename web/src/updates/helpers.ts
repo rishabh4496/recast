@@ -33,8 +33,13 @@ export function formatUpdateMethod(method: UpdateOffer["method"]): string {
   return "Full update";
 }
 
+/** The small installer, which downloads the rest itself and needs Recast closed. */
+export function isOnlineInstaller(update: Pick<UpdateOffer, "executable">): boolean {
+  return /^Recast-Online-Setup-/i.test(update.executable ?? "");
+}
+
 export function formatUpdateSummary(update: UpdateOffer): string {
-  const method = formatUpdateMethod(update.method);
+  const method = isOnlineInstaller(update) ? "Online installer" : formatUpdateMethod(update.method);
   if (!Number.isFinite(update.size) || update.size <= 0) return method;
   return `${method} · ${formatBytes(update.size)}`;
 }

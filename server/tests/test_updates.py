@@ -185,6 +185,45 @@ class UpdatePolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(updates.UpdateError, "complete Windows setup"):
             updates.select_update(release(assets=[exe]), "0.4.4")
 
+    def test_the_online_installer_is_a_complete_update_by_itself(self):
+        exe = asset("Recast-Online-Setup-v1.1.exe", 1)
+        chosen = updates.select_update(release("1.1", assets=[exe]), "1.0.0")
+        self.assertEqual(chosen["method"], "full")
+        self.assertEqual(chosen["executable"], "Recast-Online-Setup-v1.1.exe")
+        self.assertEqual([item["name"] for item in chosen["assets"]], ["Recast-Online-Setup-v1.1.exe"])
+
+    def test_the_installer_version_may_spell_out_the_release_number(self):
+        exe = asset("Recast-Online-Setup-v1.1.0.exe", 1)
+        self.assertIsNotNone(updates.select_update(release("1.1", assets=[exe]), "1.0.0"))
+        stale = asset("Recast-Online-Setup-v1.0.exe", 2)
+        with self.assertRaisesRegex(updates.UpdateError, "complete Windows setup"):
+            updates.select_update(release("1.1", assets=[stale]), "1.0.0")
+
+    def test_an_offline_installer_wins_over_the_online_one(self):
+        online = asset("Recast-Online-Setup-v1.1.exe", 1)
+        full = asset("Recast-Setup-v1.1.exe", 2, b"F" * 1000)
+        part = asset("Recast-Setup-v1.1-1.bin", 3, b"F" * 1000)
+        chosen = updates.select_update(release("1.1", assets=[online, full, part]), "1.0.0")
+        self.assertEqual(chosen["executable"], "Recast-Setup-v1.1.exe")
+
+    def test_manager_downloads_the_online_installer(self):
+        client = FakeClient(release("1.1", assets=[asset("Recast-Online-Setup-v1.1.exe", 1, b"setup bytes")]))
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": ""}):
+            old = Path(folder, "updates", "Recast-Online-Setup-v1.0.exe")
+            old.parent.mkdir()
+            old.write_bytes(b"old")
+            manager = updates.UpdateManager(
+                Path(folder), "1.0.0", client=client,
+                token_store=MemoryTokenStore("github-read-only-token-value"),
+                signature_verifier=unsigned_signature,
+            )
+            manager.start_download()
+            manager.thread.join(timeout=10)
+            self.assertEqual(manager.status()["download"]["state"], "ready")
+            self.assertEqual(client.downloaded, ["Recast-Online-Setup-v1.1.exe"])
+            self.assertFalse(old.exists())
+
     def test_patch_base_versions_are_compared_after_zero_padding(self):
         full = asset("Recast-Setup-v0.4.5.exe", 1, b"F" * 1000)
         full_part = asset("Recast-Setup-v0.4.5-1.bin", 2, b"F" * 1000)
