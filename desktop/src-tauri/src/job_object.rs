@@ -6,10 +6,11 @@ use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 /// Owns the anonymous job that ties the backend and its descendants to Recast.
 pub struct JobObject {
@@ -55,6 +56,18 @@ impl JobObject {
         }
         Ok(())
     }
+
+    /// A Windows virtualenv redirector can run the server in a descendant process.
+    pub fn contains_process(&self, pid: u32) -> bool {
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return false;
+        }
+        let mut in_job = 0;
+        let queried = unsafe { IsProcessInJob(process, self.handle, &mut in_job) };
+        unsafe { CloseHandle(process) };
+        queried != 0 && in_job != 0
+    }
 }
 
 impl Drop for JobObject {
@@ -81,6 +94,8 @@ mod tests {
             .expect("spawn a lightweight long-running Windows child");
         let job = JobObject::new().expect("create kill-on-close job object");
         job.assign(&child).expect("assign child to job object");
+        assert!(job.contains_process(child.id()));
+        assert!(!job.contains_process(std::process::id()));
 
         thread::sleep(Duration::from_millis(150));
         drop(job);

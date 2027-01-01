@@ -30,19 +30,29 @@ def serve(sock):
     terminal = Terminal(data, VERSION)
     terminal.start()    # before the slow part, so that there is something to see from the first moment
     problem = "Recast could not start"
+    launcher = None
     try:
         import uvicorn
 
         from .app import create_app
-        app = create_app(data_dir=data)
-        terminal.attach(app.state.context)
+        app = create_app(data_dir=data, terminal=terminal)
+        launcher = app.state.launcher
 
         class Server(uvicorn.Server):
             async def startup(self, sockets=None):
                 await super().startup(sockets)
                 if self.started:
                     terminal.ready("http://127.0.0.1:%d" % sockets[0].getsockname()[1])
-        Server(uvicorn.Config(app, log_level="warning")).run(sockets=[sock])
+
+            async def on_tick(self, counter):
+                return launcher.restarting or await super().on_tick(counter)
+
+            async def shutdown(self, sockets=None):
+                # Uvicorn waits for streaming responses BEFORE lifespan shutdown.
+                launcher.stopping = True
+                await super().shutdown(sockets)
+
+        Server(uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=10)).run(sockets=[sock])
         problem = None
     except KeyboardInterrupt:   # uvicorn passes it on when everything is closed
         problem = None
@@ -53,6 +63,8 @@ def serve(sock):
         terminal.fail(problem) if problem else terminal.close()
     if problem:
         sys.exit(1)
+    if launcher and launcher.restarting:
+        sys.exit(75)
 
 
 def prepare():

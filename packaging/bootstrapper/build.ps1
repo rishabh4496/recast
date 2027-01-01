@@ -12,6 +12,8 @@ $modelManifest = Join-Path $PSScriptRoot "model-assets.json"
 $runtimeManifest = Join-Path $PSScriptRoot "runtime-assets.json"
 $program = Join-Path $PSScriptRoot "Program.cs"
 $core = Join-Path $PSScriptRoot "Bootstrapper.Core.cs"
+$uiDir = Join-Path $PSScriptRoot "ui"
+$appIcon = Join-Path $repoRoot "desktop\src-tauri\icons\icon.ico"
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $initPy = Join-Path $repoRoot "server\__init__.py"
@@ -35,6 +37,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "web\dist\index.html") -Pa
 }
 if (-not (Test-Path -LiteralPath $modelManifest -PathType Leaf)) { throw "The model manifest is missing." }
 if (-not (Test-Path -LiteralPath $runtimeManifest -PathType Leaf)) { throw "The runtime manifest is missing." }
+if (-not (Test-Path -LiteralPath $appIcon -PathType Leaf)) { throw "The app icon is missing: $appIcon" }
 
 $compiler = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $compiler)) {
@@ -61,7 +64,7 @@ function Copy-TreeClean([string]$Source, [string]$Destination) {
         throw "Required source folder is missing: $Source"
     }
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-    & robocopy.exe $Source $Destination /E /R:2 /W:1 /XD tests __pycache__ /XF *.pyc *.pyo | Out-Null
+    & robocopy.exe $Source $Destination /E /R:2 /W:1 /XD tests __pycache__ .pytest_cache .mypy_cache .ruff_cache /XF *.pyc *.pyo | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed copying $Source (exit code $LASTEXITCODE)." }
 }
 
@@ -125,19 +128,26 @@ try {
     [IO.File]::WriteAllText($versionFile, $Version + "`n", [Text.UTF8Encoding]::new($false))
 
     # Compile self-contained credential-free online bootstrapper with embedded app setup
+    $frameworkDir = Split-Path -Parent $compiler
+    $wpfDir = Join-Path $frameworkDir "WPF"
     $compilerArgs = @(
         "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/codepage:65001",
         "/out:$bootstrapperPath",
-        "/r:System.dll", "/r:System.Core.dll", "/r:System.Drawing.dll",
+        "/win32icon:$appIcon", "/win32manifest:$(Join-Path $uiDir 'app.manifest')",
+        "/r:System.dll", "/r:System.Core.dll",
         "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
         "/r:System.Net.Http.dll", "/r:System.Web.Extensions.dll",
-        "/r:System.Windows.Forms.dll",
+        "/r:$(Join-Path $wpfDir 'PresentationCore.dll')", "/r:$(Join-Path $wpfDir 'PresentationFramework.dll')",
+        "/r:$(Join-Path $wpfDir 'WindowsBase.dll')", "/r:$(Join-Path $wpfDir 'UIAutomationTypes.dll')",
+        "/r:$(Join-Path $wpfDir 'UIAutomationProvider.dll')", "/r:$(Join-Path $frameworkDir 'System.Xaml.dll')",
         "/resource:$modelManifest,RecastBootstrapper.model-assets.json",
         "/resource:$runtimeManifest,RecastBootstrapper.runtime-assets.json",
         "/resource:$versionFile,RecastBootstrapper.app-version.txt",
         "/resource:$embeddedSetupExe,RecastBootstrapper.Recast-App-Setup.exe",
+        "/resource:$(Join-Path $uiDir 'Theme.xaml'),RecastBootstrapper.ui.Theme.xaml",
+        "/resource:$(Join-Path $uiDir 'SetupWindow.xaml'),RecastBootstrapper.ui.SetupWindow.xaml",
         $core, $program
-    )
+    ) + @(Get-ChildItem -LiteralPath $uiDir -Filter "*.cs" -File | ForEach-Object { $_.FullName })
     & $compiler @compilerArgs
     if ($LASTEXITCODE -ne 0) { throw "The bootstrapper compiler failed with exit code $LASTEXITCODE." }
 

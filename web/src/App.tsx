@@ -1,6 +1,7 @@
 import { AnimatePresence, motion, MotionConfig, MotionGlobalConfig } from "motion/react";
 import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Batch } from "./batch/Batch";
+import { AuditPage } from "./jobs/AuditPage";
 import { Countdown } from "./batch/Countdown";
 import { Compare } from "./compare/Compare";
 import { Convert } from "./convert/Convert";
@@ -11,6 +12,8 @@ import { useWindowSize } from "./layout/useWindowSize";
 import { Settings } from "./settings/Settings";
 import { isStandaloneMode, runtimeCopy } from "./standalone-copy";
 import { useStore } from "./store";
+import { TerminalBar } from "./terminal/TerminalBar";
+import { TerminalPage } from "./terminal/TerminalPage";
 import { TopBar } from "./TopBar";
 import { UpdateNotice } from "./UpdateNotice";
 
@@ -54,16 +57,17 @@ export function App() {
   return (
     <MotionConfig reducedMotion={calm ? "always" : "never"} skipAnimations={calm}>
       {!calm && <Backdrop><Suspense><Scene stage={stage} /></Suspense></Backdrop>}
-      <div className="shell" data-room={[2000, 1900, 1800, 1600, 1500, 1400, 1280, 1180, 980, 640].filter((width) => room > width).join(" ")} style={{ "--text": textSize } as CSSProperties}>
+      <div className="shell" data-room={[2120, 1900, 1800, 1600, 1500, 1400, 1280, 1180, 980, 760].filter((width) => room > width).join(" ")} style={{ "--text": textSize } as CSSProperties}>
         <TopBar />
         {connectionRejected && <p className="connection-rejected" role="alert">{copy.unauthorized}</p>}
         <UpdateNotice />
         {page === "studio" ? <Studio stage={stage} /> : (
           <motion.main key={page} className="page" ref={stage} initial={{ opacity: 0, y: 26, rotateX: -5 }} animate={{ opacity: 1, y: 0, rotateX: 0 }}
             transition={{ duration: 0.4, ease: [0.2, 0.9, 0.25, 1] }}>
-            {page === "editor" ? <Editor /> : page === "batch" ? <Batch /> : page === "convert" ? <Convert /> : page === "facesets" ? <Facesets /> : <Settings />}
+            {page === "editor" ? <Editor /> : page === "batch" ? <Batch /> : page === "convert" ? <Convert /> : page === "facesets" ? <Facesets /> : page === "terminal" ? <TerminalPage /> : page === "audit" ? <AuditPage /> : <Settings />}
           </motion.main>
         )}
+        <TerminalBar />
       </div>
       <Compare />
       <Countdown />

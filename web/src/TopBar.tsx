@@ -19,6 +19,8 @@ const PAGES: { id: Page; icon: IconName; label: string }[] = [
   { id: "batch", icon: "batch", label: "Batch" },
   { id: "convert", icon: "convert", label: "Convert" },
   { id: "facesets", icon: "facesets", label: "Face sets" },
+  { id: "terminal", icon: "terminal", label: "Terminal" },
+  { id: "audit", icon: "audit", label: "Audit" },
   { id: "settings", icon: "settings", label: "Settings" },
 ];
 

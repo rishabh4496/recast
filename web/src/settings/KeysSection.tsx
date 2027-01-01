@@ -49,6 +49,18 @@ const GROUPS: KeyGroup[] = [
     ],
   },
   {
+    title: "Terminal", emoji: "🖥️", where: "Click into the terminal first. Ctrl + ` works everywhere.",
+    keys: [
+      { keys: "Ctrl + `", what: "Show or hide the terminal at the bottom" },
+      { keys: "O", what: "Open Recast in the browser" },
+      { keys: "P", what: "Pause, or go on. A video goes on where it was" },
+      { keys: "S", what: "Stop the swap that runs now. Press it twice" },
+      { keys: "R", what: "Open the folder with your results" },
+      { keys: "T", what: "Change the colours of the terminal" },
+      { keys: "D", what: "Show more or fewer details" },
+    ],
+  },
+  {
     title: "Panels and handles", emoji: "📐", where: "A bar, trim handle, overview bar or split line has focus.",
     keys: [
       { keys: "← / → on a side bar", what: "Resize the panel by 12 pixels (hold Shift for 50)" },

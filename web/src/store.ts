@@ -21,7 +21,7 @@ export type Preview = {
   loading: boolean; error: string | null; seconds: number | null; timings: PreviewTimings | null;
 };
 export type Trim = [start: number, end: number]; // frames from 0, `end` exclusive
-export type Page = "studio" | "editor" | "batch" | "convert" | "facesets" | "settings";
+export type Page = "studio" | "editor" | "batch" | "convert" | "facesets" | "terminal" | "audit" | "settings";
 export type SettingsSection = "look" | "layout" | "notify" | "engine" | "converter" | "files" | "backup" | "phone" | "presets" | "models" | "keys" | "about";
 /** Everything about how one clip is swapped, apart from its trim. */
 export type Setup = { options: SwapOptions; sourceId: string | null };

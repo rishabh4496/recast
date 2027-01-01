@@ -1,7 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Recast desktop window capability",
+  "description": "Startup diagnostics for the bundled splash screen",
+  "local": true,
   "windows": ["main"],
-  "permissions": []
+  "permissions": ["startup-diagnostics"]
 }

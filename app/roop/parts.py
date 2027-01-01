@@ -204,7 +204,7 @@ class Parts:
     def join(self, run_ffmpeg, target, fps, frame_start=0):
         """All parts as one video, without encoding them again. Returns the seconds of the input
         that it shows, [(from, to)], without the frames that were left out."""
-        if not self.frames:
+        if not self.frames or not self.state["parts"]:     # a joined video notes its frames without parts
             return []
         edges, uneven = self._edges(fps, frame_start)
         kept = np.ones(self.frames, bool)

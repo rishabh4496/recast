@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "startup-diagnostics"
+description = "Read startup diagnostics and control retries from the local Recast splash."
+commands.allow = ["startup_snapshot", "startup_retry", "startup_open_log_folder"]

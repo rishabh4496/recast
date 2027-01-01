@@ -101,13 +101,16 @@ class Terminal:
         self.ctx = self.url = self.watch = self.last = self.flash = None
         self._pending_url = None
         self._url_lock = threading.Lock()
+        self._key_lock = threading.Lock()
+        self._listen_lock = threading.Lock()
+        self.latest = None
         self.notes, self.words, self.downloads = Notes(), (Translator(), Translator()), {}
         self.console = Console(sieve=self._sieve, log_path=data / "logs" / "details.log")
         self.meters = Meters(data if data.is_dir() else data.parent)
         self.theme = self._read().get("theme")
         if self.theme not in screen.themes():
             self.theme = screen.themes()[0]
-        self.detailed, self.tick, self.stop_asked = False, 0, 0
+        self.detailed, self.tick, self.stop_asked = False, 0, None
         self.touched = self.busy = time.time()     # the last key, and since when it works without a break
         self.listening = self.closing = False
         self.bell = threading.Event()
@@ -121,7 +124,9 @@ class Terminal:
 
     def attach(self, ctx):
         self.ctx = ctx
+        self._listen()
         self._publish_url_if_ready()
+        self._wake()
 
     def ready(self, url):
         """Remember the listening URL, but publish it only after the engine is warmed and ready."""
@@ -129,6 +134,12 @@ class Terminal:
             self._pending_url = url
         self._publish_url_if_ready()
         self._wake()
+
+    @property
+    def browser_url(self):
+        """The desktop can open its startup page before Pinokio's ready announcement."""
+        with self._url_lock:
+            return self.url or self._pending_url
 
     def _publish_url_if_ready(self, engine_state=None):
         if engine_state is None:
@@ -146,16 +157,23 @@ class Terminal:
         self.console.announce(f"Recast is running on {url}")
         return True
 
-    def close(self):
+    def _stop_watching(self):
         self.closing = True
         self._wake()
         if self.thread.is_alive():
             self.thread.join(3)
+        with self._listen_lock:
+            listeners = getattr(sys.modules.get("roop.downloads"), "download_listeners", [])
+            if self._download in listeners:
+                listeners.remove(self._download)
+            self.listening = False
+
+    def close(self):
+        self._stop_watching()
         self.console.stop(["Recast has stopped."])
 
     def fail(self, text):
-        self.closing = True
-        self._wake()
+        self._stop_watching()
         self.console.stop()
         self.console.fatal(text)
 
@@ -179,7 +197,9 @@ class Terminal:
             wait = IDLE
             try:
                 self._listen()
-                snap = self.snapshot()
+                # Only this thread advances Watch, GPU history and job receipts.
+                # Web readers take the latest complete picture, at their own pace.
+                self.latest = snap = self.snapshot()
                 if not self.console.live:
                     wait = 1
                 elif opening < OPENING and not self._running():
@@ -214,10 +234,11 @@ class Terminal:
 
     def _listen(self):
         """Downloads are watched as soon as the server has loaded that part."""
-        util = sys.modules.get("roop.downloads")
-        if not self.listening and hasattr(util, "download_listeners"):
-            util.download_listeners.append(self._download)
-            self.listening = True
+        with self._listen_lock:
+            util = sys.modules.get("roop.downloads")
+            if not self.closing and not self.listening and hasattr(util, "download_listeners"):
+                util.download_listeners.append(self._download)
+                self.listening = True
 
     def _download(self, path, received, total, state):
         name, now = os.path.basename(str(path)), time.time()
@@ -251,8 +272,9 @@ class Terminal:
             waits = snap["queue_paused"] and any(row["state"] == "queued" for row in snap["queue"])
             snap["state"] = "working" if snap["job"] else "paused" if waits else "ready"
             snap["message"] = "Paused. Press P to go on" if waits else "Ready when you are"
-        if self.flash and now < self.flash[1]:
-            snap["flash"] = self.flash[0]
+        flash = self.flash
+        if flash and now < flash[1]:
+            snap["flash"] = flash[0]
         snap["keys"] = self._keys(snap)
         return snap
 
@@ -383,6 +405,11 @@ class Terminal:
         if key == "\x03":       # reading single keys takes Ctrl+C away from Windows
             signal.raise_signal(signal.SIGINT)
             return
+        with self._key_lock:
+            return self._press(key)
+
+    def _press(self, key):
+        answer = None
         self.touched = time.time()
         action = {"o": self._open, "p": self._pause, "s": self._stop, "r": self._results, "t": self._next_theme, "d": self._details}.get(key.lower())
         if action:
@@ -393,6 +420,7 @@ class Terminal:
                 answer = "That did not work"
             self.flash = (answer, time.time() + FLASH) if answer else None
         self._wake()
+        return answer
 
     def _open(self):
         if self.url:
@@ -415,10 +443,10 @@ class Terminal:
         job = next((job for job in list(jobs.jobs.values()) if job.state == "running"), None) if jobs else None
         if not job:
             return None
-        if time.time() - self.stop_asked > FLASH:   # one key is pressed by accident too easily
-            self.stop_asked = time.time()
+        if not self.stop_asked or self.stop_asked[0] != job.id or time.time() - self.stop_asked[1] > FLASH:
+            self.stop_asked = (job.id, time.time())
             return "Press S once more to stop this one"
-        self.stop_asked = 0
+        self.stop_asked = None
         jobs.cancel(job)
         return "Stopping"
 

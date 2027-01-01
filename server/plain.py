@@ -3,12 +3,14 @@
 The full text always stays in the server log; this decides only what the panel shows. A level is "info", "good",
 "warn" or "bad". A traceback is many lines, and only its last line is shown, in plain words where possible.
 A line that looks like a problem but has no plain wording is shown as "warn" with its own text, so a new kind of
-failure is never hidden; a harmless line that is not known is hidden. The text "Error:" is never returned: Pinokio
+failure is never hidden; a harmless line that is not known is hidden. In Pinokio the text "Error:" is never returned: it
 stops the program when it sees it, so it is written as "Problem:" instead."""
 import re
 import threading
 import time
 from collections import OrderedDict
+
+from . import is_standalone
 
 LEVELS = ("info", "good", "warn", "bad")
 MAX_TEXT = 300
@@ -59,6 +61,8 @@ def _exception(kind, msg):
         return None
     missing = re.search(r"No module named '?([\w.]+)", msg)
     if kind in ("ModuleNotFoundError", "ImportError") and missing:
+        if is_standalone():
+            return ("bad", f"A part of Recast is missing ({missing.group(1)}). Run Recast Setup again to restore it.")
         return ("bad", f"A part of Recast is missing ({missing.group(1)}). In Pinokio, click Install or Install again to repair the app environment")
     if kind == "FileNotFoundError" or "no such file" in low or "cannot find the file" in low:
         return ("bad", "A file could not be found")
@@ -162,7 +166,9 @@ RULES = [
     (r"^Running ffmpeg$|^FFmpeg output:", HIDE),
     (r"^ffmpeg failed:", _fixed("bad", "The video tool could not make this file. The details are in the log")),
     (r"^ffmpeg is not installed", _fixed("bad", "The video tool (ffmpeg) is not installed. Videos cannot be read or saved until it is")),
-    (r"^Python version is not supported", _fixed("bad", "Recast needs Python 3.12. In Pinokio, click Install to rebuild the app environment")),
+    (r"^Python version is not supported", lambda m, s: ("bad", "Recast needs Python 3.12. " + (
+        "Run Recast Setup again to restore it." if is_standalone() else
+        "In Pinokio, click Install to rebuild the app environment"))),
     (r"^Processing .* took [\d.]+ secs", HIDE),
     (r"^Sorting videos/images|^Processing image\(s\)|^Creating .* FPS|^Creating final GIF", HIDE),
     (r"The sound could not be restored", _fixed("warn", "The sound could not be put back, so the video was saved without it")),
@@ -196,11 +202,11 @@ def _match(s):
 
 
 def _out(res):
-    """Checked on the way out: the text 'Error:' never leaves, and a line stays short."""
+    """Keep lines short and avoid Pinokio's stop trigger."""
     if res is None:
         return None
     level, text = res
-    return level, COLON_ERROR.sub("Problem:", text)[:MAX_TEXT]
+    return level, (text if is_standalone() else COLON_ERROR.sub("Problem:", text))[:MAX_TEXT]
 
 
 class Translator:

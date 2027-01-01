@@ -79,6 +79,11 @@ Type: filesandordirs; Name: "{app}\bin"
 Type: filesandordirs; Name: "{app}\app\optional"
 #endif
 Type: filesandordirs; Name: "{app}\runtime\python\__pycache__"
+Type: filesandordirs; Name: "{app}\server\__pycache__"
+Type: filesandordirs; Name: "{app}\app\__pycache__"
+Type: filesandordirs; Name: "{app}\app\roop\__pycache__"
+Type: filesandordirs; Name: "{app}\app\roop\processors\__pycache__"
+Type: filesandordirs; Name: "{app}\app\clip\__pycache__"
 Type: filesandordirs; Name: "{app}\app\optional\tensorrt-rtx\cache"
 Type: filesandordirs; Name: "{app}\app\models\fast"
 Type: files; Name: "{app}\models.path"
@@ -173,20 +178,33 @@ begin
   end;
 end;
 
+// models.path is UTF-8, with or without a byte order mark. LoadStringsFromFile would read
+// a file without one in the ANSI code page and spoil folder names with other letters.
+function ReadModelPathFile(const FileName: String): String;
+var
+  Raw: AnsiString;
+  LineEnd: Integer;
+begin
+  Result := '';
+  if not FileExists(FileName) or not LoadStringFromFile(FileName, Raw) then
+    exit;
+  if (Length(Raw) >= 3) and (Ord(Raw[1]) = $EF) and (Ord(Raw[2]) = $BB) and (Ord(Raw[3]) = $BF) then
+    Delete(Raw, 1, 3);
+  Result := Utf8Decode(Raw);
+  LineEnd := Pos(#10, Result);
+  if LineEnd > 0 then
+    Result := Copy(Result, 1, LineEnd - 1);
+  Result := Trim(Result);
+end;
+
 function DefaultModelDir: String;
 var
-  AppDir, ConfigPath, ConfigValue: String;
-  ConfigLines: TArrayOfString;
+  AppDir, ConfigValue: String;
 begin
-  ConfigPath := ExpandConstant('{localappdata}\Recast\data\models.path');
-  if FileExists(ConfigPath) and LoadStringsFromFile(ConfigPath, ConfigLines) then begin
-    if GetArrayLength(ConfigLines) > 0 then begin
-      ConfigValue := Trim(ConfigLines[0]);
-      if IsAbsoluteModelPath(ConfigValue) then begin
-        Result := ConfigValue;
-        exit;
-      end;
-    end;
+  ConfigValue := ReadModelPathFile(ExpandConstant('{localappdata}\Recast\data\models.path'));
+  if IsAbsoluteModelPath(ConfigValue) then begin
+    Result := ConfigValue;
+    exit;
   end;
 
   AppDir := Trim(WizardDirValue);
@@ -194,15 +212,10 @@ begin
     AppDir := ExpandConstant('{localappdata}\Programs\Recast');
 
   // Compatibility with early standalone builds that kept this preference beside the app.
-  ConfigPath := AddBackslash(AppDir) + 'models.path';
-  if FileExists(ConfigPath) and LoadStringsFromFile(ConfigPath, ConfigLines) then begin
-    if GetArrayLength(ConfigLines) > 0 then begin
-      ConfigValue := Trim(ConfigLines[0]);
-      if IsAbsoluteModelPath(ConfigValue) then begin
-        Result := ConfigValue;
-        exit;
-      end;
-    end;
+  ConfigValue := ReadModelPathFile(AddBackslash(AppDir) + 'models.path');
+  if IsAbsoluteModelPath(ConfigValue) then begin
+    Result := ConfigValue;
+    exit;
   end;
 
   // Keep weights from older releases where they were stored inside the app.

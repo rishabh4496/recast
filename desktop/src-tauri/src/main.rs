@@ -4,49 +4,33 @@ mod job_object;
 mod launcher;
 
 use launcher::AppState;
-use std::sync::{Arc, Mutex};
-use tauri::webview::PageLoadEvent;
 use tauri::{Manager, RunEvent};
-use url::Url;
 
 fn main() {
     let (state, startup_receiver) = AppState::new();
-    let receiver = Arc::new(Mutex::new(Some(startup_receiver)));
 
     tauri::Builder::default()
         .manage(state)
-        .on_page_load(|webview, payload| {
-            if matches!(payload.event(), PageLoadEvent::Finished) && is_splash_url(payload.url()) {
-                let scripts = webview
-                    .app_handle()
-                    .state::<AppState>()
-                    .splash_replay_scripts();
-                for script in scripts {
-                    let _ = webview.eval(&script);
-                }
-            }
-        })
+        .invoke_handler(tauri::generate_handler![
+            launcher::startup_snapshot,
+            launcher::startup_retry,
+            launcher::startup_open_log_folder,
+        ])
         .setup(move |app| {
-            let startup_receiver = receiver
-                .lock()
-                .expect("startup receiver lock")
-                .take()
-                .expect("startup receiver is available once");
-            app.state::<AppState>()
-                .start_worker(app.handle().clone(), startup_receiver);
+            AppState::start_worker(app.handle().clone(), startup_receiver)?;
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("failed to build Recast desktop app")
         .run(|app, event| {
-            if matches!(event, RunEvent::Exit) {
+            if let RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                // Give the worker time to close the backend job and remove the
+                // instance record before it requests the final process exit.
+                api.prevent_exit();
                 app.state::<AppState>().shutdown();
             }
         });
-}
-
-fn is_splash_url(url: &Url) -> bool {
-    let is_splash_origin = (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
-        || (url.scheme() == "tauri" && url.host_str() == Some("localhost"));
-    is_splash_origin && matches!(url.path(), "/" | "/index.html")
 }

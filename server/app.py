@@ -40,6 +40,8 @@ from .media import MediaError
 from .options import SwapOptions, catalogue, get_models_dir
 from .faster import Faster
 from .settings import PresetData, Store
+from .terminal import Terminal
+from .terminal_api import add_routes as add_terminal_routes
 from .unfinished import load, restore_all
 from .updates import UpdateError, UpdateManager
 
@@ -120,7 +122,22 @@ class LocalOnly:
                 headers.append((b"x-content-type-options", b"nosniff"))
                 message = {**message, "headers": headers}
             await send(message)
-        await self.app(scope, receive, guarded_send)
+        # Reserve the entire write, including upload/validation and dispatch to
+        # a worker. A check just before enqueuing would race a concurrent reset.
+        if (scope["type"] == "http" and scope["method"] in {"POST", "PUT", "PATCH", "DELETE"}
+                and not scope["path"].startswith(("/api/launcher/", "/api/terminal/", "/api/phone"))
+                and scope["path"] != "/api/night/cancel"):
+            launcher = scope["app"].state.launcher
+            if not launcher.begin_write():
+                await JSONResponse({"detail": "Recast is undergoing maintenance. Try again shortly."}, 409)(
+                    scope, receive, guarded_send)
+                return
+            try:
+                await self.app(scope, receive, guarded_send)
+            finally:
+                launcher.end_write()
+        else:
+            await self.app(scope, receive, guarded_send)
 
 
 class Hub:
@@ -549,19 +566,21 @@ def parse_initial_model_picks(value):
             if item.strip() in INITIAL_MODEL_PACKS]
 
 
-def create_app(engine=None, data_dir=None):
+def create_app(engine=None, data_dir=None, terminal=None):
     # App modules also call FFmpeg by its bare command name, including editor paths.
     import roop.utilities as _roop_util
 
     getattr(_roop_util, "ensure_bundled_ffmpeg_on_path", lambda: None)()
     engine = engine or Engine()
     data = Path(data_dir) if data_dir else data_folder()
+    own_terminal = terminal is None
+    terminal = terminal or Terminal(data, VERSION)
     uploads, work = data / "uploads", data / "jobs"
     saved, facesets = Store(data), Facesets(data / "facesets", engine)
     audit_store = AuditStore(data / "job-audits")
     portable_mode = os.environ.get("RECAST_PORTABLE", "").strip().lower() in {"1", "true", "yes", "on"}
     updates = UpdateManager(data, VERSION, allow_patch=not portable_mode)
-    installer = Faster()
+    installer = Faster(data=data)
     hub, sources, targets, sounds = Hub(), {}, {}, {}
     capture_jobs = CaptureJobs()
     table_lock = threading.RLock()
@@ -640,6 +659,9 @@ def create_app(engine=None, data_dir=None):
         app.state.audit_store = audit_store
         app.state.capture_jobs = capture_jobs
         app.state.editor = Editor(work, saved, hub.publish)
+        if own_terminal:
+            terminal.start()
+        terminal.attach(ctx)
         await call(ctx.on_start)
 
         def start():
@@ -670,12 +692,15 @@ def create_app(engine=None, data_dir=None):
             hub.publish({"type": "engine", "engine": engine_info()})
         threading.Thread(target=start, name="engine-start", daemon=True).start()
         yield
+        app.state.launcher.stopping = True
         hdr.stop_all()
         media.release_all()
         await call(ctx.on_stop)
         await asyncio.to_thread(app.state.editor.close)
         await asyncio.to_thread(app.state.jobs.close)
         capture_jobs.close()
+        if own_terminal:
+            await asyncio.to_thread(terminal.close)
 
     app = FastAPI(title="Recast", lifespan=lifespan, docs_url="/api/docs", redoc_url=None, openapi_url="/api/openapi.json")
     app.state.meters = Meters(data / "output")
@@ -1896,6 +1921,8 @@ def create_app(engine=None, data_dir=None):
             raise HTTPException(409, "Restart Recast before changing the faster engine")
         try:
             installer.install()
+        except OSError as exc:
+            raise HTTPException(503, f"Could not start the faster engine installation: {exc}") from exc
         except RuntimeError as exc:
             raise HTTPException(409, str(exc))
         return settings_info()
@@ -1908,6 +1935,8 @@ def create_app(engine=None, data_dir=None):
             raise HTTPException(409, "Choose CUDA and restart Recast before removing the faster engine")
         try:
             installer.remove()
+        except OSError as exc:
+            raise HTTPException(503, f"Could not start the faster engine removal: {exc}") from exc
         except RuntimeError as exc:
             raise HTTPException(409, str(exc))
         return settings_info()
@@ -2018,6 +2047,7 @@ def create_app(engine=None, data_dir=None):
     app.state.context = ctx     # for terminal.py
     for module in (quality, problems, night, files, remote, models, projects, backup, converter):
         module.add_routes(ctx)
+    add_terminal_routes(ctx, terminal, engine_info)
 
     dist = ROOT / "web" / "dist"
     if dist.is_dir():

@@ -348,6 +348,47 @@ class ThreadTests(unittest.TestCase):
 
 
 class PlainAndLogTests(unittest.TestCase):
+    def test_overflow_and_eviction_never_publish_a_credential_continuation(self):
+        c, term = self.plain_console()
+        c._feed(False, "x" * (c.HOLD_PARTIAL - 4) + "Authorization: ")
+        c._feed(False, "SECRET\nvisible\n")
+        c._feed(False, "Authorization: ")
+        for n in range(255):
+            c._partial[False, -n - 1] = "waiting"
+        c._feed(True, "another writer")
+        c._feed(False, "SECRET\nvisible\n")
+        c._feed(False, "Authorization: Bearer \rSECRET\n")
+        self.assertNotIn("SECRET", str(c.history.since(0)))
+        self.assertEqual("".join(term.raw).count("visible"), 2)
+
+    def test_long_progress_bar_keeps_trailing_carriage_return(self):
+        c, term = self.plain_console()
+        c._feed(False, "x" * c.HOLD_PARTIAL + "\rp1\r")
+        c._feed(False, "p2\n")
+        c._feed(False, "x" * c.HOLD_PARTIAL + "\r")
+        c._feed(False, "p3\n")
+        self.assertEqual("".join(term.raw), "p2\np3\n")
+
+    def test_announce_and_print_strip_terminal_controls_before_redaction(self):
+        c, term = self.plain_console()
+        for sequence in ("\x1b[31m", "\x1bPpayload\x1b\\", "\x90payload\x9c", "\x9b31m", "\x1b7"):
+            c.announce("Author" + sequence + "ization: SECRET")
+            c._feed(False, "Author" + sequence + "ization: SECRET\n")
+            with mock.patch.object(c, "_live", True), mock.patch.object(c, "_emit_above"):
+                c.above(["Author" + sequence + "ization: SECRET"])
+        for item in c.history.since(0)[1]:
+            self.assertEqual(item["text"], "[redacted]")
+
+    def test_standalone_keeps_error_spelling_in_history_and_redirected_output(self):
+        for mode, expected in (("1", "ValueError: bad"), ("0", "ValueProblem: bad")):
+            with mock.patch.dict(os.environ, RECAST_STANDALONE=mode):
+                c, term = self.plain_console()
+                c.above(["ValueError: bad"])
+                c.announce("ValueError: bad")
+                c._feed(True, "ValueError: bad\n")
+                self.assertEqual(c.history.since(0)[1][0]["text"], expected)
+                self.assertEqual("".join(term.raw), (expected + "\n") * 3)
+
 
     def plain_console(self, sieve=None, log_path=None, isatty=False, fileno=None, encoding="utf-8"):
         term = FakeTerminal(isatty=isatty, fileno=fileno, encoding=encoding)

@@ -668,9 +668,17 @@ class Setup:
 
     def _rotate_log(self):
         folder = self.root / "data/logs"
+        name = "setup"
+        if self.tensorrt and os.environ.get("RECAST_DATA"):
+            from . import is_standalone
+            data = Path(os.environ["RECAST_DATA"])
+            # The standalone installer owns setup.log. Keep its history intact.
+            if is_standalone() or data != self.root / "data":
+                name = "faster-setup"
+            folder = data / "logs"
         folder.mkdir(parents=True, exist_ok=True)
-        current = folder / "setup.log"
-        previous = folder / "setup.previous.log"
+        current = folder / f"{name}.log"
+        previous = folder / f"{name}.previous.log"
         if current.exists():
             os.replace(current, previous)
         self.log = current.open("w", encoding="utf-8", newline="\n")

@@ -16,8 +16,9 @@ NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 
 
 class Faster:
-    def __init__(self, root: Path = ROOT):
+    def __init__(self, root: Path = ROOT, data=None):
         self.root = Path(root)
+        self.data = Path(data or os.environ.get("RECAST_DATA") or self.root / "data")
         self.lock = threading.Lock()
         self.process = None
 
@@ -37,8 +38,9 @@ class Faster:
         with self.lock:
             if self.busy():
                 raise RuntimeError("The faster engine is being changed already. Wait for it to finish.")
-            log = self.root / "data/logs/faster-engine.log"
+            log = self.data / "logs/faster-engine.log"
             log.parent.mkdir(parents=True, exist_ok=True)
             with open(log, "w", encoding="utf-8") as out:
                 self.process = subprocess.Popen([sys.executable, "-m", "server.setup", flag], cwd=self.root,
+                                                env={**os.environ, "RECAST_DATA": str(self.data.resolve())},
                                                 stdout=out, stderr=subprocess.STDOUT, **NO_WINDOW)

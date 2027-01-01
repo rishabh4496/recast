@@ -10,6 +10,7 @@ import { themes } from "../theme/themes";
 import { Button, Toggle } from "../ui/ui";
 import { bridge, reportDisconnected } from "./bridge";
 import { ConfirmSheet } from "./ConfirmSheet";
+import { PhoneTerminal } from "./PhoneTerminal";
 import { showView } from "./onPhone";
 
 type Permission = NotificationPermission | "unsupported";
@@ -259,6 +260,8 @@ export function SettingsTab({ me, onDisconnected }: {
         <Button look="soft" emoji="🖥️" className="ph-wide-btn" onClick={() => showView("desktop")}>
           Show the full desktop page
         </Button>
+
+        {me.local && <PhoneTerminal />}
 
         {!me.local ? (
           <Button

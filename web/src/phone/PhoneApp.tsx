@@ -7,6 +7,7 @@ import { Button } from "../ui/ui";
 import { Countdown } from "../batch/Countdown";
 import { bridge, reportDisconnected, reportWorking } from "./bridge";
 import { FilesTab } from "./FilesTab";
+import { AuditTab } from "./AuditTab";
 import { PairScreen, takePairHash, type PairSeed } from "./PairScreen";
 import { PhoneLiteToggle } from "./PhoneLiteToggle";
 import { UNAUTHORIZED_EVENT } from "./upload";
@@ -16,13 +17,14 @@ import { ResultsTab } from "./ResultsTab";
 import { SettingsTab } from "./SettingsTab";
 import { SwapTab } from "./SwapTab";
 
-type TabId = "swap" | "files" | "queue" | "results" | "settings";
+type TabId = "swap" | "files" | "queue" | "results" | "audit" | "settings";
 
 const TABS: { id: TabId; icon: IconName; label: string }[] = [
   { id: "swap", icon: "swap", label: "Swap" },
   { id: "files", icon: "files", label: "Files" },
   { id: "queue", icon: "queue", label: "Queue" },
   { id: "results", icon: "results", label: "Results" },
+  { id: "audit", icon: "audit", label: "Audit" },
   { id: "settings", icon: "settings", label: "Settings" },
 ];
 
@@ -259,6 +261,7 @@ export function PhoneApp() {
               {tab === "results" && (
                 <ResultsTab onOpenSwap={() => goTab("swap")} onOpenQueue={() => goTab("queue")} />
               )}
+              {tab === "audit" && <AuditTab />}
               {tab === "settings" && (
                 <SettingsTab
                   me={auth.me}

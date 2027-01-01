@@ -68,6 +68,7 @@ class Models:
         self.stop_event = None
         self.thread = None
         self.closed = False
+        self.repairing = False
         self.last_publish = 0
         self.snapshot_time = 0
         self.snapshot = None
@@ -450,6 +451,8 @@ class Models:
 
     def enqueue(self, key):
         with self.condition:
+            if self.repairing:
+                raise HTTPException(409, "Wait for the installation check to finish")
             if not self._installed(key) and key not in self.downloads:
                 estimate = self._estimate(key) * MODEL_BYTES
                 self.downloads[key] = {"state": "waiting", "done": 0, "total": estimate, "speed": 0,

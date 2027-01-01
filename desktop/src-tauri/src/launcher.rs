@@ -2,15 +2,15 @@ use crate::job_object::JobObject;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawSocket;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewWindow};
@@ -24,8 +24,8 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+    ShowWindow, SW_RESTORE,
 };
 
 const PORT_START: u16 = 8600;
@@ -33,6 +33,11 @@ const PORT_END: u16 = 8699;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RESTART_EXIT_CODE: i32 = 75;
+const MAX_AUTOMATIC_RESTARTS: u8 = 2;
+const STABLE_UPTIME: Duration = Duration::from_secs(30);
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
+const SPLASH_URL: &str = "http://tauri.localhost/";
 
 #[derive(Clone, Debug)]
 pub struct RuntimePaths {
@@ -49,78 +54,112 @@ pub struct RuntimePaths {
 struct InstanceRecord {
     port: u16,
     pid: u32,
+    launcher_pid: Option<u32>,
 }
 
 struct BackendRuntime {
     child: Child,
-    _job: JobObject,
+    job: Option<JobObject>,
     instance_file: PathBuf,
 }
 
-pub struct AppState {
-    stop_sender: mpsc::Sender<()>,
-    stop_flag: Arc<AtomicBool>,
-    runtime: Arc<Mutex<Option<BackendRuntime>>>,
-    splash: Arc<Mutex<SplashState>>,
+impl Drop for BackendRuntime {
+    fn drop(&mut self) {
+        drop(self.job.take());
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.instance_file);
+    }
 }
 
-#[derive(Default)]
+pub enum WorkerRequest {
+    Stop,
+    Retry,
+}
+
+pub struct AppState {
+    requests: mpsc::Sender<WorkerRequest>,
+    splash: Mutex<SplashState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Starting,
+    Restarting,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    Runtime,
+    Backend,
+    Connect,
+}
+
 struct SplashState {
-    status: Option<String>,
-    error: Option<(String, String)>,
+    phase: Phase,
+    stage: Stage,
+    message: String,
+    started: Instant,
+    finished: Option<Instant>,
+    log_dir: Option<PathBuf>,
+}
+
+impl SplashState {
+    fn new(phase: Phase) -> Self {
+        Self {
+            phase,
+            stage: Stage::Runtime,
+            message: "Locating the Recast runtime…".to_owned(),
+            started: Instant::now(),
+            finished: None,
+            log_dir: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct SplashSnapshot {
+    phase: Phase,
+    stage: Stage,
+    message: String,
+    elapsed_ms: u64,
+    can_open_log_folder: bool,
+    log: String,
 }
 
 impl AppState {
-    pub fn new() -> (Self, mpsc::Receiver<()>) {
-        let (stop_sender, receiver) = mpsc::channel();
+    pub fn new() -> (Self, mpsc::Receiver<WorkerRequest>) {
+        let (requests, receiver) = mpsc::channel();
         (
             Self {
-                stop_sender,
-                stop_flag: Arc::new(AtomicBool::new(false)),
-                runtime: Arc::new(Mutex::new(None)),
-                splash: Arc::new(Mutex::new(SplashState::default())),
+                requests,
+                splash: Mutex::new(SplashState::new(Phase::Starting)),
             },
             receiver,
         )
     }
 
-    pub fn start_worker(&self, app: AppHandle, receiver: mpsc::Receiver<()>) {
-        let stop_flag = Arc::clone(&self.stop_flag);
-        let runtime = Arc::clone(&self.runtime);
-        let splash = Arc::clone(&self.splash);
+    pub fn start_worker(app: AppHandle, receiver: mpsc::Receiver<WorkerRequest>) -> io::Result<()> {
         thread::Builder::new()
             .name("recast-backend-launcher".to_owned())
-            .spawn(move || launch_worker(app, receiver, stop_flag, runtime, splash))
-            .expect("start Recast backend launcher thread");
-    }
-
-    pub fn splash_replay_scripts(&self) -> Vec<String> {
-        let Ok(splash) = self.splash.lock() else {
-            return Vec::new();
-        };
-        let mut scripts = Vec::new();
-        if let Some(status) = &splash.status {
-            if let Some(script) = splash_status_script(status) {
-                scripts.push(script);
-            }
-        }
-        if let Some((message, log)) = &splash.error {
-            if let Some(script) = splash_error_script(message, log) {
-                scripts.push(script);
-            }
-        }
-        scripts
+            .spawn(move || {
+                launch_worker(&app, &receiver);
+                app.exit(0);
+            })?;
+        Ok(())
     }
 
     pub fn shutdown(&self) {
-        self.stop_flag.store(true, Ordering::Release);
-        let _ = self.stop_sender.send(());
-        if let Ok(mut runtime) = self.runtime.lock() {
-            if let Some(runtime) = runtime.take() {
-                let _ = fs::remove_file(&runtime.instance_file);
-                drop(runtime); // Dropping the job kills Python and every assigned descendant.
-            }
-        }
+        let _ = self.requests.send(WorkerRequest::Stop);
+    }
+
+    fn set_stage(&self, stage: Stage, message: &str) {
+        let mut state = self.splash.lock().expect("splash state lock");
+        state.stage = stage;
+        message.clone_into(&mut state.message);
     }
 }
 
@@ -131,14 +170,14 @@ pub fn resolve_install_root(executable: &Path, root_override: Option<&OsStr>) ->
     }
 
     let exe_dir = executable.parent().unwrap_or(executable);
-    if has_server_entrypoint(exe_dir) {
-        return exe_dir.to_path_buf();
+    if cfg!(debug_assertions) {
+        return exe_dir
+            .ancestors()
+            .find(|candidate| has_server_entrypoint(candidate))
+            .unwrap_or(exe_dir)
+            .to_path_buf();
     }
-    exe_dir
-        .ancestors()
-        .find(|candidate| has_server_entrypoint(candidate))
-        .unwrap_or(exe_dir)
-        .to_path_buf()
+    exe_dir.to_path_buf()
 }
 
 fn has_server_entrypoint(root: &Path) -> bool {
@@ -175,20 +214,7 @@ pub fn resolve_runtime_paths(
         ));
     };
 
-    let portable = portable_override || install_root.join("portable.marker").is_file();
-    let base = if portable {
-        install_root.to_path_buf()
-    } else {
-        local_app_data
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "LOCALAPPDATA is unavailable for installed-mode data paths",
-                )
-            })?
-            .join("Recast")
-    };
-    let data_dir = base.join("data");
+    let (data_dir, portable) = resolve_data_dir(install_root, local_app_data, portable_override)?;
     let models_dir = resolve_models_dir(install_root, &data_dir, portable)?;
     let trt_cache_dir = data_dir.join("trt-cache");
     let fast_models_dir = data_dir.join("fast_models");
@@ -202,6 +228,27 @@ pub fn resolve_runtime_paths(
         fast_models_dir,
         portable,
     })
+}
+
+fn resolve_data_dir(
+    install_root: &Path,
+    local_app_data: Option<&Path>,
+    portable_override: bool,
+) -> io::Result<(PathBuf, bool)> {
+    let portable = portable_override || install_root.join("portable.marker").is_file();
+    let base = if portable {
+        install_root.to_path_buf()
+    } else {
+        local_app_data
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "LOCALAPPDATA is unavailable for installed-mode data paths",
+                )
+            })?
+            .join("Recast")
+    };
+    Ok((base.join("data"), portable))
 }
 
 /// Reads the installer's durable model location. Older installed bundles used
@@ -272,6 +319,7 @@ fn read_initial_model_picks(data_dir: &Path) -> io::Result<Vec<String>> {
         "swappers/inswapper",
         "swappers/alphaface",
         "enhancers/gfpgan",
+        "enhancers/gpen",
         "enhancers/codeformer",
         "enhancers/restoreformer",
         "enhancers/dmdnet",
@@ -290,13 +338,25 @@ fn read_initial_model_picks(data_dir: &Path) -> io::Result<Vec<String>> {
     Ok(picks)
 }
 
-fn current_runtime_paths() -> io::Result<RuntimePaths> {
+fn current_runtime_paths(state: &AppState) -> io::Result<RuntimePaths> {
     let executable = std::env::current_exe()?;
     let root = resolve_install_root(&executable, std::env::var_os("RECAST_ROOT").as_deref());
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let portable_override = std::env::var("RECAST_PORTABLE")
         .map(|value| truthy(&value))
         .unwrap_or(false);
+    if let Ok((data, _)) = resolve_data_dir(&root, local_app_data.as_deref(), portable_override) {
+        state.splash.lock().expect("splash state lock").log_dir = Some(data.join("logs"));
+    }
+    if !has_server_entrypoint(&root) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "The Recast server was not found at {}",
+                root.join("server/__main__.py").display()
+            ),
+        ));
+    }
     let mut paths = resolve_runtime_paths(&root, local_app_data.as_deref(), portable_override)?;
     // An explicit process-level override remains useful for development and
     // support diagnostics; normal installed builds use the installer file.
@@ -346,6 +406,8 @@ where
     let root = &paths.install_root;
     set_env(&mut environment, "PYTHONNOUSERSITE", "1");
     set_env(&mut environment, "PYTHONUTF8", "1");
+    set_env(&mut environment, "PYTHONUNBUFFERED", "1");
+    set_env(&mut environment, "PYTHONDONTWRITEBYTECODE", "1");
     set_env(&mut environment, "RECAST_STANDALONE", "1");
     set_env(
         &mut environment,
@@ -454,10 +516,14 @@ fn truthy(value: &str) -> bool {
     )
 }
 
-/// Returns the first bindable loopback port at or above `start` and below 8700.
+/// Finds a bindable port, starting at the preferred port and wrapping once.
 pub fn find_free_port(start: u16) -> io::Result<u16> {
-    let first = start.max(PORT_START);
-    for port in first..=PORT_END {
+    let first = if (PORT_START..=PORT_END).contains(&start) {
+        start
+    } else {
+        PORT_START
+    };
+    for port in (first..=PORT_END).chain(PORT_START..first) {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         if TcpStream::connect_timeout(&address, Duration::from_millis(40)).is_ok() {
             continue;
@@ -502,14 +568,27 @@ struct HttpResponse {
 fn get_http_response(port: u16, path: &str, timeout: Duration) -> Option<HttpResponse> {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 RecastDesktop/0.4.5\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 RecastDesktop/{}\r\nConnection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
     );
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut buffer = [0; 4096];
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        stream.set_read_timeout(Some(remaining)).ok()?;
+        let count = stream.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        if response.len() + count > 64 * 1024 {
+            return None;
+        }
+        response.extend_from_slice(&buffer[..count]);
+    }
 
     let header_end = response
         .windows(4)
@@ -561,56 +640,48 @@ fn decode_chunked_body(mut body: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(decoded);
         }
-        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
+        let chunk_end = size.checked_add(2)?;
+        if body.get(size..chunk_end)? != b"\r\n" {
             return None;
         }
         decoded.extend_from_slice(&body[..size]);
-        body = &body[size + 2..];
+        body = &body[chunk_end..];
     }
 }
 
-fn probe_backend(port: u16, expected_pid: Option<u32>) -> bool {
+fn probe_backend(port: u16, legacy_pid: u32, accepts_pid: impl FnOnce(u32) -> bool) -> Option<u32> {
     let timeout = Duration::from_millis(250);
-    let Some(health) = get_http_response(port, "/api/desktop/health", timeout) else {
-        return false;
-    };
+    let health = get_http_response(port, "/api/desktop/health", timeout)?;
     if health.status == 404 {
-        let Some(settings) = get_http_response(port, "/api/settings", timeout) else {
-            return false;
-        };
-        return settings.status == 200
+        let settings = get_http_response(port, "/api/settings", timeout)?;
+        return (settings.status == 200
             && serde_json::from_slice::<serde_json::Value>(&settings.body)
                 .ok()
-                .and_then(|value| {
-                    let object = value.as_object()?;
-                    Some(object.contains_key("engine") && object.contains_key("threads"))
-                })
-                .unwrap_or(false);
+                .is_some_and(|value| {
+                    value.get("engine").is_some() && value.get("threads").is_some()
+                }))
+        .then_some(legacy_pid);
     }
     if health.status != 200 {
-        return false;
+        return None;
     }
-    serde_json::from_slice::<serde_json::Value>(&health.body)
-        .ok()
-        .map(|value| {
-            value.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
-                && expected_pid.map_or(true, |pid| {
-                    value.get("pid").and_then(serde_json::Value::as_u64) == Some(u64::from(pid))
-                })
-        })
-        .unwrap_or(false)
+    let health: serde_json::Value = serde_json::from_slice(&health.body).ok()?;
+    let pid = u32::try_from(health.get("pid")?.as_u64()?).ok()?;
+    (health.get("ok")?.as_bool()? && accepts_pid(pid)).then_some(pid)
 }
 
-fn find_healthy_existing_instance(paths: &RuntimePaths) -> Option<InstanceRecord> {
-    let descriptor = paths.data_dir.join("desktop-instance.json");
+fn find_healthy_existing_instance(descriptor: &Path) -> Option<InstanceRecord> {
     let record: InstanceRecord = serde_json::from_slice(&fs::read(descriptor).ok()?).ok()?;
-    probe_backend(record.port, Some(record.pid)).then_some(record)
+    if !(PORT_START..=PORT_END).contains(&record.port) {
+        return None;
+    }
+    probe_backend(record.port, record.pid, |pid| pid == record.pid)?;
+    Some(record)
 }
 
 struct NamedMutex {
     handle: HANDLE,
     owned: bool,
-    existed: bool,
 }
 
 impl NamedMutex {
@@ -626,7 +697,6 @@ impl NamedMutex {
         Ok(Self {
             handle,
             owned: !existed,
-            existed,
         })
     }
 
@@ -673,286 +743,270 @@ fn fnv1a(bytes: &[u8]) -> u32 {
     })
 }
 
-fn launch_worker(
-    app: AppHandle,
-    receiver: mpsc::Receiver<()>,
-    stop_flag: Arc<AtomicBool>,
-    runtime: Arc<Mutex<Option<BackendRuntime>>>,
-    splash: Arc<Mutex<SplashState>>,
-) {
-    let window = match app.get_webview_window("main") {
-        Some(window) => window,
-        None => return,
-    };
-    set_splash_status(&window, &splash, "Locating the Recast runtime...");
-
-    let paths = match current_runtime_paths() {
-        Ok(paths) => paths,
-        Err(error) => {
-            show_error(
-                &window,
-                &splash,
-                &format!("Could not resolve the Recast installation: {error}"),
-                "",
-            );
-            return;
-        }
-    };
-    if let Err(error) = ensure_writable_paths(&paths) {
-        show_error(
-            &window,
-            &splash,
-            &format!("Could not prepare the Recast data folders: {error}"),
-            "",
-        );
+fn launch_worker(app: &AppHandle, requests: &mpsc::Receiver<WorkerRequest>) {
+    let Some(window) = app.get_webview_window("main") else {
         return;
+    };
+    let state = app.state::<AppState>();
+    let mut phase = Phase::Starting;
+    loop {
+        *state.splash.lock().expect("splash state lock") = SplashState::new(phase);
+        match run_session(&window, &state, requests) {
+            Ok(()) => return,
+            Err(message) => {
+                eprintln!("launcher error: {message}");
+                let was_ready = {
+                    let mut splash = state.splash.lock().expect("splash state lock");
+                    let was_ready = splash.phase == Phase::Ready;
+                    splash.phase = Phase::Failed;
+                    splash.message = message;
+                    splash.finished = Some(Instant::now());
+                    was_ready
+                };
+                if let Err(error) = show_splash(&window, was_ready) {
+                    eprintln!("launcher error: could not show the startup screen: {error}");
+                }
+            }
+        }
+        match requests.recv() {
+            Ok(WorkerRequest::Retry) => phase = Phase::Restarting,
+            _ => return,
+        }
     }
+}
+
+fn show_splash(window: &WebviewWindow, force_navigation: bool) -> tauri::Result<()> {
+    let splash = Url::parse(SPLASH_URL).expect("valid bundled splash URL");
+    // An existing splash polls for changes. Keep its log scroll position on failure.
+    if force_navigation || window.url().ok().as_ref() != Some(&splash) {
+        window.navigate(splash)?;
+    }
+    Ok(())
+}
+
+fn stop_requested(requests: &mpsc::Receiver<WorkerRequest>, wait: Duration) -> bool {
+    matches!(
+        requests.recv_timeout(wait),
+        Ok(WorkerRequest::Stop) | Err(mpsc::RecvTimeoutError::Disconnected)
+    )
+}
+
+fn run_session(
+    window: &WebviewWindow,
+    state: &AppState,
+    requests: &mpsc::Receiver<WorkerRequest>,
+) -> Result<(), String> {
+    let paths = current_runtime_paths(state)
+        .map_err(|error| format!("Could not resolve the Recast installation: {error}"))?;
+    ensure_writable_paths(&paths)
+        .map_err(|error| format!("Could not prepare the Recast data folders: {error}"))?;
+    fs::create_dir_all(&paths.models_dir).map_err(|error| {
+        format!(
+            "Could not access the Recast models folder ({}): {error}",
+            paths.models_dir.display()
+        )
+    })?;
 
     let instance_file = paths.data_dir.join("desktop-instance.json");
-    let mut mutex = match NamedMutex::for_data_dir(&paths.data_dir) {
-        Ok(mutex) => mutex,
+    let mut mutex = NamedMutex::for_data_dir(&paths.data_dir)
+        .map_err(|error| format!("Could not acquire the Recast instance lock: {error}"))?;
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    if !mutex.owned {
+        state.set_stage(Stage::Runtime, "Waiting for the existing Recast window…");
+    }
+    while !mutex.owned {
+        if stop_requested(requests, Duration::ZERO) {
+            return Ok(());
+        }
+        if let Some(existing) = find_healthy_existing_instance(&instance_file) {
+            if existing
+                .launcher_pid
+                .is_some_and(bring_existing_window_forward)
+            {
+                return Ok(());
+            }
+            return Err("Recast is already running for this data folder. Switch to the existing Recast window.".to_owned());
+        }
+        if Instant::now() >= deadline {
+            return Err("Another Recast instance holds the startup lock but did not become healthy within 300 seconds.".to_owned());
+        }
+        mutex
+            .wait_for_ownership(HEALTH_POLL_INTERVAL)
+            .map_err(|error| format!("Could not wait for the Recast instance lock: {error}"))?;
+    }
+    match fs::remove_file(&instance_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            show_error(
-                &window,
-                &splash,
-                &format!("Could not acquire the Recast instance lock: {error}"),
-                "",
-            );
-            return;
-        }
-    };
-
-    if mutex.existed && !mutex.owned {
-        let lock_wait_deadline = Instant::now() + STARTUP_TIMEOUT;
-        loop {
-            if stop_flag.load(Ordering::Acquire) || receiver.try_recv().is_ok() {
-                return;
-            }
-            if let Some(existing) = find_healthy_existing_instance(&paths) {
-                let url = format!("http://127.0.0.1:{}/", existing.port);
-                if bring_existing_window_forward(Some(existing.pid)) {
-                    app.exit(0);
-                } else if let Ok(url) = Url::parse(&url) {
-                    let _ = window.navigate(url);
-                }
-                return;
-            }
-            if Instant::now() >= lock_wait_deadline {
-                show_error(
-                    &window,
-                    &splash,
-                    "Another Recast instance holds the startup lock but did not become healthy within 300 seconds.",
-                    &read_log_tail(&paths),
-                );
-                return;
-            }
-            match mutex.wait_for_ownership(Duration::from_millis(250)) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(error) => {
-                    show_error(
-                        &window,
-                        &splash,
-                        &format!("Could not wait for the Recast instance lock: {error}"),
-                        "",
-                    );
-                    return;
-                }
-            }
+            return Err(format!(
+                "Could not clear the desktop instance record: {error}"
+            ))
         }
     }
-    let _ = fs::remove_file(&instance_file);
 
-    if stop_flag.load(Ordering::Acquire) {
-        return;
-    }
-    set_splash_status(&window, &splash, "Starting the offline Python backend...");
-
+    // Keep the same lock across requested restarts. The runtime drops its job
+    // and record before the next child can publish a new instance.
+    let mut restarts = RestartBudget::default();
     let mut next_port = PORT_START;
-    for attempt in 0..3 {
-        let port = match find_free_port(next_port) {
-            Ok(port) => port,
-            Err(error) => {
-                show_error(
-                    &window,
-                    &splash,
-                    &format!("No Recast loopback port is available: {error}"),
-                    &read_log_tail(&paths),
-                );
-                return;
-            }
+    let mut port_retries = 0;
+    let mut rotate_log = true;
+    loop {
+        if stop_requested(requests, Duration::ZERO) {
+            return Ok(());
+        }
+        let status = if port_retries > 0 {
+            "Retrying on the next available loopback port…"
+        } else {
+            "Starting the offline Python backend…"
         };
-        next_port = port.saturating_add(1);
-        match spawn_backend(&paths, port, &instance_file, &runtime) {
-            Ok(()) => {
-                let started = Instant::now();
-                let deadline = started + STARTUP_TIMEOUT;
-                let mut ready = false;
-                loop {
-                    if stop_flag.load(Ordering::Acquire) || receiver.try_recv().is_ok() {
-                        clear_runtime(&runtime);
-                        let _ = fs::remove_file(&instance_file);
-                        return;
-                    }
-                    match runtime_child_status(&runtime) {
-                        Ok(Some(_status)) => {
-                            let elapsed = started.elapsed();
-                            clear_runtime(&runtime);
-                            let _ = fs::remove_file(&instance_file);
-                            if elapsed <= Duration::from_secs(3) && attempt < 2 {
-                                set_splash_status(
-                                    &window,
-                                    &splash,
-                                    "Retrying on the next available loopback port...",
-                                );
-                                break;
-                            }
-                            show_error(
-                                &window,
-                                &splash,
-                                "The Recast backend exited before it became healthy.",
-                                &read_log_tail(&paths),
-                            );
-                            return;
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            clear_runtime(&runtime);
-                            show_error(
-                                &window,
-                                &splash,
-                                &format!("Could not monitor the Recast backend process: {error}"),
-                                &read_log_tail(&paths),
-                            );
-                            return;
-                        }
-                    }
-
-                    let Some(pid) = runtime_pid(&runtime) else {
-                        if stop_flag.load(Ordering::Acquire) {
-                            clear_runtime(&runtime);
-                            let _ = fs::remove_file(&instance_file);
-                            return;
-                        }
-                        show_error(
-                            &window,
-                            &splash,
-                            "Could not monitor the Recast backend process: runtime is unavailable.",
-                            &read_log_tail(&paths),
-                        );
-                        return;
-                    };
-                    if probe_backend(port, Some(pid)) {
-                        let guard = match runtime.lock() {
-                            Ok(guard) => guard,
-                            Err(_) => {
-                                show_error(
-                                    &window,
-                                    &splash,
-                                    "Could not monitor the Recast backend process: runtime lock was poisoned.",
-                                    &read_log_tail(&paths),
-                                );
-                                return;
-                            }
-                        };
-                        if stop_flag.load(Ordering::Acquire) || guard.is_none() {
-                            drop(guard);
-                            clear_runtime(&runtime);
-                            let _ = fs::remove_file(&instance_file);
-                            return;
-                        }
-                        let record = InstanceRecord {
-                            port,
-                            pid: guard.as_ref().expect("runtime checked above").child.id(),
-                        };
-                        let record_bytes = match serde_json::to_vec(&record) {
-                            Ok(bytes) => bytes,
-                            Err(error) => {
-                                drop(guard);
-                                show_error(
-                                    &window,
-                                    &splash,
-                                    &format!(
-                                        "Could not encode the desktop instance record: {error}"
-                                    ),
-                                    &read_log_tail(&paths),
-                                );
-                                clear_runtime(&runtime);
-                                return;
-                            }
-                        };
-                        if stop_flag.load(Ordering::Acquire) || guard.is_none() {
-                            drop(guard);
-                            clear_runtime(&runtime);
-                            let _ = fs::remove_file(&instance_file);
-                            return;
-                        }
-                        if let Err(error) = fs::write(&instance_file, record_bytes) {
-                            drop(guard);
-                            show_error(
-                                &window,
-                                &splash,
-                                &format!("Could not write the desktop instance record: {error}"),
-                                &read_log_tail(&paths),
-                            );
-                            clear_runtime(&runtime);
-                            return;
-                        }
-                        drop(guard);
-                        if let Ok(url) = Url::parse(&format!("http://127.0.0.1:{port}/")) {
-                            let _ = window.navigate(url);
-                        }
-                        ready = true;
-                        break;
-                    }
-
-                    if Instant::now() >= deadline {
-                        clear_runtime(&runtime);
-                        show_error(
-                            &window,
-                            &splash,
-                            "The Recast backend did not become ready within 300 seconds.",
-                            &read_log_tail(&paths),
-                        );
-                        return;
-                    }
-                    set_splash_status(
-                        &window,
-                        &splash,
-                        "Warming up Recast Engine... First-time offline TensorRT setup can take 30–90 seconds.",
-                    );
-                    thread::sleep(HEALTH_POLL_INTERVAL);
-                }
-                if ready {
-                    match wait_until_exit(receiver, &stop_flag, &runtime, &instance_file) {
-                        Ok(Some(status)) => {
-                            let message = format!(
-                                "The Recast backend stopped unexpectedly after startup ({status}). Restart Recast to reconnect."
-                            );
-                            eprintln!("launcher error: {message}");
-                            show_error(&window, &splash, &message, &read_log_tail(&paths));
-                        }
-                        Err(error) => {
-                            let message = format!(
-                                "The Recast launcher could not monitor the backend after startup: {error}"
-                            );
-                            eprintln!("launcher error: {message}");
-                            show_error(&window, &splash, &message, &read_log_tail(&paths));
-                        }
-                        Ok(None) => {}
-                    }
-                    return;
-                }
+        state.set_stage(Stage::Backend, status);
+        let port = find_free_port(next_port)
+            .map_err(|error| format!("No Recast loopback port is available: {error}"))?;
+        let runtime = spawn_backend(&paths, port, &instance_file, rotate_log)
+            .map_err(|error| format!("Could not start the Recast backend: {error}"))?;
+        let exit = monitor_backend(window, state, requests, port, runtime)?;
+        let Some(exit) = exit else {
+            return Ok(());
+        };
+        if exit.status.code() == Some(RESTART_EXIT_CODE) {
+            if !restarts.allow(exit.uptime) {
+                return Err("Automatic restarts paused because the backend kept requesting a restart. Check the log and select Restart when ready.".to_owned());
             }
-            Err(error) => {
-                show_error(
-                    &window,
-                    &splash,
-                    &format!("Could not start the Recast backend: {error}"),
-                    &read_log_tail(&paths),
+            {
+                let mut splash = state.splash.lock().expect("splash state lock");
+                splash.phase = Phase::Restarting;
+                splash.started = Instant::now();
+                splash.finished = None;
+                splash.stage = Stage::Backend;
+                splash.message = "Restart requested by the Recast backend…".to_owned();
+            }
+            show_splash(window, exit.uptime.is_some())
+                .map_err(|error| format!("Could not show the restart screen: {error}"))?;
+            next_port = port;
+            port_retries = 0;
+            rotate_log = true;
+        } else if exit.uptime.is_none()
+            && exit.elapsed <= Duration::from_secs(3)
+            && port_retries < 2
+        {
+            next_port = port + 1;
+            port_retries += 1;
+            // Keep the failed attempts in the current startup log.
+            rotate_log = false;
+        } else if exit.uptime.is_some() {
+            return Err(format!(
+                "The Recast backend stopped unexpectedly after startup ({}).",
+                exit.status
+            ));
+        } else {
+            return Err(format!(
+                "The Recast backend exited before it became healthy ({}).",
+                exit.status
+            ));
+        }
+    }
+}
+
+struct RestartBudget {
+    remaining: u8,
+}
+
+impl Default for RestartBudget {
+    fn default() -> Self {
+        Self {
+            remaining: MAX_AUTOMATIC_RESTARTS,
+        }
+    }
+}
+
+impl RestartBudget {
+    fn allow(&mut self, uptime: Option<Duration>) -> bool {
+        if uptime.is_some_and(|uptime| uptime >= STABLE_UPTIME) {
+            self.remaining = MAX_AUTOMATIC_RESTARTS;
+        }
+        if self.remaining == 0 {
+            return false;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
+struct BackendExit {
+    status: ExitStatus,
+    elapsed: Duration,
+    uptime: Option<Duration>,
+}
+
+fn monitor_backend(
+    window: &WebviewWindow,
+    state: &AppState,
+    requests: &mpsc::Receiver<WorkerRequest>,
+    port: u16,
+    mut runtime: BackendRuntime,
+) -> Result<Option<BackendExit>, String> {
+    let started = Instant::now();
+    let mut ready_at: Option<Instant> = None;
+    state.set_stage(
+        Stage::Connect,
+        "Waiting for the engine to respond. First-time TensorRT setup can take 30–90 seconds.",
+    );
+    loop {
+        if stop_requested(requests, Duration::ZERO) {
+            return Ok(None);
+        }
+        if let Some(status) = runtime
+            .child
+            .try_wait()
+            .map_err(|error| format!("Could not monitor the Recast backend process: {error}"))?
+        {
+            return Ok(Some(BackendExit {
+                status,
+                elapsed: started.elapsed(),
+                uptime: ready_at.map(|ready| ready.elapsed()),
+            }));
+        }
+        if ready_at.is_none() {
+            let child_pid = runtime.child.id();
+            if let Some(pid) = probe_backend(port, child_pid, |pid| {
+                pid == child_pid
+                    || runtime
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| job.contains_process(pid))
+            }) {
+                if stop_requested(requests, Duration::ZERO) {
+                    return Ok(None);
+                }
+                let record = InstanceRecord {
+                    port,
+                    pid,
+                    launcher_pid: Some(std::process::id()),
+                };
+                let record_bytes = serde_json::to_vec(&record).map_err(|error| {
+                    format!("Could not encode the desktop instance record: {error}")
+                })?;
+                fs::write(&runtime.instance_file, record_bytes).map_err(|error| {
+                    format!("Could not write the desktop instance record: {error}")
+                })?;
+                let url =
+                    Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid loopback URL");
+                window
+                    .navigate(url)
+                    .map_err(|error| format!("Could not open the Recast app: {error}"))?;
+                ready_at = Some(Instant::now());
+                let mut splash = state.splash.lock().expect("splash state lock");
+                splash.phase = Phase::Ready;
+                splash.message = "Engine ready. Opening Recast…".to_owned();
+                splash.finished = ready_at;
+            } else if started.elapsed() >= STARTUP_TIMEOUT {
+                return Err(
+                    "The Recast backend did not become ready within 300 seconds.".to_owned(),
                 );
-                return;
             }
+        }
+        if stop_requested(requests, HEALTH_POLL_INTERVAL) {
+            return Ok(None);
         }
     }
 }
@@ -961,18 +1015,25 @@ fn spawn_backend(
     paths: &RuntimePaths,
     port: u16,
     instance_file: &Path,
-    runtime: &Arc<Mutex<Option<BackendRuntime>>>,
-) -> io::Result<()> {
+    rotate_log: bool,
+) -> io::Result<BackendRuntime> {
     let log_dir = paths.data_dir.join("logs");
     let log_path = log_dir.join("desktop-backend.log");
-    let previous = log_dir.join("desktop-backend.previous.log");
-    if previous.exists() {
-        let _ = fs::remove_file(&previous);
+    if rotate_log {
+        match fs::rename(&log_path, log_dir.join("desktop-backend.previous.log")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
-    if log_path.exists() {
-        let _ = fs::rename(&log_path, &previous);
-    }
-    let stdout = File::create(&log_path)?;
+    let mut stdout = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    writeln!(
+        stdout,
+        "\n[Recast Desktop] Starting Python backend on 127.0.0.1:{port}"
+    )?;
     let stderr = stdout.try_clone()?;
     let environment = build_child_environment(paths, std::env::vars_os());
     let port_arg = port.to_string();
@@ -982,10 +1043,10 @@ fn spawn_backend(
         .current_dir(&paths.install_root)
         .env_clear()
         .envs(environment)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::from(stderr))
+        .creation_flags(CREATE_NO_WINDOW);
 
     let job = JobObject::new()?;
     let mut child = command.spawn()?;
@@ -994,124 +1055,139 @@ fn spawn_backend(
         let _ = child.wait();
         return Err(error);
     }
-    let mut guard = runtime
-        .lock()
-        .map_err(|_| io::Error::other("backend runtime lock was poisoned"))?;
-    *guard = Some(BackendRuntime {
+    Ok(BackendRuntime {
         child,
-        _job: job,
+        job: Some(job),
         instance_file: instance_file.to_path_buf(),
-    });
+    })
+}
+
+fn read_log_tail(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(LOG_TAIL_BYTES).read_to_end(&mut bytes)?;
+    // A tail may begin mid-line, inside a UTF-8 character or an escape sequence.
+    let text = if start > 0 {
+        let boundary = bytes.iter().position(|&byte| matches!(byte, b'\n' | b'\r'));
+        &bytes[boundary.map_or(0, |index| index + 1)..]
+    } else {
+        &bytes
+    };
+    Ok(strip_terminal_controls(&String::from_utf8_lossy(text)))
+}
+
+fn strip_terminal_controls(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        let escape = if character == '\x1b' {
+            Some(chars.next().unwrap_or('\0'))
+        } else {
+            match character {
+                '\u{009b}' => Some('['), // CSI
+                '\u{009d}' => Some(']'), // OSC
+                '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => Some('P'),
+                _ => None,
+            }
+        };
+        match escape {
+            Some('[') => {
+                chars.by_ref().find(|ch| ('\x40'..='\x7e').contains(ch));
+            }
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                while let Some(ch) = chars.next() {
+                    if matches!(ch, '\x07' | '\u{009c}')
+                        || (ch == '\x1b' && chars.next_if_eq(&'\\').is_some())
+                    {
+                        break;
+                    }
+                }
+            }
+            Some('\x20'..='\x2f') => {
+                chars.by_ref().find(|ch| !('\x20'..='\x2f').contains(ch));
+            }
+            Some(_) => {}
+            None if character == '\r' && chars.peek() == Some(&'\n') => {}
+            None if matches!(character, '\n' | '\r') => output.push('\n'),
+            None if character == '\t' || !character.is_control() => output.push(character),
+            None => {}
+        }
+    }
+    output
+}
+
+#[tauri::command]
+pub async fn startup_snapshot(state: tauri::State<'_, AppState>) -> Result<SplashSnapshot, String> {
+    let (mut snapshot, log_dir) = {
+        let splash = state.splash.lock().map_err(|error| error.to_string())?;
+        let snapshot = SplashSnapshot {
+            phase: splash.phase,
+            stage: splash.stage,
+            message: splash.message.clone(),
+            elapsed_ms: splash
+                .finished
+                .unwrap_or_else(Instant::now)
+                .duration_since(splash.started)
+                .as_millis() as u64,
+            can_open_log_folder: splash.log_dir.is_some(),
+            log: String::new(),
+        };
+        (snapshot, splash.log_dir.clone())
+    };
+    if let Some(log_dir) = log_dir {
+        snapshot.log = tauri::async_runtime::spawn_blocking(move || {
+            match read_log_tail(&log_dir.join("desktop-backend.log")) {
+                Ok(log) => log,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(error) => format!("[Recast Desktop] Could not read the backend log: {error}"),
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn startup_retry(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let mut splash = state.splash.lock().map_err(|error| error.to_string())?;
+    if splash.phase == Phase::Failed {
+        state
+            .requests
+            .send(WorkerRequest::Retry)
+            .map_err(|error| error.to_string())?;
+        splash.phase = Phase::Restarting;
+        splash.started = Instant::now();
+        splash.finished = None;
+        splash.stage = Stage::Runtime;
+        "Preparing to restart Recast…".clone_into(&mut splash.message);
+    }
     Ok(())
 }
 
-fn runtime_pid(runtime: &Arc<Mutex<Option<BackendRuntime>>>) -> Option<u32> {
-    runtime
+#[tauri::command]
+pub async fn startup_open_log_folder(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let log_dir = state
+        .splash
         .lock()
-        .ok()?
-        .as_ref()
-        .map(|backend| backend.child.id())
-}
-
-fn runtime_child_status(
-    runtime: &Arc<Mutex<Option<BackendRuntime>>>,
-) -> io::Result<Option<ExitStatus>> {
-    let mut guard = runtime
-        .lock()
-        .map_err(|_| io::Error::other("backend runtime lock was poisoned"))?;
-    match guard.as_mut() {
-        Some(backend) => backend.child.try_wait(),
-        None => Ok(None),
-    }
-}
-
-fn clear_runtime(runtime: &Arc<Mutex<Option<BackendRuntime>>>) {
-    if let Ok(mut guard) = runtime.lock() {
-        if let Some(backend) = guard.take() {
-            let _ = fs::remove_file(&backend.instance_file);
-            drop(backend);
-        }
-    }
-}
-
-fn wait_until_exit(
-    receiver: mpsc::Receiver<()>,
-    stop_flag: &AtomicBool,
-    runtime: &Arc<Mutex<Option<BackendRuntime>>>,
-    instance_file: &Path,
-) -> io::Result<Option<ExitStatus>> {
-    loop {
-        if stop_flag.load(Ordering::Acquire) || receiver.recv_timeout(HEALTH_POLL_INTERVAL).is_ok()
-        {
-            clear_runtime(runtime);
-            let _ = fs::remove_file(instance_file);
-            return Ok(None);
-        }
-        match runtime_child_status(runtime) {
-            Ok(Some(status)) => {
-                clear_runtime(runtime);
-                let _ = fs::remove_file(instance_file);
-                return Ok(Some(status));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                clear_runtime(runtime);
-                let _ = fs::remove_file(instance_file);
-                return Err(error);
-            }
-        }
-    }
-}
-
-fn read_log_tail(paths: &RuntimePaths) -> String {
-    let path = paths.data_dir.join("logs").join("desktop-backend.log");
-    let Ok(contents) = fs::read_to_string(path) else {
-        return "No backend log output was captured.".to_owned();
-    };
-    let mut lines: Vec<&str> = contents.lines().rev().take(25).collect();
-    lines.reverse();
-    if lines.is_empty() {
-        "The backend log is empty.".to_owned()
-    } else {
-        lines.join("\n")
-    }
-}
-
-fn splash_status_script(message: &str) -> Option<String> {
-    let message = serde_json::to_string(message).ok()?;
-    Some(format!("window.setStartupStatus({message})"))
-}
-
-fn splash_error_script(message: &str, log: &str) -> Option<String> {
-    let message = serde_json::to_string(message).ok()?;
-    let log = serde_json::to_string(log).ok()?;
-    Some(format!(
-        "(() => {{ const message = {message}; const log = {log}; if (typeof window.showStartupError === 'function') {{ window.showStartupError(message, log); return; }} let banner = document.getElementById('recast-launcher-error'); if (!banner) {{ banner = document.createElement('section'); banner.id = 'recast-launcher-error'; Object.assign(banner.style, {{ position: 'fixed', zIndex: '2147483647', left: '16px', right: '16px', bottom: '16px', maxHeight: '45vh', overflow: 'auto', padding: '18px 22px', color: '#fff', background: '#6f1d1b', border: '1px solid #ff8a80', borderRadius: '10px', boxShadow: '0 8px 32px #0008', font: '14px/1.5 system-ui, sans-serif', whiteSpace: 'pre-wrap' }}); document.body.appendChild(banner); }} banner.replaceChildren(); const title = document.createElement('strong'); title.textContent = 'Recast backend stopped'; banner.appendChild(title); const detail = document.createElement('div'); detail.textContent = message; banner.appendChild(detail); if (log) {{ const pre = document.createElement('pre'); pre.textContent = log; pre.style.whiteSpace = 'pre-wrap'; pre.style.marginTop = '10px'; banner.appendChild(pre); }} }})()"
-    ))
-}
-
-fn set_splash_status(window: &WebviewWindow, splash: &Arc<Mutex<SplashState>>, message: &str) {
-    if let Ok(mut state) = splash.lock() {
-        state.status = Some(message.to_owned());
-        state.error = None;
-    }
-    if let Some(script) = splash_status_script(message) {
-        let _ = window.eval(&script);
-    }
-}
-
-fn show_error(window: &WebviewWindow, splash: &Arc<Mutex<SplashState>>, message: &str, log: &str) {
-    if let Ok(mut state) = splash.lock() {
-        state.error = Some((message.to_owned(), log.to_owned()));
-    }
-    if let Some(script) = splash_error_script(message, log) {
-        let _ = window.eval(&script);
-    }
+        .map_err(|error| error.to_string())?
+        .log_dir
+        .clone()
+        .ok_or("The Recast log folder is unavailable.")?;
+    tauri::async_runtime::spawn_blocking(move || -> io::Result<()> {
+        fs::create_dir_all(&log_dir)?;
+        Command::new("explorer.exe").arg(log_dir).spawn()?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("Could not open the Recast log folder: {error}"))
 }
 
 struct WindowSearch {
-    preferred_pid: Option<u32>,
-    current_pid: u32,
+    launcher_pid: u32,
     handle: HWND,
 }
 
@@ -1120,36 +1196,21 @@ unsafe extern "system" fn find_recast_window(hwnd: HWND, context: LPARAM) -> BOO
     if unsafe { IsWindowVisible(hwnd) } == 0 {
         return 1;
     }
-    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
-    if title_len <= 0 {
-        return 1;
-    }
-    let mut title = vec![0_u16; title_len as usize + 1];
-    let title_len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
-    if title_len <= 0 || String::from_utf16_lossy(&title[..title_len as usize]) != "Recast" {
-        return 1;
-    }
-
     let mut process_id = 0_u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) };
-    if process_id == search.current_pid {
+    if process_id != search.launcher_pid {
         return 1;
     }
-    let preferred = search.preferred_pid == Some(process_id);
-    if search.handle.is_null() || preferred {
-        search.handle = hwnd;
-    }
-    if preferred {
-        0
-    } else {
-        1
-    }
+    search.handle = hwnd;
+    0
 }
 
-fn bring_existing_window_forward(preferred_pid: Option<u32>) -> bool {
+fn bring_existing_window_forward(launcher_pid: u32) -> bool {
+    if launcher_pid == std::process::id() {
+        return false;
+    }
     let mut search = WindowSearch {
-        preferred_pid,
-        current_pid: std::process::id(),
+        launcher_pid,
         handle: std::ptr::null_mut(),
     };
     unsafe { EnumWindows(Some(find_recast_window), &mut search as *mut _ as LPARAM) };
@@ -1160,16 +1221,18 @@ fn bring_existing_window_forward(preferred_pid: Option<u32>) -> bool {
         if IsIconic(search.handle) != 0 {
             ShowWindow(search.handle, SW_RESTORE);
         }
-        SetForegroundWindow(search.handle) != 0
+        SetForegroundWindow(search.handle);
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         build_child_environment, find_free_port, instance_mutex_name, probe_backend,
-        read_initial_model_picks, resolve_install_root, resolve_models_dir, resolve_runtime_paths,
-        truthy,
+        read_initial_model_picks, read_log_tail, resolve_install_root, resolve_models_dir,
+        resolve_runtime_paths, strip_terminal_controls, truthy, RestartBudget, LOG_TAIL_BYTES,
+        STABLE_UPTIME,
     };
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
@@ -1178,6 +1241,7 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::Path;
     use std::thread;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     fn test_runtime_paths(
@@ -1199,7 +1263,12 @@ mod tests {
         let executable = root
             .path()
             .join("desktop/src-tauri/target/release/recast-desktop.exe");
-        assert_eq!(resolve_install_root(&executable, None), root.path());
+        let expected_root = if cfg!(debug_assertions) {
+            root.path()
+        } else {
+            executable.parent().unwrap()
+        };
+        assert_eq!(resolve_install_root(&executable, None), expected_root);
 
         let override_path = root.path().join("other-install");
         assert_eq!(
@@ -1352,12 +1421,12 @@ mod tests {
         let data = tempdir().expect("data folder");
         fs::write(
             data.path().join("initial-model-picks.txt"),
-            "swappers/inswapper\n../outside\nenhancers/dmdnet\nunknown/model\n",
+            "swappers/inswapper\n../outside\nenhancers/dmdnet\nenhancers/gpen\nunknown/model\n",
         )
         .expect("write selections");
         assert_eq!(
             read_initial_model_picks(data.path()).expect("read picks"),
-            ["swappers/inswapper", "enhancers/dmdnet"]
+            ["swappers/inswapper", "enhancers/dmdnet", "enhancers/gpen"]
         );
     }
 
@@ -1416,6 +1485,8 @@ mod tests {
         }
         assert_eq!(value("PYTHONNOUSERSITE").as_deref(), Some("1"));
         assert_eq!(value("PYTHONUTF8").as_deref(), Some("1"));
+        assert_eq!(value("PYTHONUNBUFFERED").as_deref(), Some("1"));
+        assert_eq!(value("PYTHONDONTWRITEBYTECODE").as_deref(), Some("1"));
         assert_eq!(value("RECAST_STANDALONE").as_deref(), Some("1"));
         assert_eq!(value("RECAST_TERMINAL").as_deref(), Some("plain"));
         assert_eq!(value("NO_ALBUMENTATIONS_UPDATE").as_deref(), Some("1"));
@@ -1515,6 +1586,37 @@ mod tests {
     }
 
     #[test]
+    fn quick_restart_requests_are_limited_until_the_backend_runs_stably() {
+        let mut budget = RestartBudget::default();
+        assert!(budget.allow(None));
+        assert!(budget.allow(Some(Duration::from_secs(1))));
+        assert!(!budget.allow(None));
+        assert!(!budget.allow(Some(STABLE_UPTIME - Duration::from_secs(1))));
+        assert!(budget.allow(Some(STABLE_UPTIME)));
+        assert!(budget.allow(None));
+        assert!(!budget.allow(None));
+    }
+
+    #[test]
+    fn log_tail_ignores_older_bytes_and_handles_incomplete_utf8() {
+        let directory = tempdir().expect("log directory");
+        let log = directory.path().join("desktop-backend.log");
+        let mut bytes = vec![b'x'; LOG_TAIL_BYTES as usize];
+        bytes.extend_from_slice(b"\x1b[0m\n\x1b[31m<tag>\x1b[0m\r\n\xff");
+        fs::write(&log, bytes).expect("write backend log");
+        assert_eq!(read_log_tail(&log).unwrap(), "<tag>\n\u{fffd}");
+
+        fs::write(&log, vec![b'x'; LOG_TAIL_BYTES as usize + 1]).expect("write long log line");
+        assert_eq!(read_log_tail(&log).unwrap().len() as u64, LOG_TAIL_BYTES);
+    }
+
+    #[test]
+    fn log_text_strips_ansi_color_cursor_and_hyperlink_sequences() {
+        let log = "\x1b[2J\x1b[31mError\x1b[0m\r\n\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x07\rstep\t2\x1b(B\0\x1b[31";
+        assert_eq!(strip_terminal_controls(log), "Error\nlink\nstep\t2");
+    }
+
+    #[test]
     fn find_free_port_skips_an_occupied_loopback_port() {
         let (occupied_port, occupied) = (8600..=8699)
             .find_map(|port| {
@@ -1540,7 +1642,7 @@ mod tests {
             let body = br#"{"message":"unrelated server"}"#;
             write_response(&mut stream, "HTTP/1.1 200 OK", "Content-Length", body);
         });
-        assert!(!probe_backend(port, None));
+        assert_eq!(probe_backend(port, 0, |_| true), None);
         server.join().expect("probe server thread");
     }
 
@@ -1562,7 +1664,10 @@ mod tests {
                 chunk.as_bytes(),
             );
         });
-        assert!(probe_backend(port, Some(expected_pid)));
+        assert_eq!(
+            probe_backend(port, 0, |pid| pid == expected_pid),
+            Some(expected_pid)
+        );
         server.join().expect("probe server thread");
     }
 
@@ -1593,8 +1698,9 @@ mod tests {
                 }
             }
         });
-        assert!(
-            probe_backend(port, None),
+        assert_eq!(
+            probe_backend(port, 4821, |_| false),
+            Some(4821),
             "older backend settings route should be accepted"
         );
         server.join().expect("probe server thread");

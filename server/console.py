@@ -12,7 +12,7 @@ HOW THE PIECES FIT.
     the text, and the painter counts rows from the cursor.
   * The cursor always rests on the line just below the panel. Every move is relative to that line, so the painter never
     needs to know where the top of the screen is.
-  * The word "Error:" is printed as "Problem:". Pinokio stops a program when "Error:" shows in its output. Only
+  * Outside standalone mode "Error:" is printed as "Problem:". Pinokio stops a program when "Error:" shows. Only
     `fatal()` prints it, for the message a program dies of.
 
 LOCKS. `Console._lock` guards everything written to the terminal, and nothing is called while it is held: not the
@@ -29,6 +29,9 @@ import threading
 import time
 import unicodedata
 
+from . import is_standalone
+from .terminal_logs import History, redact, strip_esc as _strip_esc
+
 SYNC_ON, SYNC_OFF = "\x1b[?2026h", "\x1b[?2026l"        # synchronized output: a terminal that knows it shows the frame at once
 HIDE_CURSOR, SHOW_CURSOR = "\x1b[?25l", "\x1b[?25h"
 RESET, ERASE_LINE, ERASE_BELOW = "\x1b[0m", "\x1b[K", "\x1b[J"
@@ -43,18 +46,15 @@ _busy = threading.local()        # set while this thread is inside the sieve or 
 
 # ── text ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-def _strip_esc(text):
-    return _ANY_ESC.sub("", text)
-
-
 def _valid_esc(text):
     """Keep the escape sequences (colours) and drop a lone ESC, which would swallow the next character."""
     return _ANY_ESC.sub(lambda m: m.group(1) or "", text)
 
 
 def _rows(lines, keep_color, safe=True):
-    """Lines as screen rows: one row per "\\n", TAB as four spaces, no control characters. With `safe` the word
-    "Error:" becomes "Problem:" (Pinokio stops a program on it); `fatal()` is the only caller that turns that off."""
+    """One row per newline, TAB as four spaces and no control characters.
+    Only Pinokio needs the "Error:" stop trigger suppressed for nonfatal lines."""
+    safe = safe and not is_standalone()
     rows = []
     for line in lines:
         for part in str(line).split("\n"):
@@ -69,7 +69,9 @@ def _captured(raw):
     """One whole printed line as the log and the sieve see it: escape codes gone, and of a bar redrawn with carriage
     returns only its last state (`10%\\r20%\\r30%` is `30%`)."""
     text = _strip_esc(raw).replace("\t", "    ").rstrip("\r")
-    return _CTRL.sub("", text.rpartition("\r")[2])
+    if "\r" in text:
+        text = redact(text).rpartition("\r")[2]
+    return _CTRL.sub("", text)
 
 
 def _cells(ch):
@@ -226,7 +228,8 @@ class Console:
     def __init__(self, out=None, sieve=None, log_path=None):
         self._out = out if out is not None else sys.stdout
         self._sieve = sieve if sieve is not None else (lambda line, is_error: line)
-        self._log_path = log_path
+        self._log_path = os.fspath(log_path) if log_path else None
+        self.history = History()
         self.verbose = False         # True: every printed line goes above the panel, whatever the sieve says
         self._live = _decide_live(self._out)
         self._colors = _decide_colors()
@@ -234,6 +237,7 @@ class Console:
         self._pending_lock = threading.Lock()
         self._file_lock = threading.Lock()
         self._partial = {}           # (is_error, thread id) -> an unfinished line
+        self._continuation = threading.local()
         self._shown = []             # what show() was last given, uncut: it is cut to the size at each paint
         self._panel = []             # the rows on the screen now
         self._cur = 0                # the cursor's row, counted from the top of the panel
@@ -325,6 +329,7 @@ class Console:
         if self._orig is not None:
             _move_log_handlers(self._proxies, self._orig)
         self._stop_key_thread()
+        atexit.unregister(self.stop)
         with self._file_lock:
             if self._log_fh is not None:
                 try:
@@ -361,12 +366,17 @@ class Console:
 
     def above(self, lines):
         """Print `lines` permanently above the panel, into the scroll history. Plain text when not live."""
-        self._emit_above(_rows(list(lines), keep_color=self._live))
+        lines = list(lines)
+        # Capture the original lines before the live painter filters escape
+        # sequences. Otherwise it can leave a control string's payload behind.
+        logged = [self.history.append(row) for row in _rows(lines, keep_color=False)]
+        self._emit_above(_rows(lines, keep_color=True) if self._live else logged)
 
     def announce(self, text):
         """Print one line that a program watching the terminal must not miss. Pinokio searches only the last 300
         characters of each piece of output, so a line sent together with a repaint of the panel is never seen: the
         panel goes away first, the line goes out alone, and the panel comes back a moment later."""
+        text = self.history.append(text)
         with self._lock:
             if self._live and not self._stopped and self._panel:
                 buf = []
@@ -393,9 +403,8 @@ class Console:
         try:
             rows = _rows([text], keep_color=False, safe=False)
             rows[0] = "Error: " + rows[0]
-            for row in rows:
-                self._log_line(True, row)
-            self._emit_above(rows)
+            logged = [self._log_line(True, row) for row in rows]
+            self._emit_above(rows if self._live else logged)
         except Exception:
             self.write_errors += 1
 
@@ -496,7 +505,7 @@ class Console:
         """What a proxy takes. Whole lines go to the log and the sieve; after stop() the text goes to the terminal as it is."""
         if self._stopped:
             with self._lock:
-                self._raw(text.replace("Error:", "Problem:"))
+                self._raw(text if is_standalone() else text.replace("Error:", "Problem:"))
             return len(text)
         outer = not getattr(_busy, "on", False)
         _busy.on = True
@@ -507,7 +516,7 @@ class Console:
                 else:
                     # A print made by the sieve (or by a log line it wrote): the sieve is not asked again, which
                     # would loop. It is logged and printed as it is.
-                    self._log_line(is_error, line)
+                    line = self._log_line(is_error, line)
                     self._emit_above(_rows([line], keep_color=False))
         finally:
             if outer:
@@ -517,14 +526,38 @@ class Console:
     def _take_lines(self, is_error, text):
         """Complete lines of this stream and thread; the unfinished end waits for the next write."""
         key = (is_error, threading.get_ident())
+        stream = "err" if is_error else "out"
         with self._pending_lock:
-            *done, rest = (self._partial.pop(key, "") + text).split("\n")
+            prefix = self._partial.pop(key, None)
+            if prefix is None and getattr(self._continuation, stream, False):
+                # The header was too long or evicted. Discard its suffix up to
+                # the next newline, even if it arrives over several writes.
+                _, newline, text = text.partition("\n")
+                if not newline:
+                    return []
+            *done, rest = ((prefix or "") + text).split("\n")
+            setattr(self._continuation, stream, bool(rest))
+            if len(rest) > self.HOLD_PARTIAL:
+                # A progress bar can redraw indefinitely. Preserve a final CR
+                # so the next write replaces the previous state.
+                if "\r" in rest and redact(rest) == _strip_esc(rest):
+                    last = rest.rstrip("\r").rpartition("\r")[2]
+                    if rest.endswith("\r"):
+                        rest = last + "\r" if len(last) < self.HOLD_PARTIAL else "\r"
+                    else:
+                        rest = last
+                if len(rest) > self.HOLD_PARTIAL:
+                    rest = ""
             if rest:
-                self._partial[key] = rest[-self.HOLD_PARTIAL:]
+                if len(self._partial) >= 256:
+                    self._partial.pop(next(iter(self._partial)))
+                self._partial[key] = rest
         return [_captured(line) for line in done]
 
     def _one_line(self, is_error, line):
-        self._log_line(is_error, line)
+        logged = self._log_line(is_error, line)
+        if not self._live:
+            line = logged
         if self.verbose:
             shown = line
         else:
@@ -537,8 +570,9 @@ class Console:
 
     def _log_line(self, is_error, line, tag=None):
         """One line into the log file, rotated at LOG_MAX_BYTES. Nothing here calls logging or print."""
+        line = self.history.append(line, is_error)
         if not self._log_path:
-            return
+            return line
         name = tag or ("err" if is_error else "out")
         data = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {name} {line}\n"
         size = len(data.encode("utf-8", "replace"))
@@ -564,6 +598,7 @@ class Console:
                     except Exception:
                         pass
                     self._log_fh = None
+        return line
 
     # -- keys --
 

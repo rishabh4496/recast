@@ -166,12 +166,12 @@ button { font-family: inherit; }
   .splitter { display: none; } .zone-left, .zone-right { gap: 12px; }
   .zone-right > .ctl-panel { min-height: 520px; } .jobs-box { max-height: none; }
 }
-.shell:not([data-room~="2000"]) {
+.shell:not([data-room~="2120"]) {
   .topbar { flex-wrap: wrap; gap: 6px; } .brand { margin-right: auto; } .topbar .menu > .btn, .topbar .lite-toggle { padding: 0 11px; }
   .pages { order: 9; width: 100%; } .pages button { flex: 1; justify-content: center; }
   .menu { position: static; } .menu-panel { left: 0; right: 0; width: auto; }
 }
-.shell:not([data-room~="640"]) .pages button { flex-direction: column; gap: 4px; min-height: 46px; padding: 0 4px; font-size: 12px; }
+.shell:not([data-room~="760"]) .pages button { flex-direction: column; gap: 4px; min-height: 46px; padding: 0 4px; font-size: 12px; }
 @media (max-width: 680px) {
   .studio { grid-template: "stage" 54vh "time" auto "left" auto "right" auto / minmax(0, 1fr); }
 }

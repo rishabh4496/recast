@@ -156,13 +156,22 @@ export function newestFinished(records: readonly SwapAudit[], finishedIds: reado
 }
 
 function saveJson(record: SwapAudit) {
-  const file = new Blob([JSON.stringify(record, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(file);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `recast-swap-audit-${record.id}.json`;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000); // some browsers still need the link after the click
+  try {
+    const file = new Blob([JSON.stringify(record, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(file);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `recast-swap-audit-${record.id}.json`;
+    link.style.position = "fixed";
+    link.style.left = "-10000px";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    useStore.getState().toast("Audit JSON download started. Check your Downloads folder.", "success");
+  } catch (error) {
+    useStore.getState().toast(`Could not download this audit: ${error instanceof Error ? error.message : String(error)}`, "error");
+  }
 }
 
 function ShareBar({ value }: { value: number }) {
@@ -263,7 +272,7 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
   );
 }
 
-export function AuditHistory({ compact = false }: { compact?: boolean }) {
+export function AuditHistory({ compact = false, limit = 25 }: { compact?: boolean; limit?: number }) {
   const titleId = useId();
   const jobs = useStore((s) => s.jobs);
   const running = jobs.some((job) => job.state === "running");
@@ -294,7 +303,7 @@ export function AuditHistory({ compact = false }: { compact?: boolean }) {
     setFinishedIds(session.finished);
   }, [jobs]);
 
-  const refresh = useCallback(() => api.swapAudits(25).then((value) => {
+  const refresh = useCallback(() => api.swapAudits(limit).then((value) => {
       if (!mounted.current) return;
       setRecords(value);
       setProblem("");
@@ -303,7 +312,7 @@ export function AuditHistory({ compact = false }: { compact?: boolean }) {
       if (!mounted.current) return;
       setProblem(error instanceof Error ? error.message : String(error));
       setLoading(false);
-    }), []);
+    }), [limit]);
 
   // Refresh on arrival and when returning to the foreground.
   useEffect(() => {

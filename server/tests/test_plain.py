@@ -1,10 +1,23 @@
 """Plain words for the panel: one row per message the engine and its libraries print, tracebacks, unknown lines, merging."""
+import os
 import threading
 import unittest
+from unittest.mock import patch
 
 from server.plain import GPU_FRAME, GPU_FRAME_OOM, Notes, Translator, translate
 
 OOM = ("warn", GPU_FRAME_OOM)
+
+
+class StandaloneAdviceTest(unittest.TestCase):
+    def test_setup_advice_and_exception_text_are_specific_to_the_launcher(self):
+        with patch.dict(os.environ, RECAST_STANDALONE="1"):
+            for line in ("ModuleNotFoundError: No module named 'insightface'", "Python version is not supported"):
+                advice = translate(line, True)[1]
+                self.assertNotIn("Pinokio", advice)
+                self.assertIn("setup", advice.lower())
+            self.assertIn("Error:", translate("WARNING failed: Error: bad")[1])
+
 
 # (line, from stderr, what the panel gets). The first block is the engine's own prints (app/roop and server/),
 # then the traceback-free text of ffmpeg, then what onnxruntime, insightface, uvicorn and Python warnings print.

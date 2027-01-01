@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import os
 import re
 import shutil
 import types
@@ -47,6 +48,17 @@ def fake_install(target, runtime_version=None):
 
 
 class TensorRTTests(SetupFixture):
+    def test_engine_setup_writes_to_the_data_folder_without_rotating_the_installer_log(self):
+        data = self.root / "writable"
+        installer = self.write("writable/logs/setup.log", "installer")
+        runner = self.runner(executor=RecordingExecutor())
+        runner.tensorrt = True
+        with mock.patch.dict(os.environ, RECAST_DATA=str(data)), mock.patch.object(runner, "_apply"):
+            self.assertEqual(runner.run(), 0)
+        self.assertTrue((data / "logs/faster-setup.log").is_file())
+        self.assertEqual(installer.read_text("utf-8"), "installer")
+        self.assertFalse((self.root / "data/logs").exists())
+
     def target(self):
         return self.root / setup.TENSORRT_DIR
 

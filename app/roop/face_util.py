@@ -45,12 +45,17 @@ def get_face_analyser() -> Any:
                 or roop.globals.g_current_face_analysis != roop.globals.g_desired_face_analysis
                 or force_cpu != _current_force_cpu):
             model_path = resolve_relative_path('..')
+            # InsightFace looks in root/models/name. The model folder can be somewhere else (standalone
+            # installs), and an absolute name replaces that whole path, so nothing is downloaded twice.
+            pack = resolve_relative_path('../models/buffalo_l')
+            if not os.path.isdir(pack):
+                pack = "buffalo_l"
             allowed_modules = roop.globals.g_desired_face_analysis
             roop.globals.g_current_face_analysis = roop.globals.g_desired_face_analysis
             if force_cpu:
                 print("Forcing CPU for Face Analysis")
                 FACE_ANALYSER = insightface.app.FaceAnalysis(
-                    name="buffalo_l",
+                    name=pack,
                     root=model_path, providers=["CPUExecutionProvider"], allowed_modules=allowed_modules
                 )
             else:
@@ -61,7 +66,7 @@ def get_face_analyser() -> Any:
                 init_providers = (["CPUExecutionProvider"] if trt_installed
                                   else _configure_cuda_provider_options(roop.globals.execution_providers))
                 FACE_ANALYSER = insightface.app.FaceAnalysis(
-                    name="buffalo_l", root=model_path, providers=init_providers, allowed_modules=allowed_modules
+                    name=pack, root=model_path, providers=init_providers, allowed_modules=allowed_modules
                 )
             FACE_ANALYSER.prepare(
                 ctx_id=0,

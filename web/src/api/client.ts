@@ -4,7 +4,7 @@ import type {
   Paint, ProjectRecord, ProjectSummary, OpenedProject, Sound, Target, TargetFace, CaptureAnglesJob, CaptureAnglesResult, SwapAudit,
   BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary, SettingsPatch,
   ConvertCapabilities, ConvertEstimate, ConvertJob, ConvertRequest,
-  UpdateStatus,
+  UpdateStatus, Launcher, TerminalKey, TerminalLogFile,
 } from "./types";
 
 const PREVIEW_CLIENT_ID =
@@ -307,6 +307,13 @@ export const api = {
   /** Calls off the countdown before sleep or shut down. */
   stayAwake: () => send<Night>("POST", "/api/night/cancel"),
 
+  /** The terminal and the launcher menu. Only for the computer itself. */
+  terminalKey: (key: TerminalKey) => send<{ ok: boolean; message: string | null }>("POST", "/api/terminal/key", { key }),
+  terminalLogs: () => get<{ files: TerminalLogFile[] }>("/api/terminal/logs"),
+  terminalLog: (name: string, tail = 2000) =>
+    get<{ name: string; lines: string[] }>(`/api/terminal/logs/${encodeURIComponent(name)}?tail=${tail}`),
+  launcher: () => get<Launcher>("/api/launcher"),
+  launch: (id: string) => send<{ ok: boolean; message: string | null }>("POST", `/api/launcher/${encodeURIComponent(id)}`),
   me: () => get<Me>("/api/phone/me"),
   phones: () => get<PhoneAccess>("/api/phone"),
   switchPhones: (on: boolean) => send<PhoneAccess>("PUT", "/api/phone", { on }),
@@ -388,6 +395,8 @@ export const resultFrameUrl = (name: string, frame: number, width?: number) =>
 export const sharedThumbUrl = (id: string, path: string) => `/api/shared/${id}/thumb?${new URLSearchParams({ path })}`;
 export const sharedFileUrl = (id: string, path: string, download = false) =>
   `/api/shared/${id}/file?${new URLSearchParams({ path, ...(download ? { download: "true" } : {}) })}`;
+
+export const terminalStreamUrl = (cols: number, rows: number) => `/api/terminal/stream?cols=${cols}&rows=${rows}`;
 
 /** Live events, reconnecting for as long as the page is open. */
 export function listen(onEvent: (event: ServerEvent) => void, onConnection: (connected: boolean) => void, onUnauthorized?: () => void) {

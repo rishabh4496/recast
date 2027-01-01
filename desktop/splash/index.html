@@ -6,57 +6,302 @@
     <meta name="color-scheme" content="dark" />
     <title>Recast</title>
     <style>
-      :root { color-scheme: dark; font-family: Inter, "Segoe UI", sans-serif; background: #0b0d12; color: #e8eaf0; }
+      :root {
+        color-scheme: dark;
+        font-family: "Segoe UI", sans-serif;
+        --mono: "Cascadia Code", Consolas, monospace;
+        --ink: #f2f7f6;
+        --muted: #a8b8ba;
+        --dim: #869a9f;
+        --border: #26383e;
+        --signal: #62f0b7;
+        --signal-bg: #102822;
+        background: #090e13;
+        color: var(--ink);
+      }
       * { box-sizing: border-box; }
-      body { margin: 0; min-width: 480px; min-height: 100vh; display: grid; place-items: center; background: #0b0d12; }
-      .shell { width: min(520px, calc(100vw - 48px)); text-align: center; }
-      .mark { width: 68px; height: 68px; margin: 0 auto 27px; border-radius: 19px; display: grid; place-items: center; background: #171b25; box-shadow: 0 14px 45px #0007; }
-      .mark span { color: #aaa0ff; font-size: 42px; font-weight: 750; letter-spacing: -.08em; line-height: 1; }
-      h1 { margin: 0; font-size: 24px; font-weight: 650; letter-spacing: -.035em; }
-      #status { margin: 11px 0 0; color: #9aa1b1; font-size: 14px; }
-      .track { overflow: hidden; height: 3px; margin: 31px auto 0; width: 240px; border-radius: 4px; background: #202531; }
-      .pulse { height: 100%; width: 35%; border-radius: inherit; background: #8b7cff; animation: travel 1.5s ease-in-out infinite; }
-      @keyframes travel { 0% { transform: translateX(-110%); } 100% { transform: translateX(320%); } }
-      #elapsed { margin-top: 14px; color: #626a79; font-size: 12px; font-variant-numeric: tabular-nums; }
-      .error { text-align: left; padding: 28px; border: 1px solid #3b2630; border-radius: 12px; background: #14151c; }
-      .error h1 { color: #ffb8bd; font-size: 20px; }
-      .error p { color: #b4b8c3; line-height: 1.55; }
-      pre { max-height: 310px; overflow: auto; padding: 14px; border-radius: 8px; background: #090a0e; color: #d4d7df; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 Consolas, monospace; }
-      .hint { color: #858c9a; font-size: 12px; }
+      [hidden] { display: none !important; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        padding: 32px;
+        background:
+          radial-gradient(ellipse at 16% 6%, #173430 0%, transparent 55%),
+          linear-gradient(#849fa80d 1px, transparent 1px),
+          linear-gradient(90deg, #849fa80d 1px, transparent 1px);
+        background-size: auto, 32px 32px, 32px 32px;
+      }
+      body[data-phase="failed"] { --signal: #ff9f97; --signal-bg: #301d22; }
+      body[data-phase="restarting"] { --signal: #f4d28b; --signal-bg: #302819; }
+      .shell { width: min(100%, 1040px); }
+      .identity, .hero, .terminal-head, .terminal-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .identity { padding-bottom: 16px; border-bottom: 1px solid var(--border); }
+      .brand { display: flex; align-items: center; gap: 12px; font-weight: 750; letter-spacing: -.02em; }
+      .mark {
+        display: grid;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        background: var(--signal);
+        color: #0a1815;
+        font: 800 23px/1 "Segoe UI", sans-serif;
+        clip-path: polygon(0 0, 74% 0, 100% 26%, 100% 100%, 26% 100%, 0 74%);
+      }
+      .elapsed { color: var(--muted); font: 12px var(--mono); white-space: nowrap; }
+      .elapsed strong { color: var(--ink); font-size: 14px; font-weight: 600; }
+      .hero { padding: 24px 0 20px; align-items: flex-start; }
+      h1 { margin: 0; font-size: clamp(27px, 4vw, 42px); line-height: 1.12; letter-spacing: -.045em; }
+      #message { margin: 8px 0 0; min-height: 22px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+      .stages {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin: 0 0 17px;
+        padding: 0;
+        list-style: none;
+      }
+      .stage {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 9px 12px;
+        border: 1px solid var(--border);
+        background: #111b21;
+        color: var(--muted);
+        font: 12px var(--mono);
+      }
+      .stage[data-state="current"] {
+        border-color: color-mix(in srgb, var(--signal) 47%, var(--border));
+        background: var(--signal-bg);
+        color: var(--signal);
+      }
+      .stage[data-state="done"] { color: #b4e0d1; }
+      .stage-mark { width: 1em; text-align: center; }
+      .terminal {
+        overflow: hidden;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: #0b1217;
+        box-shadow: 0 24px 70px #0007;
+      }
+      .terminal-head, .terminal-foot { padding: 12px 16px; background: #121d24; }
+      .terminal-head { border-bottom: 1px solid var(--border); }
+      .terminal-foot { border-top: 1px solid var(--border); }
+      .terminal-name { margin: 0; font: 600 13px var(--mono); color: #dce7e8; }
+      .prompt { margin-right: 7px; color: var(--signal); }
+      .feed { color: var(--signal); font: 11px var(--mono); white-space: nowrap; }
+      .feed::before {
+        content: "";
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        margin: 0 8px 1px 0;
+        background: currentColor;
+        border-radius: 50%;
+      }
+      body:is([data-phase="starting"], [data-phase="restarting"]) .feed::before {
+        animation: beacon 1.8s ease-in-out infinite alternate;
+      }
+      @keyframes beacon { to { opacity: .36; box-shadow: 0 0 9px currentColor; } }
+      #log {
+        height: clamp(160px, calc(100vh - 345px), 490px);
+        margin: 0;
+        overflow: auto;
+        padding: 17px 18px;
+        color: #d0e9e2;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font: 13px/1.55 var(--mono);
+      }
+      #log[data-empty="true"], #feedback { color: var(--dim); }
+      #feedback { margin: 0; font-size: 12px; }
+      .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+      button {
+        padding: 8px 12px;
+        border: 1px solid #39515b;
+        border-radius: 5px;
+        background: #17272e;
+        color: var(--ink);
+        font: 600 13px "Segoe UI", sans-serif;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      button:hover:enabled { background: #223941; }
+      button:disabled { cursor: default; opacity: .52; }
+      :focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+      #restart {
+        padding-inline: 20px;
+        border-color: var(--signal);
+        background: var(--signal);
+        color: #200d0c;
+      }
+      #restart:hover:enabled { background: #ffb6af; }
+      @media (max-width: 540px) {
+        body { padding: 18px; }
+        .stage { padding-inline: 6px; }
+        .terminal-foot { align-items: flex-start; flex-direction: column; }
+      }
+      @media (prefers-reduced-motion: reduce) { .feed::before { animation: none !important; } }
     </style>
   </head>
-  <body>
-    <main class="shell" id="shell">
-      <div class="mark" aria-hidden="true"><span>R</span></div>
-      <h1>Starting Recast Engine...</h1>
-      <p id="status">Preparing the offline runtime</p>
-      <div class="track"><div class="pulse"></div></div>
-      <div id="elapsed">00:00 elapsed</div>
+  <body data-phase="starting">
+    <main class="shell">
+      <header class="identity">
+        <div class="brand"><span class="mark" aria-hidden="true">R</span> Recast</div>
+        <div class="elapsed"><strong id="elapsed">00:00</strong> elapsed</div>
+      </header>
+      <section class="hero" aria-labelledby="title">
+        <div role="status">
+          <h1 id="title">Starting Recast</h1>
+          <p id="message">Locating the Recast runtime…</p>
+        </div>
+        <button id="restart" type="button" hidden>Restart</button>
+      </section>
+      <ol class="stages" aria-label="Startup stages">
+        <li class="stage" data-stage="runtime" data-state="current" aria-current="step"><span class="stage-mark" aria-hidden="true">›</span>Runtime</li>
+        <li class="stage" data-stage="backend"><span class="stage-mark" aria-hidden="true">·</span>Local backend</li>
+        <li class="stage" data-stage="connect"><span class="stage-mark" aria-hidden="true">·</span>Health check</li>
+      </ol>
+      <section class="terminal" aria-labelledby="log-title">
+        <header class="terminal-head">
+          <h2 class="terminal-name" id="log-title"><span class="prompt" aria-hidden="true">&gt;_</span> desktop-backend.log</h2>
+          <span class="feed" id="feed">Live tail</span>
+        </header>
+        <pre id="log" tabindex="0" aria-labelledby="log-title" data-empty="true">Waiting for backend output…</pre>
+        <footer class="terminal-foot">
+          <div class="controls">
+            <button id="copy" type="button" disabled>Copy log tail</button>
+            <button id="open" type="button" disabled>Open log folder</button>
+          </div>
+          <p id="feedback" role="status"></p>
+        </footer>
+      </section>
     </main>
     <script>
-      const startedAt = Date.now();
+      const invoke = window.__TAURI__?.core.invoke;
+      const title = document.getElementById('title');
+      const message = document.getElementById('message');
       const elapsed = document.getElementById('elapsed');
-      const status = document.getElementById('status');
-      setInterval(() => {
-        const seconds = Math.floor((Date.now() - startedAt) / 1000);
-        elapsed.textContent = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')} elapsed`;
-      }, 1000);
-      window.setStartupStatus = (message) => { status.textContent = message; };
-      window.showStartupError = (message, log) => {
-        const shell = document.getElementById('shell');
-        shell.className = 'shell error';
-        shell.replaceChildren();
-        const title = document.createElement('h1');
-        title.textContent = 'Recast could not start';
-        const detail = document.createElement('p');
-        detail.textContent = message;
-        const output = document.createElement('pre');
-        output.textContent = log || 'No backend log output was captured.';
-        const hint = document.createElement('div');
-        hint.className = 'hint';
-        hint.textContent = 'Close this window and check the desktop-backend.log file in the Recast data folder.';
-        shell.append(title, detail, output, hint);
+      const feed = document.getElementById('feed');
+      const log = document.getElementById('log');
+      const feedback = document.getElementById('feedback');
+      const copy = document.getElementById('copy');
+      const open = document.getElementById('open');
+      const restart = document.getElementById('restart');
+      const stages = [...document.querySelectorAll('[data-stage]')];
+      const stageNames = stages.map((stage) => stage.dataset.stage);
+      const phases = {
+        starting: ['Starting Recast', 'Live tail'],
+        restarting: ['Restarting Recast', 'Live tail'],
+        ready: ['Opening Recast', 'Connected'],
+        failed: ['Recast backend stopped', 'Stopped'],
       };
+      let visibleLog = '';
+      let pendingRetry = false;
+      let lastStage = '';
+      let lastPhase = '';
+
+      function showSnapshot(snapshot) {
+        const { phase, stage, log: tail } = snapshot;
+        if (phase !== lastPhase || stage !== lastStage) {
+          lastPhase = phase;
+          lastStage = stage;
+          document.body.dataset.phase = phase;
+          const [heading, indicator] = phases[phase];
+          title.textContent = heading;
+          feed.textContent = indicator;
+          restart.hidden = phase !== 'failed';
+          restart.disabled = pendingRetry;
+          const current = stageNames.indexOf(stage);
+          stages.forEach((element, index) => {
+            const state = index < current || phase === 'ready' ? 'done' : index === current ? 'current' : 'pending';
+            element.dataset.state = state;
+            element.querySelector('.stage-mark').textContent = { done: '✓', current: phase === 'failed' ? '!' : '›', pending: '·' }[state];
+            if (state === 'current') element.setAttribute('aria-current', 'step');
+            else element.removeAttribute('aria-current');
+          });
+        }
+        if (message.textContent !== snapshot.message) message.textContent = snapshot.message;
+        const seconds = Math.floor(snapshot.elapsed_ms / 1000);
+        elapsed.textContent = [Math.floor(seconds / 60), seconds % 60].map((value) => String(value).padStart(2, '0')).join(':');
+        const emptyMessage = phase === 'failed' ? 'No backend log output was captured.' : 'Waiting for backend output…';
+        const text = tail || emptyMessage;
+        if (log.textContent !== text) {
+          const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 32;
+          const scroll = log.scrollTop;
+          log.textContent = text;
+          log.scrollTop = atBottom ? log.scrollHeight : scroll;
+        }
+        log.dataset.empty = String(tail.length === 0);
+        visibleLog = tail;
+        copy.disabled = !tail;
+        open.disabled = !snapshot.can_open_log_folder;
+      }
+
+      async function refresh() {
+        try {
+          showSnapshot(await invoke('startup_snapshot'));
+        } catch {
+          message.textContent = 'Waiting for the desktop launcher…';
+        } finally {
+          setTimeout(refresh, 450);
+        }
+      }
+
+      copy.addEventListener('click', async () => {
+        const text = visibleLog;
+        try {
+          await navigator.clipboard.writeText(text);
+          feedback.textContent = 'Log tail copied.';
+        } catch {
+          const field = document.createElement('textarea');
+          field.value = text;
+          field.style.cssText = 'position: fixed; opacity: 0; pointer-events: none';
+          document.body.append(field);
+          field.select();
+          try {
+            feedback.textContent = document.execCommand('copy') ? 'Log tail copied.' : 'Could not copy the log tail.';
+          } catch {
+            feedback.textContent = 'Could not copy the log tail.';
+          } finally {
+            field.remove();
+            copy.focus();
+          }
+        }
+      });
+
+      open.addEventListener('click', async () => {
+        try {
+          await invoke('startup_open_log_folder');
+          feedback.textContent = '';
+        } catch (error) {
+          feedback.textContent = String(error);
+        }
+      });
+
+      restart.addEventListener('click', async () => {
+        if (pendingRetry) return;
+        pendingRetry = true;
+        restart.disabled = true;
+        feedback.textContent = '';
+        try {
+          await invoke('startup_retry');
+        } catch (error) {
+          feedback.textContent = String(error);
+        } finally {
+          pendingRetry = false;
+          restart.disabled = false;
+        }
+      });
+
+      if (invoke) refresh();
     </script>
   </body>
 </html>

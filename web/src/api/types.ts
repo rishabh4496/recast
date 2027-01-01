@@ -422,6 +422,15 @@ export type SharedFolder = { id: string; name: string; path?: string; missing: b
 export type SharedFile = { name: string; kind: "folder" | "image" | "video" | "faceset"; size: number; modified: number };
 export type SharedList = { folder: string; path: string; entries: SharedFile[]; total: number; offset: number };
 
+/** The terminal inside the app. `frame` is a whole picture with colour codes, lines joined by "\r\n". */
+export type TerminalKey = "o" | "p" | "s" | "r" | "t" | "d";
+export type TerminalFrame = { frame: string; cols: number; rows: number };
+export type TerminalLine = { t: number; stream: "out" | "err"; text: string };
+export type TerminalLogFile = { name: string; size: number; modified: number };
+/** What the launcher menu can do. `confirm` is the question to ask first. */
+export type LauncherAction = { id: string; label: string; enabled: boolean; confirm: string | null };
+export type Launcher = { standalone: boolean; actions: LauncherAction[] };
+
 export type ServerEvent =
   | { type: "hello"; engine: EngineInfo; jobs: Job[]; queue: Queue; edits: EditJob[]; night?: Night; problems?: ProblemScan[]; backup?: BackupJob | null; converts?: ConvertJob[] }
   | { type: "night"; night: Night }

@@ -4,6 +4,7 @@ No graphics card and no real TensorRT: the native session is a stand-in.
 """
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import time
@@ -163,6 +164,14 @@ class JointTest(unittest.TestCase):
 
 
 class FasterInstallerTest(unittest.TestCase):
+    def test_install_log_uses_data_override(self):
+        data = self.root / "writable"
+        with mock.patch.dict(os.environ, RECAST_DATA=str(data)), mock.patch("server.faster.subprocess.Popen") as popen:
+            Faster(self.root).install()
+        self.assertEqual(popen.call_args.kwargs["env"]["RECAST_DATA"], str(data.resolve()))
+        self.assertTrue((data / "logs/faster-engine.log").is_file())
+        self.assertFalse((self.root / "data").exists())
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
@@ -198,6 +207,13 @@ class FasterInstallerTest(unittest.TestCase):
 
 
 class FasterRoutesTest(ApiCase):
+    def test_file_and_launch_failures_are_reported(self):
+        for action in ("install", "remove"):
+            with mock.patch.object(Faster, action, side_effect=OSError("no access")):
+                response = self.client.post("/api/faster/" + action)
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("no access", response.json()["detail"])
+
     def test_settings_report_the_faster_engine(self):
         with mock.patch.object(Faster, "installed", return_value=False):    # it may really be installed here
             info = self.client.get("/api/settings").json()
