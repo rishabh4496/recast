@@ -183,8 +183,10 @@ class Job:
     cancelled: bool = False
     folder: Path | None = field(default=None, repr=False)
     start_done: int = 0
+    start_images: int = 0
     shutting_down: bool = False
     resuming: bool = False
+    resume_after_audit: bool = False
     finishing: bool = False
     kept: int = 0
     preview_frames: int = 0
@@ -242,6 +244,22 @@ class Job:
                           for t, start, end, _ in self.items],
                 "batch": self.batch, "kind": self.kind, "results": self.results, "created": self.created,
                 "report": self.report or None, "stages": self.stages.info(), "stage": self.stages.current()}
+
+
+def video_progress_baseline(job):
+    """Cumulative progress before this attempt's video frames, excluding still pictures."""
+    images = sum(end - start for target, start, end, _ in job.items if target.kind == "image")
+    return job.start_done + max(0, images - min(images, job.start_images))
+
+
+def attempt_video_counts(job):
+    """Video frames completed and left in the current attempt, excluding still pictures."""
+    images = sum(end - start for target, start, end, _ in job.items if target.kind == "image")
+    videos = sum(end - start for target, start, end, _ in job.items if target.kind == "video")
+    prior_video = min(videos, max(0, video_progress_baseline(job) - images))
+    remaining = videos - prior_video
+    done = min(remaining, max(0, job.done - video_progress_baseline(job)))
+    return {"done": done, "total": remaining}
 
 
 class JobQueue:
@@ -402,6 +420,9 @@ class JobQueue:
             job = self.waiting.pop(0)
             job.state, job.message, job.started = "running", "Loading the models", time.time()
             job.start_done = job.done
+            folder = job.folder or self.work_dir / job.id
+            job.start_images = sum(bool(result_of(target, folder))
+                                   for target, *_ in job.items if target.kind == "image")
             job.first_frame = 0
             self._changed()
             return job
@@ -426,15 +447,24 @@ class JobQueue:
         if callback is None:
             return
         with self.lock:
-            if job.audit_saved or job.state not in FINISHED:
+            if job.audit_saved or job.wrapping_up or job.state not in FINISHED:
                 return
+            job.wrapping_up = True
+        success = False
         try:
             callback(job)
+            success = True
         except Exception:
             logging.getLogger(__name__).exception("Could not save swap audit for job %s", job.id)
-            return
-        with self.lock:
-            job.audit_saved = True
+        finally:
+            with self.lock:
+                if success:
+                    job.audit_saved = True
+                job.wrapping_up = False
+                resume_after_audit = job.resume_after_audit
+                job.resume_after_audit = False
+            if resume_after_audit:
+                self.resume(job)
 
     def _record_job_metrics(self, job):
         """Snapshot processor telemetry before a terminal state is audited."""
@@ -663,11 +693,7 @@ class JobQueue:
                 job.folder = None
             with self.lock:
                 job.state, job.message, job.finished, job.finishing = state, message, time.time(), False
-                job.wrapping_up = True
-            try:
-                self._save_audit(job)
-            finally:
-                job.wrapping_up = False
+            self._save_audit(job)
             self._tell(job)
 
     def _wait_again(self, job, folder):
@@ -697,6 +723,9 @@ class JobQueue:
             if (job.state not in {"cancelled", "error"} or job.finishing or job.resume_broken
                     or not job.lasts or not job.folder or not job.folder.is_dir()):
                 return False
+            if job.wrapping_up:
+                job.resume_after_audit = True
+                return True
             if job.resuming or job in self.waiting:
                 return False
             job.resuming = True
@@ -719,6 +748,10 @@ class JobQueue:
             if self.jobs.get(job.id) is not job or self.closing or not folder_present:
                 job.resuming = False
                 return False
+            if job.wrapping_up:
+                job.resuming = False
+                job.resume_after_audit = True
+                return True
             job.state, job.message, job.finished = "queued", "Waiting", 0
             job.cancelled, job.shutting_down, job.resuming, job.audit_saved = False, False, False, False
             job.start_done = job.done = job.kept
@@ -761,7 +794,8 @@ class JobQueue:
 
         def progress(done):
             job.done = min(max(done, job.start_done), job.total)
-            if job.done > job.start_done:
+            baseline = video_progress_baseline(job) if job.has_video else job.start_done
+            if job.done > baseline:
                 job.first_frame = job.first_frame or time.time()
             if not job.cancelled:
                 job.message = "Swapping"
@@ -929,7 +963,8 @@ class JobQueue:
                     report = {**report, "errors": ["The result did not pass its checks."]}
                     record_finalize(report)
                     stage("finalize", "failed", detail="The result did not pass its checks.")
-                    job.report.update(job.stages.report(job.total, time.time() - job.started, job.report["finalize"]))
+                    job.report.update(job.stages.report(attempt_video_counts(job)["done"],
+                                                        time.time() - job.started, job.report["finalize"]))
                     return "error", "The result did not pass its checks. Try this file again."
                 target_report = report
                 try:
@@ -971,7 +1006,8 @@ class JobQueue:
         if job.has_video:
             stage("swap", "done", 1)
             stage("finalize", "done", 1, "Checked" if finalize_report else "")
-            job.report.update(job.stages.report(job.total, time.time() - job.started, finalize_report))
+            job.report.update(job.stages.report(attempt_video_counts(job)["done"],
+                                                time.time() - job.started, finalize_report))
         warning_suffix = ("; verification warnings: " + "; ".join(finalize_report["warnings"])
                           if finalize_report and finalize_report.get("warnings") else "")
         if failed:

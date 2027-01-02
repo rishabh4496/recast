@@ -144,21 +144,12 @@ class UploadService : Service() {
             return
         }
 
-        val pendingFiles = if (usePendingFiles) store.getPendingSharedFiles() else emptyList()
-        val parts: List<UploadPart> = if (usePendingFiles) {
-            pendingFiles.map { file ->
-                val mime = guessMime(file.name, null)
-                UploadPart(
-                    fileName = file.name,
-                    mimeType = mime,
-                    sizeBytes = file.length(),
-                    openStream = { FileInputStream(file) }
-                )
-            }
-        } else {
-            uris.map { uri -> buildUriPart(uri) }
+        if (usePendingFiles) {
+            sendSavedFiles(config, requestId, gate)
+            return
         }
 
+        val parts: List<UploadPart> = uris.map { uri -> buildUriPart(uri) }
         if (parts.isEmpty()) {
             if (gate.claimTerminal()) emitDone(requestId, false, getString(R.string.share_no_files))
             return
@@ -168,42 +159,98 @@ class UploadService : Service() {
         gate.attachCancel { client.cancelUpload() }
         client.uploadTargets(parts, isCancelled = gate::isCancelled) { index, count, fileName, sent, total ->
             if (gate.isFinished()) return@uploadTargets
-            val title = getString(R.string.notif_uploading, index + 1, count)
-            val builder = NotificationCompat.Builder(this, Notifications.CHANNEL_UPLOADS)
-                .setSmallIcon(R.drawable.ic_stat_recast)
-                .setContentTitle(title)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-            if (total > 0) {
-                val pct = ((sent * 100L) / total).toInt().coerceIn(0, 100)
-                builder.setContentText(getString(R.string.notif_uploading_file, fileName, pct))
-                builder.setProgress(100, pct, false)
-            } else {
-                builder.setContentText(getString(R.string.notif_uploading_file_unknown, fileName))
-                builder.setProgress(0, 0, true)
-            }
-            Notifications.notifyIfAllowed(this, Notifications.ID_UPLOAD, builder)
+            notifyUploadProgress(index + 1, count, fileName, sent, total)
         }
 
         if (gate.claimTerminal()) {
-            if (usePendingFiles) {
-                pendingFiles.forEach { it.delete() }
-            }
-
-            val doneTitle = if (parts.size == 1) {
-                getString(R.string.notif_upload_done_one)
-            } else {
-                getString(R.string.notif_upload_done_many, parts.size)
-            }
-            val doneBuilder = NotificationCompat.Builder(this, Notifications.CHANNEL_UPLOADS)
-                .setSmallIcon(R.drawable.ic_stat_recast)
-                .setContentTitle(doneTitle)
-                .setContentText(getString(R.string.notif_upload_done_tap))
-                .setAutoCancel(true)
-                .setContentIntent(Notifications.openMainIntent(this, openResults = false))
-            Notifications.notifyIfAllowed(this, Notifications.ID_UPLOAD_DONE, doneBuilder)
+            notifySent(parts.size)
             emitDone(requestId, true, null)
         }
+    }
+
+    /**
+     * Sends the files saved for later, one request each. A file the computer refuses is dropped from the
+     * phone and named in the failure; it must not keep the other saved files from being sent.
+     */
+    private fun sendSavedFiles(config: ConnectionConfig, requestId: String, gate: UploadRunGate) {
+        val files = store.getPendingSharedFiles()
+        if (files.isEmpty()) {
+            if (gate.claimTerminal()) emitDone(requestId, false, getString(R.string.share_no_files))
+            return
+        }
+
+        val client = RecastHttpClient(config.origin, config.fingerprintHex, config.token)
+        gate.attachCancel { client.cancelUpload() }
+        val refusedNames = ArrayList<String>()
+        var sentCount = 0
+        PendingSendRun.run(
+            items = files,
+            accepts = { file -> SupportedMedia.accepts(PendingShareFiles.displayName(file.name)) },
+            send = { index, file ->
+                val part = UploadPart(
+                    fileName = PendingShareFiles.displayName(file.name),
+                    mimeType = guessMime(file.name, null),
+                    sizeBytes = file.length(),
+                    openStream = { FileInputStream(file) }
+                )
+                client.uploadTargets(listOf(part), isCancelled = gate::isCancelled) { _, _, fileName, sent, total ->
+                    if (gate.isFinished()) return@uploadTargets
+                    notifyUploadProgress(index + 1, files.size, fileName, sent, total)
+                }
+            },
+            onSent = { file ->
+                file.delete()
+                sentCount++
+            },
+            onRefused = { file ->
+                if (!PendingShareFiles.isOnlyCopy(file.name)) file.delete()
+                refusedNames.add(PendingShareFiles.displayName(file.name))
+            }
+        )
+
+        if (gate.claimTerminal()) {
+            if (refusedNames.isNotEmpty()) {
+                val message = getString(R.string.notif_saved_refused, refusedNames.joinToString(", "))
+                notifyFailure(message)
+                emitDone(requestId, false, message)
+            } else {
+                notifySent(sentCount)
+                emitDone(requestId, true, null)
+            }
+        }
+    }
+
+    private fun notifyUploadProgress(position: Int, count: Int, fileName: String, sent: Long, total: Long) {
+        val title = getString(R.string.notif_uploading, position, count)
+        val builder = NotificationCompat.Builder(this, Notifications.CHANNEL_UPLOADS)
+            .setSmallIcon(R.drawable.ic_stat_recast)
+            .setContentTitle(title)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+        if (total > 0) {
+            val pct = ((sent * 100L) / total).toInt().coerceIn(0, 100)
+            builder.setContentText(getString(R.string.notif_uploading_file, fileName, pct))
+            builder.setProgress(100, pct, false)
+        } else {
+            builder.setContentText(getString(R.string.notif_uploading_file_unknown, fileName))
+            builder.setProgress(0, 0, true)
+        }
+        Notifications.notifyIfAllowed(this, Notifications.ID_UPLOAD, builder)
+    }
+
+    private fun notifySent(count: Int) {
+        val doneTitle = if (count == 1) {
+            getString(R.string.notif_upload_done_one)
+        } else {
+            getString(R.string.notif_upload_done_many, count)
+        }
+        val doneBuilder = NotificationCompat.Builder(this, Notifications.CHANNEL_UPLOADS)
+            .setSmallIcon(R.drawable.ic_stat_recast)
+            .setContentTitle(doneTitle)
+            .setContentText(getString(R.string.notif_upload_done_tap))
+            .setAutoCancel(true)
+            .setContentIntent(Notifications.openMainIntent(this, openResults = false))
+        Notifications.notifyIfAllowed(this, Notifications.ID_UPLOAD_DONE, doneBuilder)
     }
 
     private fun buildUriPart(uri: Uri): UploadPart {
@@ -237,8 +284,10 @@ class UploadService : Service() {
         }
 
         val mime = guessMime(name.orEmpty(), safeProviderMimeType { contentResolver.getType(uri) })
-        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.let { ".$it" }.orEmpty()
-        val finalName = Pinning.sanitizeFileName(name, "recast_${System.currentTimeMillis()}$ext")
+        val finalName = withMediaExtension(
+            Pinning.sanitizeFileName(name, "recast_${System.currentTimeMillis()}"),
+            mime
+        ) { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
 
         return UploadPart(
             fileName = finalName,

@@ -85,6 +85,8 @@ namespace RecastBootstrapper
                     : new DemoRunner(runtime, models, demo == "fail", shots == null ? 1 : 3);
                 SetupWindow setup = new SetupWindow(runner, runtime, models, AppVersion(), EmbeddedAppSetupBytes(), demo != null);
                 if (shots != null) UiDemo.Shoot(setup, shots);
+                if (demo == null && args.Any(a => String.Equals(a, "--update", StringComparison.OrdinalIgnoreCase)))
+                    setup.UpdateWhenShown(GetArg(args, "--app-dir"));
                 app.Run(setup.Window);
                 return 0;
             }

@@ -162,6 +162,19 @@ class TrackingDeduplication(unittest.TestCase):
         tracker.add(None, [make_face(210)])
         self.assertNotEqual(second.number, tracker.tracks[-1].number)
 
+    def test_two_frame_clip_keeps_each_measured_position(self):
+        tracker = ft.Tracker()
+        measured = [make_face(200), make_face(250)]
+        for face in measured:
+            tracker.add(None, [face])
+
+        finished = list(tracker.ready(end=True))
+
+        self.assertEqual(len(finished), 2)
+        for (_, outputs), expected in zip(finished, measured):
+            self.assertEqual(len(outputs), 1)
+            np.testing.assert_allclose(ft._pose(outputs[0][1]), ft._pose(expected), atol=1e-5)
+
     def test_clear_upright_frame_stops_redundant_turn_scans(self):
         self.detector.calls = 0
         self.detector.points = aa.TEMPLATE * 2 + [100, 100]

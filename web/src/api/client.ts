@@ -4,7 +4,7 @@ import type {
   Paint, ProjectRecord, ProjectSummary, OpenedProject, Sound, Target, TargetFace, CaptureAnglesJob, CaptureAnglesResult, SwapAudit,
   BackupCheck, BackupJob, BackupPart, BackupResult, BackupSummary, SettingsPatch,
   ConvertCapabilities, ConvertEstimate, ConvertJob, ConvertRequest,
-  UpdateStatus, Launcher, TerminalKey, TerminalLogFile,
+  UpdateHistory, UpdateStatus, Launcher, TerminalKey, TerminalLogFile,
 } from "./types";
 
 const PREVIEW_CLIENT_ID =
@@ -140,7 +140,8 @@ export const api = {
   session: () => get<{ state: Record<string, unknown> | null }>("/api/session"),
   saveSession: (state: Record<string, unknown>, flush = false) => {
     const body = JSON.stringify({ state });
-    return request("/api/session", { method: "PUT", headers: { "Content-Type": "application/json" }, body, keepalive: flush && body.length < 48 * 1024 })
+    const bytes = new TextEncoder().encode(body).byteLength;
+    return request("/api/session", { method: "PUT", headers: { "Content-Type": "application/json" }, body, keepalive: flush && bytes < 48 * 1024 })
       .then((response) => response.json() as Promise<{ ok: boolean }>);
   },
   status: () => get<Status>("/api/status"),
@@ -359,6 +360,7 @@ export const api = {
   storage: () => get<Storage>("/api/storage"),
   about: () => get<About>("/api/about"),
   updates: () => get<UpdateStatus>("/api/updates"),
+  updateHistory: () => get<UpdateHistory>("/api/updates/history"),
   checkUpdates: () => send<UpdateStatus>("POST", "/api/updates/check"),
   downloadUpdate: () => send<UpdateStatus>("POST", "/api/updates/download"),
   installUpdate: () => send<{ started: boolean; filename: string }>("POST", "/api/updates/install"),

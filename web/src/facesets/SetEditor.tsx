@@ -196,6 +196,7 @@ function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
 
   const [nameDraft, setNameDraft] = useState(set.name);
   const nameFocused = useRef(false);
+  const nameCancelled = useRef(false);
   useEffect(() => {
     if (!nameFocused.current) setNameDraft(set.name);
   }, [set.name]);
@@ -203,17 +204,23 @@ function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
   return (
     <section className="fs-editor" aria-label="Open face set" data-over={drop.over} {...drop.zone}>
       <input className="fs-name" aria-label="Set name" value={nameDraft} maxLength={60}
-        onFocus={() => { nameFocused.current = true; }}
+        onFocus={() => { nameFocused.current = true; nameCancelled.current = false; }}
         onChange={(event) => setNameDraft(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter") event.currentTarget.blur();
           if (event.key === "Escape") {
+            nameCancelled.current = true;
             setNameDraft(set.name);
             event.currentTarget.blur();
           }
         }}
         onBlur={(event) => {
           nameFocused.current = false;
+          if (nameCancelled.current) {
+            nameCancelled.current = false;
+            setNameDraft(set.name);
+            return;
+          }
           const text = event.currentTarget.value.trim();
           if (text) {
             setNameDraft(text);
@@ -355,7 +362,7 @@ function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
       )}
 
       <div className="fs-extra">
-        <TagsEditor tags={set.tags} all={everyTag} disabled={busy} onSave={(tags) => void run(() => api.changeFaceset(set.id, { tags }))} />
+        <TagsEditor tags={set.tags} all={everyTag} disabled={busy} onSave={async (tags) => (await run(() => api.changeFaceset(set.id, { tags }))) !== null} />
         <NoteEditor note={set.note} disabled={busy} onSave={(note) => void run(() => api.changeFaceset(set.id, { note }))} />
         {others.length > 0 && (
           <form className="fs-merge" onSubmit={(event) => { event.preventDefault(); void mergeIn(); }}>
@@ -442,18 +449,20 @@ function Tile({ id, url, index, count, busy, asking, info, planned, planning, pi
 const TAG_LIMIT = 12;
 
 /** The tags of a set: removed with a cross, added in a box that suggests the tags of other sets. */
-function TagsEditor({ tags, all, disabled, onSave }: { tags: string[]; all: string[]; disabled: boolean; onSave(tags: string[]): void }) {
+function TagsEditor({ tags, all, disabled, onSave }: { tags: string[]; all: string[]; disabled: boolean; onSave(tags: string[]): Promise<boolean> }) {
   const listId = useId();
   const [text, setText] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
-  const add = () => {
+  const add = async () => {
+    if (disabled) return;
     const value = text.trim().replace(/\s+/g, " ");
     if (!value) return;
     if (tags.some((tag) => tag.toLowerCase() === value.toLowerCase())) return setProblem("This set has that tag already.");
     if (tags.length >= TAG_LIMIT) return setProblem(`A set can have up to ${TAG_LIMIT} tags.`);
     setProblem(null);
-    setText("");
-    onSave([...tags, value]);
+    if (await onSave([...tags, value])) {
+      setText((current) => (current.trim().replace(/\s+/g, " ") === value ? "" : current));
+    }
   };
   return (
     <section className="fs-meta-block" aria-label="Tags">
@@ -464,12 +473,12 @@ function TagsEditor({ tags, all, disabled, onSave }: { tags: string[]; all: stri
             <li key={tag} className="fs-tag">
               <span>{tag}</span>
               <button type="button" className="fs-tag-x" disabled={disabled} aria-label={`Remove the tag ${tag}`}
-                onClick={() => onSave(tags.filter((item) => item !== tag))}>×</button>
+                onClick={() => void onSave(tags.filter((item) => item !== tag))}>×</button>
             </li>
           ))}
         </ul>
       )}
-      <form className="fs-tag-add" onSubmit={(event) => { event.preventDefault(); add(); }}>
+      <form className="fs-tag-add" onSubmit={(event) => { event.preventDefault(); void add(); }}>
         <input className="fs-input" list={listId} value={text} maxLength={24} aria-label="Add a tag" placeholder="Add a tag, for example Family"
           onChange={(event) => setText(event.target.value)} />
         <datalist id={listId}>

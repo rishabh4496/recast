@@ -11,6 +11,23 @@ internal object PendingShareFiles {
     private const val TEMP_SUFFIX = ".part"
     private const val STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1000L
 
+    // Names given to saved files: share_<request id>_<index>_ for shares, capture_<time>_ for recovered camera captures.
+    private val SAVED_PREFIX = Regex(
+        "^(?:share_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_\\d+|capture_\\d+)_"
+    )
+
+    /**
+     * A shared file is a copy of one the phone still has. A recovered camera capture is not: it is the
+     * only copy, so it stays saved when the computer will not take it.
+     */
+    fun isOnlyCopy(savedName: String): Boolean = savedName.startsWith("capture_")
+
+    /** The name the photo or video had on the phone, without the prefix that keeps saved copies apart. */
+    fun displayName(savedName: String): String {
+        val stripped = savedName.replaceFirst(SAVED_PREFIX, "")
+        return stripped.ifEmpty { savedName }
+    }
+
     fun copyAtomically(directory: File, fileName: String, copy: (OutputStream) -> Unit): File {
         if (!directory.exists() && !directory.mkdirs()) {
             throw IOException("Could not create pending share directory")

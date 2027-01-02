@@ -1,5 +1,6 @@
 package app.recast.phone
 
+import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -13,6 +14,8 @@ import android.webkit.WebView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
+import org.json.JSONArray
+import org.json.JSONException
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -34,7 +37,8 @@ class RecastJsBridge(
     private val onDisconnected: () -> Unit,
     private val onPageTheme: (Boolean) -> Unit,
     private val onNeedNotificationPermission: () -> Unit,
-    private val onManageUpdates: () -> Unit
+    private val onManageUpdates: () -> Unit,
+    private val onKeepCaptures: (List<String>) -> Unit
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -65,6 +69,34 @@ class RecastJsBridge(
             val safeName = Pinning.sanitizeFileName(name, guessFileNameFromUrl(resolved))
             startShare(config, resolved, safeName)
         }
+    }
+
+    /**
+     * The computer has these files now. A camera capture among them is a copy in the app's cache that nothing
+     * on the phone can open again, so it is removed.
+     */
+    @JavascriptInterface
+    fun uploaded(names: String?) {
+        runIfPageTrusted { capturesIn(names).forEach { it.delete() } }
+    }
+
+    /** These files did not reach the computer. A camera capture among them is kept to be sent again. */
+    @JavascriptInterface
+    fun notUploaded(names: String?) {
+        runIfPageTrusted {
+            val captures = capturesIn(names)
+            if (captures.isNotEmpty()) onKeepCaptures(captures.map { it.path })
+        }
+    }
+
+    private fun capturesIn(names: String?): List<File> {
+        val list = try {
+            val array = JSONArray(names ?: return emptyList())
+            List(array.length()) { array.getString(it) }
+        } catch (_: JSONException) {
+            return emptyList()
+        }
+        return CaptureRecovery.capturesNamed(File(appContext.cacheDir, "camera"), list)
     }
 
     @JavascriptInterface
@@ -263,6 +295,8 @@ class RecastJsBridge(
                     }
                     val target = (context as? android.app.Activity)?.takeUnless { it.isFinishing || it.isDestroyed } ?: appContext
                     val chooser = Intent.createChooser(shareIntent, appContext.getString(R.string.share_chooser_title)).apply {
+                        // Recast itself would take its own file back, so it is not offered as a target.
+                        putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(appContext, ShareReceiverActivity::class.java)))
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         if (target === appContext) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }

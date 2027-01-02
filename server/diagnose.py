@@ -32,16 +32,68 @@ def run_key(record):
 
 
 def size_class(record):
+    def classify(height):
+        return next((limit for limit in (480, 720, 1080, 1440, 2160) if height <= limit), 4320) if height else None
+
+    profile = record.get("video_profile")
+    if isinstance(profile, list) and profile:
+        frames_by_size = {}
+        unknown_frames = False
+        for video in profile:
+            if not isinstance(video, dict):
+                unknown_frames = True
+                continue
+            size = classify(_number(video.get("height")))
+            frames = _number(video.get("frames"))
+            if frames > 0:
+                if size is None:
+                    unknown_frames = True
+                else:
+                    frames_by_size[size] = frames_by_size.get(size, 0) + frames
+        if unknown_frames:
+            return None
+        if frames_by_size:
+            if len(frames_by_size) == 1:
+                return next(iter(frames_by_size))
+            total = sum(frames_by_size.values())
+            return tuple((size, round(frames / total, 1)) for size, frames in sorted(frames_by_size.items()))
+
     height = _number((record.get("video") or {}).get("height"))
-    return next((limit for limit in (480, 720, 1080, 1440, 2160) if height <= limit), 4320) if height else None
+    return classify(height)
 
 
 def swap_seconds(record):
     return _number((record.get("stage_wall_s") or {}).get("swap"))
 
 
+def run_frame_counts(record):
+    """Frames worked in this attempt, falling back to whole-job counts in older receipts."""
+    return record.get("run_frame_counts") or record.get("frame_counts") or {}
+
+
+def output_video_frames(record):
+    """Whole output-video size, since conversion runs after all swap attempts finish."""
+    targets = record.get("targets")
+    if isinstance(targets, list):
+        return sum(_number(target.get("frames")) for target in targets
+                   if isinstance(target, dict) and target.get("kind") == "video")
+    return _number(run_frame_counts(record).get("done"))
+
+
+def attempt_work_count(record):
+    """Video frames from this attempt plus pictures, which are rerun as a whole on each attempt."""
+    targets = record.get("targets")
+    if isinstance(targets, list):
+        has_video = any(isinstance(target, dict) and target.get("kind") == "video" for target in targets)
+        if has_video:
+            pictures = sum(_number(target.get("frames")) for target in targets
+                           if isinstance(target, dict) and target.get("kind") == "image")
+            return _number(run_frame_counts(record).get("done")) + pictures
+    return _number((record.get("frame_counts") or {}).get("done"))
+
+
 def swap_fps(record):
-    seconds, done = swap_seconds(record), _number((record.get("frame_counts") or {}).get("done"))
+    seconds, done = swap_seconds(record), _number(run_frame_counts(record).get("done"))
     return done / seconds if seconds >= MIN_SECONDS and done > 0 else None
 
 
@@ -69,7 +121,7 @@ def baseline(records, current):
     """What is usual for a run like `current`, from `records`, newest first."""
     key, size = run_key(current), size_class(current)
     same = [r for r in records if r.get("id") != current.get("id") and r.get("outcome") == "done"
-            and run_key(r) == key and _number((r.get("frame_counts") or {}).get("done")) >= 300
+            and run_key(r) == key and attempt_work_count(r) >= 300
             and not any(f.get("level") == "bad" and str(f.get("id")).startswith(UNTYPICAL)
                         for f in (r.get("analysis") or {}).get("findings", ()))][:BASELINE_RUNS]
     models = {}
@@ -77,11 +129,15 @@ def baseline(records, current):
         values = [value for value in (model_speed(r, name) for r in same) if value]
         if values:
             models[name] = {"ms": round(median(values), 3), "runs": len(values)}
-    sized = [r for r in same if size is not None and size_class(r) == size]
+    sized = [r for r in same if size is not None and size_class(r) == size
+             and _number(run_frame_counts(r).get("done")) >= 300]
     speeds = [(swap_fps(r), faces_per_frame(r)) for r in sized]
-    finalize = [_number((r.get("stage_wall_s") or {}).get("finalize")) / r["frame_counts"]["done"] for r in sized]
-    convert = [sum(_number(c.get("seconds")) for c in r.get("conversion", ())) / r["frame_counts"]["done"]
-               for r in sized if any(c.get("seconds") for c in r.get("conversion", ()))]
+    finalize = [_number((r.get("stage_wall_s") or {}).get("finalize")) / _number(run_frame_counts(r).get("done"))
+                for r in sized if _number(run_frame_counts(r).get("done")) > 0]
+    convert = [sum(_number(c.get("seconds")) for c in r.get("conversion", ())) /
+               output_video_frames(r) for r in sized
+               if output_video_frames(r) > 0
+               and any(c.get("seconds") for c in r.get("conversion", ()))]
     prepare = [r["prepare_s"] for r in sized if _number(r.get("prepare_s")) > 0]
     return {
         "runs": len(same), "models": models,
@@ -306,6 +362,11 @@ def findings(record, usual, rows, live=None):
                             f"The job failed during {failed_step['label'].lower()}" if failed_step else "The job failed",
                             (failed_step or {}).get("detail") or record.get("message") or "",
                             "The Terminal tab has the details."))
+    if record.get("outcome") == "cancelled":
+        counts = record.get("frame_counts") or {}
+        done, total = int(_number(counts.get("done"))), int(_number(counts.get("total")))
+        out.append(_finding("info", "stopped", "The run was stopped",
+                            f"Completed {done:,} of {total:,} frames before it was stopped."))
 
     order = {"bad": 0, "warn": 1, "info": 2, "ok": 3}
     out.sort(key=lambda one: order[one["level"]])
@@ -356,7 +417,10 @@ def forecast(record, usual, recent_fps=None, elapsed=0.0, converting=False):
             parts["prepare"] = max(0.0, usual["prepare_s"] - elapsed)
     if states and states.get("finalize") != "done":
         if usual.get("finalize_s_per_frame"):
-            parts["finalize"] = usual["finalize_s_per_frame"] * total
+            expected = usual["finalize_s_per_frame"] * total
+            if states.get("finalize") == "running":
+                expected -= _number((record.get("stage_wall_s") or {}).get("finalize"))
+            parts["finalize"] = max(0.0, expected)
         else:
             unknown.append("finalize")
     if converting:

@@ -1,9 +1,26 @@
 package app.recast.phone
 
 import org.junit.Assert.assertEquals
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class CaptureRecoveryTest {
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    @Test
+    fun onlyCapturesInTheCameraFolderAreNamed() {
+        val camera = folder.newFolder("camera")
+        val photo = File(camera, "photo_1.jpg").apply { writeText("x") }
+        folder.newFile("outside.jpg")
+
+        val named = CaptureRecovery.capturesNamed(camera, listOf("photo_1.jpg", "holiday.jpg", "../outside.jpg", "..", ""))
+
+        assertEquals(listOf(photo), named)
+    }
+
     @Test
     fun placeholderForTheUnusedCameraOptionIsNotRecovered() {
         val sizes = mapOf(

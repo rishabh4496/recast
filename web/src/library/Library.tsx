@@ -1,8 +1,10 @@
 import { motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent, type PointerEvent } from "react";
+import { isMediaFile, MEDIA_TYPES } from "../batch/ClipBoard";
 import { api, captureAnglesProgressText, captureFailureText, FACESET_ANGLE_LIMIT_SECONDS, FACESET_ANGLE_MAX_FRAMES, frameUrl, isAbortError } from "../api/client";
 import type { Faceset, Source, SwapOptions, TargetFace } from "../api/types";
 import { useEditor } from "../editor/store";
+import { setNameFrom } from "../facesets/name";
 import { useHdrStore } from "../hdr/store";
 import { isPainted } from "../paint/strokes";
 import { useStore, useTarget } from "../store";
@@ -19,7 +21,6 @@ const MOVE = "application/x-recast-source"; // drag of a face card inside the ha
 const NO_PEOPLE: TargetFace[] = [];
 
 const isFaceFile = (file: File) => file.type.startsWith("image/") || file.name.toLowerCase().endsWith(".fsz");
-const isMediaFile = (file: File) => file.type.startsWith("image/") || file.type.startsWith("video/");
 const isFileDrag = (event: DragEvent) => event.dataTransfer.types.includes("Files");
 
 function clock(seconds: number) {
@@ -59,7 +60,9 @@ function useFileDrop(onFiles: (files: File[]) => void) {
 
 export function Library() {
   const mode = useStore((s) => s.options?.mode);
+  const targetId = useStore((s) => s.targetId);
   const [waiting, setWaiting] = useState<string | null>(null); // person waiting for a face card
+  useEffect(() => { setWaiting(null); }, [targetId]);
   return (
     <Panel title="Cast" emoji="🎭" className="lib">
       <div className="lib-scroll">
@@ -376,7 +379,7 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
       return;
     }
     setCaptureFace(face.id);
-    setCaptureName(`${target?.name ?? "Video"} · ${label}`.slice(0, 60));
+    setCaptureName(setNameFrom(`${target?.name ?? "Video"} · ${label}`));
     setDestinationId("");
     setCaptureNote(null);
     if (facesets === null) void loadFacesets();
@@ -404,11 +407,12 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
       }
       if (!setId) throw new Error("Choose a face set first.");
       const answer = await api.captureFacesetAngles(setId, targetId, face.id, (job) => {
-        setCaptureNote({ text: captureAnglesProgressText(job) });
+        if (scan.current === controller) setCaptureNote({ text: captureAnglesProgressText(job) });
       }, controller.signal);
       // Cancelled or left just as the answer came in: no refresh and no note about the set.
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || scan.current !== controller) return;
       await loadFacesets();
+      if (controller.signal.aborted || scan.current !== controller) return;
       const views = answer.views.length ? answer.views.join(", ") : "none";
       const missing = answer.missing.length ? ` Missing: ${answer.missing.join(", ")}.` : " All five view groups were found.";
       const limit = answer.timed_out ? ` Scan reached the ${FACESET_ANGLE_LIMIT_SECONDS}-second limit.` : "";
@@ -419,10 +423,14 @@ function People({ waiting, onWait }: { waiting: string | null; onWait(id: string
         try { await api.deleteFaceset(createdSetId); } catch { /* Keep the original capture error visible. */ }
       }
       if (!cancelled || createdSetId) await loadFacesets();
-      setCaptureNote(cancelled ? { text: "Scan cancelled." } : { text: captureFailureText(error), error: true });
+      if (scan.current === controller) {
+        setCaptureNote(cancelled ? { text: "Scan cancelled." } : { text: captureFailureText(error), error: true });
+      }
     } finally {
-      if (scan.current === controller) scan.current = null;
-      setCapturing(false);
+      if (scan.current === controller) {
+        scan.current = null;
+        setCapturing(false);
+      }
     }
   };
 
@@ -543,7 +551,7 @@ function Media() {
           <h3 id="lib-where"><span aria-hidden>🎬</span> Where</h3>
           <p className="lib-hint">The photos and videos to change.</p>
         </div>
-        <FileButton label="Add media" accept="image/*,video/*" busy={adding} onFiles={addMedia} />
+        <FileButton label="Add media" accept={MEDIA_TYPES} busy={adding} onFiles={addMedia} />
       </div>
       <div className="lib-drop" data-over={drop.over} {...drop.zone}>
         {targets.length > 0 ? (
@@ -564,17 +572,18 @@ function Media() {
                 <div className="lib-row-tools">
                   <IconButton className="lib-tool" emoji="✂️" text="Edit" label={`Edit ${target.name}`}
                     onClick={() => useEditor.getState().open(target.id)} />
-                  {confirmRemoval === target.id ? (
-                    <span className="lib-remove-confirm" role="group" aria-label={`Remove ${target.name}?`}>
-                      <span>Delete this clip and its saved settings?</span>
-                      <Button look="ghost" onClick={() => { setConfirmRemoval(null); void removeTarget(target.id); }}>Delete for good</Button>
-                      <Button look="ghost" onClick={() => setConfirmRemoval(null)}>Keep</Button>
-                    </span>
-                  ) : (
+                  {confirmRemoval !== target.id && (
                     <IconButton className="lib-tool" emoji="🗑️" text="Remove" label={`Remove ${target.name}`}
                       onClick={() => setConfirmRemoval(target.id)} />
                   )}
                 </div>
+                {confirmRemoval === target.id && (
+                  <span className="lib-remove-confirm" role="group" aria-label={`Remove ${target.name}?`}>
+                    <span>Delete this clip and its saved settings?</span>
+                    <Button look="ghost" onClick={() => { setConfirmRemoval(null); void removeTarget(target.id); }}>Delete for good</Button>
+                    <Button look="ghost" onClick={() => setConfirmRemoval(null)}>Keep</Button>
+                  </span>
+                )}
               </li>
             ))}
           </ul>

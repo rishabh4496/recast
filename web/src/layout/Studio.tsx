@@ -1,4 +1,4 @@
-import { useMemo, useRef, type CSSProperties, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { Controls } from "../controls/Controls";
 import { Jobs } from "../jobs/Jobs";
 import { Library } from "../library/Library";
@@ -17,8 +17,18 @@ export function Studio({ stage }: { stage: RefObject<HTMLElement | null> }) {
   const sizes = useMemo(() => fitLayout(wanted, scale, width, height), [wanted, scale, width, height]);
   const { left, right, film, jobs, leftOpen, rightOpen, timelineOpen } = sizes;
   const jobsBox = useRef<HTMLDivElement>(null);
+  const [measuredJobs, setMeasuredJobs] = useState(0);
   const room = roomForPanels(width, scale), stacked = width <= STACKED;
   const showLeft = leftOpen || stacked, showRight = rightOpen || stacked, showTimeline = timelineOpen || stacked;
+  useEffect(() => {
+    const el = jobsBox.current;
+    if (!el || jobs) return;
+    const sync = () => setMeasuredJobs(el.offsetHeight);
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [jobs, showRight]);
   return (
     <div className="studio" style={{
       "--left": showLeft ? `${left * scale}px` : "0px", "--right": showRight ? `${right * scale}px` : "0px", "--film": `${film}px`,
@@ -34,8 +44,8 @@ export function Studio({ stage }: { stage: RefObject<HTMLElement | null> }) {
       {showRight && (
         <aside className="zone-right" aria-label="Models and settings">
           <Controls />
-          <Splitter className="split-jobs" label="Swap panel" upright={false} flip value={jobs || jobsBox.current?.offsetHeight || LIMITS.jobs[0]}
-            min={LIMITS.jobs[0]} max={Math.max(LIMITS.jobs[0], Math.min(LIMITS.jobs[1], (height / scale) * 0.55))} onChange={(value) => setLayout({ jobs: value })}
+          <Splitter className="split-jobs" label="Swap panel" upright={false} flip value={(jobs || measuredJobs || LIMITS.jobs[0]) * scale}
+            min={LIMITS.jobs[0] * scale} max={Math.max(LIMITS.jobs[0], Math.min(LIMITS.jobs[1], (height / scale) * 0.55)) * scale} onChange={(value) => setLayout({ jobs: value / scale })}
             onReset={() => setLayout({ jobs: LAYOUT.jobs })} />
           <div className="jobs-box" ref={jobsBox} style={jobs ? { height: jobs } : undefined}><Jobs /></div>
         </aside>

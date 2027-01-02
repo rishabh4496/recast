@@ -67,15 +67,31 @@ class Mask_XSegZero():
 
     def _run_numpy(self, img1) -> Frame:
         pictures = np.asarray(img1)
-        single = pictures.ndim in (2, 3)
+        single = pictures.ndim == 2
         if pictures.ndim == 2:
             pictures = cv2.cvtColor(pictures, cv2.COLOR_GRAY2BGR)
+        elif pictures.ndim == 3:
+            if pictures.shape[2] == 1:
+                pictures = cv2.cvtColor(pictures, cv2.COLOR_GRAY2BGR)
+                single = True
+            elif pictures.shape[2] == 4:
+                pictures = cv2.cvtColor(pictures, cv2.COLOR_BGRA2BGR)
+                single = True
+            elif pictures.shape[2] == 3:
+                single = True
+            else:
+                pictures = np.stack([cv2.cvtColor(item, cv2.COLOR_GRAY2BGR) for item in pictures])
+        elif pictures.ndim == 4:
+            if pictures.shape[3] == 1:
+                pictures = np.repeat(pictures, 3, axis=3)
+            elif pictures.shape[3] == 4:
+                pictures = np.stack([cv2.cvtColor(item, cv2.COLOR_BGRA2BGR) for item in pictures])
+            elif pictures.shape[3] != 3:
+                raise ValueError("XSeg Zero input must be grayscale, BGR, or BGRA")
+        else:
+            raise ValueError("XSeg Zero input must be an image or batch of images")
         if single:
             pictures = pictures[None]
-        if pictures.ndim == 3:
-            pictures = np.stack([cv2.cvtColor(item, cv2.COLOR_GRAY2BGR) for item in pictures])
-        elif pictures.ndim == 4 and pictures.shape[3] == 4:
-            pictures = np.stack([cv2.cvtColor(item, cv2.COLOR_BGRA2BGR) for item in pictures])
         face = np.stack([cv2.resize(item, (256, 256)) for item in pictures]).astype(np.float32)
         face /= 255
         found = []

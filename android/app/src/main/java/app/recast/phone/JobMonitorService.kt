@@ -160,10 +160,11 @@ class JobMonitorService : Service() {
 
     private fun updateProgressNotification(active: List<JobSummary>) {
         val runningJob = active.firstOrNull { it.state == "running" }
-        val title = when {
-            active.size == 1 && runningJob != null -> getString(R.string.notif_job_running_one)
-            active.size > 1 -> getString(R.string.notif_job_running_many, active.size)
-            else -> getString(R.string.notif_job_queued)
+        val runningCount = active.count { it.state == "running" }
+        val title = when (JobMonitorPolicy.progressTitleKind(active)) {
+            ProgressTitleKind.ONE_RUNNING -> getString(R.string.notif_job_running_one)
+            ProgressTitleKind.MANY_RUNNING -> getString(R.string.notif_job_running_many, runningCount)
+            ProgressTitleKind.ONLY_WAITING -> getString(R.string.notif_job_queued)
         }
         val builder = NotificationCompat.Builder(this, Notifications.CHANNEL_JOBS)
             .setSmallIcon(R.drawable.ic_stat_recast)

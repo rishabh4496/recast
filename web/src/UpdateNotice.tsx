@@ -8,7 +8,7 @@ export function UpdateNotice() {
   const busy = useStore((s) => s.updateBusy);
   const dismissUpdateNotice = useStore((s) => s.dismissUpdateNotice);
   const openSettings = useStore((s) => s.openSettings);
-  const startUpdateDownload = useStore((s) => s.startUpdateDownload);
+  const updateNow = useStore((s) => s.updateNow);
 
   if (!shouldShowUpdateNotice(status, dismissedVersion) || !status?.update) return null;
 
@@ -19,11 +19,7 @@ export function UpdateNotice() {
 
   const onUpdateNow = () => {
     dismissUpdateNotice(update.version);
-    if (inApp && status.download.state !== "ready") {
-      void startUpdateDownload();
-      openSettings("about");
-      return;
-    }
+    if (inApp) void updateNow();
     openSettings("about");
   };
 

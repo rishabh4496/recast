@@ -242,7 +242,7 @@ class Night:
         jobs = list(self.ctx.jobs.jobs.values()) + list(self.ctx.app.state.editor.jobs.values())
         active = {job.id for job in jobs
                   if job.state in ("queued", "running") or getattr(job, "wrapping_up", False)
-                  or getattr(job, "finishing", False)}
+                  or getattr(job, "finishing", False) or getattr(job, "resuming", False)}    # about to be queued again
         converter = getattr(self.ctx.app.state, "converter", None)
         converting = set(converter.busy()) if converter else set()
         return active | converting, bool(converting) or any(

@@ -1530,14 +1530,17 @@ namespace RecastBootstrapper
             return plan;
         }
 
+        // Where setup.log goes. The tests point it away from the real one.
+        internal static string LogDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Recast", "data", "logs");
+
         public Task RunAsync(InstallOptions options, IProgress<SetupStatus> progress, CancellationToken cancellationToken)
         {
             // Keep hashing, archive extraction and filesystem checks off the UI thread.
             return Task.Run(async delegate
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "Recast", "data", "logs");
+                string logDir = LogDirectory;
                 Directory.CreateDirectory(logDir);
                 using (var log = new StreamWriter(Path.Combine(logDir, "setup.log"), true, new UTF8Encoding(false)))
                 {
@@ -1896,20 +1899,56 @@ namespace RecastBootstrapper
             return Path.GetFullPath(executable).StartsWith(root, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void CheckRunningApp(string appDir)
+        // The ids of the Recast processes that run from this folder, with their names.
+        private static List<Process> AppProcesses(string appDir)
         {
+            var running = new List<Process>();
             foreach (string name in new[] { "Recast", "python", "pythonw" })
             {
                 foreach (Process process in Process.GetProcessesByName(name))
-                using (process)
                 {
-                    string path;
+                    string path = null;
                     try { path = process.MainModule.FileName; }
-                    catch (System.ComponentModel.Win32Exception) { continue; }
-                    catch (InvalidOperationException) { continue; }
-                    if (IsAppProcess(appDir, path))
-                        throw new IOException("Close Recast and its background process before running setup again.");
+                    catch (System.ComponentModel.Win32Exception) { }
+                    catch (InvalidOperationException) { }
+                    if (path != null && IsAppProcess(appDir, path)) running.Add(process);
+                    else process.Dispose();
                 }
+            }
+            return running;
+        }
+
+        private static void CheckRunningApp(string appDir)
+        {
+            List<Process> running = AppProcesses(appDir);
+            foreach (Process process in running) process.Dispose();
+            if (running.Count > 0) throw new IOException("Close Recast and its background process before running setup again.");
+        }
+
+        // For an update: asks Recast to close, as its close button does, and waits until its server has left too.
+        // Nothing is killed; false means something is still running and setup says what to do.
+        internal static bool CloseRunningApp(string appDir, TimeSpan wait, CancellationToken token)
+        {
+            var asked = new HashSet<int>();
+            Stopwatch waited = Stopwatch.StartNew();
+            while (true)
+            {
+                List<Process> running = AppProcesses(appDir);
+                foreach (Process process in running)
+                    using (process)
+                    {
+                        try
+                        {
+                            if (process.ProcessName.Equals("Recast", StringComparison.OrdinalIgnoreCase)
+                                && !asked.Contains(process.Id) && process.CloseMainWindow())
+                                asked.Add(process.Id);
+                        }
+                        catch (InvalidOperationException) { } // it left while being asked
+                    }
+                if (running.Count == 0) return true;
+                if (waited.Elapsed >= wait) return false;
+                token.WaitHandle.WaitOne(200);
+                token.ThrowIfCancellationRequested();
             }
         }
 

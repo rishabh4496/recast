@@ -563,6 +563,12 @@ class Converter:
         with self.lock:
             return any(job.state in ("queued", "running") and job.target_id == target.id for job in self.jobs.values())
 
+    def uses_result(self, path=None):
+        """Whether a live conversion is reading a result file that a delete route could remove."""
+        with self.lock:
+            return any(job.state in ("queued", "running") and job.request.source_kind == "result"
+                       and (path is None or job.source == Path(path)) for job in self.jobs.values())
+
     def resolve(self, req: ConvertRequest):
         if req.source_kind == "target":
             target = self.ctx.find(self.ctx.targets, req.source_id, "file")

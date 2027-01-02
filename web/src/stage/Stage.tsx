@@ -39,15 +39,16 @@ export function Stage() {
     const press = (event: KeyboardEvent) => {
       if (isTyping(event) || hasOverlay()) return;
       const state = useStore.getState();
+      const canPaint = !state.viewing && Boolean(state.targetId);
       const key = event.key.toLowerCase();
-      if (state.paintMode && (event.ctrlKey || event.metaKey) && !event.altKey && (key === "z" || key === "y")) {
+      if (canPaint && state.paintMode && (event.ctrlKey || event.metaKey) && !event.altKey && (key === "z" || key === "y")) {
         event.preventDefault();
         return key === "y" || event.shiftKey ? state.redoPaint() : state.undoPaint();
       }
       if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (key === "b" && !event.repeat) state.setPaintMode(!state.paintMode);
-      else if (state.paintMode && key === "escape") state.setPaintMode(false);
-      else if (state.paintMode && (key === "[" || key === "]")) stepBrush(key === "]" ? 1 : -1);
+      if (canPaint && key === "b" && !event.repeat) state.setPaintMode(!state.paintMode);
+      else if (canPaint && state.paintMode && key === "escape") state.setPaintMode(false);
+      else if (canPaint && state.paintMode && (key === "[" || key === "]")) stepBrush(key === "]" ? 1 : -1);
       else if (event.key === "+" || event.key === "=") viewport.zoomBy(1.4);
       else if (event.key === "-") viewport.zoomBy(1 / 1.4);
       else if (event.key === "0") viewport.fit();

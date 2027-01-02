@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from . import meters as meters_module
-from .gpumem import ProcessMemory
+from .gpumem import ProcessMemory, adapter_of
 
 try:
     import psutil
@@ -76,7 +76,7 @@ class Machine:
     def __init__(self):
         self.meters = meters_module.Meters(None)
         self.card = Card()
-        self.memory = ProcessMemory()
+        self.memory = ProcessMemory(adapter_of(self.meters.card_place()))
         self.own = os.getpid()
         self._known = {}     # pid -> (ours, name): asking Windows takes tens of ms per process, so it is done once
 
@@ -229,7 +229,8 @@ class Monitor:
         facts = self.facts
         facts["samples"] += 1
         facts["gpu_name"] = readings.get("gpu_name") or self.machine.card.name
-        facts["vram_total_gb"] = readings.get("vram_total")
+        if readings.get("vram_total") is not None:
+            facts["vram_total_gb"] = readings["vram_total"]
         if readings.get("disk_free") is not None:     # the working folder is gone once the job has ended
             facts["disk_free_gb"] = readings["disk_free"]
         used, temp = readings.get("vram_used"), readings.get("gpu_temp")

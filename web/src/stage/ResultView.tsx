@@ -9,7 +9,11 @@ import { Button, IconButton } from "../ui/ui";
 import { MiniMap, ZoomBar } from "./ViewTools";
 import type { Viewport } from "./viewport";
 
-const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+const clock = (seconds: number) => {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  return `${Math.floor(safe / 60)}:${String(Math.floor(safe % 60)).padStart(2, "0")}`;
+};
+const safeDuration = (duration: number) => (Number.isFinite(duration) && duration > 0 ? duration : 0);
 
 /** A finished file, with the same zoom as the editor. Remount it (`key`) for another file. */
 export function ResultView({ result, viewport }: { result: Result; viewport: Viewport }) {
@@ -74,11 +78,11 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
                 onLoad={(event) => loaded(event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)} />
             ) : (
               <video ref={video} src={src} playsInline autoPlay loop muted={muted} onError={() => setFailed(true)}
-                onLoadedMetadata={(event) => { loaded(event.currentTarget.videoWidth, event.currentTarget.videoHeight); setTime({ now: 0, total: event.currentTarget.duration }); }}
+                onLoadedMetadata={(event) => { loaded(event.currentTarget.videoWidth, event.currentTarget.videoHeight); setTime({ now: 0, total: safeDuration(event.currentTarget.duration) }); }}
                 onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
                 onTimeUpdate={(event) => {
-                  const now = event.currentTarget.currentTime;
-                  setTime({ now, total: event.currentTarget.duration });
+                  const now = Number.isFinite(event.currentTarget.currentTime) ? Math.max(0, event.currentTarget.currentTime) : 0;
+                  setTime({ now, total: safeDuration(event.currentTarget.duration) });
                   if (playUntil.current !== null && now >= playUntil.current) {
                     playUntil.current = null;
                     event.currentTarget.pause();
@@ -115,7 +119,7 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
           <div className="stage-bar stage-player stage-ui">
             <IconButton emoji={playing ? "⏸️" : "▶️"} text={playing ? "Pause" : "Play"} label={playing ? "Pause" : "Play"} disabled={failed} onClick={toggle} />
             <input type="range" min={0} max={time.total || 1} step={0.01} value={time.now} disabled={failed} aria-label="Position" aria-valuetext={clock(time.now)}
-              style={{ "--fill": `${(time.now / (time.total || 1)) * 100}%` } as CSSProperties}
+              style={{ "--fill": `${Math.min(100, (time.now / (time.total || 1)) * 100)}%` } as CSSProperties}
               onChange={(event) => { playUntil.current = null; if (video.current) video.current.currentTime = Number(event.target.value); }} />
             <span className="mono">{clock(time.now)} / {clock(time.total)}</span>
             <IconButton emoji={muted ? "🔇" : "🔊"} text={muted ? "Muted" : "Sound"} label={muted ? "Sound on" : "Sound off"} disabled={failed} onClick={() => setMuted(!muted)} />

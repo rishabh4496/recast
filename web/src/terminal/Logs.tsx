@@ -29,26 +29,28 @@ export function Logs() {
   const [query, setQuery] = useState(""), [problems, setProblems] = useState(false);
   const wanted = useRef(name);
   wanted.current = name;
+  const reqSeq = useRef(0);
   useEffect(() => watch(), [watch]);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current;
     try {
       const [list, log] = await Promise.all([api.terminalLogs(), name === LIVE ? null : api.terminalLog(name, TAIL)]);
-      if (wanted.current !== name) return;
+      if (wanted.current !== name || seq !== reqSeq.current) return;
       setFiles(list.files);
       setError(null);
       // The same lines again are not a reason to draw thousands of them anew.
       if (log) setLoaded((old) => (old?.name === name && old.lines.length === log.lines.length && old.lines.at(-1) === log.lines.at(-1) && old.lines[0] === log.lines[0]
         ? old : { name, lines: log.lines }));
     } catch (caught) {
-      if (wanted.current === name) setError(errorText(caught));
+      if (wanted.current === name && seq === reqSeq.current) setError(errorText(caught));
     }
   }, [name]);
   useEffect(() => {
     if (!connected) return;
     void load();
     const timer = window.setInterval(() => { if (!document.hidden) void load(); }, FOLLOW);
-    return () => window.clearInterval(timer);
+    return () => { reqSeq.current += 1; window.clearInterval(timer); };
   }, [load, connected]);
 
   const fromFile = useMemo<ShownLine[]>(() => {
@@ -56,7 +58,7 @@ export function Logs() {
     return texts.map((text, index) => ({ id: index, text, level: level[index] }));
   }, [loaded]);
   const all = name === LIVE ? live : loaded?.name === name ? fromFile : null;
-  const count = all?.filter((line) => line.level === "error").length ?? 0;
+  const count = all?.filter((line) => line.level !== "plain").length ?? 0;
   const low = query.trim().toLowerCase();
   const shown = useMemo(() => (all ?? []).filter((line) => (!problems || line.level !== "plain") && (!low || line.text.toLowerCase().includes(low))), [all, problems, low]);
   const plain = (lines: ShownLine[]) => lines.map((line) => (line.at ? `${line.at}  ${line.text}` : line.text)).join("\n");

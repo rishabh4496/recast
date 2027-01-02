@@ -240,6 +240,11 @@ test("UpdateNotice Later dismisses and Update now triggers downloadUpdate and na
     assert.equal(useStore.getState().page, "settings");
     assert.equal(useStore.getState().settingsSection, "about");
   } finally {
+    // Let the download that "Update now" started come to its end, so it cannot act in a later test.
+    const priorStatus = api.updates;
+    api.updates = async () => makeStatus();
+    while (useStore.getState().updateRunning) await new Promise((resolve) => setTimeout(resolve, 50));
+    api.updates = priorStatus;
     api.downloadUpdate = priorDownload;
   }
 });
@@ -526,4 +531,52 @@ test("TopBar delegates update checks to the shared store and skips polling in pi
   assert.match(topBarSource, /loadUpdates\(false, true\)/);
   assert.match(topBarSource, /effectiveInstallMode\(status\) === "pinokio"/);
   assert.doesNotMatch(topBarSource, /api\.checkUpdates/);
+});
+
+test("updateNow downloads, waits and installs without another click", async () => {
+  resetUpdateState();
+  const prior = { download: api.downloadUpdate, status: api.updates, install: api.installUpdate };
+  const offer = { ...makeStatus().update, method: "full", executable: "Recast-Online-Setup-v0.6.exe" };
+  const at = (state) => makeStatus({ update: offer, download: { state, done: 0, total: 1, filename: null, message: null } });
+  let installs = 0;
+  api.downloadUpdate = async () => at("downloading");
+  let polls = 0;
+  api.updates = async () => { // the first poll gets no answer; the update must go on
+    if (++polls === 1) throw new ApiError("Recast did not answer", 500);
+    return at("ready");
+  };
+  api.installUpdate = async () => { installs += 1; return { started: true, filename: offer.executable }; };
+  try {
+    useStore.setState({ updateStatus: at("idle"), updateRunning: null });
+    await useStore.getState().updateNow();
+    assert.equal(installs, 1);
+    assert.equal(useStore.getState().updateRunning, "restarting");
+
+    // Refused while a swap runs: say why and offer the button again.
+    useStore.setState({ updateRunning: null, updateStatus: at("ready"), toasts: [] });
+    api.installUpdate = async () => { throw new ApiError("Finish or cancel the current swap before installing a Recast update.", 409); };
+    await useStore.getState().updateNow();
+    assert.equal(useStore.getState().updateRunning, null);
+    assert.match(useStore.getState().updateError, /current swap/);
+  } finally {
+    api.downloadUpdate = prior.download;
+    api.updates = prior.status;
+    api.installUpdate = prior.install;
+  }
+});
+
+test("the version history marks what is installed and what is new", async () => {
+  const { ReleaseHistory } = await import("../src/updates/ReleaseHistory.tsx");
+  const html = renderToStaticMarkup(createElement(ReleaseHistory, {
+    label: "Version history",
+    versions: [
+      { version: "1.2", date: "2027-01-02", newer: true, sections: [{ title: "New", items: ["One-click update"] }] },
+      { version: "1.1", date: null, installed: true, sections: [] },
+    ],
+  }));
+  assert.match(html, /<details[^>]*open=""[^>]*><summary><strong>Version 1\.2<\/strong>/);
+  assert.match(html, /rel-new">New</);
+  assert.match(html, /<h5>New<\/h5><ul><li>One-click update<\/li><\/ul>/);
+  assert.match(html, />Installed</);
+  assert.match(html, /No notes were published/);
 });

@@ -100,6 +100,7 @@ try {
     Copy-RequiredFile (Join-Path $repoRoot "app\requirements-engine.txt") (Join-Path $appStage "app\requirements-engine.txt")
     Copy-RequiredFile (Join-Path $repoRoot "app\vendor\insightface-0.7.3-cp312-cp312-win_amd64.whl") (Join-Path $appStage "app\vendor\insightface-0.7.3-cp312-cp312-win_amd64.whl")
     Copy-RequiredFile (Join-Path $repoRoot "OFFLINE_README.md") (Join-Path $appStage "OFFLINE_README.md")
+    Copy-RequiredFile (Join-Path $repoRoot "CHANGELOG.md") (Join-Path $appStage "CHANGELOG.md")
     Copy-RequiredFile (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md") (Join-Path $appStage "THIRD_PARTY_NOTICES.md")
 
     $stagedBytes = (Get-ChildItem -LiteralPath $appStage -Recurse -File | Measure-Object Length -Sum).Sum

@@ -4,8 +4,8 @@
 import { useState, type PointerEvent } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import type { AuditFinding, AuditModel, ConvertJob, SwapAudit } from "../api/types";
-import { formatDuration, formatMilliseconds, formatPercent } from "./AuditHistory";
-import { clockTime, convertEta, outputChecks, series, speedSeries, stageSpans, stageViews, swapSteps, type StageView } from "./audit-model";
+import { formatDuration, formatMilliseconds, formatPercent, runSeconds } from "./AuditHistory";
+import { clockTime, convertEta, outputChecks, series, speedSeries, stageSpans, stageViews, swapSpeed, swapSteps, type StageView } from "./audit-model";
 import "./audit.css";
 
 const EASE = [0.2, 0.9, 0.25, 1] as const;
@@ -71,9 +71,8 @@ function Headline({ record, convert, now }: { record: SwapAudit; convert: Conver
   const forecast = record.analysis?.forecast;
   const usual = record.analysis?.usual;
   const { done, total } = record.frame_counts;
-  const elapsed = record.started ? Math.max(0, record.finished - record.started) : 0;
-  const swap = record.stage_wall_s?.swap ?? 0;
-  const speed = running ? record.analysis?.live?.fps ?? null : swap >= 1 && done ? done / swap : null;
+  const elapsed = runSeconds(record);
+  const speed = running ? record.analysis?.live?.fps ?? null : swapSpeed(record);
   const after = [["finalize", "checking"], ["convert", "converting"]].filter(([part]) => forecast && part in forecast.parts).map(([, word]) => word);
   if (!running && convert?.state === "running") {
     const eta = convertEta(convert);
@@ -83,16 +82,21 @@ function Headline({ record, convert, now }: { record: SwapAudit; convert: Conver
         <Tile index={1} label="Finishes at">{eta != null ? clockTime(now / 1000 + eta, now) : "…"}</Tile>
         <Tile index={2} label="Converted">{formatPercent(convert.progress * 100)}</Tile>
         <Tile index={3} label="The swap took" note={speed ? `${speed.toFixed(1)} fps` : undefined}>
-          {record.started ? formatDuration(elapsed) : "Not recorded"}
+          {elapsed !== null ? formatDuration(elapsed) : "Not recorded"}
         </Tile>
       </ul>
     );
   }
+  const timeLeftNote = forecast?.basis
+    ? `From ${forecast.basis}${after.length ? `, plus ${after.join(" and ")}` : ""}`
+    : forecast?.eta_s != null && after.length
+      ? `Estimating ${after.join(" and ")}`
+      : "Measuring the speed";
   return (
     <ul className="au-tiles">
       {running ? (
         <>
-          <Tile index={0} label="Time left" note={forecast?.basis ? `From ${forecast.basis}${after.length ? `, plus ${after.join(" and ")}` : ""}` : "Measuring the speed"}>
+          <Tile index={0} label="Time left" note={timeLeftNote}>
             {forecast?.eta_s != null ? left(forecast.eta_s) : "…"}
           </Tile>
           <Tile index={1} label="Finishes at" note={forecast?.unknown.length ? `Not counting ${forecast.unknown.join(" and ")}` : undefined}>
@@ -101,7 +105,7 @@ function Headline({ record, convert, now }: { record: SwapAudit; convert: Conver
         </>
       ) : (
         <>
-          <Tile index={0} label="Total time">{record.started ? formatDuration(elapsed) : "Not recorded"}</Tile>
+          <Tile index={0} label="Total time">{elapsed !== null ? formatDuration(elapsed) : "Not recorded"}</Tile>
           <Tile index={1} label="Finished">{clockTime(record.finished, now)}</Tile>
         </>
       )}
@@ -238,13 +242,21 @@ function Chart({ title, points, unit, end, sum, most, usual }: {
   const [at, setAt] = useState<number | null>(null);
   if (points.length < 2) return null;
   const values = points.map((point) => point[1]);
-  const top = most ?? Math.max(1, usual ?? 0, ...values) * 1.1;
+  let maxVal = 0;
+  let sumVal = 0;
+  for (const value of values) {
+    if (value > maxVal) maxVal = value;
+    sumVal += value;
+  }
+  const top = most !== undefined && Number.isFinite(most) && most > 0
+    ? most
+    : Math.max(1, usual ?? 0, maxVal) * 1.1;
   const x = (t: number) => (t / (end || 1)) * W;
-  const y = (value: number) => H - (Math.min(value, top) / top) * H;
+  const y = (value: number) => H - (Math.max(0, Math.min(value, top)) / top) * H;
   const line = points.map(([t, value], index) => `${index ? "L" : "M"}${x(t).toFixed(1)} ${y(value).toFixed(1)}`).join("");
   const shown = at === null ? null : points[at] ?? null;
   const summary = sum === "now" ? values[values.length - 1]
-    : sum === "peak" ? Math.max(...values) : values.reduce((all, value) => all + value, 0) / values.length;
+    : sum === "peak" ? maxVal : sumVal / values.length;
   const show = (value: number) => `${value >= 100 ? Math.round(value) : value.toFixed(1)}${unit}`;
   const point = (event: PointerEvent<SVGSVGElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
@@ -275,8 +287,13 @@ function Chart({ title, points, unit, end, sum, most, usual }: {
 
 function Charts({ record }: { record: SwapAudit }) {
   const fps = speedSeries(record), load = series(record, "gpu"), memory = series(record, "vram_gb"), temp = series(record, "temp");
-  if (Math.max(fps.length, load.length, memory.length) < 2) return null;
-  const end = Math.max(0, ...series(record, "done").map((point) => point[0]), ...load.map((point) => point[0]));
+  if (Math.max(fps.length, load.length, memory.length, temp.length) < 2) return null;
+  const done = series(record, "done");
+  let end = 0;
+  for (const list of [done, fps, load, memory, temp]) {
+    for (const [t] of list) if (t > end) end = t;
+  }
+  const vramTotal = record.host?.vram_total_gb;
   const live = record.outcome === "running";
   const typical: Sum = live ? "now" : "average", most: Sum = live ? "now" : "peak";
   return (
@@ -285,7 +302,7 @@ function Charts({ record }: { record: SwapAudit }) {
       <div className="au-charts">
         <Chart title="Speed" points={fps} unit=" fps" end={end} sum={typical} usual={record.analysis?.usual.fps} />
         <Chart title="Graphics card load" points={load} unit="%" end={end} sum={typical} most={100} />
-        <Chart title="Graphics memory" points={memory} unit=" GB" end={end} sum={most} most={record.host?.vram_total_gb ?? undefined} />
+        <Chart title="Graphics memory" points={memory} unit=" GB" end={end} sum={most} most={vramTotal && vramTotal > 0 ? vramTotal : undefined} />
         <Chart title="Graphics card temperature" points={temp} unit=" °C" end={end} sum={most} />
       </div>
     </section>

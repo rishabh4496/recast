@@ -17,12 +17,13 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import is_standalone
+from . import changelog, is_standalone
 
 OWNER = "rishabh4496"
 REPOSITORY = "recast"
 API_ROOT = f"https://api.github.com/repos/{OWNER}/{REPOSITORY}"
 LATEST_RELEASE_URL = f"{API_ROOT}/releases/latest"
+RELEASES_URL = f"{API_ROOT}/releases?per_page=30"
 API_VERSION = "2022-11-28"
 MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024
 MAX_ASSET_BYTES = 2_000_000_000
@@ -525,6 +526,28 @@ def _portable_size(release: dict, version: str) -> int | None:
     return total if total <= MAX_UPDATE_BYTES else None
 
 
+def release_entry(release: dict, current_version: str) -> dict | None:
+    """One release newer than this copy, as the version history shows it. None for any other."""
+    if not isinstance(release, dict) or release.get("draft") is True or release.get("prerelease") is True:
+        return None
+    tag = release.get("tag_name")
+    version = tag[1:] if isinstance(tag, str) and tag.startswith("v") else tag
+    if not isinstance(version, str) or not VERSION.fullmatch(version) or compare_versions(version, current_version) <= 0:
+        return None
+    published = release.get("published_at")
+    return {
+        "version": version,
+        "date": published[:10] if isinstance(published, str) else None,
+        "sections": changelog.parse_sections(str(release.get("body") or "")[:20000]),
+    }
+
+
+def newer_releases(releases: list, current_version: str) -> list[dict]:
+    """Every release this copy does not have yet, newest first."""
+    found = [entry for release in releases if (entry := release_entry(release, current_version))]
+    return sorted(found, key=lambda entry: parse_version(entry["version"]), reverse=True)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -548,7 +571,19 @@ class GitHubReleaseClient:
         return urllib.request.build_opener(_NoRedirect)
 
     def latest_release(self) -> dict:
-        request = urllib.request.Request(LATEST_RELEASE_URL, headers={
+        release = self._read_json(LATEST_RELEASE_URL)
+        if not isinstance(release, dict):
+            raise UpdateError("GitHub returned invalid release information.")
+        return release
+
+    def releases(self) -> list:
+        releases = self._read_json(RELEASES_URL)
+        if not isinstance(releases, list):
+            raise UpdateError("GitHub returned invalid release information.")
+        return releases
+
+    def _read_json(self, url: str):
+        request = urllib.request.Request(url, headers={
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": API_VERSION,
             "User-Agent": "Recast-Windows-Updater",
@@ -568,12 +603,9 @@ class GitHubReleaseClient:
         except (http.client.HTTPException, urllib.error.URLError, TimeoutError, OSError) as exc:
             raise UpdateError("Could not reach GitHub. Check the connection and try again.") from exc
         try:
-            release = json.loads(body)
+            return json.loads(body)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise UpdateError("GitHub returned invalid release information.") from exc
-        if not isinstance(release, dict):
-            raise UpdateError("GitHub returned invalid release information.")
-        return release
 
     def download_asset(self, asset: dict, destination: Path, progress) -> None:
         opener = urllib.request.build_opener(_GitHubAssetRedirect)
@@ -765,7 +797,32 @@ class UpdateManager:
             with self.lock:
                 self.update = None
                 return self.status()
-        return self._apply_release(self.client.latest_release())
+        release = self.client.latest_release()
+        candidate = self._candidate(release)
+        if candidate:
+            candidate["releases"] = self._newer_than_current(release)
+        return self._apply_candidate(candidate)
+
+    def _newer_than_current(self, latest: dict) -> list[dict]:
+        """The notes of every release that would be new here. The latest one alone if the list cannot be read."""
+        try:
+            found = newer_releases(self.client.releases(), self.current_version)
+        except (UpdateError, AttributeError):
+            found = []
+        return found or newer_releases([latest], self.current_version)
+
+    def history(self) -> dict:
+        """Every version: those this copy has, from its own changelog, and those waiting on GitHub."""
+        with self.lock:
+            newer = list((self.update or {}).get("releases") or [])
+        versions = [dict(entry, newer=True, installed=False) for entry in newer]
+        for entry in changelog.bundled():
+            if not VERSION.fullmatch(entry["version"]):
+                continue
+            ahead = compare_versions(entry["version"], self.current_version)
+            if ahead <= 0:
+                versions.append(dict(entry, newer=False, installed=ahead == 0))
+        return {"current_version": self.current_version, "versions": versions}
 
     def start_download(self) -> dict:
         if self.install_mode == "pinokio":
@@ -1068,6 +1125,14 @@ class UpdateManager:
                     or self.update is not update):
                 raise UpdateError("The update changed while its installer was being verified.")
             self.state["signature"] = signature
+        command = [str(path)]
+        match = ASSET_NAME.fullmatch(path.name)
+        if match and match.group(1).lower() == "online-setup":
+            command.append("--update")
+            app_root = os.environ.get("RECAST_APP_ROOT")
+            if app_root:
+                command.append(f"--app-dir={app_root}")
+
         def spawn():
             breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
             flags = (breakaway | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -1076,17 +1141,17 @@ class UpdateManager:
             if os.name == "nt":
                 args["creationflags"] = flags
                 try:
-                    subprocess.Popen([str(path)], **args)
+                    subprocess.Popen(command, **args)
                 except OSError as exc:
                     if not breakaway:
                         raise UpdateError("Windows could not start the verified Recast installer.") from exc
                     args["creationflags"] = flags & ~breakaway
                     try:
-                        subprocess.Popen([str(path)], **args)
+                        subprocess.Popen(command, **args)
                     except OSError as fallback_exc:
                         raise UpdateError("Windows could not start the verified Recast installer.") from fallback_exc
             else:
-                subprocess.Popen([str(path)], **args)
+                subprocess.Popen(command, **args)
 
         # The caller's short guard excludes new work only around process creation. The large
         # release-asset hashes above must not hold the swap engine lock.

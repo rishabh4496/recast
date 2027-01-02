@@ -3,7 +3,7 @@ import { jobPreviewUrl, resultUrl } from "../api/client";
 import { stageLabel } from "../convert/helpers";
 import type { Job, Result, Target } from "../api/types";
 import { isStandaloneMode, runtimeCopy } from "../standalone-copy";
-import { currentSelection, type Trim, useJobProgress, useStore, useTarget } from "../store";
+import { currentSelection, missingFor, type Trim, useJobProgress, useStore, useTarget } from "../store";
 import { Button, Panel } from "../ui/ui";
 import { finalizingStatus, formatSwapTimeLeft, isFinalizingJob, newestUnfinishedFailure, useJobStale } from "./job-status";
 import { AuditHistory } from "./AuditHistory";
@@ -53,8 +53,8 @@ function unfinishedReason(job: Job) {
 function whyNotReady(s: StoreState): string | null {
   if (!s.options) return "Loading the settings";
   if (!s.targets.length) return "Add a photo or video first";
-  if (s.options.mode !== "selected" && !s.sourceId) return "Add a source face first";
-  if (s.options.mode === "selected" && !Object.keys(s.assignments).length) return "Choose who gets which face first";
+  const missing = s.targetId ? missingFor(s, s.targetId) : "Add a photo or video first";
+  if (missing) return missing;
   if (s.engine.state !== "ready") return `The engine is not ready yet: ${s.engine.message}`;
   return null;
 }

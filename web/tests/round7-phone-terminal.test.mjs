@@ -281,3 +281,19 @@ test("phone remote unpairing, async sheet guards, and 360px layout fixes are wir
   assert.match(phoneCss, /\.ph-pair-screen[\s\S]*justify-content:\s*safe center;/);
   assert.match(phoneCss, /\.ph-pair-card\s*\{[^}]*margin-block:\s*auto;/);
 });
+
+test("the Android app is told which picked files reached the computer and which did not", async () => {
+  const { reportUpload } = await import("../src/phone/bridge.ts");
+  const told = [];
+  globalThis.window = { ...globalThis.window, RecastApp: {
+    uploaded: (names) => told.push(["uploaded", JSON.parse(names)]),
+    notUploaded: (names) => told.push(["notUploaded", JSON.parse(names)]),
+  } };
+  try {
+    reportUpload([{ name: "photo_1.jpg" }], true);
+    reportUpload([{ name: "video_2.mp4" }, { name: "holiday.jpg" }], false);
+    assert.deepEqual(told, [["uploaded", ["photo_1.jpg"]], ["notUploaded", ["video_2.mp4", "holiday.jpg"]]]);
+  } finally {
+    delete globalThis.window.RecastApp;
+  }
+});

@@ -352,6 +352,17 @@ class OvernightTest(NightCase):
         self.when(lambda: self.act.called)
         self.act.assert_called_once_with("sleep")
 
+    def test_a_job_that_is_being_resumed_counts_as_work(self):
+        editor = self.client.app.state.editor
+        editor.jobs["resume"] = SimpleNamespace(id="resume", state="cancelled", resuming=True)
+        try:
+            self.night_put(after="sleep")
+            self.job_in(self.job(self.photo())["id"])
+            time.sleep(0.4)
+            self.act.assert_not_called()
+        finally:
+            editor.jobs.pop("resume", None)
+
     def test_an_edit_counts_as_work(self):
         editor = self.client.app.state.editor
         editor.jobs["edit"] = SimpleNamespace(id="edit", state="running")

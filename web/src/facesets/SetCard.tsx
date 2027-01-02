@@ -5,8 +5,8 @@ import { QualityBadge } from "./Check";
 import { ago, pictureCount } from "./helpers";
 
 /** A set as a pile of photos: the cover in front, up to three more fanned out behind it, with its tools beside it. */
-export function SetCard({ set, open, inStudio, selected, onOpen, onToggle, onFavourite, onUse }: {
-  set: Faceset; open: boolean; inStudio: boolean; selected: boolean;
+export function SetCard({ set, open, inStudio, selected, busy = false, onOpen, onToggle, onFavourite, onUse }: {
+  set: Faceset; open: boolean; inStudio: boolean; selected: boolean; busy?: boolean;
   onOpen(): void; onToggle(shift: boolean): void; onFavourite(): void; onUse(): void;
 }) {
   const cover = set.pictures[0];
@@ -45,7 +45,7 @@ export function SetCard({ set, open, inStudio, selected, onOpen, onToggle, onFav
         </span>
       </button>
       <div className="fs-set-tools">
-        <button type="button" className="fs-star" aria-pressed={set.favourite} title={set.favourite ? "Favourite" : "Make favourite"}
+        <button type="button" className="fs-star" aria-pressed={set.favourite} disabled={busy} title={set.favourite ? "Favourite" : "Make favourite"}
           aria-label={`${set.favourite ? "Remove" : "Add"} ${set.name} ${set.favourite ? "from" : "to"} favourites`} onClick={onFavourite}>
           <span aria-hidden>{set.favourite ? "⭐" : "☆"}</span>
         </button>

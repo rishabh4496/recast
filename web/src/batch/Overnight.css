@@ -18,3 +18,4 @@
 .night-time small { flex-basis: 100%; color: var(--ink-2); font-size: 11px; }
 .night-after { display: grid; gap: 5px; color: var(--ink-2); font-size: 12px; }
 .night-note { margin: 0; color: var(--ink-2); font-size: 12px; }
+.night-error { color: var(--bad); }

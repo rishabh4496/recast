@@ -22,6 +22,9 @@ _capture_lock = threading.Lock()
 # PIL-based cache for animated webp (PIL is already in the env via clip)
 _awebp_path = None
 _awebp_mtime_ns = None
+_awebp_size = None
+_awebp_device = None
+_awebp_inode = None
 _awebp_frames = None   # list of BGR numpy arrays, populated lazily
 _awebp_times = None    # presentation times in seconds, from the first frame
 
@@ -30,9 +33,13 @@ def _load_animated_webp(video_path: str):
     """Load all frames of an animated WebP into memory as BGR arrays.
 
     Must be called while holding _capture_lock."""
-    global _awebp_path, _awebp_mtime_ns, _awebp_frames, _awebp_times
-    mtime_ns = os.stat(video_path).st_mtime_ns
-    if _awebp_path == video_path and _awebp_mtime_ns == mtime_ns and _awebp_frames is not None:
+    global _awebp_path, _awebp_mtime_ns, _awebp_size, _awebp_device, _awebp_inode
+    global _awebp_frames, _awebp_times
+    stat = os.stat(video_path)
+    mtime_ns, size = stat.st_mtime_ns, stat.st_size
+    if (_awebp_path == video_path and _awebp_mtime_ns == mtime_ns
+            and _awebp_size == size and _awebp_device == stat.st_dev
+            and _awebp_inode == stat.st_ino and _awebp_frames is not None):
         return
     frames, times, at = [], [], 0.0
     with open_image(video_path, formats=("WEBP",)) as img:
@@ -47,6 +54,9 @@ def _load_animated_webp(video_path: str):
             frames.append(cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
     _awebp_path = video_path
     _awebp_mtime_ns = mtime_ns
+    _awebp_size = size
+    _awebp_device = stat.st_dev
+    _awebp_inode = stat.st_ino
     _awebp_frames = frames
     _awebp_times = times
 
@@ -72,7 +82,7 @@ def get_video_frame(video_path: str, frame_number: int = 0) -> Optional[Frame]:
 
         try:
             stat = os.stat(video_path)
-            fingerprint = (stat.st_size, stat.st_mtime_ns)
+            fingerprint = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
         except OSError:
             fingerprint = None
         if (current_capture is None or video_path != current_video_path
@@ -99,7 +109,8 @@ def get_video_frame(video_path: str, frame_number: int = 0) -> Optional[Frame]:
 
 def release_video():
     global current_capture, current_video_path, current_video_fingerprint, current_frame_total
-    global _awebp_path, _awebp_mtime_ns, _awebp_frames, _awebp_times
+    global _awebp_path, _awebp_mtime_ns, _awebp_size, _awebp_device, _awebp_inode
+    global _awebp_frames, _awebp_times
 
     # Caller must hold _capture_lock when called from get_video_frame;
     # direct callers (shutdown, etc.) should also acquire it.
@@ -111,6 +122,9 @@ def release_video():
     current_frame_total = 0
     _awebp_path = None
     _awebp_mtime_ns = None
+    _awebp_size = None
+    _awebp_device = None
+    _awebp_inode = None
     _awebp_frames = None
     _awebp_times = None
 

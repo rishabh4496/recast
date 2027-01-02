@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type KeyboardEvent } from "react";
 import type { SwapOptions } from "../api/types";
 import { CODEC_LINES, CODEC_NAMES, NO_FACE_OPTIONS, RESOLUTIONS, modelCards } from "../controls/modelInfo";
 import { useStore } from "../store";
@@ -115,13 +115,30 @@ export function SetupEditor({ targetIds }: { targetIds: string[] }) {
             {sourceValue === undefined && <span className="bat-mixed-indicator">Different faces</span>}
             {sources.length ? (
               <div className="bat-source-cards" role="radiogroup" aria-label="Source face">
-                {sources.map((source) => (
-                  <button key={source.id} type="button" role="radio" aria-checked={sourceValue === source.id}
-                    onClick={() => updateSource(source.id)}>
-                    <img src={source.thumb} alt="" />
-                    <span>{source.name}</span>
-                  </button>
-                ))}
+                {sources.map((source, index) => {
+                  const checked = sourceValue === source.id;
+                  const focusable = checked || ((sourceValue === "" || sourceValue === undefined) && index === 0);
+                  const onSourceKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+                    const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
+                      : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+                    if (!step && event.key !== "Home" && event.key !== "End") return;
+                    event.preventDefault();
+                    const nextIndex = event.key === "Home" ? 0
+                      : event.key === "End" ? sources.length - 1
+                        : (index + step + sources.length) % sources.length;
+                    const buttons = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                    buttons?.[nextIndex]?.focus();
+                    updateSource(sources[nextIndex].id);
+                  };
+                  return (
+                    <button key={source.id} type="button" role="radio" aria-checked={checked}
+                      tabIndex={focusable ? 0 : -1} onKeyDown={onSourceKey}
+                      onClick={() => updateSource(source.id)}>
+                      <img src={source.thumb} alt="" />
+                      <span>{source.name}</span>
+                    </button>
+                  );
+                })}
               </div>
             ) : <p className="bat-field-note">Add a face in the studio first.</p>}
           </fieldset>
@@ -169,7 +186,22 @@ export function SetupEditor({ targetIds }: { targetIds: string[] }) {
           )}
 
           <SelectField label="Expression" value={expressionValue} mixed={expressionValue === undefined}
-            options={EXPRESSIONS} onChange={(expression) => updateOptions({ expression, ...(expression === "none" ? { expression_strength: 0 } : {}) })} />
+            options={EXPRESSIONS} onChange={(expression) => {
+              if (expression === "none") {
+                updateOptions({ expression, expression_strength: 0 });
+                return;
+              }
+              if (targetIds.length) {
+                // Clips that change alike are edited together, so that shared ones stay shared.
+                const off = targetIds.filter((id) => ((setups[id] ?? shared)?.options.expression_strength ?? 0) === 0);
+                const on = targetIds.filter((id) => !off.includes(id));
+                if (off.length) editClips(off, { options: { expression, expression_strength: 0.6 } });
+                if (on.length) editClips(on, { options: { expression } });
+              } else {
+                const strength = shared?.options.expression_strength ?? 0;
+                updateOptions({ expression, ...(strength === 0 ? { expression_strength: 0.6 } : {}) });
+              }
+            }} />
           <MixedSlider label="Expression strength" emoji="😊" value={expressionStrengthValue} mixed={expressionStrengthValue === undefined}
             disabled={expressionValue === "none"} format={(value) => `${Math.round(value * 100)}%`}
             onChange={(expression_strength) => updateOptions({ expression_strength })} />
@@ -207,8 +239,8 @@ export function SetupEditor({ targetIds }: { targetIds: string[] }) {
             <summary>✂️ Trim</summary>
             {selectedTargets.length ? (
               <div className="bat-trim-grid">
-                <MixedNumberField label="Start frame" value={trimStart} mixed={trimStart === undefined} min={0} max={Math.max(0, ...selectedTargets.map((target) => target.frames - 1))} onChange={updateTrimStart} />
-                <MixedNumberField label="End frame (not included)" value={trimEnd} mixed={trimEnd === undefined} min={1} max={Math.max(1, ...selectedTargets.map((target) => target.frames))} onChange={updateTrimEnd} />
+                <MixedNumberField key={`start:${targetIds.join(",")}`} label="Start frame" value={trimStart} mixed={trimStart === undefined} min={0} max={Math.max(0, ...selectedTargets.map((target) => target.frames - 1))} onChange={updateTrimStart} />
+                <MixedNumberField key={`end:${targetIds.join(",")}`} label="End frame (not included)" value={trimEnd} mixed={trimEnd === undefined} min={1} max={Math.max(1, ...selectedTargets.map((target) => target.frames))} onChange={updateTrimEnd} />
               </div>
             ) : <p className="bat-field-note">Tick clips to trim them.</p>}
           </details>

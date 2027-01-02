@@ -1,9 +1,11 @@
 """Videos are read with the colours they were made with."""
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -15,6 +17,56 @@ PATCHES = [(40, 40, 200), (40, 200, 40), (200, 40, 40), (120, 150, 194), (30, 20
 
 
 class ColourTest(unittest.TestCase):
+    def test_replaced_video_with_same_mtime_gets_its_own_colour_matrix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "clip.mp4"
+            stamp = 1_700_000_000_000_000_000
+            path.write_bytes(b"first")
+            os.utime(path, ns=(stamp, stamp))
+            bt709 = b"width=1280 height=720 pix_fmt=yuv420p color_space=bt709 color_range=tv"
+            bt2020 = b"width=1280 height=720 pix_fmt=yuv420p color_space=bt2020nc color_range=tv"
+            colour._fix_of.cache_clear()
+            try:
+                with mock.patch.object(colour, "_ffprobe", return_value=bt709):
+                    first = colour.fix_of(path)
+
+                path.write_bytes(b"a replacement video with different properties")
+                os.utime(path, ns=(stamp, stamp))
+                with mock.patch.object(colour, "_ffprobe", return_value=bt2020):
+                    second = colour.fix_of(path)
+
+                self.assertFalse(np.allclose(first, second))
+            finally:
+                colour._fix_of.cache_clear()
+
+    def test_same_size_atomic_replacement_with_same_mtime_gets_its_own_colour_matrix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "clip.mp4"
+            replacement = Path(folder) / "replacement.mp4"
+            stamp = 1_700_000_000_000_000_000
+            path.write_bytes(b"first")
+            os.utime(path, ns=(stamp, stamp))
+            bt709 = b"width=1280 height=720 pix_fmt=yuv420p color_space=bt709 color_range=tv"
+            bt2020 = b"width=1280 height=720 pix_fmt=yuv420p color_space=bt2020nc color_range=tv"
+            colour._fix_of.cache_clear()
+            try:
+                with mock.patch.object(colour, "_ffprobe", return_value=bt709) as probe:
+                    first = colour.fix_of(path)
+                    self.assertEqual(probe.call_count, 1)
+
+                replacement.write_bytes(b"other")
+                os.utime(replacement, ns=(stamp, stamp))
+                os.replace(replacement, path)
+                with mock.patch.object(colour, "_ffprobe", return_value=bt2020) as probe:
+                    second = colour.fix_of(path)
+                    self.assertEqual(probe.call_count, 1)
+
+                self.assertEqual(path.stat().st_size, 5)
+                self.assertNotEqual(path.stat().st_ino, 0)
+                self.assertFalse(np.allclose(first, second))
+            finally:
+                colour._fix_of.cache_clear()
+
     def test_each_kind_of_video_comes_back_as_it_was(self):
         picture = np.zeros((720, 1280, 3), np.uint8)
         for i, patch in enumerate(PATCHES):

@@ -1,5 +1,6 @@
 """Videos whose frames do not come at an even pace, as phones make them."""
 import os
+import json
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,64 @@ class UnevenTest(unittest.TestCase):
         listing = b"0.066000,___\r\n0.000000,K__\r\n0.033000,_D_\r\nN/A,___\r\n0.034000,___\r\n"
         with mock.patch.object(ft, "_ffprobe", return_value=listing):
             self.assertEqual(ft._frame_times("clip.mkv", 0).tolist(), [0, 0.034, 0.066])
+
+    def test_removed_source_returns_no_frame_times(self):
+        missing = self.root / "removed.mp4"
+        with mock.patch.object(ft, "key_index", return_value=None):
+            self.assertIsNone(ft.real_times(missing, 10, 30))
+            self.assertIsNone(ft.player_times(missing, 10, 30))
+
+    def test_replaced_source_with_same_mtime_rebuilds_packet_index(self):
+        path = self.root / "replaced-index.mkv"
+        stamp = 1_700_000_000_000_000_000
+        path.write_bytes(b"first")
+        os.utime(path, ns=(stamp, stamp))
+
+        def probe(points):
+            packets = [{"pts": str(point), "flags": "K"} for point in points]
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "streams": [{"time_base": "1/30"}], "packets": packets}))
+
+        ft._key_index.cache_clear()
+        try:
+            with mock.patch.object(ft.subprocess, "run", return_value=probe([0, 1])):
+                first = ft.key_index(path)
+            path.write_bytes(b"a replacement media file")
+            os.utime(path, ns=(stamp, stamp))
+            with mock.patch.object(ft.subprocess, "run", return_value=probe([0, 2, 3])):
+                second = ft.key_index(path)
+            self.assertEqual(first.count, 2)
+            self.assertEqual(second.count, 3)
+        finally:
+            ft._key_index.cache_clear()
+
+    def test_same_size_atomic_replacement_with_same_mtime_rebuilds_packet_index(self):
+        path = self.root / "replaced-same-size-index.mkv"
+        replacement = self.root / "replacement-index.mkv"
+        stamp = 1_700_000_000_000_000_000
+        path.write_bytes(b"first")
+        os.utime(path, ns=(stamp, stamp))
+
+        def probe(points):
+            packets = [{"pts": str(point), "flags": "K"} for point in points]
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "streams": [{"time_base": "1/30"}], "packets": packets}))
+
+        ft._key_index.cache_clear()
+        try:
+            with mock.patch.object(ft.subprocess, "run", return_value=probe([0, 1])):
+                first = ft.key_index(path)
+            replacement.write_bytes(b"other")
+            os.utime(replacement, ns=(stamp, stamp))
+            os.replace(replacement, path)
+            with mock.patch.object(ft.subprocess, "run", return_value=probe([0, 2, 3])) as ffprobe:
+                second = ft.key_index(path)
+                self.assertEqual(ffprobe.call_count, 1)
+            self.assertEqual(path.stat().st_size, 5)
+            self.assertEqual(first.count, 2)
+            self.assertEqual(second.count, 3)
+        finally:
+            ft._key_index.cache_clear()
 
     def test_key_index_keeps_display_order_and_is_cached(self):
         indexed = ft.key_index(self.clip)

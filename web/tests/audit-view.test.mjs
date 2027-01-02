@@ -9,7 +9,7 @@ globalThis.location = new URL("http://localhost/");
 globalThis.matchMedia = () => ({ matches: false });
 globalThis.document = { addEventListener: () => {}, hidden: false, removeEventListener: () => {} };
 
-const { stageViews, swapSteps, stageSpans, series, liveJobs, outputChecks, clockTime } = await import("../src/jobs/audit-model.ts");
+const { stageViews, swapSteps, stageSpans, series, liveJobs, outputChecks, clockTime, swapSpeed } = await import("../src/jobs/audit-model.ts");
 const { AuditView } = await import("../src/jobs/AuditView.tsx");
 const { AuditLive } = await import("../src/jobs/AuditLive.tsx");
 
@@ -63,7 +63,7 @@ test("a conversion that runs is the last step, and an ended one keeps its time",
 test("a finished swap stays live while its result is converted", () => {
   const jobs = [{ id: "a", state: "done", results: ["a.mp4"] }, { id: "b", state: "done", results: ["b.mp4"] },
     { id: "c", state: "queued", results: [] }, { id: "d", state: "running", results: [] }];
-  const converts = [{ source_kind: "result", source_id: "a.mp4", state: "running" }, { source_kind: "result", source_id: "b.mp4", state: "done" }];
+  const converts = [{ source_kind: "result", source_id: "a.mp4", replaces: "a.mp4", state: "running" }, { source_kind: "result", source_id: "b.mp4", replaces: null, state: "done" }];
   assert.deepEqual(liveJobs(jobs, converts).map((job) => job.id), ["a", "d"]);
 });
 
@@ -104,4 +104,10 @@ test("an old or picture record renders without crashing", () => {
 
 test("with no job running the live part says so", () => {
   assert.ok(renderToStaticMarkup(createElement(AuditLive)).includes("Nothing is running"));
+});
+
+test("a resumed swap's speed counts only the frames of its last attempt", () => {
+  const done = { ...running, outcome: "done", frame_counts: { done: 3000, total: 3000, saved: 3000 }, stage_wall_s: { swap: 20 } };
+  assert.equal(swapSpeed({ ...done, run_frame_counts: { done: 600, total: 600 } }), 30);
+  assert.equal(swapSpeed(done), 150); // an older record has only the job's counts
 });

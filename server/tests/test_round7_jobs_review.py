@@ -170,6 +170,58 @@ class JobCancelRaceTests(unittest.TestCase):
                 queue.close()
 
 
+class TerminalAuditResumeRaceTests(unittest.TestCase):
+    def test_resume_waits_until_the_previous_terminal_audit_is_saved(self):
+        from server.jobs import Job, JobQueue
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "clip.avi"
+            source.write_bytes(b"synthetic video")
+            folder = root / ("f" * 32)
+            folder.mkdir()
+            target = Target("target", "clip.avi", source, "video", 64, 48, 6, 25)
+            job = Job([(target, 0, 6, [])], SwapOptions(), [object()], [], id=folder.name,
+                      state="cancelled", folder=folder)
+            queue = object.__new__(JobQueue)
+            queue.engine = SimpleNamespace()
+            queue.work_dir = root
+            queue.store = SimpleNamespace(output=root / "results")
+            queue.publish = lambda _event: None
+            queue.jobs = {job.id: job}
+            queue.waiting = []
+            queue.paused = queue.closing = False
+            queue.on_change = None
+            queue.lock = threading.Condition()
+            entered, release = threading.Event(), threading.Event()
+            calls = []
+
+            def save_audit(_job):
+                calls.append(_job.state)
+                if len(calls) == 1:
+                    entered.set()
+                    release.wait(3)
+
+            queue.on_terminal = save_audit
+            saving = threading.Thread(target=queue._save_audit, args=(job,))
+            saving.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(queue.resume(job))
+                self.assertEqual(job.state, "cancelled")
+                self.assertEqual(queue.waiting, [])
+            finally:
+                release.set()
+                saving.join(2)
+            self.assertFalse(saving.is_alive())
+            self.assertEqual(job.state, "queued")
+            self.assertFalse(job.audit_saved)
+            self.assertEqual(len(queue.waiting), 1)
+            job.state = "done"
+            queue._save_audit(job)
+            self.assertEqual(calls, ["cancelled", "done"])
+
+
 class MissingCheckpointTests(unittest.TestCase):
     def test_resume_rewinds_to_the_last_existing_legacy_part(self):
         import json

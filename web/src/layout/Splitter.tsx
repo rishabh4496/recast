@@ -9,7 +9,7 @@ export function Splitter({ label, upright, value, min, max, flip, onChange, onRe
   open?: boolean; onOpen?(open: boolean): void; arrows?: [open: string, closed: string]; // fold button
   className?: string;
 }) {
-  const start = useRef<{ at: number; value: number } | null>(null);
+  const start = useRef<{ pointer: number; at: number; value: number } | null>(null);
   useEffect(() => () => {
     if (start.current) {
       start.current = null;
@@ -36,15 +36,18 @@ export function Splitter({ label, upright, value, min, max, flip, onChange, onRe
         <div className="splitter-bar" role="separator" tabIndex={0} aria-label={label} aria-orientation={upright ? "vertical" : "horizontal"}
           aria-valuenow={Math.round(value)} aria-valuemin={min} aria-valuemax={Math.round(max)} title={`${label}: drag, or double-click for the normal size`}
           onPointerDown={(event) => {
-            if (event.button) return;
+            if (event.button || start.current) return;
             event.currentTarget.setPointerCapture(event.pointerId);
-            start.current = { at: place(event), value };
+            start.current = { pointer: event.pointerId, at: place(event), value };
             document.documentElement.dataset.resizing = upright ? "x" : "y";
           }}
           onPointerMove={(event) => {
-            if (start.current) onChange(clamp(start.current.value + (place(event) - start.current.at) * (flip ? -1 : 1)));
+            if (start.current?.pointer === event.pointerId) onChange(clamp(start.current.value + (place(event) - start.current.at) * (flip ? -1 : 1)));
           }}
-          onLostPointerCapture={() => { start.current = null; delete document.documentElement.dataset.resizing; }}
+          onLostPointerCapture={(event) => {
+            if (start.current?.pointer !== event.pointerId) return;
+            start.current = null; delete document.documentElement.dataset.resizing;
+          }}
           onDoubleClick={onReset} onKeyDown={onKeyDown}><i /></div>
       )}
       {onOpen && arrows && (

@@ -6,6 +6,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+from server.gpumem import adapter_of, pid_of
 from server.meters import GB, NAMES, Meters
 
 
@@ -171,6 +172,15 @@ class MetersTest(unittest.TestCase):
             m.read()
         sampled = (time.perf_counter() - start) / 20
         self.assertLess(sampled, 0.005, f"a real sample took {sampled * 1000:.2f} ms")
+
+
+class CardMemoryTest(unittest.TestCase):
+    def test_only_the_measured_cards_memory_is_counted(self):
+        adapter = "luid_0x00000000_0x00016267"
+        self.assertEqual(pid_of("pid_42_luid_0x00000000_0x00016267_phys_0", adapter), 42)
+        self.assertIsNone(pid_of("pid_42_luid_0x00000000_0x00018FF0_phys_0", adapter))
+        self.assertEqual(pid_of("pid_42_luid_0x00000000_0x00018FF0_phys_0"), 42)    # the card is not known
+        self.assertIsNone(adapter_of(None))
 
 
 if __name__ == "__main__":

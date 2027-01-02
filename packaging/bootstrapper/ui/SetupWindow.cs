@@ -73,6 +73,7 @@ namespace RecastBootstrapper.UI
         private string stageId;
         private string terminalStageId;
         private string existingInstall;
+        private bool updating; // started by Recast itself: no questions, close the app, install, open it again
 
         // Typed shortcuts to the named parts of SetupWindow.xaml.
         private T Get<T>(string name) where T : class
@@ -461,6 +462,21 @@ namespace RecastBootstrapper.UI
             repaint.Tick += delegate { Repaint(false); };
         }
 
+        // Called by Recast's own updater. The choices of the first install are kept.
+        internal void UpdateWhenShown(string appDir)
+        {
+            updating = true;
+            if (!String.IsNullOrWhiteSpace(appDir)) existingInstall = appDir;
+            string folder = existingInstall ?? Path_("AppPath").Text;
+            Path_("AppPath").Text = folder;
+            Path_("ModelPath").Text = Preflight.SavedModelPath(Preflight.LocalData("Recast", "data"), folder);
+            Get<CheckBox>("Shortcut").IsChecked =
+                new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.CommonDesktopDirectory }
+                    .Any(desktop => File.Exists(Path.Combine(Environment.GetFolderPath(desktop), "Recast.lnk")));
+            Get<CheckBox>("Launch").IsChecked = true;
+            window.ContentRendered += async delegate { await InstallAsync(); };
+        }
+
         internal async Task InstallAsync()
         {
             if (busy) return;
@@ -475,6 +491,12 @@ namespace RecastBootstrapper.UI
             CancellationToken token = cancellation.Token;
             try
             {
+                if (updating)
+                {
+                    Label("StatusText").Text = "Closing Recast...";
+                    // The server saves its checkpoint before it leaves, which can take a while.
+                    await Task.Run(() => OnlineInstallEngine.CloseRunningApp(options.AppDir, TimeSpan.FromMinutes(2), token), token);
+                }
                 await Task.Run(delegate { runner.Check(options); }, token);
                 token.ThrowIfCancellationRequested();
                 await runner.Run(options, box, token);
@@ -707,7 +729,8 @@ namespace RecastBootstrapper.UI
         {
             window.TaskbarItemInfo.ProgressState = TaskbarItemProgressState.None;
             bool launched = Get<CheckBox>("Launch").IsChecked == true && LaunchRecast();
-            Label("FinishedText").Text = "The AI engine, your models and the offline startup check all passed. Temporary setup files were cleaned up."
+            bool tempCleaned = !Directory.Exists(Preflight.StagingFolder(options));
+            Label("FinishedText").Text = FinishedSummary(tempCleaned, Preflight.StagingFolder(options))
                 + (launched ? " Recast is opening now." : "");
             Part("OpenRecast").Visibility = launched ? Visibility.Collapsed : Visibility.Visible;
             Get<Button>("FinishedClose").Style = (Style)window.FindResource(launched ? "Primary" : "Quiet");
@@ -718,6 +741,16 @@ namespace RecastBootstrapper.UI
             if (speedCount > 0) AddStat(stats, Units.Speed(speedSum / speedCount), "average speed");
             Motion.To(Mask, MaskView.BuildProperty, 1, 900);
             Show(Screen.Finished);
+            if (updating && launched) window.Close(); // the new Recast is the confirmation
+        }
+
+        // Says what is on disk: the temporary folder is removed only when every file in it could be deleted.
+        internal static string FinishedSummary(bool tempCleaned, string tempFolder)
+        {
+            const string engine = "The AI engine, your models and the offline startup check all passed. ";
+            return tempCleaned
+                ? engine + "Temporary setup files were cleaned up."
+                : engine + "Some temporary setup files could not be removed. You can delete " + tempFolder + " once Recast is closed.";
         }
 
         private static void AddStat(StackPanel stats, string value, string label)

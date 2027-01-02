@@ -42,6 +42,7 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   const [fullQualityPending, setFullQualityPending] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [compressing, setCompressing] = useState<Result | null>(null);
+  const refreshSeq = useRef(0);
 
   const openIndex = openName ? sorted.findIndex((r) => r.name === openName) : -1;
   const active = openIndex >= 0 ? sorted[openIndex] : null;
@@ -49,18 +50,21 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   const recentConvert = converts.filter((job) => job.state === "done").sort((a, b) => b.created - a.created)[0] ?? null;
 
   const refreshResults = useCallback(async (force = false) => {
+    const seq = ++refreshSeq.current;
     const before = useStore.getState().results;
     setRefreshing(true);
     try {
       const latest = await api.results();
+      if (seq !== refreshSeq.current) return;
       // Do not let an automatic mount refresh clobber newer WebSocket additions or deletions.
       if (force || useStore.getState().results === before) {
         useStore.setState({ results: latest });
       }
     } catch (error) {
+      if (seq !== refreshSeq.current) return;
       toast(error instanceof Error ? error.message : "Could not refresh output files", "error");
     } finally {
-      setRefreshing(false);
+      if (seq === refreshSeq.current) setRefreshing(false);
     }
   }, [toast]);
   useEffect(() => { void refreshResults(false); }, [refreshResults]);
@@ -194,10 +198,13 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
         danger
         onConfirm={() => {
           if (!confirmDelete) return;
-          const idx = sorted.findIndex((r) => r.name === confirmDelete.name);
+          const targetName = confirmDelete.name;
+          const idx = sorted.findIndex((r) => r.name === targetName);
           const next = sorted[idx + 1]?.name ?? sorted[idx - 1]?.name ?? null;
-          void deleteResult(confirmDelete.name);
-          setOpenName(next);
+          void deleteResult(targetName).then(() => {
+            // Move on only if the deleted result is still the one on screen.
+            if (!useStore.getState().results.some((r) => r.name === targetName)) setOpenName((open) => (open === targetName ? next : open));
+          });
         }}
         onClose={() => setConfirmDelete(null)}
       />
@@ -284,7 +291,7 @@ function ResultViewer({
         <button type="button" className="ph-close" aria-label="Close viewer" onClick={onClose}>✕</button>
       </header>
 
-      <div className="ph-viewer-body" onPointerDown={onPointerDown} onPointerUp={onPointerUp}>
+      <div className="ph-viewer-body" onPointerDown={onPointerDown} onPointerUp={onPointerUp} onPointerCancel={() => { swipeStart.current = null; }}>
         {onPrev && (
           <button type="button" className="ph-nav-arrow ph-nav-prev" aria-label="Previous result" onClick={onPrev}>‹</button>
         )}

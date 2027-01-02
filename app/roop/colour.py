@@ -26,7 +26,7 @@ FLIP = np.eye(3)[::-1]    # RGB and BGR order
 
 
 @lru_cache(maxsize=64)
-def _fix_of(path, _changed):
+def _fix_of(path, _changed, _size, _device, _inode):
     found = dict(line.split("=", 1) for line in
                  _ffprobe(path, "-show_entries", "stream=width,height,pix_fmt,color_space,color_range", "-of", "default=nw=1").decode("utf-8", "replace").split()
                  if "=" in line)
@@ -54,10 +54,10 @@ def _fix_of(path, _changed):
 
 def fix_of(path):
     try:
-        changed = os.stat(path).st_mtime_ns
+        stat = os.stat(path)
     except OSError:
         return None
-    return _fix_of(str(path), changed)
+    return _fix_of(str(path), stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino)
 
 
 class Video:

@@ -30,6 +30,12 @@ class _Memory(ctypes.Structure):
     _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
 
 
+class _PciInfo(ctypes.Structure):
+    _fields_ = [("legacy_id", ctypes.c_char * 16), ("domain", ctypes.c_uint), ("bus", ctypes.c_uint),
+                ("device", ctypes.c_uint), ("device_id", ctypes.c_uint), ("subsystem_id", ctypes.c_uint),
+                ("bus_id", ctypes.c_char * 32)]
+
+
 def _load_nvml():
     """NVIDIA's library. Raises OSError when there is none (no NVIDIA driver, or no NVIDIA card)."""
     if os.name == "nt":
@@ -104,6 +110,19 @@ class Meters:
             self._nvml, self._handle, self._gpu_name = _open(load)
         except Exception:   # no library, no driver or no card: the graphics-card numbers stay None
             self._nvml = None
+
+    def card_place(self):
+        """(PCI bus, PCI device) of the card these numbers are about, or None."""
+        with self._lock:
+            if self._nvml is None:
+                return None
+            info = _PciInfo()
+            try:
+                if self._nvml.nvmlDeviceGetPciInfo_v3(self._handle, ctypes.pointer(info)) != NVML_OK:
+                    return None
+            except Exception:
+                return None
+            return info.bus, info.device
 
     @property
     def gpu_history(self):

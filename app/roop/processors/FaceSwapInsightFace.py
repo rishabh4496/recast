@@ -63,7 +63,10 @@ class FaceSwapInsightFace():
         cache_name = 'inswapper_128_emap.npy'
         cache_path = resolve_relative_path(f'../models/{cache_name}')
         if os.path.isfile(cache_path):
-            return np.load(cache_path)
+            try:
+                return np.load(cache_path)
+            except (OSError, ValueError, EOFError):
+                pass  # a damaged cache can be rebuilt from the model below
 
         from roop.fast_models import _data_fast_models_path, _fast_models_dir
 
@@ -80,7 +83,7 @@ class FaceSwapInsightFace():
             if os.path.isfile(fallback):
                 try:
                     return np.load(fallback)
-                except OSError:
+                except (OSError, ValueError, EOFError):
                     pass
 
         matrix = onnx.numpy_helper.to_array(onnx.load(model_path).graph.initializer[-1])
@@ -107,7 +110,7 @@ class FaceSwapInsightFace():
                         return np.load(fallback)
                     save_cache(fallback)
                     return np.load(fallback)
-                except OSError:
+                except (OSError, ValueError, EOFError):
                     continue
             return matrix
 

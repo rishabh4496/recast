@@ -43,10 +43,10 @@ def key_index(path) -> KeyIndex | None:
     if path.lower().endswith((".gif", ".webp")):
         return None
     try:
-        changed = os.stat(path).st_mtime_ns
+        stat = os.stat(path)
     except OSError:
         return None
-    return _key_index(path, changed)
+    return _key_index(path, (stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino))
 
 
 @lru_cache(maxsize=64)
@@ -185,9 +185,10 @@ def packet_index(path):
     if path.lower().endswith((".gif", ".webp")):
         return _empty_packet_index()
     try:
-        changed = os.stat(path).st_mtime_ns
+        stat = os.stat(path)
     except OSError:
         return _empty_packet_index()
+    changed = (stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino)
     indexed = key_index(path)
     if indexed is not None:
         return indexed.pts.astype(np.float64) * float(indexed.time_base), indexed.keys
@@ -200,8 +201,13 @@ def real_times(path, frames, fps):
     path = str(path)
     if path.lower().endswith((".gif", ".webp")) or not fps:
         return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    changed = (stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino)
     indexed = key_index(path)
-    times = (indexed.pts.astype(np.float64) * float(indexed.time_base)) if indexed is not None else _frame_times(path, os.stat(path).st_mtime_ns)
+    times = (indexed.pts.astype(np.float64) * float(indexed.time_base)) if indexed is not None else _frame_times(path, changed)
     if len(times) < 2:
         return None
     even = times[0] + np.arange(len(times)) / fps
@@ -216,7 +222,12 @@ def player_times(path, frames, fps):
     if times is None and str(path).lower().endswith((".mp4", ".mov", ".mkv", ".webm")):
         if fps:
             # Reuse the first packet time in file order already scanned by real_times instead of spawning ffprobe again.
-            start = _packet_scan(str(path), os.stat(path).st_mtime_ns)[2]
+            try:
+                stat = os.stat(path)
+                changed = (stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino)
+            except OSError:
+                changed = None
+            start = _packet_scan(str(path), changed)[2] if changed is not None else 0
         else:
             try:
                 start = float(_ffprobe(str(path), "-read_intervals", "%+#1", "-show_entries", "packet=pts_time", "-of", "csv=p=0").split(b",")[0])

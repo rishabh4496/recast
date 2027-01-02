@@ -5,6 +5,8 @@ export type RecastAppBridge = {
   disconnected?: () => void;
   manageUpdates?: () => void; // native Android updater; token stays in Android Keystore storage
   theme?: (dark: boolean) => void; // for the colour of the clock and battery icons
+  uploaded?: (names: string) => void; // JSON list of file names the computer has received
+  notUploaded?: (names: string) => void; // JSON list of file names that did not reach it
 };
 
 declare global {
@@ -83,6 +85,15 @@ export async function shareFile(url: string, name: string, kind: "image" | "vide
     if (error instanceof DOMException && error.name === "AbortError") return "cancelled";
     return "unavailable";
   }
+}
+
+/** Tells the Android app what became of files picked in the page: its camera captures are cache copies that the
+ *  phone cannot open again, so it removes the ones that arrived and keeps the others to be sent again. */
+export function reportUpload(files: File[], arrived: boolean): void {
+  const native = bridge();
+  try {
+    native?.[arrived ? "uploaded" : "notUploaded"]?.(JSON.stringify(files.map((file) => file.name)));
+  } catch { /* ignore host bridge errors */ }
 }
 
 export function reportWorking(count: number): void {

@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ if APP not in sys.path:
     sys.path.insert(0, APP)
 
 from server import jobs
-from server.jobs import Job, JobQueue
+from server.jobs import Job, JobQueue, attempt_video_counts, video_progress_baseline
 from server.media import Target
 from server.options import SwapOptions
 from server.stages import Stages
@@ -47,6 +48,70 @@ class JobFinalizeTest(unittest.TestCase):
         job = Job([(self.target, 0, 4, None)], SwapOptions(), [], [])
         job.folder = folder or self.root / "job"
         return job
+
+    def test_resume_report_counts_only_frames_processed_in_this_attempt(self):
+        output = self.root / "results"
+        output.mkdir()
+
+        class AttemptEngine:
+            on_stage = on_status = on_metrics = g = None
+
+            def run(self, items, output_dir, options, face_sets, target_faces, on_progress, draft=False):
+                self.on_stage("swap", "running")
+                time.sleep(0.04)
+                on_progress(100)
+                self.on_stage("swap", "done")
+                Path(output_dir, "clip.mp4").write_bytes(b"finished output")
+                return 0
+
+        class IdleMonitor:
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        job = Job([(self.target, 0, 100, None)], SwapOptions(), [], [])
+        job.folder = self.root / "job"
+        job.started = time.time() - 10   # long enough ago that the moment of the check does not matter
+        job.start_done = job.done = job.kept = 50
+        engine = AttemptEngine()
+        queue = self.make_queue(engine)
+        queue.store.output = output
+
+        def save_result(source, destination, name, *args, **kwargs):
+            import shutil
+            path = Path(destination, name)
+            shutil.copyfile(source, path)
+            return SimpleNamespace(name=path.name)
+
+        report = {"verified": True, "errors": [], "warnings": [], "checks": {},
+                  "wall_s": 0.01, "output_bytes": 15, "sha256": "digest"}
+        with mock.patch("server.jobs.Machine", return_value=SimpleNamespace(meters=SimpleNamespace(folder=None))), \
+             mock.patch("server.jobs.Monitor", side_effect=lambda *_: IdleMonitor()), \
+             mock.patch("server.jobs.verify_output", return_value=report), \
+             mock.patch("server.jobs.save_result", side_effect=save_result):
+            state, _ = queue._run(job, job.folder)
+
+        self.assertEqual(state, "done")
+        elapsed = time.time() - job.started
+        self.assertAlmostEqual(job.report["effective_fps"], 50 / elapsed, delta=0.1)
+        self.assertEqual(job.report["active_frames"], 50)
+
+    def test_mixed_picture_video_counts_exclude_pictures_from_video_stage_rates(self):
+        picture = SimpleNamespace(kind="image")
+        job = Job([(picture, 0, 50, None), (self.target, 0, 100, None)], SwapOptions(), [], [])
+        job.done, job.start_done = 100, 0  # 50 pictures then 50 video frames in this attempt
+        self.assertEqual(attempt_video_counts(job), {"done": 50, "total": 100})
+        self.assertEqual(video_progress_baseline(job), 50)
+
+        job.done, job.start_done = 150, 100  # carry on from those 50 saved video frames
+        job.start_images = 50
+        self.assertEqual(attempt_video_counts(job), {"done": 50, "total": 50})
+        self.assertEqual(video_progress_baseline(job), 100)
+
+        job.done, job.start_done, job.start_images = 110, 50, 0  # stills must be replayed before video work
+        self.assertEqual(attempt_video_counts(job), {"done": 10, "total": 50})
 
     def test_preview_stops_during_finalize_and_never_returns_final_render(self):
         folder = self.root / "job"

@@ -34,6 +34,7 @@ export function Shelf({ sets, openId, onOpen }: {
   const [anchor, setAnchor] = useState<string | null>(null);
   const [fromStudio, setFromStudio] = useState(false);
   const [busy, setBusy] = useState(false);
+  const pendingRef = useRef(0);
   const usingSet = useRef(new Set<string>());
   const [summary, setSummary] = useState<{ made: number; failed: { name: string; why: string }[] } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -57,10 +58,14 @@ export function Shelf({ sets, openId, onOpen }: {
   const filtered = search.trim() !== "" || effectiveFilters.favourites || effectiveFilters.studio || effectiveFilters.needsWork || effectiveFilters.tags.length > 0;
 
   const run = async <T,>(change: () => Promise<T>) => {
+    pendingRef.current += 1;
     setBusy(true);
-    const answer = await changeFacesets(change);
-    setBusy(false);
-    return answer;
+    try {
+      return await changeFacesets(change);
+    } finally {
+      pendingRef.current = Math.max(0, pendingRef.current - 1);
+      setBusy(pendingRef.current > 0);
+    }
   };
   const create = async (event: FormEvent) => {
     event.preventDefault();
@@ -74,11 +79,13 @@ export function Shelf({ sets, openId, onOpen }: {
     }
   };
   const fromSource = async (source: Source) => {
+    if (pendingRef.current > 0) return;
     // A card named after a long file can be longer than the server takes for a name.
     const made = await run(() => api.addFaceset(setNameFrom(source.name), source.id));
     if (made) onOpen(made.id, `Made from ${source.name}. Add pictures from other angles to improve it.`);
   };
   const importFiles = async (files: File[]) => {
+    if (pendingRef.current > 0) return;
     const answer = await run(() => api.importFacesetFiles(files));
     if (!answer) return;
     setSummary({ made: answer.facesets.length, failed: answer.failed });
@@ -86,6 +93,7 @@ export function Shelf({ sets, openId, onOpen }: {
   };
   /** Dropped pictures make a new set at once, named after the first file. */
   const fromPictures = async (files: File[]) => {
+    if (pendingRef.current > 0) return;
     const answer = await run(async () => {
       const made = await api.addFaceset(setNameFrom(files[0].name.replace(/\.[^.]+$/, "")));
       // An error, or no face in any picture, must not leave an empty set behind.
@@ -104,10 +112,13 @@ export function Shelf({ sets, openId, onOpen }: {
     onOpen(answer.made.id, addedNote(answer.result));
   };
   const drop = useFileDrop((files) => {
+    if (pendingRef.current > 0) return toast("Still saving the last change. Drop the files again in a moment ⏳");
     const imports = files.filter(isImport), pictures = files.filter(isPicture);
     if (imports.length + pictures.length < files.length) toast("Only pictures, .fsz face sets and .zip files of them can be added 🖼️");
-    if (imports.length) void importFiles(imports);
-    if (pictures.length) void fromPictures(pictures);
+    void (async () => {
+      if (imports.length) await importFiles(imports);
+      if (pictures.length) await fromPictures(pictures);
+    })();
   });
 
   // The use in the studio from a card: the set is remembered as used, so a later change can say so.
@@ -122,7 +133,10 @@ export function Shelf({ sets, openId, onOpen }: {
       usingSet.current.delete(set.id);
     }
   };
-  const favourite = (set: Faceset) => void run(() => api.changeFaceset(set.id, { favourite: !set.favourite }));
+  const favourite = (set: Faceset) => {
+    if (pendingRef.current > 0) return;
+    void run(() => api.changeFaceset(set.id, { favourite: !set.favourite }));
+  };
 
   const toggle = (id: string, shift: boolean) => {
     const index = shown.findIndex((set) => set.id === id);
@@ -251,7 +265,7 @@ export function Shelf({ sets, openId, onOpen }: {
         <ul className="fs-shelf-grid" data-size={size} data-selecting={chosen.length > 0} aria-label="Face sets" onKeyDown={gridKeys}>
           {shown.map((set) => (
             <li key={set.id}>
-              <SetCard set={set} open={set.id === openId} inStudio={inStudio.has(set.id)} selected={picked.has(set.id)}
+              <SetCard set={set} open={set.id === openId} inStudio={inStudio.has(set.id)} selected={picked.has(set.id)} busy={busy}
                 onOpen={() => onOpen(set.id)} onToggle={(shift) => toggle(set.id, shift)}
                 onFavourite={() => favourite(set)} onUse={() => void useNow(set)} />
             </li>

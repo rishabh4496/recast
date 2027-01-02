@@ -48,17 +48,37 @@ const store = () => useEditor.getState();
 
 export function Tools() {
   const hasParts = useEditor((s) => s.clips.length > 0);
+  const sliderHeldRef = useRef(false);
+  const holdTimerRef = useRef<number | null>(null);
   // A drag of a slider is one undo step, however long it takes. The last move can come just after the release.
   useEffect(() => {
-    const end = () => window.setTimeout(() => useEditor.getState().hold(false), 50);
+    const end = () => {
+      if (!sliderHeldRef.current) return;
+      if (holdTimerRef.current !== null) clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = window.setTimeout(() => {
+        holdTimerRef.current = null;
+        if (!sliderHeldRef.current) return;
+        sliderHeldRef.current = false;
+        useEditor.getState().hold(false);
+      }, 50);
+    };
     window.addEventListener("pointerup", end);
     window.addEventListener("pointercancel", end);
-    return () => { window.removeEventListener("pointerup", end); window.removeEventListener("pointercancel", end); };
+    return () => {
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      if (holdTimerRef.current !== null) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+      if (sliderHeldRef.current) { sliderHeldRef.current = false; useEditor.getState().hold(false); }
+    };
   }, []);
   return (
     <Panel className="edit-tools">
       <div className="tool-body" onPointerDown={(event) => {
-        if (event.button === 0 && (event.target as HTMLElement).matches("input[type=range]")) useEditor.getState().hold(true);
+        if (event.button === 0 && (event.target as Element).matches?.("input[type=range]")) {
+          if (holdTimerRef.current !== null) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+          sliderHeldRef.current = true;
+          useEditor.getState().hold(true);
+        }
       }}>
         <PartHead />
         {PART_SECTIONS.map((Part, index) => <Part key={index} />)}
@@ -131,7 +151,7 @@ function CropSection() {
   const current: Shape = cropping || clip.crop ? (SHAPES.find(({ value }) => shape && Math.abs(Number(value) - shape) < 1e-6)?.value ?? shape ?? "free") : "original";
   const turn = (quarter: 1 | -1) => {
     store().changeClip(clip.key, turnClip(clip, quarter));
-    store().setShape(shape && 1 / shape); // 16:9 lies on its side now
+    if (cropping || clip.crop !== null) store().setShape(shape && 1 / shape); // 16:9 lies on its side now
   };
 
   const pickShape = (value: Shape) => {
@@ -162,7 +182,10 @@ function CropSection() {
       <p className="tool-label">Crop shape</p>
       <Chips label="Crop shape" value={current} options={SHAPES} onChange={pickShape} />
       <div className="tool-row">
-        <Button emoji="🔲" className="tool-press" aria-pressed={cropping} onClick={() => store().setCropping(!cropping)}>Crop</Button>
+        <Button emoji="🔲" className="tool-press" aria-pressed={cropping} onClick={() => {
+          if (cropping && clip.crop === null) store().setShape(null);
+          store().setCropping(!cropping);
+        }}>Crop</Button>
         {clip.crop && <Button look="ghost" onClick={() => pickShape("original")}>Whole picture</Button>}
       </div>
     </Section>

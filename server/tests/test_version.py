@@ -4,7 +4,7 @@ import re
 import unittest
 from pathlib import Path
 
-from server import VERSION
+from server import VERSION, changelog
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -17,6 +17,11 @@ class VersionTest(unittest.TestCase):
 
     def test_releases_stay_in_the_v1_series(self):
         self.assertRegex(VERSION, r"^1\.\d+\.0$")
+
+    def test_the_changelog_says_what_this_version_brought(self):
+        entry = next((each for each in changelog.bundled() if f"{each['version']}.0" == VERSION), None)
+        self.assertIsNotNone(entry, f"CHANGELOG.md has no section for {VERSION}")
+        self.assertTrue(entry["date"] and entry["sections"], "the section needs a date and points")
 
     def test_every_file_agrees(self):
         places = {

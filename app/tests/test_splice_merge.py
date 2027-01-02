@@ -264,6 +264,21 @@ class SpliceMergeTest(unittest.TestCase):
         self.assertEqual((rotated_settings.width, rotated_settings.height), (240, 320))
         self.assertEqual(encoder_settings(self.source, self.root / "out.mp4", "libx264").sample_entry_tag, "avc3")
 
+    def test_draft_smart_splice_transcode_keeps_the_draft_dimensions(self):
+        source = self.root / "draft-source.mp4"
+        self.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30:duration=1",
+                    "-frames:v", "30", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", source)
+        kx = key_index(source)
+        plan = build_plan(np.zeros(kx.count, dtype=bool), 0, kx.count, kx, 30, "transcode")
+        output = self.root / "draft-output.mp4"
+        settings = encoder_settings(source, output, "libx264", draft=True)
+
+        merge(source, plan, {}, output, kx, settings, keep_audio=False, quality=20, work_dir=self.root)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=width,height", "-of", "csv=p=0", str(output)],
+                               check=True, capture_output=True, text=True)
+        self.assertEqual(tuple(map(int, probe.stdout.strip().split(","))), (480, 360))
+
     def test_hevc_mp4_parameter_set_mismatch_uses_uniform_transcode(self):
         source = self.root / "closed-hevc.mp4"
         self.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3", "-an",

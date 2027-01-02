@@ -70,7 +70,8 @@ class Mask_Clip2Seg():
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             transforms.Resize((256, 256)),
         ])
-        img = transform(cv2.cvtColor(img1, cv2.COLOR_BGR2RGB)).unsqueeze(0)
+        device = torch.device(self.plugin_options["devicename"])
+        img = transform(cv2.cvtColor(img1, cv2.COLOR_BGR2RGB)).unsqueeze(0).to(device)
 
         with THREAD_LOCK_CLIP:
             with torch.no_grad():

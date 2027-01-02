@@ -36,7 +36,7 @@
     <string name="err_invalid_address">Enter a valid HTTPS address, like 192.168.1.5:8601.</string>
     <string name="err_missing_code">Enter the pairing code shown on your computer.</string>
     <string name="err_bad_code_format">Enter the 8-character pairing code shown on your computer.</string>
-    <string name="err_unreachable">Could not reach your computer. Check your Wi-Fi, Recast, and Windows Firewall on port 8601.</string>
+    <string name="err_unreachable">Could not reach your computer. Check your Wi-Fi, that Recast is running, and Windows Firewall. Use the address and port shown in Recast\'s phone settings.</string>
     <string name="err_pin_mismatch">This computer\'s security key does not match the one you paired with. It may be a different computer or a new certificate.</string>
     <string name="err_pair_failed">Could not connect: %1$s</string>
     <string name="err_bad_code">Your computer did not accept the pairing code. It may have expired.</string>
@@ -112,6 +112,7 @@
     <string name="notif_upload_done_many">Sent %1$d files to Recast</string>
     <string name="notif_upload_done_tap">Tap to open Recast</string>
     <string name="notif_upload_failed">Could not send files</string>
+    <string name="notif_saved_refused">Not sent. Your computer does not accept: %1$s</string>
     <string name="notif_upload_timeout_body">Android stopped this upload after its background transfer time limit. Try sharing the file again.</string>
 
     <string name="notif_job_running_one">Working on 1 job…</string>

@@ -73,9 +73,11 @@ export const useEditor = create<State & Actions>()((set, get) => {
   /** The playhead and the selection stay on something that exists. */
   const tidy = () => {
     const { clips, time, selected, cropping } = get(), total = totalSeconds(clips, targetMap());
+    const nextSelected = clips.some((clip) => clip.key === selected) ? selected : (locate(clips, time, targetMap())?.clip.key ?? null);
     set({
-      time: Math.min(time, total), selected: clips.some((clip) => clip.key === selected) ? selected : (locate(clips, time, targetMap())?.clip.key ?? null),
+      time: Math.min(time, total), selected: nextSelected,
       cropping: cropping && clips.length > 0, ...(clips.length ? {} : { playing: false }),
+      ...(nextSelected !== selected ? { shape: null } : {}),
     });
   };
   const show = (clips: Clip[], at: number, frame: number) => set({ time: timeOf(clips, at, frame, targetMap()), selected: clips[at].key });

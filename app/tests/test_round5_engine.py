@@ -342,14 +342,24 @@ class Round5EngineTests(unittest.TestCase):
         xs.Run(np.zeros((64, 64), np.uint8), "")
         self.assertEqual(seen, [(1, 256, 256, 3)])
 
+        xs.Run(np.zeros((64, 64, 1), np.uint8), "")
+        self.assertEqual(seen, [(1, 256, 256, 3), (1, 256, 256, 3)])
+
         xz = Mask_XSegZero()
-        xz.sessions = [
-            SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="x")],
-                            run=lambda *a: [np.zeros((1, 256, 256, 1), np.float32)]),
-            SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="x")],
-                            run=lambda *a: [np.zeros((1, 1, 256, 256), np.float32)]),
-        ]
+        xseg_zero_seen = []
+        class FakeZeroSession:
+            def get_inputs(self): return [SimpleNamespace(name="x")]
+            def run(self, _, feed):
+                xseg_zero_seen.append(feed["x"].shape)
+                return [np.zeros((feed["x"].shape[0], 256, 256, 1), np.float32)]
+        xz.sessions = [FakeZeroSession(), FakeZeroSession()]
         self.assertEqual(xz._run_numpy(np.zeros((256, 256, 3), np.uint8)).shape, (256, 256, 1))
+        xseg_zero_seen.clear()
+        self.assertEqual(xz._run_numpy(np.zeros((256, 256, 1), np.uint8)).shape, (256, 256, 1))
+        self.assertEqual(xseg_zero_seen, [(1, 256, 256, 3), (1, 256, 256, 3)])
+        xseg_zero_seen.clear()
+        self.assertEqual(xz._run_numpy(np.zeros((2, 256, 256), np.uint8)).shape, (2, 256, 256, 1))
+        self.assertEqual(xseg_zero_seen, [(2, 256, 256, 3), (2, 256, 256, 3)])
 
 
 if __name__ == "__main__":

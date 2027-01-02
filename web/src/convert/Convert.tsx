@@ -162,7 +162,7 @@ export function Convert() {
 
   const addFiles = async (files: FileList | File[]) => {
     if (uploading === "targets") return;
-    const videos = Array.from(files).filter((file) => file.type.startsWith("video/") || isVideoFileName(file.name));
+    const videos = Array.from(files).filter((file) => isVideoFileName(file.name));
     if (!videos.length) {
       toast("Only videos can be compressed.");
       return;
@@ -220,7 +220,7 @@ export function Convert() {
                 <span aria-hidden>＋</span>
                 <div><strong>Add a video from this PC</strong><small>{uploading === "targets" ? "Uploading video…" : "Choose a video file to upload it to Recast."}</small></div>
                 <Button look="soft" disabled={uploading === "targets"} onClick={() => inputRef.current?.click()}>{uploading === "targets" ? "Uploading…" : "Choose video"}</Button>
-                <input ref={inputRef} className="cvt-file-input" type="file" accept="video/*,.mp4,.m4v,.mkv,.mov,.webm,.avi" multiple
+                <input ref={inputRef} className="cvt-file-input" type="file" accept=".mp4,.mkv,.mov,.webm,.avi,.gif" multiple
                   aria-label="Choose video files to upload" onChange={(event) => { if (event.target.files?.length) void addFiles(event.target.files); event.currentTarget.value = ""; }} />
               </div>
               <div className="cvt-list-tabs" role="tablist" aria-label="Video sources">
@@ -263,12 +263,14 @@ export function Convert() {
               <fieldset className="cvt-control-group">
                 <legend>Converter profile</legend>
                 <div className="cvt-profile-list" role="radiogroup" aria-label="Converter profile">
-                  {CONVERT_PROFILES.map((profile) => {
+                  {CONVERT_PROFILES.map((profile, index) => {
                     const open = openProfileId === profile.id;
-                    const active = detectConverterProfile(preset, goal, maxShrink, smoothGradients) === profile.id;
+                    const activeProfile = detectConverterProfile(preset, goal, maxShrink, smoothGradients);
+                    const active = activeProfile === profile.id;
                     return (
                       <article className="cvt-profile-card" key={profile.id}>
                         <button type="button" className="cvt-profile-choice" role="radio" aria-checked={active}
+                          tabIndex={active || (activeProfile === null && index === 0) ? 0 : -1}
                           onKeyDown={(event) => moveInGroup(event, "[role=radio]")}
                           onClick={() => applyProfile(profile.id)}>
                           <span className="cvt-radio-dot" aria-hidden />
@@ -293,6 +295,7 @@ export function Convert() {
                 <div className="cvt-preset-list" role="radiogroup" aria-label="Playback preset">
                   {PRESETS.map((item) => (
                     <button key={item.value} type="button" className="cvt-preset" role="radio" aria-checked={preset === item.value}
+                      tabIndex={preset === item.value ? 0 : -1}
                       onKeyDown={(event) => moveInGroup(event, "[role=radio]")}
                       onClick={() => { userEditedProfile.current = true; setPreset(item.value); }}>
                       <span className="cvt-radio-dot" aria-hidden />
@@ -307,7 +310,9 @@ export function Convert() {
                 <legend>Quality goal</legend>
                 <div className="cvt-goal-list" role="radiogroup" aria-label="Quality goal">
                   {GOALS.map((item) => (
-                    <button key={item.value} type="button" role="radio" aria-checked={goal === item.value} onKeyDown={(event) => moveInGroup(event, "[role=radio]")} onClick={() => { userEditedProfile.current = true; setGoal(item.value); }}>
+                    <button key={item.value} type="button" role="radio" aria-checked={goal === item.value}
+                      tabIndex={goal === item.value ? 0 : -1}
+                      onKeyDown={(event) => moveInGroup(event, "[role=radio]")} onClick={() => { userEditedProfile.current = true; setGoal(item.value); }}>
                       <strong>{item.title}</strong><small>{item.detail}</small>
                     </button>
                   ))}
@@ -388,7 +393,9 @@ export function ConvertJobRow({ job, onCancel, onForget, onOpen }: {
   const outputBytes = job.output_bytes;
   const ratio = outputBytes !== null && outputBytes > 0 ? formatConvertRatio(job.input_bytes, outputBytes) : null;
   const stage = job.state === "error" ? "Failed" : job.state === "cancelled" ? "Stopped" : stageLabel(job);
-  const progress = Math.round(Math.max(0, Math.min(1, job.progress)) * 100);
+  const safeProgress = Number.isFinite(job.progress) ? Math.min(1, Math.max(0, job.progress)) : 0;
+  const progress = Math.round(safeProgress * 100);
+  const doneNote = job.message && job.message !== "Finished" ? job.message : "";
   return (
     <article className="cvt-job" data-state={job.state}>
       <div className="cvt-job-top"><strong title={job.name}>{job.name}</strong><span>{stage}</span></div>
@@ -400,7 +407,7 @@ export function ConvertJobRow({ job, onCancel, onForget, onOpen }: {
       </> : job.state === "done" ? <>
         <div className="cvt-job-sizes"><strong>{formatBytes(job.input_bytes)}</strong><span aria-hidden>→</span><strong>{outputBytes === null ? "Size unavailable" : formatBytes(outputBytes)}</strong>
           {ratio && <b>{ratio}</b>}{job.vmaf !== null && <b className="cvt-quality">Quality {job.vmaf.toFixed(1)}</b>}</div>
-        <p className="cvt-job-meta">{job.encoder ?? "Video encoder"}{job.warning ? ` · ${job.warning}` : ""}</p>
+        <p className="cvt-job-meta">{[job.encoder ?? "Video encoder", doneNote, job.warning].filter(Boolean).join(" · ")}</p>
         <div className="cvt-job-actions">
           {job.result && <><Button look="soft" onClick={onOpen}>Open in studio</Button><a className="btn btn-ghost" href={resultUrl(job.result, true)} download={job.result}>Download</a></>}
           <Button look="ghost" onClick={onForget}>Clear</Button>

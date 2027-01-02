@@ -20,7 +20,7 @@ from websockets.sync.client import connect
 
 from server import converter, media, remote, terminal_logs
 from server.app import LocalOnly, _TargetUploadStream, create_app
-from server.tests.test_api import LOCAL, FakeEngine
+from server.tests.test_api import LOCAL, PICTURE, FakeEngine
 
 
 class Round5SecurityTests(unittest.TestCase):
@@ -144,6 +144,58 @@ class Round5SecurityTests(unittest.TestCase):
             asyncio.run(_TargetUploadStream(uploads, allowed_extensions={".mp4"}, max_file_bytes=32).parse(req_big))
         self.assertEqual(getattr(exc.exception, "status_code", None), 413)
         self.assertEqual(list(uploads.iterdir()), [])
+
+    def test_other_upload_routes_reject_oversize_files_while_streaming(self):
+        uploads = self.tmp / "uploads"
+        uploads.mkdir(exist_ok=True)
+        face_set = self.client.post("/api/facesets", json={"name": "Synthetic"}).json()["id"]
+
+        with mock.patch("server.app.MAX_PICTURE", 16):
+            source = self.client.post("/api/sources", files=[("files", ("face.png", b"x" * 17))])
+            picture = self.client.post(f"/api/facesets/{face_set}/pictures",
+                                       files=[("files", ("face.png", b"x" * 17))])
+        with mock.patch("server.app.MAX_FSZ_BYTES", 16):
+            faceset = self.client.post("/api/facesets/import", files=[("files", ("set.fsz", b"x" * 17))])
+
+        self.assertEqual((source.status_code, faceset.status_code), (400, 400))
+        # A picture that is too large is left out and named; the others still join the set.
+        self.assertEqual((picture.status_code, picture.json()["skipped"]), (200, ["face.png"]))
+        with mock.patch("server.app.MAX_PICTURE", len(PICTURE)):
+            mixed = self.client.post(f"/api/facesets/{face_set}/pictures", files=[
+                ("files", ("big.png", PICTURE + b"x" * 2_000_000)), ("files", ("good.png", PICTURE))]).json()
+        self.assertEqual((mixed["skipped"], mixed["added"] > 0), (["big.png"], True))
+        self.assertEqual(list(uploads.iterdir()), [])
+        paths = self.client.get("/api/openapi.json").json()["paths"]
+        for path in ("/api/sources", "/api/editor/sounds", "/api/facesets/import",
+                     "/api/facesets/{key}/pictures", "/api/facesets/import/many"):
+            self.assertIn("requestBody", paths[path]["post"], path)
+
+    def test_result_symlinks_cannot_serve_files_outside_the_output_folder(self):
+        output = self.app.state.context.saved.output
+        output.mkdir(parents=True, exist_ok=True)
+        outside = self.tmp / "private synthetic data.txt"
+        outside.write_bytes(b"synthetic private file")
+        name = "clip recast 20270101-010101.mp4"
+        link = output / name
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            # Some Windows setups disable symlink creation. Simulate the resolved target
+            # while keeping a real result-shaped file for the route's other checks.
+            link.write_bytes(b"not actually a video")
+            real_resolve = Path.resolve
+
+            def resolved(path, *args, **kwargs):
+                if path == link:
+                    return outside
+                return real_resolve(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "resolve", resolved):
+                self.assertEqual(self.client.get(f"/api/results/{name}").status_code, 404)
+                self.assertEqual(self.client.get("/api/results").json(), [])
+        else:
+            self.assertEqual(self.client.get(f"/api/results/{name}").status_code, 404)
+            self.assertEqual(self.client.get("/api/results").json(), [])
 
     def test_audio_codecs_passes_input_options_to_ffprobe(self):
         fake = subprocess.CompletedProcess(["ffprobe"], 0, stdout='{"streams": []}', stderr="")

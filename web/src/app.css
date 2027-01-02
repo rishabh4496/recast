@@ -12,7 +12,7 @@ button { font-family: inherit; }
    Floating surfaces that sit over other content get an opaque ground of their own to stay readable without it. */
 :root[data-calm] { --blur: 0px; }
 :root[data-calm] *, :root[data-calm] *::before, :root[data-calm] *::after { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-:root[data-calm] :is(.menu-panel, .toast, .update-notice, .splitter-fold:not(:hover)) { background: linear-gradient(var(--panel), var(--panel)), var(--bg); }
+:root[data-calm] :is(.menu-panel, .toast, .update-notice, .night-countdown, .splitter-fold:not(:hover)) { background: linear-gradient(var(--panel), var(--panel)), var(--bg); }
 
 /* Whoever asks their system for less motion gets it, in Lite mode or not. */
 @media (prefers-reduced-motion: reduce) {
@@ -168,10 +168,15 @@ button { font-family: inherit; }
 }
 .shell:not([data-room~="2120"]) {
   .topbar { flex-wrap: wrap; gap: 6px; } .brand { margin-right: auto; } .topbar .menu > .btn, .topbar .lite-toggle { padding: 0 11px; }
-  .pages { order: 9; width: 100%; } .pages button { flex: 1; justify-content: center; }
+  .pages { order: 9; width: 100%; min-width: 0; max-width: 100%; } .pages button { flex: 1; justify-content: center; }
   .menu { position: static; } .menu-panel { left: 0; right: 0; width: auto; }
 }
-.shell:not([data-room~="760"]) .pages button { flex-direction: column; gap: 4px; min-height: 46px; padding: 0 4px; font-size: 12px; }
+.shell:not([data-room~="760"]) {
+  .pages { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); }
+  .pages button { flex-direction: column; gap: 4px; min-width: 0; min-height: 46px; padding: 4px; font-size: 12px; }
+  .pages button > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .pages b { position: absolute; top: 3px; right: 5px; }
+}
 @media (max-width: 680px) {
   .studio { grid-template: "stage" 54vh "time" auto "left" auto "right" auto / minmax(0, 1fr); }
 }

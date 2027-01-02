@@ -118,6 +118,14 @@ class ApiCase(unittest.TestCase):
 
 
 class ApiTest(ApiCase):
+    def test_sources_reject_while_engine_is_unavailable_before_staging_upload(self):
+        with patch.object(self.engine, "require_ready", side_effect=HTTPException(503, "Engine is unavailable")), \
+             patch("server.app._TargetUploadStream._write_batch") as write_batch:
+            response = self.client.post("/api/sources", files=[("files", ("me.png", PICTURE))])
+
+        self.assertEqual(response.status_code, 503)
+        write_batch.assert_not_called()
+
     def test_preview_stage_timings_partition_the_server_clock(self):
         source, target = self.ready()
         original_preview = self.engine.preview

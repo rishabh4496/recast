@@ -5,7 +5,7 @@ import type {
   Catalogue, ConvertJob, ConvertRequest, EditJob, EngineInfo, Faceset, Gpu, Job, JobRequest, ModelsState, Night, Paint, Preset, PreviewTimings, ProblemScan, ProjectSummary, Queue, Result, Selection, ServerSettings, SettingsPatch, Source, Stroke, SwapOptions, Target, TargetFace, UpdateStatus,
 } from "./api/types";
 import { errorText, formatBytes } from "./settings/format";
-import { readDismissedUpdateVersion, writeDismissedUpdateVersion } from "./updates/helpers";
+import { isOnlineInstaller, readDismissedUpdateVersion, writeDismissedUpdateVersion } from "./updates/helpers";
 import { usefulPaint, validStrokePoints, validStrokeSize } from "./paint/strokes";
 import { effects, type EffectId } from "./effects/effects";
 import { LAYOUT, type LayoutSizes } from "./layout/sizes";
@@ -67,7 +67,7 @@ type State = {
   skipped: Record<string, boolean>; // targets left out of a batch
   presets: Preset[]; facesets: Faceset[] | null; settings: ServerSettings | null;
   queue: Queue; page: Page; settingsSection: SettingsSection; prefs: Prefs; layout: LayoutSizes;
-  updateStatus: UpdateStatus | null; updateError: string | null; updateBusy: boolean; updateLoading: boolean; dismissedUpdateVersion: string | null;
+  updateStatus: UpdateStatus | null; updateError: string | null; updateBusy: boolean; updateLoading: boolean; updateRunning: "fetching" | "restarting" | null; dismissedUpdateVersion: string | null;
   comparing: boolean;
   livePreview: boolean; scrubbing: boolean; preview: Preview;
   edits: EditJob[]; // files made by the editor
@@ -103,6 +103,8 @@ type Actions = {
   setUpdateError(error: string | null): void;
   dismissUpdateNotice(version: string): void;
   startUpdateDownload(): Promise<UpdateStatus | null>;
+  /** Download the update, then install it without asking anything more. */
+  updateNow(): Promise<void>;
   installUpdate(): Promise<boolean>;
   setPrefs(patch: Partial<Prefs>): void;
   setLayout(patch: Partial<LayoutSizes>): void; // what you want; layout/sizes.ts fits it to the window
@@ -496,6 +498,14 @@ const catalogueDiffers = (catalogue: Catalogue | null, data: ModelsState) =>
 
 export const useStore = create<State & Actions>()((set, get) => {
   let findFacesActive = 0;
+  let paintFacesSeq = 0;
+  let sourcesUploading = 0;
+  let targetsUploading = 0;
+  const syncUploading = (preferred?: "sources" | "targets") => {
+    if (preferred === "sources" && sourcesUploading > 0) set({ uploading: "sources" });
+    else if (preferred === "targets" && targetsUploading > 0) set({ uploading: "targets" });
+    else set({ uploading: sourcesUploading > 0 ? "sources" : targetsUploading > 0 ? "targets" : null });
+  };
   const findFacesSeq = new Map<string, number>();
   const fail = (error: unknown) => {
     if (error instanceof DOMException && error.name === "AbortError") return;
@@ -814,7 +824,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     paint: {}, paintPast: {}, paintFuture: {}, paintMode: false, brush: { kind: "original", size: 0.08, visible: true }, paintFaces: null, paintPeople: {}, paintPerson: null,
     options: null, shared: null, setups: {}, skipped: {},
     presets: [], facesets: null, facesetToOpen: null, settings: null, queue: { paused: false, order: [] }, page: "studio", settingsSection: "look",
-    updateStatus: null, updateError: null, updateBusy: false, updateLoading: false, dismissedUpdateVersion: readDismissedUpdateVersion(),
+    updateStatus: null, updateError: null, updateBusy: false, updateLoading: false, updateRunning: null, dismissedUpdateVersion: readDismissedUpdateVersion(),
     prefs: savedPrefs, layout: { ...LAYOUT, ...saved<Partial<LayoutSizes>>("layout", {}) }, comparing: false, livePreview: true, scrubbing: false, preview: NO_PREVIEW,
     night: null, problems: {}, phonesChanged: 0, edits: [], jobs: [], results: [], viewing: null, converts: [], convertSource: null, uploading: null, findingFaces: false, starting: false,
     cancelPending: {}, queueActionPending: null,
@@ -956,7 +966,16 @@ export const useStore = create<State & Actions>()((set, get) => {
         },
       );
       const poll = () => {
-        if (!document.hidden && get().connected) api.status().then(({ engine, gpu }) => set({ engine, gpu })).catch(() => {});
+        if (document.hidden || !get().connected) return;
+        api.status().then(({ engine, gpu }) => {
+          if (generation !== initGeneration || !get().connected) return;
+          const prev = get(), sameEngine = prev.engine.state === engine.state && prev.engine.message === engine.message &&
+            prev.engine.provider === engine.provider && prev.engine.standalone === engine.standalone && prev.engine.offline === engine.offline;
+          const sameGpu = prev.gpu === gpu || (!!prev.gpu && !!gpu && prev.gpu.name === gpu.name &&
+            prev.gpu.memory_used === gpu.memory_used && prev.gpu.memory_total === gpu.memory_total);
+          if (sameEngine && sameGpu) return;
+          set({ ...(sameEngine ? {} : { engine }), ...(sameGpu ? {} : { gpu }) });
+        }).catch(() => {});
       };
       const timer = window.setInterval(poll, 3000);
       return () => {
@@ -1114,14 +1133,31 @@ export const useStore = create<State & Actions>()((set, get) => {
       set({ updateBusy: true, updateError: null });
       try {
         await api.installUpdate();
-        get().toast("The verified Recast installer is opening. Follow its prompts to finish the update.", "success");
+        const update = get().updateStatus?.update;
+        const alone = !!update && isOnlineInstaller(update);
+        if (alone) set({ updateRunning: "restarting" });
+        get().toast(alone ? "Recast is closing to update. It opens again by itself."
+          : "The verified Recast installer is opening. Follow its prompts to finish the update.", "success");
         return true;
       } catch (caught) {
-        set({ updateError: errorText(caught) });
+        set({ updateError: errorText(caught), updateRunning: null });
         return false;
       } finally {
         set({ updateBusy: false });
       }
+    },
+    async updateNow() {
+      if (get().updateRunning) return;
+      set({ updateRunning: "fetching" });
+      let status = get().updateStatus;
+      if (status?.download.state !== "ready") status = await get().startUpdateDownload();
+      while (status?.download.state === "downloading") {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        status = (await get().loadUpdates(false, true)) ?? status; // one missed answer does not end the update
+      }
+      if (status?.download.state === "ready") await get().installUpdate();
+      // Only the online installer closes Recast by itself; anything else leaves the button to be used again.
+      if (get().updateRunning !== "restarting") set({ updateRunning: null });
     },
     setPrefs(patch) {
       const prefs = { ...get().prefs, ...patch };
@@ -1136,10 +1172,14 @@ export const useStore = create<State & Actions>()((set, get) => {
 
     async addSources(files) {
       if (!files.length) return;
-      set({ uploading: "sources" });
+      sourcesUploading += 1;
+      syncUploading("sources");
       try {
         get().acceptSources(await api.addSources(files));
-      } catch (error) { fail(error); } finally { set({ uploading: null }); }
+      } catch (error) { fail(error); } finally {
+        sourcesUploading = Math.max(0, sourcesUploading - 1);
+        syncUploading();
+      }
     },
     async keepSource(id) {
       const saved = await get().changeFacesets(() => api.keepSource(id));
@@ -1181,7 +1221,8 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
     async uploadTargets(files) {
       if (!files.length) return [];
-      set({ uploading: "targets" });
+      targetsUploading += 1;
+      syncUploading("targets");
       try {
         const added = await api.addTargets(files);
         get().acceptTargets(added);
@@ -1192,17 +1233,25 @@ export const useStore = create<State & Actions>()((set, get) => {
           targets, trims: Object.fromEntries(targets.map((t) => [t.id, get().trims[t.id] ?? ([0, t.frames] as Trim)])),
         })).catch(() => {});
         return [];
-      } finally { set({ uploading: null }); }
+      } finally {
+        targetsUploading = Math.max(0, targetsUploading - 1);
+        syncUploading();
+      }
     },
     acceptTargets(added) {
+      const known = new Set(get().targets.map((target) => target.id));
+      const fresh = added.filter((target) => (known.has(target.id) ? false : (known.add(target.id), true)));
+      if (!fresh.length) return;
       set({
-        targets: [...get().targets, ...added],
-        trims: { ...get().trims, ...Object.fromEntries(added.map((t) => [t.id, [0, t.frames] as Trim])) },
+        targets: [...get().targets, ...fresh],
+        trims: { ...get().trims, ...Object.fromEntries(fresh.map((t) => [t.id, [0, t.frames] as Trim])) },
       });
-      if (added[0] && !get().targetId) get().selectTarget(added[0].id);
+      if (!get().targetId) get().selectTarget(fresh[0].id);
     },
     acceptSources(added) {
-      set({ sources: [...get().sources, ...added] });
+      const known = new Set(get().sources.map((source) => source.id));
+      const fresh = added.filter((source) => (known.has(source.id) ? false : (known.add(source.id), true)));
+      if (fresh.length) set({ sources: [...get().sources, ...fresh] });
       if (added[0]) change(get().targetId, { sourceId: added[0].id });
     },
     async useResult(name) {
@@ -1256,13 +1305,17 @@ export const useStore = create<State & Actions>()((set, get) => {
       } catch (error) { fail(error); return null; }
     },
     async cancelConvert(id) {
-      try { get().updateConvert(await api.cancelConvert(id)); } catch (error) { fail(error); }
+      return oncePerClick(`cancelConvert:${id}`, async () => {
+        try { get().updateConvert(await api.cancelConvert(id)); } catch (error) { fail(error); }
+      });
     },
     async forgetConvert(id) {
-      try {
-        await api.deleteConvert(id);
-        set({ converts: get().converts.filter((job) => job.id !== id) });
-      } catch (error) { fail(error); }
+      return oncePerClick(`forgetConvert:${id}`, async () => {
+        try {
+          await api.deleteConvert(id);
+          set({ converts: get().converts.filter((job) => job.id !== id) });
+        } catch (error) { fail(error); }
+      });
     },
     async removeTarget(id) {
       try {
@@ -1397,8 +1450,9 @@ export const useStore = create<State & Actions>()((set, get) => {
     async findPaintFaces() {
       const { targetId, frame } = get(), key = `${targetId}:${frame}`;
       if (!targetId) return;
+      const seq = ++paintFacesSeq;
       set({ paintFaces: { key, faces: [], state: "finding" } });
-      const current = () => get().paintFaces?.key === key;
+      const current = () => seq === paintFacesSeq && get().paintFaces?.key === key;
       try {
         const faces = await api.findFaces(targetId, frame);
         if (!get().targets.some((target) => target.id === targetId)) return;
@@ -1624,14 +1678,19 @@ export const useStore = create<State & Actions>()((set, get) => {
         if (old && old.id !== source.id) { // a changed set: the fresh copy takes the old one's place everywhere
           const swap = (value: string) => (value === old.id ? source.id : value);
           const fix = (setup: Setup): Setup => ({ ...setup, sourceId: setup.sourceId && swap(setup.sourceId) });
-          const { shared, setups, assignments } = get();
-          const replaced = get().sources.filter((item) => item.id !== source.id).map((item) => (item.id === old.id ? source : item));
+          const { shared, setups, assignments, sources: currentSources } = get();
+          const hadOld = currentSources.some((item) => item.id === old.id);
+          const replaced = hadOld
+            ? currentSources.filter((item) => item.id !== source.id).map((item) => (item.id === old.id ? source : item))
+            : currentSources.some((item) => item.id === source.id) ? currentSources : [...currentSources, source];
           set({
             shared: shared && fix(shared), setups: Object.fromEntries(Object.entries(setups).map(([key, setup]) => [key, fix(setup)])),
             assignments: Object.fromEntries(Object.entries(assignments).map(([face, value]) => [face, swap(value)])),
           });
           checkSources(replaced);
-          try { await api.deleteSource(old.id); } catch (error) { fail(error); }
+          if (hadOld) {
+            try { await api.deleteSource(old.id); } catch (error) { fail(error); }
+          }
           try { await api.orderSources(replaced.map((item) => item.id)); } catch (error) { fail(error); }
           stalePreview();
           touch();

@@ -1,5 +1,6 @@
 """Round 7 engine regressions using synthetic media only."""
 import os
+import io
 from pathlib import Path
 import subprocess
 import sys
@@ -57,6 +58,28 @@ class EngineInputRegressions(unittest.TestCase):
             rgba[:, :, :3] = (10, 80, 180)
             rgba[:, :, 3] = np.arange(32, dtype=np.uint8)[None, :] * 8
             cv2.imwrite(str(source), rgba)
+
+            manager = pm.ProcessMgr(None)
+            manager.process_frame = lambda frame, **_: frame.copy()
+            previous = g.processing
+            try:
+                g.processing = True
+                manager.process_frames([str(source)], [str(output)], [(0, str(source))], None, {})
+            finally:
+                g.processing = previous
+
+            result = cv2.imread(str(output), cv2.IMREAD_UNCHANGED)
+            self.assertEqual(result.shape[2], 4)
+            np.testing.assert_array_equal(result[:, :, 3], rgba[:, :, 3])
+
+    def test_transparent_tiff_keeps_its_alpha_when_swapped_as_an_image(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source, output = folder / "source.tiff", folder / "output.tiff"
+            rgba = np.zeros((24, 32, 4), np.uint8)
+            rgba[:, :, :3] = (10, 80, 180)
+            rgba[:, :, 3] = np.arange(32, dtype=np.uint8)[None, :] * 8
+            self.assertTrue(cv2.imwrite(str(source), rgba))
 
             manager = pm.ProcessMgr(None)
             manager.process_frame = lambda frame, **_: frame.copy()
@@ -142,13 +165,54 @@ class EngineInputRegressions(unittest.TestCase):
             path.write_bytes(b"first")
             first_time = 1_700_000_000_000_000_000
             os.utime(path, ns=(first_time, first_time))
+            first_stat = path.stat()
             capturer.release_video()
             with mock.patch.object(capturer, "Video", side_effect=[Capture(1), Capture(2)]) as opened:
                 self.assertEqual(int(capturer.get_video_frame(str(path), 1)[0, 0, 0]), 1)
-                path.write_bytes(b"second")
-                os.utime(path, ns=(first_time + 1_000_000_000, first_time + 1_000_000_000))
+                replacement = Path(folder) / "replacement.mp4"
+                replacement.write_bytes(b"other")
+                os.utime(replacement, ns=(first_time, first_time))
+                os.replace(replacement, path)
+                self.assertEqual(path.stat().st_size, first_stat.st_size)
+                self.assertEqual(path.stat().st_mtime_ns, first_stat.st_mtime_ns)
                 self.assertEqual(int(capturer.get_video_frame(str(path), 1)[0, 0, 0]), 2)
                 self.assertEqual(opened.call_count, 2)
+            capturer.release_video()
+
+    def test_animated_webp_preview_reopens_after_replacement_with_same_mtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "preview.webp"
+
+            def webp_bytes(colors, size=12):
+                frames = [Image.new("RGB", (size, size), color) for color in colors]
+                if size != 12:
+                    ramp = np.arange(size * size, dtype=np.uint8).reshape(size, size)
+                    frames[0] = Image.fromarray(np.stack((ramp, ramp[::-1], ramp[:, ::-1]), axis=-1))
+                data = io.BytesIO()
+                frames[0].save(data, format="WEBP", save_all=True,
+                               append_images=frames[1:], duration=[100, 100], loop=0, lossless=True)
+                return data.getvalue()
+
+            first_time = 1_700_000_000_000_000_000
+            first_bytes = webp_bytes(("red", "blue"))
+            second_bytes = webp_bytes(("green", "yellow"))
+            self.assertEqual(len(first_bytes), len(second_bytes))
+            path.write_bytes(first_bytes)
+            os.utime(path, ns=(first_time, first_time))
+            first_stat = path.stat()
+            capturer.release_video()
+            first = capturer.get_video_frame(str(path), 1)
+
+            replacement = Path(folder) / "replacement.webp"
+            replacement.write_bytes(second_bytes)
+            os.utime(replacement, ns=(first_time, first_time))
+            os.replace(replacement, path)
+            self.assertEqual(path.stat().st_size, first_stat.st_size)
+            self.assertEqual(path.stat().st_mtime_ns, first_stat.st_mtime_ns)
+            second = capturer.get_video_frame(str(path), 1)
+
+            self.assertFalse(np.array_equal(first, second))
+            self.assertEqual(second.shape[:2], (12, 12))
             capturer.release_video()
 
     def test_failed_cut_audio_extraction_is_not_reported_as_success(self):

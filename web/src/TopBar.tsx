@@ -70,26 +70,33 @@ function Build() {
   }, [connected]);
   useEffect(() => {
     if (!connected) return;
-    let active = true;
-    let timer: number | null = null;
+    let active = true, timer: number | null = null, checked = 0;
+    // GitHub cannot tell the app about a release, so the app asks: every five minutes, and on coming back to
+    // the window. Its limit without an account is 60 questions an hour, hence never twice within a minute.
     const recheck = async () => {
       const current = useStore.getState().updateStatus;
-      if (!active || !current || effectiveInstallMode(current) === "pinokio") return;
+      if (!active || document.hidden || !current || effectiveInstallMode(current) === "pinokio" || Date.now() - checked < 60_000) return;
+      checked = Date.now();
       await loadUpdates(true, true);
     };
+    const back = () => { void recheck(); };
     const start = async () => {
       const status = await loadUpdates(false, true);
       if (!active || !status) return;
       if (effectiveInstallMode(status) === "pinokio") return;
+      checked = Date.now();
       await loadUpdates(true, true);
       if (!active) return;
-      // Recheck while the app is open so a later release surfaces automatically without restarting.
-      timer = window.setInterval(() => { void recheck(); }, 6 * 60 * 60 * 1000);
+      timer = window.setInterval(back, 5 * 60 * 1000);
+      window.addEventListener("focus", back);
+      document.addEventListener("visibilitychange", back);
     };
     void start();
     return () => {
       active = false;
       if (timer !== null) window.clearInterval(timer);
+      window.removeEventListener?.("focus", back);
+      document.removeEventListener?.("visibilitychange", back);
     };
   }, [connected, loadUpdates]);
   if (!commit) return null;
@@ -161,7 +168,7 @@ function EngineStatus() {
 function GpuMeter() {
   const gpu = useStore((s) => s.gpu);
   if (!gpu) return null;
-  const share = gpu.memory_used / gpu.memory_total;
+  const share = gpu.memory_total > 0 ? Math.min(1, Math.max(0, gpu.memory_used / gpu.memory_total)) : 0;
   const gb = (bytes: number) => (bytes / 2 ** 30).toFixed(1);
   return (
     <div className="gpu" title={`${gpu.name}: graphics memory in use`}>

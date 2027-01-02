@@ -209,10 +209,10 @@ export function SettingsTab({ me, onDisconnected }: {
             aria-valuetext={`${Math.round(sizeDraft * 100)}%`}
             style={{ "--fill": `${((sizeDraft - 0.85) / (1.3 - 0.85)) * 100}%` } as CSSProperties}
             onChange={(e) => setSizeDraft(Number(e.target.value))}
-            onPointerUp={() => applySize(sizeDraft)}
-            onPointerCancel={() => applySize(sizeDraft)}
-            onKeyUp={() => applySize(sizeDraft)}
-            onBlur={() => applySize(sizeDraft)}
+            onPointerUp={(e) => applySize(Number(e.currentTarget.value))}
+            onPointerCancel={(e) => applySize(Number(e.currentTarget.value))}
+            onKeyUp={(e) => applySize(Number(e.currentTarget.value))}
+            onBlur={(e) => applySize(Number(e.currentTarget.value))}
           />
         </div>
         {sizeDraft !== 1 && (

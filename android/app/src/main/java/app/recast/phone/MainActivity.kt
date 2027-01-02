@@ -321,7 +321,8 @@ class MainActivity : AppCompatActivity() {
                 applyBarAppearance()
             },
             onNeedNotificationPermission = { maybeAskNotificationPermission() },
-            onManageUpdates = { showUpdateSettingsDialog() }
+            onManageUpdates = { showUpdateSettingsDialog() },
+            onKeepCaptures = { paths -> keepCapturesForLater(paths) }
         )
         webView.addJavascriptInterface(bridge, JS_INTERFACE_NAME)
 
@@ -635,7 +636,11 @@ class MainActivity : AppCompatActivity() {
         val paths = captureStore.loadPendingCapturePaths()
         captureStore.clearPendingCapture()
         if (!resultOk) return
-        val captures = CaptureRecovery.capturesWithContent(paths) { File(it).length() }
+        keepCapturesForLater(CaptureRecovery.capturesWithContent(paths) { File(it).length() })
+    }
+
+    /** Moves camera captures into the pending-share folder, so that "Files waiting to send" offers them. */
+    private fun keepCapturesForLater(captures: List<String>) {
         if (captures.isEmpty()) return
         io.execute {
             val dir = captureStore.pendingShareDir()

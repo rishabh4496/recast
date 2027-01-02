@@ -282,7 +282,7 @@ if (-not $TauriExePath) {
     $TauriExePath = Join-Path $RepoRoot "desktop\src-tauri\target\release\recast-desktop.exe"
 }
 Copy-RequiredFile $TauriExePath (Join-Path $RecastRoot "Recast.exe")
-foreach ($document in @("OFFLINE_README.md", "THIRD_PARTY_NOTICES.md")) {
+foreach ($document in @("OFFLINE_README.md", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md")) {
     Copy-RequiredFile (Join-Path $RepoRoot $document) (Join-Path $RecastRoot $document)
 }
 

@@ -53,7 +53,7 @@ function ReadySignal({ slotKey, onReady }: { slotKey: number; onReady: (key: num
   return null;
 }
 
-function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
+function SceneHost({ stage, hidden }: { stage: RefObject<HTMLElement | null>; hidden: boolean }) {
   const themeId = useStore((s) => s.themeId);
   const calm = useStore((s) => s.calm);
   const effectId = useStore((s) => s.prefs.effect);
@@ -69,7 +69,7 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
   const envRef = useRef<SceneEnv>(makeEnv(look));
   const nextKey = useRef(1);
   const [slots, setSlots] = useState<Slot[]>(() => [
-    { key: nextKey.current++, id: effectId, role: "in", ready: false, fade: { current: calm ? 1 : 0 } },
+    { key: nextKey.current++, id: effectId, role: "in", ready: false, fade: { current: calm || busy ? 1 : 0 } },
   ]);
   const slotsRef = useRef(slots);
   slotsRef.current = slots;
@@ -141,20 +141,20 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
       const keep = prev.filter((slot) => slot.ready && slot.role !== "out");
       const fresh: Slot = {
         key: nextKey.current++, id: effectId, role: "loading", ready: false,
-        fade: { current: calm ? 1 : 0 },
+        fade: { current: calm || busy ? 1 : 0 },
       };
       if (keep.length === 0) return [fresh];
       // Keep the most recent ready slot visible while the new chunk loads.
       const latest = keep[keep.length - 1];
       return [...prev.filter((slot) => slot.key === latest.key), fresh];
     });
-  }, [effectId, calm]);
+  }, [effectId, calm, busy]);
 
   const handleReady = useCallback((key: number) => {
     setSlots((prev) => {
       const target = prev.find((slot) => slot.key === key);
       if (!target || target.ready) return prev;
-      if (calm) {
+      if (calm || busy) {
         target.fade.current = 1;
         return [{ ...target, role: "in", ready: true }];
       }
@@ -164,17 +164,18 @@ function SceneHost({ stage }: { stage: RefObject<HTMLElement | null> }) {
     });
     setVersion((v) => v + 1);
     paint();
-  }, [calm, paint]);
+  }, [calm, busy, paint]);
 
   // Re-sync and force a redraw whenever visual inputs change (vital for calm / demand mode).
   useEffect(() => {
+    if (hidden) return;
     syncEnv();
     setVersion((v) => v + 1);
     paint();
     if (busy) return;
     const raf = requestAnimationFrame(paint);
     return () => cancelAnimationFrame(raf);
-  }, [syncEnv, paint, busy, effectId]);
+  }, [syncEnv, paint, busy, hidden, effectId]);
 
   useFrame((_, delta) => {
     syncEnv();
@@ -273,7 +274,7 @@ export function Scene({ stage }: { stage: RefObject<HTMLElement | null> }) {
         camera={{ position: [0, 0, 30], fov: 40 }}
         gl={{ antialias: false, powerPreference: "low-power" }}
       >
-        <SceneHost stage={stage} />
+        <SceneHost stage={stage} hidden={hidden} />
         {!calm && !hidden && !previewBusy && !busy && <SlowFrames rate={working ? 20 : 30} />}
       </Canvas>
     </div>

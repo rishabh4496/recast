@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -391,6 +392,36 @@ class BackupTest(unittest.TestCase):
             with mock.patch.object(backup, "write_archive", stop_after_three):
                 desk._make(item, plan)
             self.assertEqual((item.state, len(seen)), ("stopped", 3))
+            self.assertEqual(list(desk.temp.iterdir()), [])
+
+    def test_stop_after_the_last_progress_step_does_not_publish_the_backup(self):
+        with server(self.folder("a")) as client:
+            ctx = client.app.state.context
+            desk = backup.Desk(ctx)
+            desk.start()
+            item = backup.Backup("make", "x.recast")
+            item.path = desk.temp / f"{item.id}.recast"
+            at_end, release = threading.Event(), threading.Event()
+
+            def finish_after_pause(path, plan, step):
+                step(1)  # the final progress callback has already returned
+                Path(path).write_bytes(b"complete archive")
+                at_end.set()
+                release.wait(5)
+
+            with desk.lock:
+                desk.items[item.id] = item
+            with mock.patch.object(backup, "write_archive", finish_after_pause):
+                worker = threading.Thread(target=desk._make, args=(item, {}), daemon=True)
+                worker.start()
+                self.assertTrue(at_end.wait(5))
+                desk.stop(item.id)
+                release.set()
+                worker.join(5)
+
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(item.state, "stopped")
+            self.assertFalse(item.path.exists())
             self.assertEqual(list(desk.temp.iterdir()), [])
 
     def test_progress_events_and_download_name(self):

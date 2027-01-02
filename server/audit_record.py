@@ -2,6 +2,7 @@
 import time
 
 from . import diagnose
+from .jobs import attempt_video_counts
 
 TIMING_BASIS = ("Wall time around model processor calls; includes processor-side preparation and output conversion, "
                 "not GPU-kernel-only time. Waiting for a turn on the graphics card is counted on its own.")
@@ -13,6 +14,12 @@ def _video(job):
             return {"width": getattr(target, "width", None), "height": getattr(target, "height", None),
                     "fps": getattr(target, "fps", None)}
     return None
+
+
+def _video_profile(job):
+    """Preserve each video's resolution and frame share for mixed-size batch comparisons."""
+    return [{"height": getattr(target, "height", None), "frames": max(0, int(end) - int(start))}
+            for target, start, end, *_ in job.items if target.kind == "video"]
 
 
 def build(job, engine, faster_note, history, auto_convert=False):
@@ -28,6 +35,7 @@ def build(job, engine, faster_note, history, auto_convert=False):
     finished = now if running or not job.finished else job.finished
     monitor = job.monitor
     host, timeline, live = monitor.snapshot() if monitor is not None else ({}, {}, {})
+    run_frames = attempt_video_counts(job) if job.has_video else {"done": 0, "total": 0}
     record = {
         "id": job.id,
         "created": job.created,
@@ -37,9 +45,11 @@ def build(job, engine, faster_note, history, auto_convert=False):
         "message": job.message,
         "kind": job.kind,
         "batch": job.batch,
+        "run_frame_counts": run_frames,
         "targets": [{"name": target.name, "kind": target.kind, "start": start, "end": end,
                      "frames": end - start} for target, start, end, _ in job.items],
         "video": _video(job),
+        "video_profile": _video_profile(job),
         "frame_counts": {"done": job.done, "total": job.total, "saved": job.kept},
         "models": {"swapper": job.options.swapper, "enhancer": job.options.enhancer, "mask": job.options.mask},
         "provider": engine.provider,

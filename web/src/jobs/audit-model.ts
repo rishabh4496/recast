@@ -23,7 +23,7 @@ const clamp01 = (value: number) => (finite(value) ? Math.min(1, Math.max(0, valu
 /** The conversion that takes the place of one of these results, if one waits or runs. */
 export function activeConvert(results: readonly string[], converts: readonly ConvertJob[]): ConvertJob | null {
   const names = new Set(results);
-  return converts.find((one) => one.source_kind === "result" && names.has(one.source_id)
+  return converts.find((one) => one.source_kind === "result" && Boolean(one.replaces) && names.has(one.source_id)
     && (one.state === "queued" || one.state === "running")) ?? null;
 }
 
@@ -132,10 +132,17 @@ export function series(record: SwapAudit, column: string): [number, number][] {
   });
 }
 
+/** Frames a second of a finished swap. A resumed job is timed for its last attempt, so only that attempt's frames count. */
+export function swapSpeed(record: SwapAudit): number | null {
+  const seconds = record.stage_wall_s?.swap ?? 0;
+  const done = (record.run_frame_counts ?? record.frame_counts).done;
+  return seconds >= 1 && done ? done / seconds : null;
+}
+
 /** The speed while frames were still being swapped: finishing the file afterwards is not a slow swap. */
 export function speedSeries(record: SwapAudit): [number, number][] {
   const done = series(record, "done"), total = record.frame_counts.total;
-  const until = done.find(([, frames]) => frames >= total)?.[0] ?? Number.POSITIVE_INFINITY;
+  const until = total > 0 ? (done.find(([, frames]) => frames >= total)?.[0] ?? Number.POSITIVE_INFINITY) : Number.POSITIVE_INFINITY;
   return series(record, "fps").filter(([t]) => t <= until);
 }
 

@@ -464,6 +464,32 @@ class ConverterApiTest(ApiCase):
         self.assertEqual(self.client.delete(f"/api/convert/jobs/{accepted['id']}").status_code, 204)
         self.assertEqual(self.client.delete(f"/api/convert/jobs/{accepted['id']}").status_code, 404)
 
+    def test_result_cannot_be_deleted_while_its_conversion_is_running(self):
+        output = self.client.app.state.context.saved.output
+        output.mkdir(parents=True, exist_ok=True)
+        name = "clip recast 20270101-010101.mp4"
+        source = output / name
+        _video(source)
+        converter = self.client.app.state.converter
+        entered, release = threading.Event(), threading.Event()
+
+        def paused(job, folder):
+            entered.set()
+            release.wait(5)
+            from server.converter import Stopped
+            raise Stopped
+
+        with patch.object(converter, "_make", side_effect=paused):
+            accepted = self.client.post("/api/convert/jobs", json={
+                "source_kind": "result", "source_id": name, "goal": "target_size", "target_mb": 1,
+            }).json()
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(self.client.delete(f"/api/results/{name}").status_code, 409)
+            self.assertEqual(self.client.delete("/api/results").status_code, 409)
+            self.assertTrue(source.is_file())
+            release.set()
+            self.assertEqual(self.wait_convert(accepted["id"])["state"], "cancelled")
+
 
 def converter_estimate(converter, info, request):
     from server.converter import estimate

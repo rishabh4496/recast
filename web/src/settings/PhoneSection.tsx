@@ -34,6 +34,10 @@ export function PhoneSection() {
   const [connectedName, setConnectedName] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now() / 1000);
   const latest = useRef(0);
+  const refreshTicket = useRef(0);
+  const pairingStopSeq = useRef(0);
+  const editingRef = useRef<string | null>(null);
+  editingRef.current = editing;
   const mounted = useRef(true);
   const pairingRef = useRef<Pairing | null>(null);
   const pairingDeviceIds = useRef<Set<string> | null>(null);
@@ -46,35 +50,39 @@ export function PhoneSection() {
 
   const refresh = useCallback(async () => {
     const ticket = ++latest.current;
+    const myRefresh = ++refreshTicket.current;
     setLoading(true);
-    const [phoneResult, folderResult, ideaResult] = await Promise.allSettled([
-      api.phones(), api.sharedFolders(), api.shareIdeas(),
-    ]);
-    if (ticket !== latest.current) return;
-    if (phoneResult.status === "fulfilled") {
-      const next = phoneResult.value;
-      if (next.pairing && !pairingDeviceIds.current) pairingDeviceIds.current = new Set(next.devices.map((device) => device.id));
-      const added = pairingRef.current && pairingDeviceIds.current
-        ? next.devices.find((device) => !pairingDeviceIds.current?.has(device.id))
-        : undefined;
-      if (added) {
-        pairingRef.current = null;
-        pairingDeviceIds.current = null;
-        setAccess({ ...next, pairing: null });
-        setConnectedName(added.name);
-        toast(`${added.name} is connected to Recast 🎉`, "success");
-        void api.stopPairing().catch(() => {});
+    try {
+      const [phoneResult, folderResult, ideaResult] = await Promise.allSettled([
+        api.phones(), api.sharedFolders(), api.shareIdeas(),
+      ]);
+      if (ticket !== latest.current) return;
+      if (phoneResult.status === "fulfilled") {
+        const next = phoneResult.value;
+        if (next.pairing && !pairingDeviceIds.current) pairingDeviceIds.current = new Set(next.devices.map((device) => device.id));
+        const added = pairingRef.current && pairingDeviceIds.current
+          ? next.devices.find((device) => !pairingDeviceIds.current?.has(device.id))
+          : undefined;
+        if (added) {
+          pairingRef.current = null;
+          pairingDeviceIds.current = null;
+          setAccess({ ...next, pairing: null });
+          setConnectedName(added.name);
+          toast(`${added.name} is connected to Recast 🎉`, "success");
+          void api.stopPairing().catch(() => {});
+        } else {
+          setAccess(next);
+        }
       } else {
-        setAccess(next);
+        toast(errorText(phoneResult.reason), "error");
       }
-    } else {
-      toast(errorText(phoneResult.reason), "error");
+      if (folderResult.status === "fulfilled") setFolders(folderResult.value);
+      else toast(errorText(folderResult.reason), "error");
+      if (ideaResult.status === "fulfilled") setIdeas(ideaResult.value);
+      else toast(errorText(ideaResult.reason), "error");
+    } finally {
+      if (mounted.current && myRefresh === refreshTicket.current) setLoading(false);
     }
-    if (folderResult.status === "fulfilled") setFolders(folderResult.value);
-    else toast(errorText(folderResult.reason), "error");
-    if (ideaResult.status === "fulfilled") setIdeas(ideaResult.value);
-    else toast(errorText(ideaResult.reason), "error");
-    setLoading(false);
   }, [toast]);
 
   useEffect(() => {
@@ -111,6 +119,7 @@ export function PhoneSection() {
   const switchAccess = async (on: boolean) => {
     if (switching) return;
     const ticket = ++latest.current;
+    if (!on) pairingStopSeq.current += 1;
     setSwitching(true);
     try {
       const next = await api.switchPhones(on);
@@ -136,6 +145,7 @@ export function PhoneSection() {
   const startPairing = async (address?: string) => {
     if (pairingBusy) return;
     const ticket = ++latest.current;
+    const stopAtStart = pairingStopSeq.current;
     const chosenAddress = address ?? (pairingAddress || access?.addresses[0]);
     const previousIds = pairingDeviceIds.current;
     pairingDeviceIds.current = new Set((access?.devices ?? []).map((device) => device.id));
@@ -143,7 +153,7 @@ export function PhoneSection() {
     setConnectedName(null);
     try {
       const pairing = await api.startPairing(chosenAddress);
-      if (!mounted.current) {
+      if (!mounted.current || stopAtStart !== pairingStopSeq.current) {
         void api.stopPairing().catch(() => {});
         return;
       }
@@ -161,6 +171,7 @@ export function PhoneSection() {
 
   const stopPairing = async () => {
     latest.current++;
+    pairingStopSeq.current += 1;
     pairingRef.current = null;
     pairingDeviceIds.current = null;
     setAccess((current) => current ? { ...current, pairing: null } : current);
@@ -177,7 +188,7 @@ export function PhoneSection() {
     try {
       const next = await api.renamePhone(id, name);
       if (ticket === latest.current) setAccess(next);
-      if (mounted.current) {
+      if (mounted.current && editingRef.current === id) {
         setEditing(null);
         setEditName("");
       }
@@ -208,7 +219,7 @@ export function PhoneSection() {
     try {
       const next = await api.shareFolder(clean);
       if (ticket === latest.current) setFolders(next);
-      if (mounted.current) setFolderPath("");
+      if (mounted.current) setFolderPath((current) => (current === path ? "" : current));
     } catch (error) { if (mounted.current) toast(errorText(error), "error"); }
     finally { if (mounted.current) setSharing(false); }
   };

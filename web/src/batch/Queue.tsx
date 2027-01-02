@@ -65,8 +65,10 @@ export function Queue() {
   const runningCount = jobs.filter((job) => job.state === "running").length;
   const waitingCount = queued.length;
   const totalFrames = activeGroup?.jobs.reduce((sum, job) => sum + job.total, 0) ?? 0;
-  const doneFrames = activeGroup?.jobs.reduce((sum, job) =>
-    sum + (job.state === "done" ? job.total : job.state === "running" ? job.total * job.progress : (job.state === "queued" || isResumable(job)) ? job.kept : 0), 0) ?? 0;
+  const doneFrames = activeGroup?.jobs.reduce((sum, job) => {
+    const safeProgress = Number.isFinite(job.progress) ? Math.min(1, Math.max(0, job.progress)) : 0;
+    return sum + (job.state === "done" ? job.total : job.state === "running" ? job.total * safeProgress : (job.state === "queued" || isResumable(job)) ? job.kept : 0);
+  }, 0) ?? 0;
   const progress = totalFrames ? Math.min(1, doneFrames / totalFrames) : 0;
   const finalizing = running ? isFinalizingJob(running) : false;
   const eta = running && !finalizing ? running.seconds_left : null;
@@ -221,15 +223,19 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
       <div className="bat-job-mark" aria-hidden>{job.state === "running" ? "⚡" : job.state === "queued" ? "⏳" : job.state === "done" ? "✨" : resumable ? "⏸️" : "⚠️"}</div>
       <div className="bat-job-main">
         <div className="bat-job-title"><strong title={name}>{name}</strong><span>{stateLabel}</span></div>
-        {job.state === "running" ? (
+        {job.state === "running" ? (() => {
+          const safeProgress = Number.isFinite(job.progress) ? Math.min(1, Math.max(0, job.progress)) : 0;
+          const pct = Math.round(safeProgress * 100);
+          return (
           <>
-            <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(job.progress * 100)}>
-              <span style={{ transform: `scaleX(${Math.min(1, Math.max(0, job.progress))})` }} />
+            <div className="bat-progress-track bat-clip-progress" role="progressbar" aria-label={`${name} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
+              <span style={{ transform: `scaleX(${safeProgress})` }} />
             </div>
             <StageSteps stages={job.stages} current={job.stage} />
-            <p className="bat-job-meta">{finalizing ? finalizingStatus(job) : `${Math.round(job.progress * 100)}% · ${job.done.toLocaleString()} of ${job.total.toLocaleString()} ${unit}${job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}`}</p>
+            <p className="bat-job-meta">{finalizing ? finalizingStatus(job) : `${pct}% · ${job.done.toLocaleString()} of ${job.total.toLocaleString()} ${unit}${job.fps > 0 ? ` · ${job.fps.toFixed(1)} frames/s` : ""}`}</p>
           </>
-        ) : job.state === "queued" ? (
+          );
+        })() : job.state === "queued" ? (
           <p className="bat-job-meta">{paused && "Paused · "}{job.kept > 0
             ? `goes on at ${percent}% · ${Math.max(0, job.total - job.kept).toLocaleString()} ${Math.max(0, job.total - job.kept) === 1 ? "frame" : "frames"} left`
             : paused ? "starts again from the beginning" : `${job.total.toLocaleString()} ${unit} waiting`}</p>

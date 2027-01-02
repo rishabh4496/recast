@@ -85,10 +85,9 @@ export function Batch() {
         </header>
 
         <div className="bat-columns">
-          <div className="bat-side">
-            {working && <Queue />}
+          <div className="bat-side" data-working={working ? "true" : undefined}>
             <ClipBoard selectedIds={selectedIds} onSelectionChange={setSelectedIds} />
-            {!working && <Queue />}
+            <Queue />
           </div>
           <aside className="bat-side">
             <SetupEditor targetIds={selectedIds} />

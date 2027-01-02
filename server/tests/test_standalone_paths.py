@@ -238,6 +238,14 @@ class DesktopHealthTests(ApiCase):
             self.assertEqual(response.status_code, 409, response.text)
             app.state.models.downloads.clear()
 
+            for busy in (SimpleNamespace(state="making", busy=False), SimpleNamespace(state="checked", busy=True)):
+                app.state.backups.items["busy-backup"] = busy
+                response = self.client.post("/api/updates/install")
+                self.assertEqual(response.status_code, 409, response.text)
+            app.state.backups.items["busy-backup"] = SimpleNamespace(state="ready", busy=False)
+            self.assertEqual(self.client.post("/api/updates/install").status_code, 200)
+            del app.state.backups.items["busy-backup"]
+
 class InitialModelPickStartupTests(unittest.TestCase):
     def test_picks_are_queued_and_file_consumed_only_after_successful_engine_start(self):
         from server.models import Models

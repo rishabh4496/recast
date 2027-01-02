@@ -3,10 +3,12 @@ import { api, ApiError, captureAnglesProgressText, captureFailureText, FACESET_A
 import { frameStart } from "../api/timing";
 import type { Catalogue, Faceset, Source, SwapOptions, Target, TargetFace } from "../api/types";
 import { CODEC_LINES, CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
+import { setNameFrom } from "../facesets/name";
 import { create } from "zustand";
 import { missingFor, useRunningJob, useStore, useTarget } from "../store";
 import { useHdrStore } from "../hdr/store";
 import { Button, Segmented, Slider, Toggle } from "../ui/ui";
+import { reportUpload } from "./bridge";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { formatClock } from "./format";
 import { Sheet } from "./Sheet";
@@ -110,6 +112,7 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
     setUpload({ kind, progress: 0, count: files.length, names: files.map((file) => file.name), abort: task.abort });
     try {
       const added = await task.promise;
+      reportUpload(files, true);
       if (kind === "target") {
         const list = added as Target[];
         acceptTargets(list);
@@ -121,8 +124,11 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
         toast(list.length === 1 ? `Face ready: ${list[0].name}` : `Added ${list.length} faces`, "success");
       }
     } catch (error) {
+      const cancelled = error instanceof DOMException && error.name === "AbortError";
+      // A file the computer refuses would be refused again; one you cancelled you did not want sent.
+      if (!cancelled && !(error instanceof ApiError && [400, 413, 415, 422].includes(error.status))) reportUpload(files, false);
       if (error instanceof ApiError && error.status === 401) return;
-      if (!(error instanceof DOMException && error.name === "AbortError")) {
+      if (!cancelled) {
         toast(error instanceof Error ? error.message : "Upload failed", "error");
       }
     } finally {
@@ -275,7 +281,8 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
                   <button
                     type="button"
                     className="ph-chip"
-                    disabled={preview.loading || !target || Boolean(missing) || engine.state !== "ready"}
+                    disabled={preview.loading || !target || Boolean(missing) || engine.state !== "ready" || Boolean(running)}
+                    title={running ? "Preview pauses while a swap is running" : undefined}
                     onClick={() => void refreshPreview()}
                   >
                     <span aria-hidden>🔄</span> Refresh
@@ -783,7 +790,7 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
   useEffect(() => {
     if (!open) return;
     setDestinationId("");
-    setName(`${targetName} · Person ${personNumber}`.slice(0, 60));
+    setName(setNameFrom(`${targetName} · Person ${personNumber}`));
     setNote(null);
   }, [open, targetName, personNumber]);
 
@@ -822,7 +829,9 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
       // Closed or cancelled just as the answer came in: the set is not selected, assigned or refreshed.
       if (controller.signal.aborted || scan.current !== controller) return;
       await loadFacesets();
+      if (controller.signal.aborted || scan.current !== controller) return;
       await useStore.getState().useFaceset(setId);
+      if (controller.signal.aborted || scan.current !== controller) return;
       const updated = useStore.getState().sources.find((source) => source.faceset_id === setId);
       if (updated) useStore.getState().assign(face.id, updated.id);
       if (scan.current !== controller) return;

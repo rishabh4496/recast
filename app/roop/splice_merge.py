@@ -129,6 +129,9 @@ def encoder_settings(source_path, output_path, preferred_codec: str, *,
             size = (size[1], size[0])
     except (TypeError, ValueError):
         pass
+    if draft:
+        scale = min(1, max(0.5, 360 / min(size)))
+        size = tuple(max(2, 2 * round(side * scale / 2)) for side in size)
     codec = usable(codec, size)
     pix_fmt = stream.get("pix_fmt") or "yuv420p"
     if pix_fmt not in {"yuv420p", "yuvj420p", "yuv420p10le", "yuv422p", "yuv444p"}:

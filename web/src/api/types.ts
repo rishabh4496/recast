@@ -177,6 +177,7 @@ export type SwapAudit = {
   kind: "swap" | "draft" | "redo";
   targets: { name: string; kind: "image" | "video"; start: number; end: number; frames: number }[];
   frame_counts: { done: number; total: number; saved: number };
+  run_frame_counts?: { done: number; total: number }; // video frames of the last attempt only
   models: { swapper: string; enhancer: string; mask: string };
   provider: string | null;
   runtime?: {
@@ -303,6 +304,10 @@ export type UpdateDownload = {
   message: string | null;
   signature?: UpdateSignature | null;
 };
+/** What one version added and fixed, as headed lists of points. */
+export type ReleaseSection = { title: string; items: string[] };
+export type ReleaseEntry = { version: string; date: string | null; sections: ReleaseSection[]; installed?: boolean; newer?: boolean };
+export type UpdateHistory = { current_version: string; versions: ReleaseEntry[] };
 export type UpdateOffer = {
   available?: boolean;
   version: string;
@@ -313,6 +318,7 @@ export type UpdateOffer = {
   release_url: string;
   notes: string;
   published_at?: string;
+  releases?: ReleaseEntry[]; // every version this copy does not have, newest first
 };
 export type UpdateStatus = {
   current_version: string;
@@ -439,6 +445,7 @@ export type Night = {
   countdown: { action: "sleep" | "shutdown"; at: number } | null; // can still be called off
   keep_awake: boolean; // Windows does not go to sleep while Recast works
   can: { sleep: boolean; shutdown: boolean };
+  last_error?: string;
 };
 
 /** Recast on phones in the home network. Only a page on the computer itself can see or change this. */

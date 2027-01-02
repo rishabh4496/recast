@@ -681,6 +681,8 @@ class Desk:
                 self.publish(item)
         try:
             write_archive(partial, plan, step)
+            if item.cancel.is_set():
+                raise Stopped()
             os.replace(partial, item.path)
             item.bytes, item.done, item.state = item.path.stat().st_size, item.total, "ready"
             item.message = "Your backup is ready. It downloads now 🎉"
@@ -936,6 +938,7 @@ class Desk:
 def add_routes(ctx):
     desk = Desk(ctx)
     ctx.on_start.append(desk.start)
+    ctx.app.state.backups = desk
     ctx.hello["backup"] = desk.current
 
     @ctx.app.get("/api/backup")

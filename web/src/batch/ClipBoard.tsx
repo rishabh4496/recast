@@ -7,10 +7,10 @@ import { isPainted } from "../paint/strokes";
 import { missingFor, setupFor, useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
 
-const MEDIA_TYPES = "image/*,video/*,.mp4,.m4v,.mkv,.mov,.webm,.avi,.mpeg,.mpg,.wmv,.ts";
-const isImageFileName = (name: string) => /\.(?:png|jpe?g|webp|bmp|gif|avif|tiff?)$/i.test(name);
+export const MEDIA_TYPES = ".png,.jpg,.jpeg,.webp,.mp4,.mkv,.mov,.webm,.avi,.gif";
+const isImageFileName = (name: string) => /\.(?:png|jpe?g|webp)$/i.test(name);
 export const isMediaFile = (file: Pick<File, "name" | "type">) =>
-  file.type.startsWith("image/") || file.type.startsWith("video/") || isVideoFileName(file.name) || isImageFileName(file.name);
+  isVideoFileName(file.name) || isImageFileName(file.name);
 const isFileDrag = (event: DragEvent) => event.dataTransfer.types.includes("Files");
 
 export function ClipBoard({ selectedIds, onSelectionChange }: {

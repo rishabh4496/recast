@@ -6,10 +6,12 @@ export type ShownLine = { id: number | string; text: string; level: Level; at?: 
 /** Lines of a log. Stays at the end while new ones come, unless somebody has scrolled up to read. */
 export function LogLines({ lines, query = "", empty, label }: { lines: ShownLine[]; query?: string; empty: string; label: string }) {
   const box = useRef<HTMLDivElement>(null), atEnd = useRef(true);
-  const last = lines[lines.length - 1]?.id;
+  const lastLine = lines[lines.length - 1];
+  const lastId = lastLine?.id;
+  const lastText = lastLine?.text;
   useLayoutEffect(() => {
     if (box.current && atEnd.current) box.current.scrollTop = box.current.scrollHeight;
-  }, [last, lines.length]);
+  }, [lastId, lastText, lines.length]);
   return (
     <div className="term-lines" ref={box} tabIndex={0} role="region" aria-label={label}
       onScroll={({ currentTarget: at }) => { atEnd.current = at.scrollHeight - at.scrollTop - at.clientHeight < 24; }}>

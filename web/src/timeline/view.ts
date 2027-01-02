@@ -160,7 +160,8 @@ export function ensureFrameVisible(view: TimelineView, frame: number): TimelineV
 /** Format a frame index as clock time, e.g. "0:04", "0:04.2", "1:02:15". */
 export function formatTime(frame: number, fps: number, precision: "auto" | "sec" | "tenths" | "frames" = "auto"): string {
   const rate = safeFps(fps);
-  const totalSeconds = Math.max(0, frame) / rate;
+  const safeFrame = Number.isFinite(frame) ? Math.max(0, frame) : 0;
+  const totalSeconds = safeFrame / rate;
   const hours = Math.floor(totalSeconds / 3600);
   const mins = Math.floor((totalSeconds % 3600) / 60);
   const secs = Math.floor(totalSeconds % 60);
@@ -171,7 +172,7 @@ export function formatTime(frame: number, fps: number, precision: "auto" | "sec"
 
   if (precision === "sec") return clock;
   if (precision === "frames") {
-    const f = Math.floor(Math.max(0, frame) % Math.max(1, Math.round(rate)));
+    const f = Math.floor(safeFrame % Math.max(1, Math.round(rate)));
     return `${clock}:${String(f).padStart(2, "0")}`;
   }
   const tenths = Math.floor(frac * 10);
@@ -181,14 +182,15 @@ export function formatTime(frame: number, fps: number, precision: "auto" | "sec"
 
 /** Friendly duration label for total or selected length. */
 export function formatDuration(frameCount: number, fps: number): string {
-  const count = Math.max(0, Math.round(frameCount));
+  const count = Number.isFinite(frameCount) ? Math.max(0, Math.round(frameCount)) : 0;
   if (count === 1) return "1 frame";
   const secs = count / safeFps(fps);
   if (secs < 1) return `${Math.round(secs * 1000)} ms`;
-  if (secs < 60) return `${secs.toFixed(1)} s`;
-  const hours = Math.floor(secs / 3600);
-  const mins = Math.floor((secs % 3600) / 60);
-  const rem = Math.round(secs % 60);
+  if (secs < 59.95) return `${secs.toFixed(1)} s`;
+  const whole = Math.round(secs);
+  const hours = Math.floor(whole / 3600);
+  const mins = Math.floor((whole % 3600) / 60);
+  const rem = whole % 60;
   if (hours > 0) return `${hours}h ${mins}m ${rem}s`;
   return `${mins}:${String(rem).padStart(2, "0")}`;
 }

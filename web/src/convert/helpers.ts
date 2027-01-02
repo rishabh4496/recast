@@ -135,11 +135,12 @@ export function stageLabel(job: Pick<ConvertJob, "state" | "stage" | "message">)
 export function formatConvertRatio(inputBytes: number, outputBytes: number): string {
   if (!Number.isFinite(inputBytes) || !Number.isFinite(outputBytes) || inputBytes <= 0 || outputBytes <= 0) return "Size unavailable";
   const ratio = inputBytes / outputBytes;
+  if (Math.max(ratio, 1 / ratio) < 1.05) return "Same size";
   return ratio >= 1 ? `${ratio.toFixed(1)}× smaller` : `${(1 / ratio).toFixed(1)}× larger`;
 }
 
 export function isVideoFileName(name: string): boolean {
-  return /\.(?:mp4|m4v|mkv|mov|webm|avi|mpeg|mpg|wmv|ts)$/i.test(name);
+  return /\.(?:mp4|mkv|mov|webm|avi|gif)$/i.test(name);
 }
 
 export function makeConvertRequest(source: ConvertSourceRef, preset: ConvertPreset, goal: ConvertGoal, targetMb: string,

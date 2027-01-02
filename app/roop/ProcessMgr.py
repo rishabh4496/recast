@@ -574,7 +574,7 @@ class ProcessMgr():
             try:
                 encoded = np.fromfile(f, dtype=np.uint8)
                 temp_frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-                if temp_frame is not None and os.path.splitext(os.fspath(f))[1].lower() in {'.png', '.webp'}:
+                if temp_frame is not None and os.path.splitext(os.fspath(f))[1].lower() in {'.png', '.webp', '.tif', '.tiff'}:
                     unchanged = cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED)
                     if unchanged is not None and unchanged.ndim == 3 and unchanged.shape[2] == 4:
                         alpha = unchanged[:, :, 3].copy()
@@ -615,7 +615,7 @@ class ProcessMgr():
                     write_error = None
                     try:
                         extension = os.path.splitext(os.fspath(target_files[i]))[1].lower()
-                        if alpha is not None and extension in {'.png', '.webp'}:
+                        if alpha is not None and extension in {'.png', '.webp', '.tif', '.tiff'}:
                             if alpha.shape != resimg.shape[:2]:     # a processor may change the picture's size
                                 alpha = cv2.resize(alpha, (resimg.shape[1], resimg.shape[0]), interpolation=cv2.INTER_LINEAR)
                             resimg = np.dstack((resimg, alpha))
@@ -712,7 +712,13 @@ class ProcessMgr():
         cap = (Video(source_video, RENDER_DECODE_THREADS) if colour else
                Video(source_video, RENDER_DECODE_THREADS, colour=False))
         try:
-            length = 1 / (cap.get(cv2.CAP_PROP_FPS) or 25)
+            try:
+                reported_fps = float(cap.get(cv2.CAP_PROP_FPS))
+            except (TypeError, ValueError):
+                reported_fps = 0.0
+            if not np.isfinite(reported_fps) or reported_fps <= 0:
+                reported_fps = 25.0
+            length = 1 / reported_fps
             time, timed = None, not source_video.lower().endswith('.gif')    # a new GIF gets an even pace
             number = frame_start if counted_from is None else counted_from
             if number > 0:

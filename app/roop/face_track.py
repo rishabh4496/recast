@@ -165,7 +165,7 @@ def smooth(times, poses, at):
         if best is not None and len(t) < 4:
             break
         two_sided = (t < 0).any() and (t > 0).any()
-        degree = min(2 if two_sided else 1, max(0, len(t) - 2))
+        degree = 1 if len(t) == 2 else min(2 if two_sided else 1, max(0, len(t) - 2))
         weight = np.sqrt(np.clip(1 - (np.abs(t) / (half + 1)) ** 2, 0, None))
         basis = np.vander(t, degree + 1, increasing=True)
         fit = np.linalg.lstsq(basis * weight[:, None], p * weight[:, None], rcond=None)[0]

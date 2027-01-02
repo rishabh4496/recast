@@ -3,10 +3,14 @@ import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 from server import diagnose
+from server.audit_record import build as build_audit_record
 from server.monitor import COLUMNS, Monitor, Timeline
+from server.options import SwapOptions
+from server.stages import Stages
 from server.tests.test_api import ApiCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "app"))
@@ -100,6 +104,56 @@ class DiagnoseTest(unittest.TestCase):
         other = record("old", models={"swapper": "inswapper_128", "enhancer": None, "mask": None})
         self.assertEqual(self.analyse(record(swapper_ms=40.0), [other])["usual"]["runs"], 0)
 
+    def test_mixed_video_batches_only_match_the_same_resolution_mix(self):
+        mixed = [{"height": 720, "frames": 500}, {"height": 1080, "frames": 500}]
+        current = record(video={"height": 720}, video_profile=mixed)
+        single_size = record("single", video={"height": 720})
+        same_mix = record("mixed-old", video={"height": 720}, video_profile=mixed)
+        self.assertEqual(diagnose.size_class(current), ((720, 0.5), (1080, 0.5)))
+        usual = diagnose.baseline([single_size, same_mix], current)
+        self.assertEqual(len(usual["fps"]), 1)
+
+    def test_picture_jobs_can_supply_model_baselines_without_video_speed(self):
+        current = record(video=None, video_profile=[], frame_counts={"done": 400, "total": 400},
+                         run_frame_counts={"done": 0, "total": 0}, targets=[{"kind": "image", "frames": 400}])
+        earlier = record("photos", video=None, video_profile=[], frame_counts={"done": 400, "total": 400},
+                         run_frame_counts={"done": 0, "total": 0}, targets=[{"kind": "image", "frames": 400}])
+        usual = diagnose.baseline([earlier], current)
+        self.assertEqual(usual["runs"], 1)
+        self.assertEqual(usual["models"]["swapper"]["ms"], 12.0)
+        self.assertEqual(usual["fps"], [])
+
+    def test_audit_record_keeps_attempt_counts_and_every_video_size(self):
+        picture = SimpleNamespace(name="still.png", kind="image", width=1200, height=800, fps=None)
+        first = SimpleNamespace(name="first.mp4", kind="video", width=1280, height=720, fps=30)
+        second = SimpleNamespace(name="second.mp4", kind="video", width=3840, height=2160, fps=60)
+        job = SimpleNamespace(
+            id="a" * 32, created=1.0, started=2.0, finished=0.0, first_frame=3.0, state="running",
+            message="Done", kind="swap", batch="batch", items=[(picture, 0, 100, []), (first, 0, 400, []),
+                                                                    (second, 10, 210, [])],
+            done=150, total=700, kept=100, start_done=0, start_images=0, options=SwapOptions(), report={}, stages=Stages(video=True),
+            monitor=None, usual=None, results=[], has_video=True,
+        )
+        engine = SimpleNamespace(provider="CUDA", runtime_settings={})
+        found = build_audit_record(job, engine, "off", lambda: [])
+        self.assertEqual(found["run_frame_counts"], {"done": 50, "total": 600})
+        self.assertEqual(found["video_profile"], [{"height": 720, "frames": 400}, {"height": 2160, "frames": 200}])
+
+    def test_resumed_run_speed_uses_frames_from_that_attempt(self):
+        current = record(frame_counts={"done": 1000, "total": 1000},
+                         run_frame_counts={"done": 500, "total": 500}, stage_wall_s={"swap": 25.0})
+        self.assertEqual(diagnose.swap_fps(current), 20.0)
+        old = record("old", frame_counts={"done": 1000, "total": 1000},
+                     run_frame_counts={"done": 500, "total": 500},
+                     stage_wall_s={"swap": 25.0, "finalize": 20.0},
+                     targets=[{"kind": "video", "frames": 1000}], conversion=[{"seconds": 40.0}])
+        baseline = diagnose.baseline([old], current)
+        self.assertEqual(baseline["fps"][0]["fps"], 20.0)
+        self.assertEqual(baseline["finalize_s_per_frame"], 0.04)
+        self.assertEqual(baseline["convert_s_per_frame"], 0.04)
+        legacy = record("legacy", frame_counts={"done": 1000, "total": 1000}, stage_wall_s={"swap": 25.0})
+        self.assertEqual(diagnose.baseline([legacy], current)["fps"][0]["fps"], 40.0)
+
     def test_a_card_filled_by_another_program(self):
         host = {"vram_total_gb": 12.0, "vram_peak_gb": 11.8, "outside_peak_gb": 7.0, "shared_peak_gb": 2.0,
                 "others": [["python.exe (myapp)", 6.5]]}
@@ -130,6 +184,12 @@ class DiagnoseTest(unittest.TestCase):
         out = self.analyse(record(outcome="running", report={}), live={"stalled_s": 45})
         self.assertEqual(out["findings"][0]["id"], "stalled")
 
+    def test_a_cancelled_job_is_not_reported_as_healthy(self):
+        current = record(outcome="cancelled", frame_counts={"done": 100, "total": 500})
+        found = self.analyse(current)["findings"]
+        self.assertEqual(self.ids(found), ["stopped"])
+        self.assertIn("100 of 500 frames", found[0]["detail"])
+
     def test_time_left_uses_the_speed_now_and_says_what_it_leaves_out(self):
         current = record(outcome="running", frame_counts={"done": 500, "total": 2000},
                          stage_details=[{"id": "swap", "state": "running"}, {"id": "finalize", "state": "pending"}])
@@ -138,6 +198,14 @@ class DiagnoseTest(unittest.TestCase):
         usual = diagnose.baseline([record("old", conversion=[{"seconds": 40.0}])], current)
         found = diagnose.forecast(current, usual, recent_fps=30.0, elapsed=20.0, converting=True)
         self.assertEqual((found["eta_s"], found["unknown"]), (94.0, []))
+
+    def test_time_left_subtracts_finalization_already_in_progress(self):
+        current = record(outcome="running", frame_counts={"done": 2000, "total": 2000},
+                         stage_details=[{"id": "finalize", "state": "running"}],
+                         stage_wall_s={"finalize": 20.0})
+        found = diagnose.forecast(current, {"finalize_s_per_frame": 0.02})
+        self.assertEqual(found["parts"], {"finalize": 20.0})
+        self.assertEqual(found["eta_s"], 20.0)
 
     def test_no_speed_and_no_earlier_run_gives_no_guess(self):
         current = record(outcome="running", frame_counts={"done": 0, "total": 2000})
@@ -169,6 +237,31 @@ class RateTest(unittest.TestCase):
             monitor.timeline.add([second, max(0, second - 10) * 40] + [None] * (len(COLUMNS) - 2))
         self.assertEqual(monitor._rate(13, 120), 40.0)
         self.assertIsNone(Monitor(monitor.job, None, None)._rate(5, 0))
+
+    def test_a_missing_late_nvml_read_does_not_erase_card_capacity(self):
+        class Machine:
+            card = SimpleNamespace(name="Synthetic GPU")
+
+            def __init__(self):
+                self.readings = iter((
+                    {"vram_total": 12.0, "vram_used": 10.0},
+                    {"vram_total": None, "vram_used": 10.0},
+                ))
+
+            def fast(self):
+                return next(self.readings)
+
+            def programs(self):
+                return {}
+
+        job = SimpleNamespace(done=0, start_done=0, id="j", stages=Stages(video=True))
+        clock_t = [0.0]
+        monitor = Monitor(job, None, Machine(), clock=lambda: clock_t[0])
+        monitor.sample()
+        clock_t[0] = 1.0
+        monitor.sample()
+        facts, _, _ = monitor.snapshot()
+        self.assertEqual(facts["vram_total_gb"], 12.0)
 
 
 class LiveAuditTest(ApiCase):

@@ -43,6 +43,9 @@ const download = (id: string) => {
 
 type Row = { key: string; name: string; detail: string };
 
+/** Outlive the Settings page: backups asked for here and not yet saved, and those already saved. */
+const asked = new Set<string>(), fetched = new Set<string>();
+
 /** The things of one part, as rows for the page. Settings are one row without an id. */
 function rowsOf(check: BackupCheck, part: BackupPart): Row[] {
   if (part === "settings") {
@@ -91,7 +94,7 @@ export function BackupSection() {
   const [result, setResult] = useState<BackupResult | null>(null);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
-  const downloaded = useRef<string | null>(null);
+  const backupSeq = useRef(0);
   const mounted = useRef(true);
   const restoreBusy = useRef(false);
 
@@ -109,13 +112,18 @@ export function BackupSection() {
   useEffect(() => {
     mounted.current = true;
     void loadSummary();
-    api.currentBackup().then((current) => { if (mounted.current && current) setJob(current); }, () => undefined);
+    const mountSeq = backupSeq.current;
+    api.currentBackup().then((current) => {
+      if (mounted.current && current && backupSeq.current === mountSeq) setJob(current);
+    }, () => undefined);
     const stop = listen((event) => {
       const backup = backupFromEvent(event);
       if (backup === undefined) return;
+      backupSeq.current += 1;
       setJob(backup);
-      if (backup?.state === "ready" && downloaded.current !== backup.id) {
-        downloaded.current = backup.id;
+      // A `hello` repeats the last backup: save it then only if it was asked for here and is still unsaved.
+      if (backup?.state === "ready" && !fetched.has(backup.id) && (event.type === "backup" || asked.has(backup.id))) {
+        fetched.add(backup.id);
         const made = Date.now();
         try { localStorage.setItem(LAST_KEY, String(made)); } catch { /* private windows may deny storage */ }
         setLastMade(made);
@@ -133,7 +141,11 @@ export function BackupSection() {
   const startBackup = async () => {
     setStarting(true);
     try {
-      setJob(await api.makeBackup(pickedMake));
+      const started = await api.makeBackup(pickedMake);
+      asked.add(started.id);
+      backupSeq.current += 1;
+      // A quick backup can be reported ready before this answer arrives.
+      setJob((known) => (known?.id === started.id && known.state !== "making" ? known : started));
     } catch (error) {
       toast(errorText(error), "error");
     } finally {
@@ -161,8 +173,8 @@ export function BackupSection() {
   };
 
   const openFile = async (file: File) => {
-    // One file is checked at a time: a ref guard closes the window before React commits `checking`.
-    if (checkingRef.current) return;
+    // One file is checked at a time: a ref guard closes the window before React commits `checking`, and never interrupts a restore.
+    if (checkingRef.current || restoreBusy.current) return;
     checkingRef.current = true;
     try {
       setChecking(true);
@@ -191,6 +203,7 @@ export function BackupSection() {
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
+    if (restoreBusy.current) return;
     const file = event.dataTransfer.files[0];
     if (file) void openFile(file);
   };
@@ -341,7 +354,7 @@ export function BackupSection() {
               if (file) void openFile(file);
             }} />
         </div>
-        <div className="bk-drop" data-over={dragging || undefined} onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
+        <div className="bk-drop" data-over={dragging || undefined} onDragOver={(event) => { if (restoreBusy.current) return; event.preventDefault(); setDragging(true); }}
           onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={onDrop}>
           <span aria-hidden>📥</span> Or drop a .recast file here
         </div>

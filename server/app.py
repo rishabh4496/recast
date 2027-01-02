@@ -17,10 +17,11 @@ from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
 from importlib import metadata
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Annotated, Literal
 from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -58,6 +59,10 @@ SOUND_EXTENSIONS = {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"} | 
 # Only files with a name that Recast gave them are results; the output folder may hold other things.
 RESULT_EXTENSIONS = "|".join(re.escape(ext[1:]) for ext in sorted(media.IMAGES | media.VIDEOS))
 RESULT_NAME = re.compile(rf".+ (recast|draft|edited|partial recast|compressed) \d{{8}}-\d{{6}}( \(\d+\))?\.(?:{RESULT_EXTENSIONS})", re.I)
+UPLOADS_OPENAPI = {"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+    "type": "object", "required": ["files"],
+    "properties": {"files": {"type": "array", "items": {"type": "string", "format": "binary"}}},
+}}}}}
 
 
 class _HeldFileResponse(FileResponse):
@@ -229,11 +234,18 @@ class _TargetUploadStream:
     WRITE_CHUNK = 1024 * 1024
 
     def __init__(self, uploads: Path, *, allowed_extensions=None, max_file_bytes=MAX_FILE_BYTES,
-                 max_total_bytes=MAX_TOTAL_BYTES, disk_margin=DISK_MARGIN):
+                 max_total_bytes=MAX_TOTAL_BYTES, max_files=MAX_FILES, unsupported_status=400,
+                 too_many_status=400, oversize_status=413, skip_oversize=False, disk_margin=DISK_MARGIN):
         self.uploads_dir = uploads
         self.allowed_extensions = allowed_extensions
         self.max_file_bytes = max_file_bytes
         self.max_total_bytes = max_total_bytes
+        self.max_files = max_files
+        self.unsupported_status = unsupported_status
+        self.too_many_status = too_many_status
+        self.oversize_status = oversize_status
+        self.skip_oversize = skip_oversize   # drop a file that is too large, and keep the others
+        self.skipped = set()                 # ids of the files dropped that way
         self.disk_margin = disk_margin
         self.total_bytes = 0
         self.checked_bytes = 0
@@ -285,18 +297,21 @@ class _TargetUploadStream:
         if b"filename" in options:
             self.is_file_part = True
             self.file_count += 1
-            if self.file_count > self.MAX_FILES:
-                raise HTTPException(400, f"Too many files. Maximum number of files is {self.MAX_FILES}.")
+            if self.file_count > self.max_files:
+                raise HTTPException(self.too_many_status,
+                                    f"Too many files. Maximum number of files is {self.max_files}.")
             if self.field_name != "files":
                 return
             filename = self._decode(options[b"filename"], charset)
             stem, ext = media.clean_name(filename)
             if self.allowed_extensions is not None and ext not in self.allowed_extensions:
-                raise HTTPException(400, f"{stem}{ext}: this file type is not supported")
+                raise HTTPException(self.unsupported_status, f"{stem}{ext}: this file type is not supported")
+            limit = (self.max_file_bytes.get(ext, self.max_file_bytes.get("*", self.MAX_FILE_BYTES))
+                     if isinstance(self.max_file_bytes, dict) else self.max_file_bytes)
             file_id = uuid.uuid4().hex
             path = self.uploads_dir / file_id / f"{file_id}{ext}"
             path.parent.mkdir()
-            item = {"id": file_id, "name": stem + ext, "path": path, "file": None, "bytes": 0}
+            item = {"id": file_id, "name": stem + ext, "path": path, "file": None, "bytes": 0, "limit": limit}
             self.staged.append(item)
             self.buffers[item["id"]] = bytearray()
             self.active = item
@@ -316,8 +331,14 @@ class _TargetUploadStream:
             if self.active is not None:
                 length = end - start
                 self.active["bytes"] += length
+                if self.skip_oversize and self.active["bytes"] > self.active["limit"]:
+                    self.skipped.add(self.active["id"])
+                    self.buffers[self.active["id"]].clear()
+                    return
                 self.total_bytes += length
-                if self.active["bytes"] > self.max_file_bytes or self.total_bytes > self.max_total_bytes:
+                if self.active["bytes"] > self.active["limit"]:
+                    raise HTTPException(self.oversize_status, f"{self.active['name']} is too large")
+                if self.total_bytes > self.max_total_bytes:
                     raise HTTPException(413, "This upload is too large")
                 if self.total_bytes - self.checked_bytes >= self.DISK_CHECK_INTERVAL:
                     self.checked_bytes = self.total_bytes
@@ -445,11 +466,14 @@ class _TargetUploadStream:
     @staticmethod
     def _close_batch(items):
         for item in items:
+            closer = getattr(item["file"], "close", None)
             try:
-                item["file"].close()
+                if callable(closer):
+                    closer()
             except OSError:
                 pass
-            item["file"] = None
+            finally:
+                item["file"] = None
 
 
 class Source:
@@ -877,27 +901,6 @@ def create_app(engine=None, data_dir=None, terminal=None):
         return {"state": engine.state, "message": engine.message, "provider": engine.provider,
                 "standalone": is_standalone(), "offline": is_offline_mode()}
 
-    def store(upload: UploadFile, max_bytes=None):
-        """Save an upload under a name of our own; its real name is only a label."""
-        stem, ext = media.clean_name(upload.filename)
-        file_id = uuid.uuid4().hex
-        path = uploads / file_id / f"{file_id}{ext}"
-        path.parent.mkdir()
-        size = 0
-        try:
-            with open(path, "wb") as out:
-                while chunk := upload.file.read(1024 * 1024):
-                    size += len(chunk)
-                    if max_bytes and size > max_bytes:
-                        break
-                    out.write(chunk)
-            if max_bytes and size > max_bytes:
-                raise MediaError(f"{stem}{ext} is too large")
-        except BaseException:
-            shutil.rmtree(path.parent, ignore_errors=True)
-            raise
-        return file_id, stem + ext, path
-
     def take(source: Path):
         """One more upload with the content of a file that Recast has already."""
         file_id = uuid.uuid4().hex
@@ -979,29 +982,31 @@ def create_app(engine=None, data_dir=None, terminal=None):
             current = tuple(sources.values())
         return [source.info() for source in current]
 
-    @app.post("/api/sources", status_code=201)
-    def add_sources(files: list[UploadFile], request: Request):
+    @app.post("/api/sources", status_code=201, openapi_extra=UPLOADS_OPENAPI)
+    async def add_sources(request: Request):
         """Every face in a picture becomes a source; a .fsz file becomes one source."""
         engine.require_ready()
         phone = bool(request.scope.get("recast.phone"))     # only a phone is limited; not the person at the PC
-        if phone and len(files) > MAX_BATCH_FILES:
-            raise HTTPException(413, f"Add no more than {MAX_BATCH_FILES} face files at once")
-        added, total = [], 0
-        for upload in files:
-            _, ext = media.clean_name(upload.filename)
-            max_bytes = MAX_FSZ_BYTES if ext == ".fsz" else MAX_PICTURE
-            remaining = MAX_IMPORT_BYTES - total if phone else math.inf
-            if remaining <= 0:
-                raise HTTPException(413, "The uploaded face files are too large")
-            _, name, path = store(upload, min(max_bytes, remaining))
-            try:
-                total += path.stat().st_size
+        staged = await _TargetUploadStream(
+            uploads, max_file_bytes={"*": MAX_PICTURE, ".fsz": MAX_FSZ_BYTES},
+            max_total_bytes=MAX_IMPORT_BYTES if phone else math.inf,
+            max_files=MAX_BATCH_FILES if phone else _TargetUploadStream.MAX_FILES,
+            too_many_status=413, oversize_status=400,
+        ).parse(request)
+
+        def process():
+            added = []
+            for _, name, path in staged:
                 added += read_sources(path, name)
-            finally:
+            with table_lock:
+                sources.update((source.id, source) for source in added)
+            return [source.info() for source in added]
+
+        try:
+            return await asyncio.to_thread(process)
+        finally:
+            for _, _, path in staged:
                 shutil.rmtree(path.parent, ignore_errors=True)
-        with table_lock:
-            sources.update((source.id, source) for source in added)
-        return [source.info() for source in added]
 
     def read_sources(path: Path, name):
         if path.suffix.lower() == ".fsz":
@@ -1493,8 +1498,11 @@ def create_app(engine=None, data_dir=None, terminal=None):
     def result_path(name):
         path = saved.output / name
         try:
-            valid = path.name == name and bool(RESULT_NAME.fullmatch(name)) and path.is_file()
-        except (OSError, ValueError):
+            root = saved.output.resolve(strict=True)
+            resolved = path.resolve(strict=True)
+            valid = (path.name == name and bool(RESULT_NAME.fullmatch(name)) and path.is_file()
+                     and resolved.is_relative_to(root))
+        except (OSError, RuntimeError, ValueError):
             valid = False
         if not valid:
             raise HTTPException(404, "This result does not exist any more")
@@ -1503,16 +1511,18 @@ def create_app(engine=None, data_dir=None, terminal=None):
     def result_files():
         folder = saved.output
         try:
+            root = folder.resolve(strict=True)
             entries = list(folder.iterdir()) if folder.is_dir() else []
-        except OSError:     # the page must still load, or the folder setting could not be changed
+        except (OSError, RuntimeError):     # the page must still load, or the folder setting could not be changed
             logging.getLogger(__name__).warning("Could not list the results folder %s", folder, exc_info=True)
             return []
         files = []
         for path in entries:
             try:
-                if RESULT_NAME.fullmatch(path.name) and path.is_file():
+                if (RESULT_NAME.fullmatch(path.name) and path.is_file()
+                        and path.resolve(strict=True).is_relative_to(root)):
                     files.append(path)
-            except OSError:     # one unreadable entry must not hide the rest
+            except (OSError, RuntimeError):     # one unreadable entry or link loop must not hide the rest
                 continue
         return files
 
@@ -1521,7 +1531,8 @@ def create_app(engine=None, data_dir=None, terminal=None):
         files = []
         for path in result_files():
             try:
-                files.append((path, path.stat()))
+                stat = path.stat()
+                files.append((path, stat))
             except OSError:     # deleted, or not readable, since the list was read
                 pass
         return [{"name": path.name, "size": stat.st_size, "created": stat.st_mtime,
@@ -1531,12 +1542,15 @@ def create_app(engine=None, data_dir=None, terminal=None):
 
     @app.delete("/api/results", status_code=204)
     def delete_results():
-        close_all_opened()
-        for path in result_files():
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                continue
+        with keep:
+            if app.state.converter.uses_result():
+                raise HTTPException(409, "A conversion is still using a result")
+            close_all_opened()
+            for path in result_files():
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    continue
 
     @app.get("/api/results/{name}")
     def get_result(name: str, download: bool = False):
@@ -1600,14 +1614,17 @@ def create_app(engine=None, data_dir=None, terminal=None):
 
     @app.delete("/api/results/{name}", status_code=204)
     def delete_result(name: str):
-        path = result_path(name)
-        _drop_opened(name)
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            raise HTTPException(404, "This result does not exist any more") from None
-        except OSError:
-            raise HTTPException(409, "This result is in use and cannot be deleted right now") from None
+        with keep:
+            path = result_path(name)
+            if app.state.converter.uses_result(path):
+                raise HTTPException(409, "A conversion is still using this result")
+            _drop_opened(name)
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                raise HTTPException(404, "This result does not exist any more") from None
+            except OSError:
+                raise HTTPException(409, "This result is in use and cannot be deleted right now") from None
 
     @app.post("/api/results/{name}/use", status_code=201)
     def use_result(name: str):
@@ -1626,44 +1643,30 @@ def create_app(engine=None, data_dir=None, terminal=None):
         return target.info()
 
     # ── editor ───────────────────────────────────────────────────────────────
-    @app.post("/api/editor/sounds", status_code=201)
-    def add_sounds(files: list[UploadFile]):
+    @app.post("/api/editor/sounds", status_code=201, openapi_extra=UPLOADS_OPENAPI)
+    async def add_sounds(request: Request):
         """Music or speech to put under a video. A video file gives its sound."""
-        if len(files) > MAX_EDITOR_SOUNDS:
-            raise HTTPException(413, f"Add no more than {MAX_EDITOR_SOUNDS} sound files at once")
-        staged = []
-        total = 0
+        uploads_in = await _TargetUploadStream(
+            uploads, allowed_extensions=SOUND_EXTENSIONS, max_file_bytes=MAX_SOUND_BYTES,
+            max_total_bytes=MAX_SOUNDS_BYTES, max_files=MAX_EDITOR_SOUNDS,
+            unsupported_status=415, too_many_status=413,
+        ).parse(request)
         try:
-            for upload in files:
-                stem, ext = media.clean_name(upload.filename)
-                if ext not in SOUND_EXTENSIONS:
-                    raise HTTPException(415, f"{stem}{ext} is not a supported sound file")
-                remaining = MAX_SOUNDS_BYTES - total
-                if remaining <= 0:
-                    raise HTTPException(413, "The sound files are too large")
-                try:
-                    file_id, name, path = store(upload, min(MAX_SOUND_BYTES, remaining))
-                except MediaError as exc:
-                    if " is too large" in str(exc):
-                        raise HTTPException(413, "The sound files are too large") from None
-                    raise
-                try:
-                    total += path.stat().st_size
-                    info = probe(str(path))
-                    if not info["audio"] or info["duration"] <= 0:
-                        raise MediaError(f"{name} has no sound that can be read")
-                except BaseException:
-                    shutil.rmtree(path.parent, ignore_errors=True)
-                    raise
+            staged = []
+            for file_id, name, path in uploads_in:
+                info = await asyncio.to_thread(probe, str(path))
+                if not info["audio"] or info["duration"] <= 0:
+                    raise MediaError(f"{name} has no sound that can be read")
                 staged.append((file_id, name, path, round(info["duration"], 2)))
-        except Exception:
-            for _, _, path, _ in staged:
+            with table_lock:
+                for file_id, name, path, _ in staged:
+                    sounds[file_id] = (name, path)
+            return [{"id": file_id, "name": name, "duration": duration}
+                    for file_id, name, _, duration in staged]
+        except BaseException:
+            for _, _, path in uploads_in:
                 shutil.rmtree(path.parent, ignore_errors=True)
             raise
-        with table_lock:
-            for file_id, name, path, _ in staged:
-                sounds[file_id] = (name, path)
-        return [{"id": file_id, "name": name, "duration": duration} for file_id, name, _, duration in staged]
 
     @app.get("/api/editor/sounds/{sound_id}/file")
     def sound_file(sound_id: str):
@@ -1750,33 +1753,33 @@ def create_app(engine=None, data_dir=None, terminal=None):
         crops = find(sources, new.source_id, "source face").face_set.ref_images if new.source_id else []
         return faceset_view(request, facesets.info(facesets.create(new.name, crops)))
 
-    @app.post("/api/facesets/import", status_code=201)
-    def import_facesets(files: list[UploadFile], request: Request):
+    @app.post("/api/facesets/import", status_code=201, openapi_extra=UPLOADS_OPENAPI)
+    async def import_facesets(request: Request):
         """One new face set per .fsz file."""
         engine.require_ready()
-        if len(files) > MAX_IMPORT_FILES:
-            raise HTTPException(413, f"Import no more than {MAX_IMPORT_FILES} face sets at once")
-        found, total = [], 0
-        for upload in files:
-            stem, ext = media.clean_name(upload.filename)
-            if ext != ".fsz":
-                raise MediaError(f"{stem}{ext} is not a .fsz file")
-            remaining = MAX_IMPORT_BYTES - total
-            if remaining <= 0:
-                raise HTTPException(413, "This import is too large")
-            limit = min(MAX_FSZ_BYTES, remaining)
-            content = upload.file.read(limit + 1)   # bounded: this route is open to the phone too
-            if len(content) > MAX_FSZ_BYTES:
-                raise MediaError(f"{stem}{ext} is too large")
-            if len(content) > remaining:
-                raise HTTPException(413, "This import is too large")
-            total += len(content)
-            crops = facesets.main_faces(stem + ext, content)
-            if not crops:
-                raise HTTPException(422, f"No face found in {stem}{ext}")
-            name, tags, favourite, note = read_about_meta(content, stem)
-            found.append((name, crops, tags, favourite, note))
-        return [faceset_view(request, facesets.info(facesets.create(*one))) for one in found]
+        staged = await _TargetUploadStream(
+            uploads, allowed_extensions={".fsz"}, max_file_bytes=MAX_FSZ_BYTES,
+            max_total_bytes=MAX_IMPORT_BYTES, max_files=MAX_IMPORT_FILES,
+            unsupported_status=422, too_many_status=413, oversize_status=400,
+        ).parse(request)
+
+        def process():
+            found = []
+            for _, filename, path in staged:
+                stem, ext = media.clean_name(filename)
+                content = path.read_bytes()
+                crops = facesets.main_faces(stem + ext, content)
+                if not crops:
+                    raise HTTPException(422, f"No face found in {stem}{ext}")
+                name, tags, favourite, note = read_about_meta(content, stem)
+                found.append((name, crops, tags, favourite, note))
+            return [faceset_view(request, facesets.info(facesets.create(*one))) for one in found]
+
+        try:
+            return await asyncio.to_thread(process)
+        finally:
+            for _, _, path in staged:
+                shutil.rmtree(path.parent, ignore_errors=True)
 
     @app.patch("/api/facesets/{key}")
     def change_faceset(key: str, change: FacesetChange, request: Request):
@@ -1819,34 +1822,39 @@ def create_app(engine=None, data_dir=None, terminal=None):
         except OSError:
             raise HTTPException(422, "This folder could not be opened") from None
 
-    @app.post("/api/facesets/{key}/pictures")
-    def add_faceset_pictures(key: str, files: list[UploadFile], request: Request):
+    @app.post("/api/facesets/{key}/pictures", openapi_extra=UPLOADS_OPENAPI)
+    async def add_faceset_pictures(key: str, request: Request):
         """Adds the largest face of each picture. `skipped` names the files without a face."""
         engine.require_ready()
         phone = bool(request.scope.get("recast.phone"))
-        if phone and len(files) > MAX_BATCH_FILES:
-            raise HTTPException(413, f"Add no more than {MAX_BATCH_FILES} pictures at once")
-        faceset(key)
-        crops, skipped, total = [], [], 0
-        for upload in files:
-            remaining = MAX_IMPORT_BYTES - total if phone else math.inf
-            if remaining <= 0:
-                raise HTTPException(413, "The uploaded pictures are too large")
-            data = upload.file.read(min(MAX_PICTURE, remaining) + 1)
-            if len(data) > remaining and len(data) <= MAX_PICTURE:
-                raise HTTPException(413, "The uploaded pictures are too large")
-            total += len(data)
-            found = [] if len(data) > MAX_PICTURE else facesets.main_faces(upload.filename or "", data)
-            crops += found
-            if not found:
-                skipped.append(upload.filename or "file")
+        faceset(key)    # do not receive pictures for a set that is gone
+        stream = _TargetUploadStream(
+            uploads, max_file_bytes=MAX_PICTURE,
+            max_total_bytes=MAX_IMPORT_BYTES if phone else math.inf,
+            max_files=MAX_BATCH_FILES if phone else _TargetUploadStream.MAX_FILES,
+            too_many_status=413, skip_oversize=True,
+        )
+        staged = await stream.parse(request)
         try:
-            with facesets.lock:
-                if crops:
-                    facesets.add(faceset(key), crops)
-                info = facesets.info(faceset(key))
+            def process():
+                crops, skipped = [], []
+                for file_id, name, path in staged:
+                    found = [] if file_id in stream.skipped else facesets.main_faces(name, path.read_bytes())
+                    crops += found
+                    if not found:
+                        skipped.append(name or "file")
+                with facesets.lock:
+                    if crops:
+                        facesets.add(faceset(key), crops)
+                    info = facesets.info(faceset(key))
+                return info, crops, skipped
+
+            info, crops, skipped = await asyncio.to_thread(process)
         except KeyError:
             raise HTTPException(404, "This face set does not exist any more") from None
+        finally:
+            for _, _, path in staged:
+                shutil.rmtree(path.parent, ignore_errors=True)
         return {"faceset": faceset_view(request, info), "added": len(crops), "skipped": skipped}
 
     @app.post("/api/facesets/{key}/faces")
@@ -2209,12 +2217,25 @@ def create_app(engine=None, data_dir=None, terminal=None):
             Path(path).unlink(missing_ok=True)
             raise
 
-    @app.post("/api/facesets/import/many", status_code=201)
-    def import_many_facesets(files: list[UploadFile]):
+    @app.post("/api/facesets/import/many", status_code=201, openapi_extra=UPLOADS_OPENAPI)
+    async def import_many_facesets(request: Request):
         """.fsz files and .zip files of .fsz files. A file that cannot be read is named in `failed`; the rest still count."""
         engine.require_ready()
-        made, failed = facesets.import_many(files)
-        return {"facesets": made, "failed": failed}
+        staged = await _TargetUploadStream(uploads, max_file_bytes=math.inf, max_total_bytes=math.inf).parse(request)
+        opened = []
+        try:
+            files = []
+            for _, name, path in staged:
+                file = path.open("rb")
+                opened.append(file)
+                files.append(SimpleNamespace(filename=name, file=file))
+            made, failed = await asyncio.to_thread(facesets.import_many, files)
+            return {"facesets": made, "failed": failed}
+        finally:
+            for file in opened:
+                file.close()
+            for _, _, path in staged:
+                shutil.rmtree(path.parent, ignore_errors=True)
 
     @app.post("/api/facesets/{key}/copy", status_code=201)
     def copy_faceset(key: str):
@@ -2359,6 +2380,10 @@ def create_app(engine=None, data_dir=None, terminal=None):
         except UpdateError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.get("/api/updates/history")
+    def update_history():
+        return updates.history()
+
     @app.post("/api/updates/check")
     def check_updates():
         try:
@@ -2383,6 +2408,7 @@ def create_app(engine=None, data_dir=None, terminal=None):
                 editor = app.state.editor
                 converter_ = getattr(app.state, "converter", None)
                 model_manager = getattr(app.state, "models", None)
+                backups = getattr(app.state, "backups", None)
                 jobs = app.state.jobs
                 with ExitStack() as stack:
                     # In the order the rest of the app takes them (models → queue, queue → converter), or two could wait
@@ -2393,6 +2419,8 @@ def create_app(engine=None, data_dir=None, terminal=None):
                     stack.enter_context(jobs.lock)
                     if converter_ is not None:
                         stack.enter_context(converter_.lock)
+                    if backups is not None:
+                        stack.enter_context(backups.lock)
                     if any(job.state in {"queued", "running"} for job in jobs.jobs.values()):
                         raise HTTPException(409, "Finish or cancel the current swap before installing a Recast update.")
                     if any(job.state in {"queued", "running"} for job in editor.jobs.values()):
@@ -2404,6 +2432,9 @@ def create_app(engine=None, data_dir=None, terminal=None):
                             status.get("state") in {"waiting", "downloading", "building"}
                             for status in model_manager.downloads.values()):
                         raise HTTPException(409, "Finish or cancel model downloads before installing a Recast update.")
+                    # Closing Recast would end the backup part-way; the next start empties its folder.
+                    if backups is not None and any(item.state == "making" or item.busy for item in backups.items.values()):
+                        raise HTTPException(409, "Wait for the backup to finish before installing a Recast update.")
                     yield
             finally:
                 engine.lock.release()

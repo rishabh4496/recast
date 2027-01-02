@@ -25,6 +25,33 @@ import roop.utilities as utilities
 
 
 class Clip2SegFixes(unittest.TestCase):
+    def test_model_input_uses_the_selected_device(self):
+        import torch
+
+        class DeviceCheckingModel:
+            def __init__(self):
+                self.device = None
+                self.input_device = None
+
+            def to(self, device):
+                self.device = device
+                return self
+
+            def __call__(self, pictures, prompts):
+                self.input_device = pictures.device
+                if pictures.device != self.device:
+                    raise RuntimeError(f"input on {pictures.device}, model on {self.device}")
+                return [torch.zeros((len(prompts), 1, 256, 256), dtype=torch.float32)]
+
+        processor = clip_module.Mask_Clip2Seg()
+        processor.plugin_options = {"devicename": "meta"}
+        processor.model_clip = DeviceCheckingModel().to(torch.device("meta"))
+
+        result = processor.Run(np.zeros((32, 32, 3), np.uint8), "face")
+
+        self.assertEqual(processor.model_clip.input_device, torch.device("meta"))
+        self.assertEqual(result.shape, (32, 32))
+
     def test_clip2seg_processor_is_reused_across_preview_initialization(self):
         manager = pm.ProcessMgr(None)
         processor = clip_module.Mask_Clip2Seg()

@@ -43,7 +43,7 @@ namespace RecastBootstrapper.UI
         // The folder rule that can be told from the paths alone, so the options screen can show it while choosing. Null = fine.
         public static string Overlap(InstallOptions options)
         {
-            string staging = Staging(options);
+            string staging = StagingFolder(options);
             if ((IsSameOrBelow(options.ModelsDir, options.AppDir) || IsSameOrBelow(options.AppDir, options.ModelsDir))
                 && !PathPolicy.IsLegacyModels(options.AppDir, options.ModelsDir))
                 return "Keep the model folder separate from the application folder so models stay in place during upgrades or removal.";
@@ -53,7 +53,8 @@ namespace RecastBootstrapper.UI
             return null;
         }
 
-        private static string Staging(InstallOptions options)
+        // The folder the engine fills and removes after a successful install.
+        internal static string StagingFolder(InstallOptions options)
         {
             return Path.Combine(options.TempRoot, "RecastOnlineSetup-v" + options.Version);
         }
@@ -82,7 +83,7 @@ namespace RecastBootstrapper.UI
             {
                 throw new PreflightException("One of the chosen folders cannot be written to: " + Reason(error));
             }
-            PrepareStaging(Staging(options));
+            PrepareStaging(StagingFolder(options));
         }
 
         private static void PrepareStaging(string directory)

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -227,7 +228,12 @@ class ShareReceiverActivity : AppCompatActivity() {
             uris.take(availableSlots).forEachIndexed { index, uri ->
                 try {
                     val originalName = queryDisplayName(appResolver, uri) ?: "shared_${System.currentTimeMillis()}"
-                    val safeName = Pinning.sanitizeFileName(originalName, "shared_${System.currentTimeMillis()}")
+                    val sanitized = Pinning.sanitizeFileName(originalName, "shared_${System.currentTimeMillis()}")
+                    // The computer takes the file type from the extension, so a name without one gets the type's.
+                    val safeName = withMediaExtension(
+                        sanitized,
+                        safeProviderMimeType { appResolver.getType(uri) }
+                    ) { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
                     val savedName = "${requestPrefix}${index}_$safeName"
                     if (savedName in existingNames) {
                         copiedCount++

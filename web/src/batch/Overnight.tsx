@@ -98,6 +98,7 @@ export function Overnight() {
         <Toggle label="Keep the computer awake" emoji="☕" checked={night.keep_awake}
           hint="Windows stays on while Recast works or waits for the start time. The screen may still turn off."
           onChange={(keep_awake) => void changeNight({ keep_awake })} />
+        {night.last_error && <p className="night-note night-error" role="alert">{night.last_error}</p>}
       </div>
     </details>
   );

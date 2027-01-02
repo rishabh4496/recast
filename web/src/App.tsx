@@ -55,7 +55,7 @@ export function App() {
     return () => root.removeAttribute("data-rendering");
   }, [rendering]);
   return (
-    <MotionConfig reducedMotion={calm ? "always" : "never"} skipAnimations={calm}>
+    <MotionConfig reducedMotion={calm ? "always" : "user"} skipAnimations={calm}>
       {!calm && <Backdrop><Suspense><Scene stage={stage} /></Suspense></Backdrop>}
       <div className="shell" data-room={[2120, 1900, 1800, 1600, 1500, 1400, 1280, 1180, 980, 760].filter((width) => room > width).join(" ")} style={{ "--text": textSize } as CSSProperties}>
         <TopBar />

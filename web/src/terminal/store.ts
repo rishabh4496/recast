@@ -145,13 +145,19 @@ export const useTerminal = create<State & Actions>()((set, get) => {
       if (get().working || get().outage) return;
       const stops = id === "restart" || id === "reset";
       set({ working: id });
-      const begin = () => set({ outage: { kind: id as Outage["kind"], since: Date.now(), down: !useStore.getState().connected, late: false } });
+      const begin = () => {
+        launcherSeq += 1;
+        set({ outage: { kind: id as Outage["kind"], since: Date.now(), down: !useStore.getState().connected, late: false } });
+      };
       try {
         const answer = await api.launch(id);
         if (!answer.ok) useStore.getState().toast(answer.message ?? "That did not work", "error");
         else if (stops) begin();
         else {
-          if (id === "repair") set({ repairing: true });
+          if (id === "repair") {
+            launcherSeq += 1;
+            set({ repairing: true });
+          }
           if (answer.message) useStore.getState().toast(answer.message, "success");
         }
       } catch (error) {

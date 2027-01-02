@@ -33,9 +33,9 @@ function resize([x, y, w, h]: Crop, knob: Knob, dx: number, dy: number, shape: n
 
 export function CropFrame({ clip, target }: { clip: Clip; target: Target }) {
   const shape = useEditor((s) => s.shape), { hold, changeClip } = useEditor.getState();
-  const drag = useRef<{ knob: Knob | null; crop: Crop; x: number; y: number } | null>(null), room = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ knob: Knob | null; crop: Crop; x: number; y: number; pointerId: number } | null>(null), room = useRef<HTMLDivElement>(null);
   const size = turnedSize(clip, target), crop = clip.crop ?? ([0, 0, 1, 1] as Crop);
-  const least: [number, number] = [Math.min(1, 16 / size.width), Math.min(1, 16 / size.height)], kept = shape && (shape * size.height) / size.width;
+  const least: [number, number] = [Math.min(1, Math.max(0.01, 16 / size.width)), Math.min(1, Math.max(0.01, 16 / size.height))], kept = shape && (shape * size.height) / size.width;
   useEffect(() => () => { if (drag.current) { drag.current = null; hold(false); } }, [hold]);
 
   const apply = (from: Crop, knob: Knob | null, dx: number, dy: number) => {
@@ -50,17 +50,18 @@ export function CropFrame({ clip, target }: { clip: Clip; target: Target }) {
     if (event.button !== 0) return;
     event.stopPropagation();
     event.currentTarget.setPointerCapture(event.pointerId);
-    drag.current = { knob, crop, x: event.clientX, y: event.clientY };
+    drag.current = { knob, crop, x: event.clientX, y: event.clientY, pointerId: event.pointerId };
     hold(true);
   };
   const pull = (event: PointerEvent) => {
-    if (!drag.current || !room.current) return;
+    if (!drag.current || drag.current.pointerId !== event.pointerId || !room.current) return;
     const box = room.current.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) return;
     const { knob, crop: from, x, y } = drag.current;
     apply(from, knob, (event.clientX - x) / box.width, (event.clientY - y) / box.height);
   };
-  const drop = () => {
+  const drop = (event?: PointerEvent) => {
+    if (event && drag.current && drag.current.pointerId !== event.pointerId) return;
     if (drag.current) hold(false);
     drag.current = null;
   };
@@ -73,7 +74,7 @@ export function CropFrame({ clip, target }: { clip: Clip; target: Target }) {
     apply(crop, knob, way[0], way[1]);
   };
   const handlers = (knob: Knob | null) => ({
-    onPointerDown: (event: PointerEvent) => grab(event, knob), onPointerMove: pull, onPointerUp: drop, onPointerCancel: drop, onKeyDown: (event: KeyboardEvent) => key(event, knob),
+    onPointerDown: (event: PointerEvent) => grab(event, knob), onPointerMove: pull, onPointerUp: drop, onPointerCancel: drop, onLostPointerCapture: drop, onKeyDown: (event: KeyboardEvent) => key(event, knob),
   });
   const [x, y, w, h] = crop.map((value) => `${value * 100}%`), place = { left: x, top: y, width: w, height: h };
   return (

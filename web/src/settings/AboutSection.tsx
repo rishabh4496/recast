@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { About, UpdateSignatureStatus } from "../api/types";
+import type { About, ReleaseEntry, UpdateSignatureStatus } from "../api/types";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
+import { ReleaseHistory } from "../updates/ReleaseHistory";
 import { canInstallInApp, cleanNoteText, effectiveInstallMode, formatUpdateSummary, isOnlineInstaller } from "../updates/helpers";
 import { commitTime, errorText, formatBytes } from "./format";
 import "./about.css";
@@ -28,12 +29,14 @@ export function AboutSection() {
   const updateBusy = useStore((s) => s.updateBusy);
   const updateLoading = useStore((s) => s.updateLoading);
   const loadUpdates = useStore((s) => s.loadUpdates);
-  const startUpdateDownload = useStore((s) => s.startUpdateDownload);
-  const installUpdate = useStore((s) => s.installUpdate);
+  const updateRunning = useStore((s) => s.updateRunning);
+  const updateNow = useStore((s) => s.updateNow);
 
   const [about, setAbout] = useState<About | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [history, setHistory] = useState<ReleaseEntry[] | null>(null);
+  const offered = updates?.update?.version ?? null;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -47,6 +50,13 @@ export function AboutSection() {
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
+
+  // Asked again when a newer version turns up: its notes join the list.
+  useEffect(() => {
+    let active = true;
+    api.updateHistory().then((answer) => { if (active) setHistory(answer.versions); }, () => { if (active) setHistory([]); });
+    return () => { active = false; };
+  }, [offered]);
 
   useEffect(() => {
     if (useStore.getState().updateStatus === null) {
@@ -154,7 +164,8 @@ export function AboutSection() {
                   {formatUpdateSummary(updates.update)} · from{" "}
                   <a href={updates.update.release_url} target="_blank" rel="noreferrer">GitHub Releases</a>
                 </p>
-                {updates.update.notes && <p className="update-notes">{cleanNoteText(updates.update.notes)}</p>}
+                {updates.update.releases?.length ? <ReleaseHistory versions={updates.update.releases.map((entry) => ({ ...entry, newer: true }))} label="What you get" />
+                  : updates.update.notes && <p className="update-notes">{cleanNoteText(updates.update.notes)}</p>}
                 {inAppInstall ? (
                   <>
                     {updates.download.state === "downloading" && (
@@ -203,17 +214,17 @@ export function AboutSection() {
                       return <p className="set-error" role="alert"><span aria-hidden>⚠️</span> <span>{updates.download.message}</span></p>;
                     })()}
                     <div className="update-actions">
-                      {updates.download.state === "ready" ? (
-                        <Button look="solid" disabled={updateBusy} onClick={() => void installUpdate()}>Install verified update</Button>
+                      {updates.download.state === "ready" && updateRunning !== "restarting" ? (
+                        <Button look="solid" disabled={updateBusy} onClick={() => void updateNow()}>Install verified update</Button>
                       ) : (
-                        <Button look="solid" disabled={updateBusy || updates.download.state === "downloading"} onClick={() => void startUpdateDownload()}>
-                          {updates.download.state === "downloading" ? "Downloading…" : "Download update"}
+                        <Button look="solid" disabled={updateBusy || !!updateRunning || updates.download.state === "downloading"} onClick={() => void updateNow()}>
+                          {updateRunning === "restarting" ? "Restarting…" : updates.download.state === "downloading" ? "Downloading…" : "Download update"}
                         </Button>
                       )}
                     </div>
                     <p className="set-hint">
                       {isOnlineInstaller(updates.update)
-                        ? "Installing opens Recast Setup. Save active work and close Recast, then choose Update Recast there. It needs an internet connection."
+                        ? "One click does it all: Recast downloads the update, closes, installs it and opens again. It needs an internet connection, and no swap may be running."
                         : "Installing starts the Windows setup wizard. Save active work first; setup will ask before closing Recast."}
                     </p>
                   </>
@@ -233,10 +244,22 @@ export function AboutSection() {
                 )}
               </>
             ) : (
-              <p className="set-note" role="status">{updates.download.message ?? "Recast checks for updates when it starts and every six hours."}</p>
+              <p className="set-note" role="status">{updates.download.message ?? "Recast checks for updates when it starts, every five minutes, and when you come back to the window."}</p>
             )}
           </div>
         )}
+      </div>
+
+      <div className="set-block" aria-labelledby="set-h-history">
+        <div className="set-block-head">
+          <div>
+            <h3 id="set-h-history" className="set-h3">Version history</h3>
+            <p className="set-hint">What every version of Recast added and fixed.</p>
+          </div>
+        </div>
+        {history === null ? <p className="set-note" role="status"><span aria-hidden>⏳</span> Reading the history…</p>
+          : history.length ? <ReleaseHistory versions={history} label="Version history" />
+          : <p className="set-note" role="status">This copy carries no version history.</p>}
       </div>
 
       <div className="set-card set-about">

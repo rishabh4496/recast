@@ -30,6 +30,7 @@ function useKeys() {
     const press = (event: KeyboardEvent) => {
       const at = event.target instanceof Element ? event.target : null, editor = useEditor.getState(), key = event.key.toLowerCase();
       if (event.defaultPrevented || at?.closest("input:not([type=range]):not([type=checkbox]), textarea, select, [contenteditable]")) return;
+      if (document.querySelector('[role="dialog"], dialog[open], [aria-modal="true"]')) return;
       const run = (action: () => void) => { event.preventDefault(); action(); };
       if (event.ctrlKey || event.metaKey) {
         if (key === "z") run(event.shiftKey ? editor.redo : editor.undo);
@@ -45,7 +46,7 @@ function useKeys() {
         run(() => editor.step((key === "arrowleft" ? -1 : 1) * (event.shiftKey ? second : 1)));
       else if (key === "s") once(editor.split);
       else if (key === "c") once(() => editor.setCropping(!editor.cropping));
-      else if ((key === "delete" || key === "backspace") && editor.selected && !at?.closest("input")) once(() => editor.remove(editor.selected!));
+      else if ((key === "delete" || key === "backspace") && editor.selected && !at?.closest("input, textarea, select, button:not(.strip-part-btn), a, [role=slider], [data-keys]")) once(() => editor.remove(editor.selected!));
     };
     window.addEventListener("keydown", press);
     return () => window.removeEventListener("keydown", press);

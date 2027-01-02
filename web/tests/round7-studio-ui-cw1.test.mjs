@@ -138,13 +138,15 @@ test("EstimateSummary does not render a leading tilde before Size unavailable", 
   assert.match(html, />Size unavailable<\/p>/);
 });
 
-test("isMediaFile accepts Windows videos and images with empty MIME type", () => {
+test("isMediaFile accepts server-supported videos and images with empty MIME type", () => {
   assert.equal(isMediaFile({ name: "clip.mkv", type: "" }), true);
   assert.equal(isMediaFile({ name: "clip.AVI", type: "" }), true);
-  assert.equal(isMediaFile({ name: "clip.m4v", type: "" }), true);
-  assert.equal(isMediaFile({ name: "clip.ts", type: "" }), true);
+  assert.equal(isMediaFile({ name: "clip.gif", type: "" }), true);
+  assert.equal(isMediaFile({ name: "clip.m4v", type: "" }), false);
+  assert.equal(isMediaFile({ name: "clip.ts", type: "" }), false);
   assert.equal(isMediaFile({ name: "photo.webp", type: "" }), true);
   assert.equal(isMediaFile({ name: "photo.jpeg", type: "" }), true);
+  assert.equal(isMediaFile({ name: "photo.bmp", type: "" }), false);
   assert.equal(isMediaFile({ name: "notes.txt", type: "" }), false);
   assert.equal(isMediaFile({ name: "script.exe", type: "application/octet-stream" }), false);
 });

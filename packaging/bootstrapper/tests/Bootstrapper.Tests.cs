@@ -22,6 +22,7 @@ internal static partial class BootstrapperTests
     [STAThread]
     private static int Main(string[] args)
     {
+        OnlineInstallEngine.LogDirectory = Path.Combine(Path.GetTempPath(), "recast-setup-test-logs");
         if (args.Length > 1 && args[0] == "/VERYSILENT")
         {
             File.WriteAllText(args.Single(a => a.StartsWith("/LOG=")).Substring(5), "Could not copy test payload.");
@@ -89,6 +90,8 @@ internal static partial class BootstrapperTests
         Run("round7: sibling stopped by another failure is not reported as cancelled", () => WithFolder(TestSiblingFailureMessage));
         Run("round7: network failure keeps its real cause", () => WithFolder(TestNetworkFailureMessage));
         Run("round7: Windows-authenticated proxy receives the signed-in credentials", () => WithFolder(TestProxyCredentials));
+        Run("round8: finish screen reports temporary files that were kept", () => WithFolder(TestFinishedSummaryReportsKeptFiles));
+        Run("update: waits for the running app and never kills it", () => WithFolder(TestCloseRunningApp));
 #endif
         Console.WriteLine("{0} passed; {1} failed", passed, failed);
         return failed == 0 ? 0 : 1;
@@ -382,6 +385,23 @@ internal static partial class BootstrapperTests
                 "https://github.com/recast/model"), "unsafe redirect destination was accepted: " + destination);
             Assert(blocked.Requests == 1 && !File.Exists(blockedPath), "unsafe redirect sent another request or wrote a file");
         }
+    }
+
+    private static void TestCloseRunningApp(string dir)
+    {
+        Assert(OnlineInstallEngine.CloseRunningApp(dir, TimeSpan.Zero, CancellationToken.None), "nothing runs from an empty folder");
+        string python = Path.Combine(dir, "python.exe");
+        File.Copy(typeof(BootstrapperTests).Assembly.Location, python);
+        using (var server = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(python, "--sleep") { UseShellExecute = false, CreateNoWindow = true }))
+        {
+            try
+            {
+                Assert(!OnlineInstallEngine.CloseRunningApp(dir, TimeSpan.FromMilliseconds(600), CancellationToken.None), "a server still runs");
+                Assert(!server.HasExited, "setup must not kill the server");
+            }
+            finally { server.Kill(); server.WaitForExit(5000); }
+        }
+        Assert(OnlineInstallEngine.CloseRunningApp(dir, TimeSpan.FromSeconds(5), CancellationToken.None), "the server left");
     }
 
     private static void WithFolder(Action<string> test)

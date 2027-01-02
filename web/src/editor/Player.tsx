@@ -32,7 +32,7 @@ export function Player({ output, visible, onLive }: { output: Size; visible: boo
 
 function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAudioElement, setShown: (shown: Shown) => void, onLive: (live: boolean) => void) {
   const state = useEditor.getState, clips: Shown["clips"] = [null, null];
-  let slot: Slot = 0, index = 0, run = 0, writing = false, musicFailure = false; // `run` changes with every new start, which ends the old one
+  let slot: Slot = 0, index = 0, run = 0, writing = false, musicFailure = false, rafId = 0; // `run` changes with every new start, which ends the old one
   const show = () => setShown({ slot, clips: [...clips] });
   const timing = () => state().clips.map((clip) => [clip.key, clip.start, clip.end, clip.speed].join()).join(";");
   const write = (time: number) => {
@@ -79,6 +79,8 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
   };
   const halt = () => {
     run++;
+    cancelAnimationFrame(rafId);
+    rafId = 0;
     musicFailure = false;
     for (const video of videos) video.pause();
     music.pause();
@@ -119,19 +121,28 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
     }
     cue(slot, clip, frame); // the picture that was there stays until the first frame is
     const video = videos[slot];
-    const watch = (_: number, { mediaTime }: { mediaTime: number }) => {
+    const supportsVfc = typeof video.requestVideoFrameCallback === "function";
+    const step = (mediaTime: number) => {
       if (mine !== run) return;
       const active = state().clips[at];
       if (!active) return;
       const seen = frameAt(targetMap().get(clip.target_id) ?? target, mediaTime), { end } = active;
-      if (seen >= end) return next();
+      if (seen >= end) { next(); return; }
       if (seen >= frame) { // not the last frame from before a jump
         write(timeOf(state().clips, at, seen, targetMap()));
         onLive(true);
       }
-      video.requestVideoFrameCallback(watch);
+      if (supportsVfc) video.requestVideoFrameCallback(watch);
+      else rafId = requestAnimationFrame(poll);
     };
-    video.requestVideoFrameCallback(watch);
+    const watch = (_: number, { mediaTime }: { mediaTime: number }) => step(mediaTime);
+    const poll = () => {
+      if (mine !== run) return;
+      if (video.readyState >= 2) step(video.currentTime);
+      else rafId = requestAnimationFrame(poll);
+    };
+    if (supportsVfc) video.requestVideoFrameCallback(watch);
+    else rafId = requestAnimationFrame(poll);
     if (ready) write(timeOf(state().clips, at, frame, targetMap()));
     cueNext();
     video.play().catch((error: DOMException) => {

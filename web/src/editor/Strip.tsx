@@ -11,10 +11,10 @@ import "./strip.css";
 const THUMB_W = 160, DRAG_PX = 6, EDGE_PX = 40, BUFFER_PX = 120;
 
 type TrimDrag = {
-  key: string; edge: "start" | "end"; frozen: Clip[]; pastTop: unknown;
+  key: string; edge: "start" | "end"; frozen: Clip[]; pastTop: unknown; pointerId: number;
   startX: number; cssScale: number; start: number; end: number; frame: number; pxPerFrame: number;
 };
-type ReorderDrag = { key: string; from: number; sx: number; sy: number; x: number; active: boolean; insertAt: number };
+type ReorderDrag = { key: string; from: number; pointerId: number; sx: number; sy: number; x: number; active: boolean; insertAt: number };
 
 const wheelPx = (e: WheelEvent) => (e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY);
 const shortDur = (s: number) => (s < 60 ? `${s.toFixed(s < 10 ? 1 : 0)}s` : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`);
@@ -75,6 +75,7 @@ function Playhead({ layout, scrollerRef, seekHandlers }: {
   seekHandlers: {
     onPointerDown(e: PointerEvent<HTMLElement>): void; onPointerMove(e: PointerEvent<HTMLElement>): void;
     onPointerUp(e: PointerEvent<HTMLElement>): void; onPointerCancel(e: PointerEvent<HTMLElement>): void;
+    onLostPointerCapture(e: PointerEvent<HTMLElement>): void;
   };
 }) {
   const time = useEditor((s) => s.time), playing = useEditor((s) => s.playing);
@@ -114,7 +115,7 @@ function TrimHandles({ part, trimDrag, onStart, onMove, onEnd, onKey }: {
       aria-label={`Trim ${edge} of ${target.name}`} aria-valuemin={min} aria-valuemax={max} aria-valuenow={val} aria-valuetext={fmt(val)}
       title={`Drag to trim ${edge} (${fmt(val)})`}
       onPointerDown={(e) => onStart(e, part, edge)} onPointerMove={onMove}
-      onPointerUp={(e) => onEnd(e, false)} onPointerCancel={(e) => onEnd(e, true)} onKeyDown={(e) => onKey(e, part, edge)}>
+      onPointerUp={(e) => onEnd(e, false)} onPointerCancel={(e) => onEnd(e, true)} onLostPointerCapture={(e) => onEnd(e, true)} onKeyDown={(e) => onKey(e, part, edge)}>
       <i aria-hidden="true" />
       {on && <span className="strip-trim-tip mono" aria-hidden="true">f{val} · {formatClock(val / fps, true)}</span>}
     </div>
@@ -154,6 +155,7 @@ export function Strip() {
   const displayClips = trimDrag ? trimDrag.frozen : clips;
   const layout = useMemo(() => buildLayout(displayClips, targets, zoom, viewportWidth), [displayClips, targets, zoom, viewportWidth]);
   const layoutRef = useRef(layout); layoutRef.current = layout;
+  const zoomRef = useRef(zoom); zoomRef.current = zoom; // the wheel listener outlives a render
   const hasClips = clips.length > 0;
   useEffect(() => { if (!hasClips && zoom !== null) setZoom(null); }, [hasClips, zoom]);
 
@@ -161,12 +163,15 @@ export function Strip() {
     const el = contentRef.current, r = el?.getBoundingClientRect();
     return el && r && r.width > 0 ? ((clientX - r.left) / r.width) * el.offsetWidth : 0;
   };
+  const seekPointerRef = useRef<number | null>(null);
   const zoomAround = (viewX: number, factor: number) => {
     const el = scrollerRef.current, cur = layoutRef.current;
     if (!el || !cur.parts.length || cur.photoOnly) return;
-    const next = clamp(cur.scale * factor, cur.minScale, cur.maxScale);
+    const raw = clamp(cur.scale * factor, cur.minScale, cur.maxScale);
+    const next = raw <= cur.fitScale * 1.005 ? null : raw;
+    if (next === zoomRef.current) return;
     pendingZoomRef.current = { time: xToTime(cur, el.scrollLeft + viewX), viewX };
-    setZoom(next <= cur.fitScale * 1.005 ? null : next);
+    setZoom(next);
   };
 
   useEffect(() => {
@@ -222,12 +227,24 @@ export function Strip() {
   const seekHandlers = {
     onPointerDown(e: PointerEvent<HTMLElement>) {
       if (e.button !== 0 || !layoutRef.current.parts.length) return;
-      e.preventDefault(); e.stopPropagation(); seekingRef.current = true;
+      e.preventDefault(); e.stopPropagation(); seekingRef.current = true; seekPointerRef.current = e.pointerId;
       e.currentTarget.setPointerCapture(e.pointerId); seekAt(e.clientX);
     },
-    onPointerMove(e: PointerEvent<HTMLElement>) { if (seekingRef.current) seekAt(e.clientX); },
-    onPointerUp(e: PointerEvent<HTMLElement>) { seekingRef.current = false; if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); },
-    onPointerCancel(e: PointerEvent<HTMLElement>) { seekingRef.current = false; if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); },
+    onPointerMove(e: PointerEvent<HTMLElement>) { if (seekingRef.current && seekPointerRef.current === e.pointerId) seekAt(e.clientX); },
+    onPointerUp(e: PointerEvent<HTMLElement>) {
+      if (seekPointerRef.current !== e.pointerId) return;
+      seekingRef.current = false; seekPointerRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    },
+    onPointerCancel(e: PointerEvent<HTMLElement>) {
+      if (seekPointerRef.current !== e.pointerId) return;
+      seekingRef.current = false; seekPointerRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    },
+    onLostPointerCapture(e: PointerEvent<HTMLElement>) {
+      if (seekPointerRef.current !== e.pointerId) return;
+      seekingRef.current = false; seekPointerRef.current = null;
+    },
   };
 
   // --- Trim (live `trim()` inside `hold(true/false)` with frozen layout so nothing jumps) ---
@@ -241,14 +258,14 @@ export function Strip() {
     trimActiveRef.current = true;
     trimElRef.current = { el: e.currentTarget, pointerId: e.pointerId };
     setTrimDrag({
-      key: part.key, edge, frozen: useEditor.getState().clips, pastTop: useEditor.getState().past.at(-1), startX: e.clientX, cssScale,
+      key: part.key, edge, frozen: useEditor.getState().clips, pastTop: useEditor.getState().past.at(-1), pointerId: e.pointerId, startX: e.clientX, cssScale,
       start: part.clip.start, end: part.clip.end, frame, pxPerFrame: part.width / Math.max(1, part.clip.end - part.clip.start),
     });
     e.currentTarget.focus({ preventScroll: true });
     e.currentTarget.setPointerCapture(e.pointerId);
   };
   const onTrimMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (!trimDrag) return;
+    if (!trimDrag || trimDrag.pointerId !== e.pointerId) return;
     const part = layout.parts.find((p) => p.key === trimDrag.key);
     if (!part) return;
     const raw = (trimDrag.edge === "start" ? trimDrag.start : trimDrag.end) + Math.round((e.clientX - trimDrag.startX) / Math.max(0.1, trimDrag.cssScale) / Math.max(1e-4, trimDrag.pxPerFrame));
@@ -258,7 +275,8 @@ export function Strip() {
     trim(trimDrag.key, trimDrag.edge, next);
   };
   const finishTrim = (e: PointerEvent<HTMLDivElement> | null, cancel: boolean) => {
-    if (!trimDrag) return;
+    if (!trimDrag || !trimActiveRef.current) return; // a release also ends in a lost capture: keep the trim
+    if (e && trimDrag.pointerId !== e.pointerId) return;
     const cap = e ? { el: e.currentTarget, pointerId: e.pointerId } : trimElRef.current;
     if (cap && cap.el.hasPointerCapture(cap.pointerId)) cap.el.releasePointerCapture(cap.pointerId);
     trimElRef.current = null;
@@ -301,11 +319,11 @@ export function Strip() {
   const onPartDown = (e: PointerEvent<HTMLButtonElement>, part: PartLayout) => {
     if (e.button !== 0) return;
     e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId);
-    reorderRef.current = { key: part.key, from: part.index, sx: e.clientX, sy: e.clientY, x: e.clientX, active: false, insertAt: part.index };
+    reorderRef.current = { key: part.key, from: part.index, pointerId: e.pointerId, sx: e.clientX, sy: e.clientY, x: e.clientX, active: false, insertAt: part.index };
   };
   const onPartMove = (e: PointerEvent<HTMLButtonElement>) => {
     const d = reorderRef.current;
-    if (!d) return;
+    if (!d || d.pointerId !== e.pointerId) return;
     d.x = e.clientX;
     if (!d.active) {
       if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < DRAG_PX || layoutRef.current.parts.length < 2) return;
@@ -316,7 +334,7 @@ export function Strip() {
   };
   const finishPart = (e: PointerEvent<HTMLButtonElement>, commit: boolean) => {
     const d = reorderRef.current;
-    if (!d) return;
+    if (!d || d.pointerId !== e.pointerId) return;
     reorderRef.current = null; cancelAnimationFrame(edgeRafRef.current); edgeRafRef.current = 0; setReorderUI(null);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     if (!commit) return;
@@ -357,7 +375,7 @@ export function Strip() {
           <IconButton emoji="↩️" text="Undo" label="Undo (Ctrl+Z)" disabled={!canUndo} onClick={undo} />
           <IconButton emoji="↪️" text="Redo" label="Redo (Ctrl+Y)" disabled={!canRedo} onClick={redo} />
           <span className="strip-sep" aria-hidden="true" />
-          <IconButton emoji="➖" text="Out" label="Zoom out" disabled={!hasClips || layout.photoOnly || layout.scale <= layout.minScale + 1e-3} onClick={() => zoomAround((scrollerRef.current?.clientWidth ?? 0) * 0.5, 1 / 1.5)} />
+          <IconButton emoji="➖" text="Out" label="Zoom out" disabled={!hasClips || layout.photoOnly || zoom === null || layout.scale <= layout.fitScale + 1e-3} onClick={() => zoomAround((scrollerRef.current?.clientWidth ?? 0) * 0.5, 1 / 1.5)} />
           <IconButton emoji="➕" text="In" label="Zoom in" disabled={!hasClips || layout.photoOnly || layout.scale >= layout.maxScale - 1e-3} onClick={() => zoomAround((scrollerRef.current?.clientWidth ?? 0) * 0.5, 1.5)} />
           <IconButton emoji="↔️" text="Fit" label="Fit all parts in view" disabled={!hasClips || layout.photoOnly || zoom === null} onClick={() => { setZoom(null); if (scrollerRef.current) scrollerRef.current.scrollLeft = 0; }} />
         </div>
@@ -396,7 +414,7 @@ export function Strip() {
                       aria-label={isPhoto ? `${target.name}, photo` : `${target.name}, ${shortDur(dur)}, part ${index + 1} of ${displayClips.length}${isSelected ? ", selected" : ""}`}
                       title={`${target.name}${isPhoto ? "" : ` (${shortDur(dur)})`} · Drag to reorder, Alt+arrows to move`}
                       onPointerDown={(e) => onPartDown(e, part)} onPointerMove={onPartMove}
-                      onPointerUp={(e) => finishPart(e, true)} onPointerCancel={(e) => finishPart(e, false)} onKeyDown={(e) => onPartKey(e, part)} />
+                      onPointerUp={(e) => finishPart(e, true)} onPointerCancel={(e) => finishPart(e, false)} onLostPointerCapture={(e) => finishPart(e, false)} onKeyDown={(e) => onPartKey(e, part)} />
                     {width >= 44 && (
                       <div className="strip-part-meta" aria-hidden="true">
                         {width >= 104 && <span className="strip-part-name">{target.name}</span>}

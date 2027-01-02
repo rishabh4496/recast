@@ -19,6 +19,7 @@ For release `vX.Y`:
 | `desktop/src-tauri/Cargo.toml` and its `recast-desktop` entry in `Cargo.lock` | `X.Y.0` |
 | `desktop/src-tauri/tauri.conf.json` (`version` and `userAgent`) | `X.Y.0` |
 | `packaging/windows/recast.iss` and `build_release_artifacts.ps1` | `X.Y.0` |
+| `CHANGELOG.md` | a `## vX.Y — date` section, pointwise; paste it as the GitHub release notes |
 
 The in-app updater looks for the installer by that name on the release, so keep
 it. `server/tests/test_version.py` fails when the files disagree. The Android app has

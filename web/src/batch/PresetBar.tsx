@@ -13,6 +13,10 @@ export function PresetBar({ targetIds }: { targetIds: string[] }) {
   const confirmTimer = useRef<number | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameName, setRenameName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const renamingRef = useRef<string | null>(null);
+  renamingRef.current = renaming;
   useEffect(() => () => { if (confirmTimer.current !== null) clearTimeout(confirmTimer.current); }, []);
   const clearConfirm = () => {
     if (confirmTimer.current !== null) { clearTimeout(confirmTimer.current); confirmTimer.current = null; }
@@ -32,10 +36,17 @@ export function PresetBar({ targetIds }: { targetIds: string[] }) {
   const saveCurrent = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const cleanName = name.trim();
-    if (!cleanName || !activeSetup) return;
-    const beforeIds = new Set(useStore.getState().presets.map((item) => item.id));
-    await savePreset(cleanName, emoji.trim() || "✨", activeSetup.options);
-    if (useStore.getState().presets.some((item) => !beforeIds.has(item.id))) setName("");
+    if (!cleanName || !activeSetup || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const beforeIds = new Set(useStore.getState().presets.map((item) => item.id));
+      await savePreset(cleanName, emoji.trim() || "✨", activeSetup.options);
+      if (useStore.getState().presets.some((item) => !beforeIds.has(item.id))) setName("");
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   };
   const updatePreset = (preset: Preset) => {
     if (activeSetup) void changePreset({ ...preset, options: activeSetup.options });
@@ -49,7 +60,9 @@ export function PresetBar({ targetIds }: { targetIds: string[] }) {
     const cleanName = renameName.trim();
     if (!cleanName) return;
     await changePreset({ ...preset, name: cleanName });
-    if (useStore.getState().presets.find((item) => item.id === preset.id)?.name === cleanName) setRenaming(null);
+    if (renamingRef.current === preset.id && useStore.getState().presets.find((item) => item.id === preset.id)?.name === cleanName) {
+      setRenaming((current) => (current === preset.id ? null : current));
+    }
   };
   const removePreset = (preset: Preset) => {
     if (confirmDelete === preset.id) {
@@ -91,7 +104,7 @@ export function PresetBar({ targetIds }: { targetIds: string[] }) {
           <label className="bat-emoji-field" htmlFor={emojiId}>Emoji</label>
           <input id={emojiId} className="bat-preset-emoji" type="text" value={emoji} maxLength={8} aria-label="Preset emoji"
             onChange={(event) => setEmoji(event.target.value)} />
-          <Button type="submit" look="solid" emoji="💾" disabled={!activeSetup || !name.trim()}>Save preset</Button>
+          <Button type="submit" look="solid" emoji="💾" disabled={!activeSetup || !name.trim() || saving}>{saving ? "Saving…" : "Save preset"}</Button>
         </div>
         {targetIds.length > 1 && <p>Saves the settings of the first ticked clip.</p>}
       </form>
