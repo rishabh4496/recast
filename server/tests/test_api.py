@@ -193,6 +193,13 @@ class ApiTest(ApiCase):
         self.assertEqual(self.client.delete(f"/api/jobs/{started['id']}").status_code, 204)
         self.assertEqual(self.client.get(f"/api/audits/{started['id']}").status_code, 200)
 
+    def test_target_file_supports_head_with_real_content_length(self):
+        _, target = self.ready()
+        head = self.client.head(f"/api/targets/{target}/file")
+        self.assertEqual(head.status_code, 200)
+        self.assertEqual(int(head.headers["content-length"]), len(PICTURE))
+        self.assertEqual(head.content, b"")
+
     def test_failed_job_reports_why(self):
         self.engine.fail = "out of memory"
         with self.assertLogs("server.jobs", level="ERROR") as logged:

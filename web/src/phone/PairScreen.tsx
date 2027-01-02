@@ -37,7 +37,9 @@ export function pairErrorMessage(error: unknown): string {
     case 429: return "Too many tries. Wait a minute, then try again.";
     case 410: return "That code has expired. Make a new code in Settings → Phone.";
     case 409: return "Phone access is off or already at its 20-phone limit.";
-    case 400: case 401: case 403: case 404:
+    case 403: return "Your computer refused this connection. Open Recast with the QR code or address shown in Settings → Phone, on the same Wi-Fi.";
+    case 503: return "Phone access is off. Turn it on in Settings → Phone on your computer.";
+    case 400: case 401: case 404:
       return "That code isn't valid. It may have expired. Check the 8 characters on your computer, or make a new code in Settings → Phone.";
     default: return fallback;
   }

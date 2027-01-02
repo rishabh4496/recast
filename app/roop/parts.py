@@ -31,6 +31,15 @@ def _folder(output_dir, stem):
     return Path(output_dir) / "parts" / stem
 
 
+def _sync_file(path):
+    """Flush a completed checkpoint file to stable storage before indexing it."""
+    try:
+        with Path(path).open("r+b") as file:
+            os.fsync(file.fileno())
+    except (FileNotFoundError, PermissionError):
+        pass    # a safeguard against a power cut, not a reason to stop: a scanner may be holding it
+
+
 def _state(folder):
     try:
         state = json.loads((folder / "state.json").read_text("utf-8"))
@@ -135,6 +144,8 @@ class Parts:
             self.broken = True
             if code:
                 raise RuntimeError(f"ffmpeg could not write a part of the video (exit code {code})")
+            if writer is not None:
+                _sync_file(self.folder / part["file"])
             known = [{"identity": identity.tolist(), "choice": choice, "first": first} for identity, choice, first in people if identity is not None]
             for part_before in self.state["parts"][-1:]:     # only the end matters, and the file stays small
                 part_before.pop("check"), part_before.pop("people")
@@ -142,10 +153,18 @@ class Parts:
             self.state["frames"] += part["frames"]
             self._save()
             self.broken = False
-        for earlier in [one for one in self.closing if one.done()]:
-            earlier.result()    # a full disk must not go unnoticed until the end
-            self.closing.remove(earlier)
-        self.closing.append(self.closer.submit(finish))
+        try:
+            for earlier in [one for one in self.closing if one.done()]:
+                earlier.result()    # a full disk must not go unnoticed until the end
+                self.closing.remove(earlier)
+            self.closing.append(self.closer.submit(finish))
+        except BaseException:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            raise
 
     def _pace(self):
         """What to note about the times of the frames of this part."""
@@ -170,7 +189,10 @@ class Parts:
     def _save(self):
         self.folder.mkdir(parents=True, exist_ok=True)
         new, path = self.folder / "state.new", self.folder / "state.json"
-        new.write_text(json.dumps(self.state), "utf-8")
+        with new.open("w", encoding="utf-8") as file:
+            file.write(json.dumps(self.state))
+            file.flush()
+            os.fsync(file.fileno())
         for attempt in range(20):
             try:
                 return os.replace(new, path)
@@ -180,13 +202,27 @@ class Parts:
                 time.sleep(0.05)
 
     # ── the end ──────────────────────────────────────────────────────────────
-    def _edges(self, fps, frame_start):
+    def _edges(self, fps, frame_start, last_duration=None):
         """When each frame is shown in the input, and the end of the last one, in seconds.
         Also whether the pace is uneven."""
+        fps = float(fps or 0.0)
+        if not np.isfinite(fps) or fps <= 0:
+            fps = 25.0
+        nominal = 1 / fps
+        try:
+            last_duration = float(last_duration)
+            if not np.isfinite(last_duration) or last_duration <= 0:
+                last_duration = None
+        except (TypeError, ValueError):
+            last_duration = None
         even, times, before, uneven = np.arange(self.frames + 1) / fps, [], 0, False
         for part in self.state["parts"]:
             if "start" not in part:
-                return even + frame_start / fps, False
+                edges = even + frame_start / fps
+                if self.frames and last_duration is not None and abs(last_duration - nominal) > EVEN:
+                    edges[-1] = edges[-2] + last_duration
+                    return edges, True
+                return edges, False
             if "steps" in part:
                 times.append(part["start"] + np.cumsum([0, *part["steps"]]) * UNIT)
             else:
@@ -195,18 +231,20 @@ class Parts:
             uneven |= bool(np.abs(times[-1] - times[-1][0] - ideal + ideal[0]).max() > EVEN
                            or abs(times[-1][0] - times[0][0] - ideal[0]) > DRIFT)
             before += part["frames"]
+        final_step = last_duration or nominal
+        uneven |= bool(last_duration is not None and abs(final_step - nominal) > EVEN)
         if not uneven:
             return even + times[0][0], False
         room = np.arange(self.frames) * UNIT        # a frame cannot be shown for no time at all
         times = np.maximum.accumulate(np.concatenate(times) - room) + room
-        return np.append(times, times[-1] + 1 / fps), True
+        return np.append(times, times[-1] + final_step), True
 
-    def join(self, run_ffmpeg, target, fps, frame_start=0):
+    def join(self, run_ffmpeg, target, fps, frame_start=0, last_duration=None):
         """All parts as one video, without encoding them again. Returns the seconds of the input
         that it shows, [(from, to)], without the frames that were left out."""
         if not self.frames or not self.state["parts"]:     # a joined video notes its frames without parts
             return []
-        edges, uneven = self._edges(fps, frame_start)
+        edges, uneven = self._edges(fps, frame_start, last_duration)
         kept = np.ones(self.frames, bool)
         kept[self.dropped()] = False
         lengths, pieces, before = np.diff(edges), [], 0
@@ -245,11 +283,14 @@ class Parts:
         """A copy of a part in which each frame is shown for its own time."""
         copy = f"timed-{file}"
         shown = np.rint(np.cumsum([0, *lengths[:-1]]) * TICKS).astype(int).tolist()
+        durations = np.rint(np.asarray(lengths, dtype=np.float64) * TICKS).astype(int).tolist()
         # Frames are stored in another order than shown, so the time to decode the first ones is before 0.
         when = "'st(0,round({0}*TB*%s));if(lt(ld(0),0),ld(0)*%s,%s)/%s/TB'" % (fps, TICKS / fps, _choose(shown), TICKS)
+        duration = f"'st(0,round(PTS*TB*{fps}));{_choose(durations)}'"
         if not run_ffmpeg(["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,nut",
                            "-i", str(self.folder / file), "-c", "copy", "-video_track_timescale", str(TICKS), "-bsf:v",
-                           f"setts=pts={when.format('PTS')}:dts={when.format('DTS')}", str(self.folder / copy)], copy=True):
+                           f"setts=pts={when.format('PTS')}:dts={when.format('DTS')}:duration={duration}:time_base=1/{TICKS}:prescale=1",
+                           str(self.folder / copy)], copy=True):
             raise RuntimeError(f"ffmpeg could not set the times in {file}")
         return copy
 

@@ -562,10 +562,10 @@ class Backup:
 
     def __init__(self, kind, name):
         self.id, self.kind, self.name = uuid.uuid4().hex, kind, name
-        self.state = "making" if kind == "make" else "checked"
+        self.state = "making" if kind == "make" else "checking"
         self.created, self.done, self.total, self.bytes, self.message = time.time(), 0, 0, 0, ""
         self.path = None
-        self.cancel, self.busy = threading.Event(), False
+        self.cancel, self.busy = threading.Event(), kind != "make"
 
     def info(self):
         return {"id": self.id, "kind": self.kind, "state": self.state, "name": self.name, "message": self.message,
@@ -613,6 +613,7 @@ def _display_name(name):
 class Desk:
     def __init__(self, ctx):
         self.ctx, self.temp = ctx, ctx.data / "backups-temp"
+        self.trash = ctx.data / "backups-recovery"
         self.items, self.lock, self.restoring = {}, threading.Lock(), threading.Lock()
 
     def start(self):
@@ -701,34 +702,49 @@ class Desk:
         self.publish(item)
 
     def stop(self, key):
-        item = self.find(key)
-        if item.busy:
-            raise HTTPException(409, "This backup is being restored. Wait for it to finish.")
-        if item.kind == "make" and item.state == "making":
-            item.cancel.set()
-            return
-        self.discard(item)
+        with self.lock:
+            item = self.items.get(key)
+            if item is None:
+                raise HTTPException(404, "This backup does not exist any more")
+            if item.busy:
+                raise HTTPException(409, "This backup is being restored. Wait for it to finish.")
+            if item.kind == "make" and item.state == "making":
+                item.cancel.set()
+                return
+            del self.items[item.id]
+        _remove(item)
 
     # checking and restoring
 
     async def receive(self, request: Request, upload: Path):
-        need = request.headers.get("content-length", "")
-        if need.isdigit() and int(need) > free_space(self.temp) - MARGIN:
-            raise HTTPException(507, "There is not enough free space to receive this file.")
-        size = 0
+        completed = False
         try:
+            need = request.headers.get("content-length", "")
+            if need.isdigit() and int(need) > free_space(self.temp) - MARGIN:
+                raise HTTPException(507, "There is not enough free space to receive this file.")
+            size = 0
+            checked = 0
             with upload.open("wb") as out:
                 async for chunk in request.stream():
                     size += len(chunk)
                     if size > MAX_TOTAL:
                         raise HTTPException(413, "The file is too big.")
+                    if size - checked >= (16 << 20):
+                        checked = size
+                        if free_space(self.temp) < MARGIN:
+                            raise HTTPException(507, "There is not enough free space to receive this file.")
                     await asyncio.to_thread(out.write, chunk)
+            completed = True
         except OSError as exc:
             raise HTTPException(507, "The disk is full. Free some space and try again.") from exc
+        finally:
+            if not completed:
+                upload.unlink(missing_ok=True)
 
     def stage(self, item: Backup, upload: Path) -> dict:
         """Checks the upload and unpacks it into a folder of its own. The data folders are not touched."""
         folder = item.path = self.temp / item.id
+        completed = False
         try:
             try:
                 with zipfile.ZipFile(upload) as archive:
@@ -741,23 +757,34 @@ class Desk:
                     _unpack(archive, files, folder)
             except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
                 raise BackupError("This file is not a Recast backup, or it is damaged.") from exc
-            item.state = "checked"
-            return inspect(self.ctx, folder, item)
+            result = inspect(self.ctx, folder, item)
+            with self.lock:
+                item.state = "checked"
+                item.busy = False
+                completed = True
+            return result
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)
             raise
         finally:
+            if not completed:
+                with self.lock:
+                    item.busy = False
             upload.unlink(missing_ok=True)
 
     def restore(self, item: Backup, body: Restore) -> dict:
-        if item.kind != "check" or item.state != "checked":
-            raise HTTPException(409, "This file is not ready to be restored. Choose it again.")
         with self.restoring:
-            item.busy = True
+            with self.lock:
+                if self.items.get(item.id) is not item:
+                    raise HTTPException(409, "This file is not ready to be restored. Choose it again.")
+                if item.kind != "check" or item.state != "checked" or item.busy:
+                    raise HTTPException(409, "This file is not ready to be restored. Choose it again.")
+                item.busy = True
             try:
                 return self._restore(item, body)
             finally:
-                item.busy = False
+                with self.lock:
+                    item.busy = False
                 self.discard(item)   # a checked file is used once
 
     def _restore(self, item: Backup, body: Restore) -> dict:
@@ -796,7 +823,8 @@ class Desk:
                 if action == "copy":
                     data = {**data, "name": _copy_name(data["name"], 200)}
                     write_json(folder / "set.json", data)
-                _swap(facesets.folder / key, folder, self.temp)
+                self.trash.mkdir(parents=True, exist_ok=True)
+                _swap(facesets.folder / key, folder, self.trash)
                 facesets.load(key)
             out["replaced" if action == "replace" else "added"].append(data["name"])
 
@@ -876,7 +904,10 @@ class Desk:
                 out["damaged"].append({"name": folder.name, "why": "the project cannot be read"})
                 continue
             name = info["name"] if isinstance(info.get("name"), str) else folder.name
-            with _lock(projects):
+            # Project saves hold `saving` through their atomic folder swap. Use
+            # the same lock order so a backup cannot be overwritten by a save
+            # that was already in flight.
+            with projects.saving, _lock(projects):
                 action = _decide(body.existing, (target_root / folder.name).exists())
                 if action == "skip":
                     out["skipped"].append(name)
@@ -887,14 +918,15 @@ class Desk:
                     if rename is None:
                         out["damaged"].append({"name": name, "why": "this version cannot make a copy of a project"})
                         continue
-                    key, name = uuid.uuid4().hex, _copy_name(name, 200)
+                    key, name = uuid.uuid4().hex, _copy_name(name, 120)
                     try:
                         rename(folder, key, name)
                     except Exception:
                         traceback.print_exc()
                         out["damaged"].append({"name": name, "why": "the copy could not be made"})
                         continue
-                _swap(target_root / key, folder, self.temp)
+                self.trash.mkdir(parents=True, exist_ok=True)
+                _swap(target_root / key, folder, self.trash)
             out["replaced" if action == "replace" else "added"].append(name)
         reload = getattr(projects, "reload", None)
         if reload is not None:

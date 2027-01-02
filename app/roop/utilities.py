@@ -1,4 +1,5 @@
 import mimetypes
+import math
 import os
 import platform
 import shutil
@@ -82,9 +83,11 @@ def disable_windows_eco_qos() -> None:
 # https://github.com/facefusion/facefusion/blob/master/facefusion
 def detect_fps(target_path: str) -> float:
     # Animated WebP: OpenCV returns 0 FPS — derive from PIL frame durations instead
-    if target_path and target_path.lower().endswith('.webp'):
+    suffix = target_path.lower() if target_path else ""
+    if suffix.endswith(('.webp', '.gif')):
         try:
-            with open_image(target_path, formats=("WEBP",)) as img:
+            fmt = "WEBP" if suffix.endswith('.webp') else "GIF"
+            with open_image(target_path, formats=(fmt,)) as img:
                 n = getattr(img, 'n_frames', 1)
                 if n > 1:
                     durations = []
@@ -93,7 +96,7 @@ def detect_fps(target_path: str) -> float:
                         img.load()  # the duration is only known after this
                         d = img.info.get('duration', None)
                         durations.append(d)
-                    print(f"[detect_fps] WebP '{os.path.basename(target_path)}': "
+                    print(f"[detect_fps] {fmt} '{os.path.basename(target_path)}': "
                           f"{n} frames, raw durations (ms) = {durations}")
                     # Treat None or 0 as 100 ms (browsers use ~100 ms as the
                     # effective minimum for animated WebP, similar to GIF).
@@ -103,12 +106,14 @@ def detect_fps(target_path: str) -> float:
                     print(f"[detect_fps] avg_ms={avg_ms:.1f}, fps={fps}")
                     return fps
         except Exception as exc:
-            print(f"[detect_fps] WebP duration read failed: {exc}")
+            print(f"[detect_fps] animation duration read failed: {exc}")
         return 10.0  # safe fallback: 100 ms per frame
     fps = 24.0
     cap = cv2.VideoCapture(target_path)
     if cap.isOpened():
-        fps = cap.get(cv2.CAP_PROP_FPS)
+        detected = cap.get(cv2.CAP_PROP_FPS)
+        if math.isfinite(detected) and detected > 0:
+            fps = detected
     cap.release()
     return fps
 
@@ -116,7 +121,11 @@ def detect_fps(target_path: str) -> float:
 def detect_dimensions(target_path: str):
     """Returns (width, height) for images and videos. Returns (0, 0) on failure."""
     if is_image(target_path):
-        img = cv2.imread(target_path)
+        import numpy as np
+        try:
+            img = cv2.imdecode(np.fromfile(target_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        except Exception:
+            img = None
         if img is not None:
             return img.shape[1], img.shape[0]
         return 0, 0
@@ -161,7 +170,7 @@ def replace_template(file_path: str, index: int = 0) -> str:
 
 
 def has_image_extension(image_path: str) -> bool:
-    return image_path.lower().endswith(("png", "jpg", "jpeg", "webp"))
+    return image_path.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"))
 
 
 def has_extension(filepath: str, extensions: List[str]) -> bool:

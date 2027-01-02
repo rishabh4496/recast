@@ -2,6 +2,7 @@
 and whether it is a copy or may be somebody else. Nothing here changes a set.
 """
 import asyncio
+import math
 from collections import Counter
 from itertools import combinations
 
@@ -81,10 +82,17 @@ def add_routes(ctx):
 
 # ── what one picture shows ────────────────────────────────────────────────────
 
-def measure(frame, face):
-    """Sharpness, light, size, angles and embedding of the main face in a picture. None when the box is unusable."""
+def measure(frame, face, identity=True):
+    """Sharpness, light, size, angles and embedding of the main face in a picture. None when the box is unusable,
+    or when `identity` is asked for and the face has no usable embedding.
+    """
     h, w = frame.shape[:2]
-    x1, y1, x2, y2 = (float(v) for v in face.bbox[:4])
+    try:
+        x1, y1, x2, y2 = (float(v) for v in face.bbox[:4])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        return None
     side = max(x2 - x1, y2 - y1, 1.0)
     cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
     a, b = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
@@ -103,12 +111,23 @@ def measure(frame, face):
         except (TypeError, ValueError, IndexError):
             # A usable face box still gives us a crop when its landmarks are absent or malformed.
             pass
-    vector = getattr(face, "normed_embedding", None)
-    vector = np.array(face.embedding if vector is None else vector, np.float32).ravel()
+    vector = None
+    if identity:
+        vector = getattr(face, "normed_embedding", None)
+        raw_vector = getattr(face, "embedding", None) if vector is None else vector
+        if raw_vector is None:
+            return None
+        vector = np.array(raw_vector, np.float32).ravel()
+        if vector.size == 0 or not np.isfinite(vector).all():
+            return None
+        norm = float(np.linalg.norm(vector))
+        if not math.isfinite(norm) or norm < 1e-6:
+            return None
+        vector = vector / norm
     return {
         "sharp": _sharp(gray), "light": min(parts["dark"], parts["burnt"], 0.5 + parts["uneven"] / 2), "light_parts": parts,
         "size": min(1.0, side / SIDE), "yaw": yaw, "pitch": pitch, "roll": roll,
-        "vector": vector / max(float(np.linalg.norm(vector)), 1e-6), "hash": _hash(frame),
+        "vector": vector, "hash": _hash(frame),
     }
 
 
@@ -272,12 +291,14 @@ def _row(picture, m, like, copy_of, several):
         marks.append(("ok", "Looks a bit different", None))
     if copy_of is not None:
         marks.append(("poor", "Same as another picture", "duplicate"))
-    grade = "poor" if any(level == "poor" for level, _, _ in marks) else "ok" if marks else "good"
+    poor_reasons = [reason for level, _, reason in marks if level == "poor"]
+    reason = next((r for r in poor_reasons if r not in KEEPABLE), poor_reasons[0] if poor_reasons else None)
+    grade = "poor" if poor_reasons else "ok" if marks else "good"
     return {"id": picture, "grade": grade, "sharpness": round(m["sharp"], 2), "light": round(m["light"], 2),
             "size": round(m["size"], 2), "yaw": round(m["yaw"], 1) + 0.0, "pitch": round(m["pitch"], 1) + 0.0, "roll": round(m["roll"], 1) + 0.0,
             "view": view_of(m["yaw"], m["pitch"]), "likeness": round(like, 2), "duplicate_of": copy_of,
             "notes": [note for _, note, _ in marks],
-            "reason": next((reason for level, _, reason in marks if level == "poor"), None), "quality": _quality(m)}
+            "reason": reason, "quality": _quality(m)}
 
 
 def _keep_one_per_view(rows):

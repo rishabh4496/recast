@@ -85,6 +85,12 @@ def splice_result(old, replacements, output, codec="", quality=14, keep_audio=Tr
     from roop.splice_plan import build_plan
 
     old, output = Path(old), Path(output)
+    try:
+        same_target = output.exists() and old.exists() and os.path.samefile(old, output)
+    except OSError:
+        same_target = old.resolve() == output.resolve()
+    if same_target:
+        raise RuntimeError("Output path must be different from the source video")
     kx = key_index(old)
     if kx is not None and kx.count:
         probe = _details(old)
@@ -122,12 +128,23 @@ def splice_result(old, replacements, output, codec="", quality=14, keep_audio=Tr
             if valid:
                 preferred = codec or ("hevc_nvenc" if probe.get("codec_name") == "hevc" else "h264_nvenc")
                 settings = encoder_settings(old, output, preferred, quality=quality)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{output.stem}.", suffix=output.suffix, dir=output.parent)
+                os.close(fd)
+                tmp_output = Path(tmp_name)
                 try:
-                    merge(old, plan, parts, output, kx, settings, keep_audio=keep_audio, quality=quality,
+                    merge(old, plan, parts, tmp_output, kx, settings, keep_audio=keep_audio, quality=quality,
                           work_dir=output.parent)
+                    os.replace(tmp_output, output)
+                    report = Path(str(tmp_output) + ".splice.json")
+                    if report.is_file():
+                        os.replace(report, str(output) + ".splice.json")
                     return
                 except (OSError, RuntimeError, ValueError):
-                    output.unlink(missing_ok=True)
+                    pass
+                finally:
+                    tmp_output.unlink(missing_ok=True)
+                    Path(str(tmp_output) + ".splice.json").unlink(missing_ok=True)
     return _legacy_splice_result(old, replacements, output, codec=codec, quality=quality, keep_audio=keep_audio)
 
 
@@ -177,6 +194,7 @@ def _legacy_splice_result(old, replacements, output, codec="", quality=14, frame
         normalized.append((first, end, video, positions))
     ranges = normalized
 
+    output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, ignore_cleanup_errors=True) as folder:
         parts = Parts(folder, "joined", lambda path: Writer(path, size, fps, codec, quality, colours))
         reader, other, waiting, active, position = Reader(old, size), None, list(ranges), None, 0

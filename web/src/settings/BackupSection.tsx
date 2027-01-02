@@ -92,20 +92,24 @@ export function BackupSection() {
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const downloaded = useRef<string | null>(null);
+  const mounted = useRef(true);
+  const restoreBusy = useRef(false);
 
   const loadSummary = useCallback(async () => {
     try {
-      setSummary(await api.backupSummary());
+      const next = await api.backupSummary();
+      if (!mounted.current) return;
+      setSummary(next);
       setSummaryError(null);
     } catch (error) {
-      setSummaryError(errorText(error));
+      if (mounted.current) setSummaryError(errorText(error));
     }
   }, []);
 
   useEffect(() => {
+    mounted.current = true;
     void loadSummary();
-    let alive = true;
-    api.currentBackup().then((current) => { if (alive && current) setJob(current); }, () => undefined);
+    api.currentBackup().then((current) => { if (mounted.current && current) setJob(current); }, () => undefined);
     const stop = listen((event) => {
       const backup = backupFromEvent(event);
       if (backup === undefined) return;
@@ -120,7 +124,7 @@ export function BackupSection() {
         void loadSummary();
       }
     }, () => undefined);
-    return () => { alive = false; stop(); };
+    return () => { mounted.current = false; stop(); };
   }, [loadSummary, toast]);
 
   const making = job?.kind === "make" && job.state === "making";
@@ -148,6 +152,7 @@ export function BackupSection() {
 
   // What the file holds appears below the buttons: bring it into view once.
   const checkBox = useRef<HTMLDivElement>(null);
+  const checkingRef = useRef(false);
   // Braces: newer browsers return a promise here, which React would take for the clean-up and crash on.
   useEffect(() => { checkBox.current?.scrollIntoView({ block: "start" }); }, [check?.id]);
 
@@ -156,22 +161,30 @@ export function BackupSection() {
   };
 
   const openFile = async (file: File) => {
-    if (check) await forgetCheck(check.id);
-    setCheck(null);
-    setResult(null);
-    setChecking(true);
-    setCheckError(null);
+    // One file is checked at a time: a ref guard closes the window before React commits `checking`.
+    if (checkingRef.current) return;
+    checkingRef.current = true;
     try {
+      setChecking(true);
+      setCheckError(null);
+      if (check) await forgetCheck(check.id);
+      setCheck(null);
+      setResult(null);
       const answer = await api.checkBackup(file);
+      if (!mounted.current) {
+        void forgetCheck(answer.id);
+        return;
+      }
       const { picked, chosen: all } = defaults(answer);
       setCheck(answer);
       setRestoreParts(picked);
       setChosen(all);
       setExisting("keep");
     } catch (error) {
-      setCheckError(errorText(error));
+      if (mounted.current) setCheckError(errorText(error));
     } finally {
-      setChecking(false);
+      checkingRef.current = false;
+      if (mounted.current) setChecking(false);
     }
   };
 
@@ -199,23 +212,55 @@ export function BackupSection() {
   };
 
   const bringBack = async () => {
-    if (!check) return;
+    if (!check || restoreBusy.current) return;
+    restoreBusy.current = true;
     const wanted = PARTS.map((part) => part.id).filter((id) => restoreParts[id]);
-    const only = [...chosen].filter((key) => !key.startsWith("settings:")).map((key) => key.slice(key.indexOf(":") + 1));
+    const wantedSet = new Set<BackupPart>(wanted);
+    const only = [...chosen]
+      .filter((key) => {
+        const sep = key.indexOf(":");
+        if (sep < 0) return false;
+        const part = key.slice(0, sep) as BackupPart;
+        return part !== "settings" && wantedSet.has(part);
+      })
+      .map((key) => key.slice(key.indexOf(":") + 1));
     setRestoring(true);
+    let answer: BackupResult;
     try {
-      const answer = await api.restoreBackup(check.id, { parts: wanted, existing, only });
+      answer = await api.restoreBackup(check.id, { parts: wanted, existing, only });
+    } catch (error) {
+      restoreBusy.current = false;
+      if (mounted.current) setRestoring(false);
+      toast(errorText(error), "error");
+      return;
+    }
+    if (mounted.current) {
       setResult(answer);
       setCheck(null);
-      await useStore.getState().loadFacesets();
-      const [presets, settings] = await Promise.all([api.presets(), api.settings()]);
-      useStore.setState({ presets, settings });
-      void loadSummary();
-    } catch (error) {
-      toast(errorText(error), "error");
-    } finally {
-      setRestoring(false);
     }
+    // The restore already succeeded: refresh store slices best-effort so a refresh error never disguises success.
+    const previousOutputDir = useStore.getState().settings?.output_dir;
+    const refreshTasks: Promise<unknown>[] = [
+      useStore.getState().loadFacesets(),
+      api.presets().then((presets) => useStore.setState({ presets })),
+      api.settings().then(async (settings) => {
+        useStore.setState({ settings });
+        if (wantedSet.has("settings") && settings.output_dir !== previousOutputDir) {
+          const results = await api.results();
+          useStore.setState({ results, viewing: null });
+        }
+      }),
+    ];
+    if (wantedSet.has("projects")) {
+      refreshTasks.push(api.projects().then((projects) => useStore.setState({ projects })));
+    }
+    const settled = await Promise.allSettled(refreshTasks);
+    if (settled.some((item) => item.status === "rejected")) {
+      toast("Restore finished, but some lists could not refresh. Reload the page if needed.", "info");
+    }
+    void loadSummary();
+    restoreBusy.current = false;
+    if (mounted.current) setRestoring(false);
   };
 
   const anyToBringBack = check ? PARTS.some((part) => restoreParts[part.id] && rowsOf(check, part.id).some((row) => chosen.has(row.key))) : false;
@@ -246,7 +291,12 @@ export function BackupSection() {
             );
           })}
         </fieldset>
-        {summaryError && <p className="set-error" role="alert"><span aria-hidden>⚠️</span> <span>{summaryError}</span></p>}
+        {summaryError && (
+          <p className="set-error" role="alert">
+            <span aria-hidden>⚠️</span> <span>{summaryError}</span>
+            <Button look="ghost" emoji="🔄" onClick={() => void loadSummary()}>Try again</Button>
+          </p>
+        )}
         {summary && <p className="set-hint">Free space here: {formatBytes(summary.free)}.</p>}
 
         {making && job ? (
@@ -292,7 +342,7 @@ export function BackupSection() {
             }} />
         </div>
         <div className="bk-drop" data-over={dragging || undefined} onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
-          onDragLeave={() => setDragging(false)} onDrop={onDrop}>
+          onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={onDrop}>
           <span aria-hidden>📥</span> Or drop a .recast file here
         </div>
 

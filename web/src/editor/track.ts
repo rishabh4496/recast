@@ -23,9 +23,15 @@ export type TrackLayout = {
 export type RulerTick = { key: string; x: number; major: boolean; label: string | null };
 
 export function formatClock(sec: number, subsec = false): string {
-  const s = Math.max(0, sec), mins = Math.floor(s / 60), rem = s % 60, whole = Math.floor(rem);
-  if (!subsec) return `${mins}:${String(whole).padStart(2, "0")}`;
-  return `${mins}:${String(whole).padStart(2, "0")}.${Math.floor((rem - whole) * 10 + 1e-6)}`;
+  const s = Number.isFinite(sec) ? Math.max(0, sec) : 0;
+  if (!subsec) {
+    const mins = Math.floor(s / 60), whole = Math.floor(s % 60);
+    return `${mins}:${String(whole).padStart(2, "0")}`;
+  }
+  const tenths = Math.floor(s * 10 + 1e-6);
+  const totalWhole = Math.floor(tenths / 10);
+  const mins = Math.floor(totalWhole / 60), whole = totalWhole % 60, frac = tenths % 10;
+  return `${mins}:${String(whole).padStart(2, "0")}.${frac}`;
 }
 
 function fitScaleFor(clips: Clip[], targets: Targets, viewportWidth: number): { fit: number; maxFps: number; photoOnly: boolean } {
@@ -102,7 +108,8 @@ export function buildTicks(layout: TrackLayout, visStart: number, visEnd: number
     if (t > layout.totalSec + 1e-6) break;
     const x = timeToX(layout, t);
     if (x < visStart - 60 || x > visEnd + 60) continue;
-    const label = x - lastLabel >= 60 ? formatClock(t, subsec) : null;
+    const rightEdge = layout.totalWidth > 96 && x > layout.totalWidth - 52;
+    const label = x - lastLabel >= (rightEdge ? 102 : 60) ? formatClock(t, subsec) : null;
     if (label) lastLabel = x;
     ticks.push({ key: `M${t.toFixed(3)}`, x, major: true, label });
   }

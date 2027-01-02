@@ -177,9 +177,41 @@ class ConverterRecipesTest(unittest.TestCase):
         self.assertEqual(audio_bps, 128_000)
         self.assertEqual(video_bps, int((1024 * 1024 * 8 / 10) * 0.985 - 128_000))
         args = build_encoder_args(select_encoder("everywhere", {"nvenc_hevc": False, "x265": True}),
-                                  {"width": 320, "height": 240, "fps": 30, "has_audio": True,
+                                  {"width": 320, "height": 240, "fps": 30, "has_audio": True, "audio_count": 2,
                                    "is_hdr": False}, 23, video_bps=video_bps, audio_bps=audio_bps)
-        self.assertEqual(args[args.index("-b:a") + 1], "128000")
+        self.assertEqual(args[args.index("-b:a") + 1], "64000")
+
+    def test_conversion_keeps_all_audio_tracks_and_channel_layouts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, output = root / "multi-audio.mkv", root / "converted.mp4"
+            _run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                 "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=12:duration=3",
+                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+                 "-f", "lavfi", "-i", "anullsrc=channel_layout=5.1:sample_rate=48000:duration=3",
+                 "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+                 "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-pix_fmt", "yuv420p",
+                 "-c:a:0", "aac", "-ac:a:0", "2", "-b:a:0", "96k",
+                 "-c:a:1", "pcm_s16le", "-ac:a:1", "6", "-t", "3", str(source))
+
+            info = probe_video(source)
+            self.assertEqual(info["audio_count"], 2)
+            spec = select_encoder("older", {"nvenc_h264": False, "x264": True})
+            args = build_encoder_args(spec, info, 24, preset="older")
+            self.assertEqual(args[args.index("-b:a:1") + 1], "384000")
+            self.assertNotIn("-b:a:0", args)
+            _run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), *args, str(output))
+
+            found = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries",
+                 "stream=codec_type,codec_name,channels:stream_tags=language", "-of", "json", str(output)],
+                check=True, capture_output=True, text=True, timeout=20)
+            streams = json.loads(found.stdout)["streams"]
+            audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
+            self.assertEqual([stream["codec_name"] for stream in audio], ["aac", "aac"])
+            self.assertEqual([stream["channels"] for stream in audio], [2, 6])
+            self.assertEqual([stream.get("tags", {}).get("language") for stream in audio], ["eng", "jpn"])
 
     def test_score_result_limits_result_duration_and_uses_shortest_vmaf(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -229,6 +261,27 @@ class ConverterRecipesTest(unittest.TestCase):
         smoothing = "hqdn3d=1.2:1.2:3:3,gradfun=1.2:8"
         self.assertNotIn(smoothing, graphs[False])
         self.assertIn("[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2," + smoothing, graphs[True])
+
+    def test_a_sample_that_fails_beside_others_runs_again_alone_on_the_same_encoder(self):
+        converter = Converter.__new__(Converter)
+        converter.lock = threading.RLock()
+        converter.publish = lambda job: None
+        spec = select_encoder("everywhere", self.caps)
+        job = ConvertJob(ConvertRequest(source_kind="result", source_id="clip.mp4"), Path("clip.mp4"), "clip", None, 1)
+        refused, calls = set(), []
+
+        def score(current_job, sample, info, current, q, folder, index, video_bps=None, fall_back=True):
+            calls.append((index, fall_back))
+            if index == 1 and index not in refused:     # no free NVENC session for this one
+                refused.add(index)
+                raise RuntimeError("OpenEncodeSessionEx failed: out of memory")
+            return 99.0, current
+
+        converter._score = score
+        q, vmaf, used = converter._tune(job, self.info, spec, Path("unused"), samples=["a", "b", "c"])
+        self.assertEqual((used.key, vmaf), (spec.key, 99.0))
+        self.assertIn((1, True), calls)
+        self.assertTrue(all(not fall_back for index, fall_back in calls if index != 1))
 
     @unittest.skipUnless(os.name == "nt", "Windows temp path behavior")
     def test_deep_windows_data_uses_short_temp_and_close_removes_it(self):

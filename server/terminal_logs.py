@@ -16,10 +16,11 @@ _ESCAPES = re.compile(
     r"|(?:\x1b[PX\]^_]|\x90|\x98|[\x9d-\x9f]).*?(?:\x07|\x1b\\|\x9c|$)"
     r"|\x1b[ -/]*[0-~]|[\x1b\x80-\x9f]"
 )
+_CTRL = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1a\x1c-\x1f\x7f]")
 
 
 def strip_esc(text):
-    return _ESCAPES.sub("", text)
+    return _CTRL.sub("", _ESCAPES.sub("", text))
 
 
 # Also handle repr(headers), JSON, the phone QR fragment, and old logs written
@@ -38,6 +39,7 @@ _CREDENTIAL = re.compile(
     | (?:github_pat_|gh[pousr]_)[a-z0-9_-]+
     | (?<![a-z0-9_-]) (?: [a-z0-9_-]{43} | [a-f0-9]{40} ) (?![a-z0-9_-])
     | (?-i:\b[A-HJKMNP-Z2-9]{4}[ ]?[A-HJKMNP-Z2-9]{4}\b)
+    | -----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----[\s\S]*?(?:-----END\s+[A-Z0-9 ]*PRIVATE\s+KEY-----|$)
     """
 )
 
@@ -57,7 +59,7 @@ class History:
         self._chars = self._cursor = 0
 
     def append(self, text, error=False):
-        text = redact(text)[:MAX_LINE]
+        text = redact(text).replace("\r", " ")[:MAX_LINE]
         with self._lock:
             self._cursor += 1
             self._lines.append({"t": time.time(), "stream": "err" if error else "out", "text": text})
@@ -94,6 +96,8 @@ def file_list(data):
 
 
 def tail_lines(data, name, count):
+    if count <= 0:
+        return []
     with log_file(data, name).open("rb") as file:
         offset = max(0, file.seek(0, os.SEEK_END) - TAIL_BYTES)
         file.seek(offset)
@@ -103,5 +107,5 @@ def tail_lines(data, name, count):
     # A CR inside a header is part of that line. Splitting before redaction
     # would expose its unlabelled continuation, particularly with tail=1.
     lines = raw.removesuffix(b"\n").split(b"\n") if raw else []
-    return [redact(line.rstrip(b"\r").decode("utf-8-sig", "replace"))[:MAX_LINE]
+    return [redact(line.rstrip(b"\r").decode("utf-8-sig", "replace")).replace("\r", " ")[:MAX_LINE]
             for line in lines[-count:]]

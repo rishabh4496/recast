@@ -32,6 +32,9 @@ internal static partial class BootstrapperTests
         Assert(Preflight.SavedModelPath(data, app) == data, "old models.path ignored");
         File.WriteAllText(current, legacy + "\r\n");
         Assert(Preflight.SavedModelPath(data, app) == legacy, "current preference should win");
+        Assert(Program.ResolveUnattendedModelPath(null, data, app) == legacy, "unattended setup ignored the saved model folder");
+        Assert(Program.ResolveUnattendedModelPath(root + "\\requested", data, app) == root + "\\requested",
+            "explicit unattended model folder was ignored");
         InstallOptions options = Preflight.Folders("1", app + "\\", root + "\\", legacy + "\\");
         Assert(options.AppDir == app && options.ModelsDir == legacy && options.TempRoot == root, "trailing slashes remain");
         Assert(Preflight.Overlap(options) == null, "legacy models blocked by options screen");

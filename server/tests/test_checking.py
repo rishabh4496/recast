@@ -93,6 +93,35 @@ class CheckerTest(unittest.TestCase):
         shades[30] = NEW - 33
         self.assertEqual(self.check([paint([(40, shade)]) for shade in shades], None), [("flicker", 30, 31)])
 
+    def test_a_short_decode_is_an_error_instead_of_a_complete_scan(self):
+        import sys
+        import types
+        from unittest.mock import patch
+
+        frame = np.zeros((48, 64, 3), np.uint8)
+
+        class ShortVideo:
+            def __init__(self, path):
+                self.grabs = 0
+
+            def grab(self):
+                self.grabs += 1
+                return self.grabs == 1
+
+            def retrieve(self):
+                return True, frame
+
+            def release(self):
+                pass
+
+        colour = types.ModuleType("roop.colour")
+        colour.Video = ShortVideo
+        checker = Checker(detect, SimpleNamespace(path=Path("missing-tail.avi"), frames=3, fps=25), None, 0, [], True,
+                          threading.Event(), lambda *_: None)
+        with patch.dict(sys.modules, {"roop.colour": colour}):
+            with self.assertRaisesRegex(RuntimeError, "read completely"):
+                list(checker.frames())
+
     def test_stop(self):
         stop = threading.Event()
         stop.set()

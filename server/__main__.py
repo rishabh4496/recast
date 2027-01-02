@@ -1,7 +1,11 @@
 import argparse
+import os
 import socket
 import sys
+import threading
 import traceback
+
+from .desktop_shutdown import take_stdin, watch_shutdown_pipe
 
 FIRST_PORT = 8600
 
@@ -29,6 +33,9 @@ def serve(sock):
     data = data_folder()
     terminal = Terminal(data, VERSION)
     terminal.start()    # before the slow part, so that there is something to see from the first moment
+    shutdown_requested = threading.Event()
+    if os.environ.get("RECAST_DESKTOP_SHUTDOWN_PIPE") == "1":
+        watch_shutdown_pipe(take_stdin(), shutdown_requested)
     problem = "Recast could not start"
     launcher = None
     try:
@@ -45,7 +52,7 @@ def serve(sock):
                     terminal.ready("http://127.0.0.1:%d" % sockets[0].getsockname()[1])
 
             async def on_tick(self, counter):
-                return launcher.restarting or await super().on_tick(counter)
+                return shutdown_requested.is_set() or launcher.restarting or await super().on_tick(counter)
 
             async def shutdown(self, sockets=None):
                 # Uvicorn waits for streaming responses BEFORE lifespan shutdown.

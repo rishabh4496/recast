@@ -330,6 +330,21 @@ class OvernightTest(NightCase):
         time.sleep(0.3)
         self.act.assert_not_called()
 
+    def test_cancelling_one_queued_job_prevents_auto_sleep_after_the_others_finish(self):
+        self.engine.release.clear()
+        self.night_put(after="sleep")
+        first = self.job(self.clip())
+        self.assertTrue(self.engine.entered.wait(3))
+        second = self.job(self.photo())
+        response = self.client.post(f"/api/jobs/{second['id']}/cancel")
+        self.assertEqual(response.json()["state"], "cancelled")
+        self.engine.release.set()
+        self.assertEqual(self.job_in(first["id"])["state"], "done")
+        time.sleep(0.4)
+        self.act.assert_not_called()
+        self.assertIsNone(self.night_info()["countdown"])
+        self.assertEqual(self.night_info()["after"], "sleep")
+
     def test_a_failed_job_counts_as_finished(self):
         self.engine.fail_next = True
         self.night_put(after="sleep")
@@ -351,6 +366,13 @@ class OvernightTest(NightCase):
             self.act.assert_called_once_with("sleep")
         finally:
             editor.jobs.pop("edit", None)
+
+    def test_same_time_stop_and_start_leave_the_queue_running(self):
+        at = time.time() + 0.3
+        response = self.night_put(stop_at=at, start_at=at)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.when(lambda: self.night_info()["stop_at"] is None and self.night_info()["start_at"] is None)
+        self.assertFalse(self.client.get("/api/queue").json()["paused"])
 
     def test_a_stop_time_waits_for_the_running_clip_and_then_sleeps(self):
         self.engine.release.clear()

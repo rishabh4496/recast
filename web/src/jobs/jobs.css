@@ -43,7 +43,7 @@
 .job-stale { padding: 8px 10px; border-left: 2px solid var(--hot); border-radius: var(--radius-s); background: color-mix(in srgb, var(--hot) 12%, var(--raise)); color: var(--ink-2); font-size: 12px; line-height: 1.4; }
 .job-stale.is-offline { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, var(--raise)); }
 .job-running-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 8px; }
-.job-running-top h3 { white-space: nowrap; }
+.job-running-top h3 { min-width: 0; overflow-wrap: anywhere; }
 .job-percent { font: 600 26px/1 var(--font-display); font-variant-numeric: tabular-nums; }
 .job-bar { height: 10px; border-radius: 10px; background: var(--raise-2); overflow: hidden; }
 .job-bar-fill {

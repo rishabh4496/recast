@@ -69,7 +69,7 @@ class CaptureAnglesTest(ApiCase):
         def identities(faces, known):
             return ["selected", "stranger"] if len(faces) == 2 else ["selected"]
 
-        def quality(picture, face):
+        def quality(picture, face, **_):
             marker = int(picture[0, 0, 0])
             if face is stranger:
                 return {"yaw": 99, "pitch": 0, "sharp": 1.0, "light": 1.0, "size": 1.0}
@@ -287,7 +287,7 @@ class CaptureAnglesTest(ApiCase):
         selected = target.faces[face["id"]][0]
         target.frames_at = lambda indices: iter([(indices[0], np.full((80, 120, 3), 1, np.uint8))])
 
-        def quality(picture, _face):
+        def quality(picture, _face, **_):
             yaw = 40.0 if int(picture[0, 0, 0]) == 1 else 0.0
             return {"yaw": yaw, "pitch": 0.0, "sharp": 0.9, "light": 0.9, "size": 0.9}
 
@@ -349,7 +349,7 @@ class CaptureAnglesTest(ApiCase):
         )
         angles = {1: (40.0, 0.4), 2: (50.0, 0.9), 3: (0.0, 0.5), 4: (-45.0, 0.8), 90: (0.0, 0.5)}
 
-        def quality(picture, _face):
+        def quality(picture, _face, **_):
             yaw, score = angles[int(picture[0, 0, 0])]
             return {"yaw": yaw, "pitch": 0.0, "sharp": score, "light": 1.0, "size": 1.0}
 

@@ -88,7 +88,7 @@ type Actions = {
   saveProject(name?: string): Promise<void>;
   saveProjectAs(name: string): Promise<boolean>;
   openProject(id: string): Promise<void>;
-  renameProject(name: string): Promise<void>;
+  renameProject(name: string): Promise<boolean>;
   deleteProject(id: string): Promise<void>;
   newProject(): Promise<void>;
   toast(text: string, kind?: Toast["kind"]): void;
@@ -174,7 +174,7 @@ type Actions = {
   setPaused(paused: boolean, now?: boolean): Promise<void>; // `now`: do not wait for the running job
   changeNight(patch: Parameters<typeof api.changeNight>[0]): Promise<void>;
   stayAwake(): Promise<void>;
-  findProblems(name: string): Promise<void>;
+  findProblems(name: string): Promise<boolean>; // true when the check started and its scan is stored
   stopProblems(name: string): Promise<void>;
   /** True when the job is in the queue. */
   redoProblems(name: string, ranges: [number, number][], options: SwapOptions): Promise<boolean>;
@@ -466,9 +466,13 @@ let previewRequest: AbortController | null = null;
 let catalogueTicket = 0;
 let projectBaseline: ProjectMark | null = null;
 let projectBaselineSticky = false;
+let projectGeneration = 0;
+let projectOpenSeq = 0;
 let sessionTimer = 0;
 let sessionMute = false;
 let sessionPending = false;
+let sessionInFlight = false;
+let sessionQueued = false;
 let sessionObserved: SessionMark | null = null;
 let sessionRetryState: ReturnType<typeof sessionState> | null = null;
 let sessionRevision = 0;
@@ -479,6 +483,7 @@ let sessionApplied = false;
 let initGeneration = 0;
 let updateCheckInFlight: { promise: Promise<UpdateStatus | null>; notifyError: boolean } | null = null;
 let updateReadInFlight: { promise: Promise<UpdateStatus | null>; notifyError: boolean } | null = null;
+let updateStatusSeq = 0;
 
 const installedKey = (data: ModelsState) =>
   data.models.map((model) => `${model.kind}/${model.id}:${model.installed ? 1 : 0}`).sort().join(",");
@@ -491,6 +496,7 @@ const catalogueDiffers = (catalogue: Catalogue | null, data: ModelsState) =>
 
 export const useStore = create<State & Actions>()((set, get) => {
   let findFacesActive = 0;
+  const findFacesSeq = new Map<string, number>();
   const fail = (error: unknown) => {
     if (error instanceof DOMException && error.name === "AbortError") return;
     get().toast(error instanceof Error ? error.message : String(error), "error");
@@ -646,14 +652,15 @@ export const useStore = create<State & Actions>()((set, get) => {
     notifyJobProgress();
     if (before === job.state) return;
     if (job.state === "done") {
-      const { prefs, page } = get();
       const more = get().queue.order.length > 0 && !get().queue.paused;
       const text = job.message === "Finished" ? `${job.targets.length === 1 ? job.targets[0] : "Your swap"} is ready 🎉` : job.message;
       get().toast(text, "success");
-      if (!more) announce(text, prefs);
-      api.results().then((results) => set({
-        results, ...(prefs.showResults && page === "studio" && !more ? { viewing: job.results[0] ?? null } : {}),
-      })).catch(fail);
+      if (!more) announce(text, get().prefs);
+      api.results().then((results) => {
+        const current = get();
+        const show = current.prefs.showResults && current.page === "studio" && !more && Boolean(job.results[0]);
+        set({ results, ...(show ? { viewing: job.results[0] } : {}) });
+      }).catch(fail);
     } else if (job.state === "error") get().toast(job.message, "error");
     if (["done", "error", "cancelled"].includes(job.state)) touch();
   };
@@ -678,6 +685,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       paintPast: {}, paintFuture: {}, paintMode: false, paintFaces: null, paintPerson: null,
       projectId: page.projectId, projectName: page.projectName, projectDirty: dirty, viewing: null,
     });
+    projectGeneration += 1;
     projectBaseline = projectMark(get());
     projectBaselineSticky = dirty;
     sessionObserved = sessionMark(get());
@@ -687,17 +695,34 @@ export const useStore = create<State & Actions>()((set, get) => {
   };
   const sendSession = (urgent = false) => {
     clearTimeout(sessionTimer);
+    if (!urgent && sessionInFlight) {
+      sessionQueued = true;
+      sessionPending = true;
+      return;
+    }
     sessionPending = false;
+    sessionQueued = false;
     try {
       const state = sessionRetryState ?? sessionState(get()), revision = sessionRevision;
       sessionRetryState = state;
+      if (!urgent) sessionInFlight = true;
       api.saveSession(state, urgent).then(() => {
         if (sessionRetryState === state) sessionRetryState = null;
         if (revision === sessionRevision) sessionPending = false;
       }).catch(() => {
         if (revision === sessionRevision) sessionPending = true;
+      }).finally(() => {
+        if (!urgent) {
+          sessionInFlight = false;
+          if (sessionQueued && !document.hidden) {
+            sessionQueued = false;
+            sendSession();
+          }
+        }
       });
-    } catch { /* an unavailable browser value can wait for the next change */ }
+    } catch {
+      if (!urgent) sessionInFlight = false;
+    }
   };
   const scheduleSession = () => {
     if (onPhone() || document.hidden) return;
@@ -726,8 +751,8 @@ export const useStore = create<State & Actions>()((set, get) => {
           sessionMute = false;
           sessionObserved = sessionMark(get());
       }
-      if (document.hidden) return;
       sessionPending = true;
+      if (document.hidden) return;
       clearTimeout(sessionTimer);
       sessionTimer = window.setTimeout(() => { if (!document.hidden) sendSession(); }, 800);
     };
@@ -764,14 +789,17 @@ export const useStore = create<State & Actions>()((set, get) => {
     }
     try {
       const captured = projectMark(current);
+      const gen = projectGeneration;
       const state: ProjectPage = { ...projectPage(current), projectId: asNew ? null : current.projectId, projectName };
       const saved = !asNew && current.projectId
         ? await api.saveProject(current.projectId, state, projectName)
         : await api.createProject(projectName, state);
-      projectBaseline = captured;
-      projectBaselineSticky = false;
-      const dirty = !sameProjectMark(projectMark(get()), captured);
-      set({ projectId: saved.id, projectName: saved.name, projectDirty: dirty });
+      if (gen === projectGeneration) {
+        projectBaseline = captured;
+        projectBaselineSticky = false;
+        const dirty = !sameProjectMark(projectMark(get()), captured);
+        set({ projectId: saved.id, projectName: saved.name, projectDirty: dirty });
+      }
       set({ projects: await api.projects() });
       get().toast("Project saved \u{1F4BE}", "success");
       return true;
@@ -796,23 +824,38 @@ export const useStore = create<State & Actions>()((set, get) => {
 
     init() {
       const generation = ++initGeneration, desktop = !onPhone();
-      const load = async () => {
+      let retryTimer: number | undefined, asked = 0;
+      const load = async (mine: number) => {
         const takeSession = desktop && !sessionApplied;
-        const session = takeSession ? (sessionRequest ??= api.session().catch(() => ({ state: null }))) : Promise.resolve({ state: null });
+        const session = takeSession
+          ? (sessionRequest ??= api.session().catch((error) => {
+            if (error instanceof ApiError && error.status === 404) return { state: null };
+            sessionRequest = null;
+            throw error;
+          }))
+          : Promise.resolve({ state: null });
         const [catalogue, sources, targets, results, presets, settings, projects, savedSession] = await Promise.all([
           api.options(), api.sources(), api.targets(), api.results(), api.presets(), api.settings(),
           desktop ? api.projects().catch(() => []) : Promise.resolve([]), session,
         ]);
-        if (generation !== initGeneration) return;
-        const { targetId } = get();
+        if (mine !== asked || generation !== initGeneration) return;
+        const { targetId, facesets } = get();
         const before = saved("optionsVersion", 1);  // read before savedOptions() moves it on
         const trims = Object.fromEntries(targets.map((t) => [t.id, get().trims[t.id] ?? ([0, t.frames] as Trim)]));
+        const nextTargetId = targets.some((t) => t.id === targetId) ? targetId : (targets[0]?.id ?? null);
+        const targetLost = targetId !== null && nextTargetId !== targetId;
         set({
-          catalogue, targets, results, trims, presets, settings, facesets: null, projects,
+          catalogue, targets, results, trims, presets, settings, facesets, projects,
           shared: get().shared ?? { options: { ...catalogue.defaults, ...pick(savedOptions(), catalogue.defaults) }, sourceId: null },
-          targetId: targets.some((t) => t.id === targetId) ? targetId : (targets[0]?.id ?? null),
+          targetId: nextTargetId,
+          ...(targetLost ? { paintFaces: null, paintPerson: null } : {}),
         });
         checkSources(sources);
+        if (facesets !== null) void get().loadFacesets();
+        if (targetLost) {
+          dropPreview();
+          showSetup(nextTargetId);
+        }
         if (takeSession) {
           sessionApplied = true;
           const restored = sessionPage(savedSession.state, sources, targets, catalogue.defaults);
@@ -841,6 +884,17 @@ export const useStore = create<State & Actions>()((set, get) => {
         }
         if (desktop) watchSession();
         touch();
+      };
+      // One failed request must not leave the studio empty until the page is reloaded: the whole answer is asked again.
+      // A new "hello" starts over, and a studio that was torn down asks no more.
+      const loadWithRetry = (attempt = 1): void => {
+        clearTimeout(retryTimer);
+        const mine = ++asked;
+        load(mine).catch((error) => {
+          if (mine !== asked || generation !== initGeneration) return;
+          if (attempt < 4) { retryTimer = window.setTimeout(() => loadWithRetry(attempt + 1), 1500 * attempt); return; }
+          fail(error);
+        });
       };
       const stopListening = listen(
         (event) => {
@@ -891,7 +945,7 @@ export const useStore = create<State & Actions>()((set, get) => {
             problems: Object.fromEntries((event.problems ?? []).map((scan) => [scan.result, scan])),
           });
           notifyJobProgress();
-          load().catch(fail);
+          loadWithRetry();
         },
         (connected) => set({ connected }),
         () => {
@@ -908,6 +962,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       return () => {
         stopListening();
         clearInterval(timer);
+        clearTimeout(retryTimer);
         clearTimeout(previewTimer);
         if (generation === initGeneration) {
           initGeneration++;
@@ -922,24 +977,31 @@ export const useStore = create<State & Actions>()((set, get) => {
     saveProject: async (name) => { await persistProject(false, name); },
     saveProjectAs: (name) => persistProject(true, name),
     async openProject(id) {
+      const seq = ++projectOpenSeq;
       try {
         const opened = await api.openProject(id), defaults = get().catalogue?.defaults ?? get().shared?.options;
+        if (seq !== projectOpenSeq) return;
         if (!defaults) throw new Error("Project settings are still loading");
         const fallback = readProjectPage({ version: 1 }, opened.sources, opened.targets, defaults, opened.id, opened.name)!;
         const page = readProjectPage(opened.state, opened.sources, opened.targets, defaults, opened.id, opened.name) ?? fallback;
         applyProjectPage(page, opened.sources, opened.targets);
         scheduleSession();
-        set({ projects: await api.projects() });
+        const projects = await api.projects();
+        if (seq === projectOpenSeq) set({ projects });
         get().toast(`Opened ${opened.name} \u{1F4C2}`, "success");
       } catch (error) { fail(error); }
     },
     async renameProject(name) {
       const current = get(), next = name.trim();
-      if (!current.projectId || !next) return;
+      if (!current.projectId || !next) return false;
       try {
         const saved = await api.renameProject(current.projectId, next);
-        set({ projectName: saved.name, projectDirty: get().projectDirty, projects: await api.projects() });
-      } catch (error) { fail(error); }
+        const projects = await api.projects();
+        set(get().projectId === saved.id
+          ? { projectName: saved.name, projectDirty: get().projectDirty, projects }
+          : { projects });
+        return true;
+      } catch (error) { fail(error); return false; }
     },
     async deleteProject(id) {
       const project = get().projects.find((item) => item.id === id);
@@ -948,6 +1010,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         await api.deleteProject(id);
         const active = get().projectId === id;
         if (active) {
+          projectGeneration += 1;
           projectBaselineSticky = true;
           set({ projectId: null, projectName: "Untitled project", projectDirty: true });
         }
@@ -955,10 +1018,12 @@ export const useStore = create<State & Actions>()((set, get) => {
       } catch (error) { fail(error); }
     },
     async newProject() {
+      const seq = ++projectOpenSeq;
       try {
         const { defaults } = get().catalogue ?? { defaults: get().shared?.options };
         if (!defaults) throw new Error("Project settings are still loading");
         await api.newProject();
+        if (seq !== projectOpenSeq) return;
         const page = readProjectPage({ version: 1 }, [], [], defaults, null, "Untitled project")!;
         applyProjectPage(page, [], []);
         scheduleSession();
@@ -984,7 +1049,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     openSettings(settingsSection) {
       set({ page: "settings", settingsSection, playing: false });
     },
-    setUpdateStatus: (updateStatus) => set({ updateStatus }),
+    setUpdateStatus: (updateStatus) => { updateStatusSeq += 1; set({ updateStatus }); },
     setUpdateError: (updateError) => set({ updateError }),
     dismissUpdateNotice(version) {
       writeDismissedUpdateVersion(version);
@@ -1000,6 +1065,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         return existing.promise;
       }
       if (!silent) set({ updateError: null, updateLoading: true });
+      const seq = ++updateStatusSeq;
       const entry = {
         notifyError: !silent,
         promise: Promise.resolve<UpdateStatus | null>(null),
@@ -1007,7 +1073,11 @@ export const useStore = create<State & Actions>()((set, get) => {
       entry.promise = (async () => {
         try {
           const status = check ? await api.checkUpdates() : await api.updates();
-          set({ updateStatus: status, ...(entry.notifyError ? { updateError: null } : {}) });
+          if (seq === updateStatusSeq) {
+            set({ updateStatus: status, ...(entry.notifyError ? { updateError: null } : {}) });
+          } else if (entry.notifyError) {
+            set({ updateError: null });
+          }
           return status;
         } catch (caught) {
           if (entry.notifyError) set({ updateError: errorText(caught) });
@@ -1015,7 +1085,7 @@ export const useStore = create<State & Actions>()((set, get) => {
         } finally {
           if (check && updateCheckInFlight === entry) updateCheckInFlight = null;
           if (!check && updateReadInFlight === entry) updateReadInFlight = null;
-          if (!updateCheckInFlight && !updateReadInFlight) set({ updateLoading: false });
+          set({ updateLoading: Boolean(updateCheckInFlight?.notifyError || updateReadInFlight?.notifyError) });
         }
       })();
       if (check) updateCheckInFlight = entry;
@@ -1024,10 +1094,11 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
     async startUpdateDownload() {
       if (get().updateBusy) return get().updateStatus;
+      const seq = ++updateStatusSeq;
       set({ updateBusy: true, updateError: null });
       try {
         const status = await api.downloadUpdate();
-        set({ updateStatus: status });
+        if (seq === updateStatusSeq) set({ updateStatus: status });
         return status;
       } catch (caught) {
         const message = errorText(caught);
@@ -1073,7 +1144,7 @@ export const useStore = create<State & Actions>()((set, get) => {
     async keepSource(id) {
       const saved = await get().changeFacesets(() => api.keepSource(id));
       if (!saved) return;
-      checkSources(await api.sources());
+      try { checkSources(await api.sources()); } catch (error) { fail(error); }
       get().toast(`${saved.name} is saved. It will be in the cast every time Recast starts.`, "success");
     },
     editFaceset(facesetToOpen) {
@@ -1090,13 +1161,18 @@ export const useStore = create<State & Actions>()((set, get) => {
     },
     selectSource: (sourceId) => change(get().targetId, { sourceId }),
     async moveSource(id, to) {
-      const before = get().sources, sources = before.filter((source) => source.id !== id);
-      sources.splice(clamp(to, 0, sources.length), 0, before.find((source) => source.id === id)!);
+      const before = get().sources, moved = before.find((source) => source.id === id);
+      if (!moved) return;
+      const sources = before.filter((source) => source.id !== id);
+      sources.splice(clamp(to, 0, sources.length), 0, moved);
       set({ sources });
       try {
         await api.orderSources(sources.map((source) => source.id));
         if (get().options?.mode === "in_order") { stalePreview(); touch(); }
-      } catch (error) { set({ sources: before }); fail(error); }
+      } catch (error) {
+        if (get().sources === sources) set({ sources: before });
+        fail(error);
+      }
     },
 
     async addTargets(files) {
@@ -1200,12 +1276,16 @@ export const useStore = create<State & Actions>()((set, get) => {
         set({ targets, setups, assignments: Object.fromEntries(Object.entries(get().assignments).filter(([face]) => !gone.has(face))) });
         if (get().targetId !== id) return;
         if (targets[0]) get().selectTarget(targets[0].id);
-        else { dropPreview(); set({ targetId: null, frame: 0, playing: false }); showSetup(null); }
+        else { dropPreview(); set({ targetId: null, frame: 0, playing: false, paintFaces: null, paintPerson: null }); showSetup(null); }
       } catch (error) { fail(error); }
     },
     selectTarget(targetId) {
       if (targetId !== get().targetId) dropPreview();
-      set({ targetId, frame: get().trims[targetId]?.[0] ?? 0, playing: false, viewing: null });
+      const changed = targetId !== get().targetId;
+      set({
+        targetId, frame: get().trims[targetId]?.[0] ?? 0, playing: false, viewing: null,
+        ...(changed ? { paintFaces: null, paintPerson: null } : {}),
+      });
       showSetup(targetId);
       touch(0);
     },
@@ -1240,15 +1320,19 @@ export const useStore = create<State & Actions>()((set, get) => {
     async findFaces() {
       const { targetId, frame } = get();
       if (!targetId) return;
+      const seq = (findFacesSeq.get(targetId) ?? 0) + 1;
+      findFacesSeq.set(targetId, seq);
       findFacesActive += 1;
       set({ findingFaces: true });
       try {
         const found = await api.findFaces(targetId, frame);
         const current = get();
+        if (findFacesSeq.get(targetId) !== seq) return;
         if (!current.targets.some((target) => target.id === targetId)) return;
         const kept = (current.people[targetId] ?? []).filter((face) => current.assignments[face.id]);
+        const keptIds = new Set(kept.map((face) => face.id));
         set({
-          people: { ...current.people, [targetId]: [...kept, ...found] },
+          people: { ...current.people, [targetId]: [...kept, ...found.filter((face) => !keptIds.has(face.id))] },
           peopleFrame: { ...current.peopleFrame, [targetId]: frame },
         });
         if (get().targetId === targetId) {
@@ -1317,6 +1401,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       const current = () => get().paintFaces?.key === key;
       try {
         const faces = await api.findFaces(targetId, frame);
+        if (!get().targets.some((target) => target.id === targetId)) return;
         const met = get().paintPeople[targetId] ?? [];
         const people = [...met, ...faces.filter((face) => !met.some((other) => other.person === face.person))];
         set({ paintPeople: { ...get().paintPeople, [targetId]: people } });
@@ -1374,11 +1459,26 @@ export const useStore = create<State & Actions>()((set, get) => {
     async duplicateTarget(id) {
       try {
         const copy = await api.copyTarget(id);
-        const { targets, trims, setups, shared, paint } = get(), at = targets.findIndex((target) => target.id === id) + 1;
+        const { targets, trims, setups, shared, paint, paintPeople, people } = get(), at = targets.findIndex((target) => target.id === id) + 1;
+        const copiedPaint = paint[id];
+        let nextPaintPeople = paintPeople;
+        if (copiedPaint?.length) {
+          const base = paintPeople[id] ?? [];
+          const seen = new Set(base.map((face) => face.person));
+          const extra = (people[id] ?? []).filter((face) => {
+            if (seen.has(face.person)) return false;
+            seen.add(face.person);
+            return true;
+          });
+          const merged = [...base, ...extra];
+          if (merged.length) nextPaintPeople = { ...paintPeople, [copy.id]: merged };
+        }
         set({
-          targets: [...targets.slice(0, at), copy, ...targets.slice(at)], trims: { ...trims, [copy.id]: trims[id] },
+          targets: [...targets.slice(0, at), copy, ...targets.slice(at)],
+          trims: { ...trims, [copy.id]: trims[id] ?? [0, copy.frames] },
           setups: shared ? { ...setups, [copy.id]: setups[id] ?? shared } : setups,
-          paint: paint[id] ? { ...paint, [copy.id]: paint[id] } : paint, // never changed in place, so both can share it
+          paint: copiedPaint ? { ...paint, [copy.id]: copiedPaint } : paint, // never changed in place, so both can share it
+          paintPeople: nextPaintPeople,
         });
       } catch (error) { fail(error); }
     },
@@ -1408,7 +1508,7 @@ export const useStore = create<State & Actions>()((set, get) => {
       for (const target of chosen) {
         const missing = missingFor(get(), target.id);
         if (missing) { get().toast(chosen.length > 1 ? `${target.name}: ${missing}` : missing); return false; }
-        const [start, end] = get().trims[target.id];
+        const [start, end] = get().trims[target.id] ?? [0, target.frames];
         const paint = usefulPaint(get().paint[target.id]);
         jobs.push({ ...selectionFor(get(), target.id)!, targets: [{ target_id: target.id, start, end, ...(paint.length ? { paint } : {}) }], ...(batch ? { batch } : {}), ...(draft ? { draft } : {}) });
       }
@@ -1473,8 +1573,13 @@ export const useStore = create<State & Actions>()((set, get) => {
     async moveJob(id, to) {
       const before = get().queue, order = before.order.filter((other) => other !== id);
       order.splice(clamp(to, 0, order.length), 0, id);
-      set({ queue: { ...before, order } });
-      try { set({ queue: await api.orderJobs(order) }); } catch (error) { set({ queue: before }); fail(error); }
+      const next = { ...before, order };
+      set({ queue: next });
+      try { set({ queue: await api.orderJobs(order) }); } catch (error) {
+        if (get().queue === next) set({ queue: before });
+        else if (get().queue.order === order) set({ queue: { ...get().queue, order: before.order } });
+        fail(error);
+      }
     },
     async changeNight(patch) {
       try { set({ night: await api.changeNight(patch) }); } catch (error) { fail(error); }
@@ -1483,7 +1588,11 @@ export const useStore = create<State & Actions>()((set, get) => {
       try { set({ night: await api.stayAwake() }); } catch (error) { fail(error); }
     },
     async findProblems(name) {
-      try { const scan = await api.findProblems(name); set({ problems: { ...get().problems, [name]: scan } }); } catch (error) { fail(error); }
+      try {
+        const scan = await api.findProblems(name);
+        set({ problems: { ...get().problems, [name]: scan } });
+        return true;
+      } catch (error) { fail(error); return false; }
     },
     async stopProblems(name) {
       try { await api.stopProblems(name); } catch (error) { fail(error); }
@@ -1502,41 +1611,48 @@ export const useStore = create<State & Actions>()((set, get) => {
     async loadFacesets() {
       try { set({ facesets: await api.facesets() }); } catch (error) { fail(error); }
     },
-    async changeFacesets(change) {
-      try {
-        const answer = await change();
-        set({ facesets: await api.facesets() });
-        return answer;
-      } catch (error) { fail(error); return null; }
+    async changeFacesets<T>(change: () => Promise<T>): Promise<T | null> {
+      let answer: T;
+      try { answer = await change(); } catch (error) { fail(error); return null; }
+      // The change is saved: a list that cannot be read again must not look like a failed change.
+      try { set({ facesets: await api.facesets() }); } catch (error) { fail(error); }
+      return answer;
     },
     async useFaceset(id) {
       try {
         const old = get().sources.find((item) => item.faceset_id === id), source = await api.useFaceset(id);
-        if (old) { // a changed set: the fresh copy takes the old one's place everywhere
+        if (old && old.id !== source.id) { // a changed set: the fresh copy takes the old one's place everywhere
           const swap = (value: string) => (value === old.id ? source.id : value);
           const fix = (setup: Setup): Setup => ({ ...setup, sourceId: setup.sourceId && swap(setup.sourceId) });
-          const { shared, setups, assignments } = get(), sources = get().sources.map((item) => (item.id === old.id ? source : item));
+          const { shared, setups, assignments } = get();
+          const replaced = get().sources.filter((item) => item.id !== source.id).map((item) => (item.id === old.id ? source : item));
           set({
             shared: shared && fix(shared), setups: Object.fromEntries(Object.entries(setups).map(([key, setup]) => [key, fix(setup)])),
             assignments: Object.fromEntries(Object.entries(assignments).map(([face, value]) => [face, swap(value)])),
           });
-          checkSources(sources);
-          await api.deleteSource(old.id);
-          await api.orderSources(sources.map((item) => item.id));
+          checkSources(replaced);
+          try { await api.deleteSource(old.id); } catch (error) { fail(error); }
+          try { await api.orderSources(replaced.map((item) => item.id)); } catch (error) { fail(error); }
           stalePreview();
           touch();
-        } else {
-          set({ sources: [...get().sources, source] });
+        } else if (!old) {
+          const sources = get().sources.some((item) => item.id === source.id) ? get().sources : [...get().sources, source];
+          set({ sources });
           change(get().targetId, { sourceId: source.id });
         }
         get().toast(`${source.name} is ready to swap 🎭`, "success");
       } catch (error) { fail(error); }
     },
     async changeSettings(patch) {
+      let saved: ServerSettings;
       try {
-        set({ settings: await api.changeSettings(patch) });
-        if (patch.output_dir !== undefined) set({ results: await api.results(), viewing: null });
-      } catch (error) { fail(error); }
+        saved = await api.changeSettings(patch);
+        set({ settings: saved });
+      } catch (error) { fail(error); return; }
+      if (patch.output_dir !== undefined) {
+        set({ viewing: null });
+        try { set({ results: await api.results() }); } catch (error) { fail(error); }
+      }
     },
     setModelsState(next) {
       const before = get().modelsState;
@@ -1572,7 +1688,10 @@ function pick(options: Partial<SwapOptions>, defaults: SwapOptions): Partial<Swa
 
 /** Tell somebody who is looking elsewhere that the work is done. */
 function announce(text: string, prefs: Prefs) {
-  if (prefs.notify && document.hidden && "Notification" in window && Notification.permission === "granted") new Notification("Recast", { body: text });
+  if (prefs.notify && document.hidden && "Notification" in window && Notification.permission === "granted") {
+    // Chrome on Android refuses this constructor. The news still arrives on the page.
+    try { new Notification("Recast", { body: text }); } catch { /* no system notification */ }
+  }
   if (!prefs.chime) return;
   try {
     const audio = new AudioContext(), start = audio.currentTime;

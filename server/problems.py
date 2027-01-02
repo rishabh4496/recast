@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from .checking import Checker
-from .jobs import Job
+from .jobs import Job, UserFacingError
 from .media import Target, save_result
 from .options import SwapOptions
 
@@ -59,15 +59,15 @@ def _detect(ctx, frame, stop):
 def _original_for(ctx, result_name):
     with ctx.jobs.lock:
         jobs = list(ctx.jobs.jobs.values())
-    for job in reversed(jobs):
-        for name, target_id, start, end in reversed(job.made):
-            if name != result_name:
-                continue
-            with ctx.table_lock:
-                target = ctx.targets.get(target_id)
-            if target is None or not target.path.is_file():
-                return job, None, start, end
-            return job, target, start, end
+        for job in reversed(jobs):
+            for name, target_id, start, end in reversed(job.made):
+                if name != result_name:
+                    continue
+                with ctx.table_lock:
+                    target = ctx.targets.get(target_id)
+                if target is None or not target.path.is_file():
+                    return job, None, start, end
+                return job, target, start, end
     return None, None, 0, 0
 
 
@@ -202,21 +202,36 @@ def add_routes(ctx):
             raise
         if result.kind != "video":
             raise HTTPException(422, "Problem finder works on videos, not photos")
+        try:
+            st = result.path.stat()
+            current_stat = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            current_stat = None
+        pending_thread = None
         with lock:
             existing = scans.get(name)
             if existing and existing["state"] in {"running", "done"}:
-                return copy.deepcopy({key: value for key, value in existing.items() if not key.startswith("_")})
+                if existing.get("_stat") == current_stat:
+                    return copy.deepcopy({key: value for key, value in existing.items() if not key.startswith("_")})
+                if existing["state"] == "running" and active["name"] == name and active["stop"]:
+                    active["stop"].set()
+                    pending_thread = active["thread"]
+            if pending_thread is None and active["name"] == name and active["stop"] and active["stop"].is_set():
+                pending_thread = active["thread"]
+        if pending_thread is not None:
+            pending_thread.join(5)
+        with lock:
             if active["name"] is not None:
                 raise HTTPException(409, "Another video is being checked. Try again when it is done")
             stop = threading.Event()
             scan = {"result": name, "state": "running", "message": "Getting ready", "progress": 0,
                     "frames": result.frames, "fps": result.fps, "problems": [], "compared": False,
-                    "can_redo": False, "why_not": None, "options": None}
+                    "can_redo": False, "why_not": None, "options": None, "_stat": current_stat}
             scans[name] = scan
             thread = threading.Thread(target=worker, args=(name, stop), name="problem-scan", daemon=True)
             active.update(name=name, stop=stop, thread=thread)
             thread.start()
-            return copy.deepcopy(scan)
+            return copy.deepcopy({key: value for key, value in scan.items() if not key.startswith("_")})
 
     @ctx.app.get("/api/results/{name}/problems")
     def get_problems(name: str):
@@ -258,31 +273,46 @@ def add_routes(ctx):
             else:
                 merged.append((first, last))
 
-        made_target_id = next(target_id for made_name, target_id, *_ in job.made if made_name == name)
+        with ctx.jobs.lock:
+            made_target_id = next((target_id for made_name, target_id, *_ in job.made if made_name == name), None)
+        if made_target_id is None:
+            raise HTTPException(409, "This result changed while starting the redo. Try again")
         item_paints = next((paints for target, *_rest, paints in job.items if target.id == made_target_id), None)
         if item_paints is None and job.kind == "redo" and job.items:
             item_paints = job.items[0][3]
         item_paints = item_paints or []
 
-        def make():
-            """The job, with links to the original video as its own files: they stay if the original is removed meanwhile."""
+        def make(current_result):
+            """The job, with links to the original video and result as its own files: they stay if either is removed or evicted meanwhile."""
             job_id = uuid.uuid4().hex
             folder = ctx.jobs.work_dir / job_id
             inputs = folder / "inputs"
             inputs.mkdir(parents=True, exist_ok=True)
             items, groups = [], {}
+            base_path = inputs / f"base-{uuid.uuid4().hex}{current_result.path.suffix.lower()}"
             try:
+                try:
+                    os.link(current_result.path, base_path)
+                except FileNotFoundError:
+                    raise HTTPException(409, "This result was deleted") from None
+                except OSError:
+                    shutil.copyfile(current_result.path, base_path)
                 for first, last in merged:
                     file_id = uuid.uuid4().hex
                     path = inputs / f"{file_id}{original.path.suffix.lower()}"
                     try:
                         os.link(original.path, path)
+                    except FileNotFoundError:
+                        raise HTTPException(409, "The original video is no longer available") from None
                     except OSError:
                         shutil.copyfile(original.path, path)
                     target = Target(file_id, original.name, path, "video", original.width, original.height,
                                     original.frames, original.fps, original.has_audio, times=original.times)
                     items.append((target, offset + first, offset + last, item_paints))
                     groups[file_id] = (first, last)
+            except OSError:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise HTTPException(409, "The original video is no longer available") from None
             except Exception:
                 shutil.rmtree(folder, ignore_errors=True)
                 raise
@@ -301,12 +331,12 @@ def add_routes(ctx):
                     local_first, local_end = groups[target.id]
                     replacements.append((local_first, local_end, segment))
                 redo_job.stages.set("finalize", "running", 0, detail="Assembling result")
-                splice_result(result.path, replacements, joined,
+                splice_result(base_path, replacements, joined,
                               redo_job.options.video_codec, redo_job.options.video_quality,
                               keep_audio=redo_job.options.keep_audio)
                 report = verify_output(
-                    result.path, joined, 0, result.frames, redo_job.options.keep_audio,
-                    result.fps or original.fps,
+                    base_path, joined, 0, current_result.frames, redo_job.options.keep_audio,
+                    current_result.fps or original.fps,
                 )
                 if not report["verified"]:
                     logging.getLogger(__name__).error(
@@ -319,7 +349,7 @@ def add_routes(ctx):
                     redo_job.report.update(redo_job.stages.report(
                         redo_job.total, time.time() - redo_job.started, public_report,
                     ))
-                    raise RuntimeError("The result did not pass its checks. Try this file again.")
+                    raise UserFacingError("The result did not pass its checks. Try this file again.")
                 redo_job.report["finalize"] = report
                 try:
                     saved = save_result(joined, ctx.saved.output, f"{stem} recast {stamp}{result.path.suffix}")
@@ -334,7 +364,7 @@ def add_routes(ctx):
                 # Keep the original upload discoverable for scans of this new result.
                 # JobQueue's custom finish path does not populate made itself.
                 with ctx.jobs.lock:
-                    redo_job.made.append((saved.name, original.id, offset, offset + result.frames))
+                    redo_job.made.append((saved.name, original.id, offset, offset + current_result.frames))
                 return [saved.name]
 
             redo = Job(items, request.options, job.face_sets, job.target_faces, kind="redo", finish=finish, id=job_id)
@@ -344,11 +374,17 @@ def add_routes(ctx):
         def again():
             if not original.path.is_file():
                 raise HTTPException(409, "The original video is no longer available")
-            if not result.path.is_file():
+            try:
+                current_result = ctx.open_result(name)
+            except HTTPException:
                 raise HTTPException(409, "This result was deleted")
-            return make()
+            if current_result.frames != result.frames or any(
+                first < 0 or first >= last or last > current_result.frames for first, last in merged
+            ):
+                raise HTTPException(409, "This result changed and cannot be retried with the same ranges")
+            return make(current_result)
 
-        redo = make()
+        redo = make(result)
         try:
             ctx.jobs.add(redo)
         except Exception:

@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -309,6 +312,8 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
         fail("output has no video stream")
     if source is not None and not source_video:
         fail("source has no video stream")
+    elif splice is not None and source_video is None:
+        fail("source could not be probed for splice verification")
 
     if output_video:
         reference = source_video or {}
@@ -460,10 +465,10 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
             ranges = [(int(a), int(b)) for a, b in (splice_summary or {}).get("encode_ranges") or ()]
             if ranges and output_packet_data is None:
                 raise ValueError(f"could not scan output packets: {output_packet_error}")
-            checks["tail_decode"] = all(
-                _decode_range(output_path, a - frame_start, b - frame_start, output_packet_data)
-                for a, b in ranges
-            )
+            with ThreadPoolExecutor(4) as pool:
+                checks["tail_decode"] = all(list(pool.map(
+                    lambda one: _decode_range(output_path, one[0] - frame_start, one[1] - frame_start,
+                                              output_packet_data), ranges)))
             if not checks["tail_decode"]:
                 fail("one or more encoded splice segments did not decode cleanly")
         except Exception as exc:
@@ -471,6 +476,14 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
             fail(f"could not decode encoded splice segments: {exc}")
 
     if splice is not None and output_video is not None and source_video is not None:
+        hashes = _FrameHashes()
+        try:
+            _prepare_hashes(hashes, source_path, output_path, frame_start, frame_end,
+                            splice_summary if isinstance(splice_summary, dict) else {},
+                            source_packet_data, output_packet_data)
+        except Exception:
+            # each check below decodes what it lacks, which is far slower, and reports why it could not
+            logging.getLogger(__name__).warning("Could not read the frames to compare in one pass", exc_info=True)
         try:
             if source_packet_data is None:
                 raise ValueError(f"could not scan source packets: {source_packet_error}")
@@ -493,14 +506,14 @@ def verify_output(source_path, output_path, start, end, expect_audio, fps, allow
                     raise ValueError(f"could not scan output packets: {output_packet_error}")
             checks["copy_lossless"] = _check_copy_hashes(
                 source_path, output_path, frame_start, splice_summary,
-                source_packet_data=source_packet_data, output_packet_data=output_packet_data,
+                source_packet_data=source_packet_data, output_packet_data=output_packet_data, hashes=hashes,
             )
             if not checks["copy_lossless"]:
                 fail("one or more copied video packets differ from the source")
         except Exception as exc:
             fail(f"could not verify copied video packets: {exc}")
         try:
-            checks["seams"] = _check_seams(source_path, output_path, frame_start, frame_end, splice_summary)
+            checks["seams"] = _check_seams(source_path, output_path, frame_start, frame_end, splice_summary, hashes)
             if not checks["seams"]:
                 fail("a copied frame at a splice seam differs from the source")
         except Exception as exc:
@@ -571,7 +584,8 @@ def _check_packet_pts(source, output, start, end, source_packet_data=None, outpu
                    (src["pts"] - source_origin) * source_base) / source_base for src, out in zip(source_rows, output_rows)) <= 1
 
 
-def _check_copy_hashes(source, output, start, splice, source_packet_data=None, output_packet_data=None):
+def _check_copy_hashes(source, output, start, splice, source_packet_data=None, output_packet_data=None,
+                       hashes=None):
     if not splice or splice.get("mode") != "copy":
         return True
     _, source_rows = source_packet_data or _packet_rows(source, with_hash=True)
@@ -596,66 +610,147 @@ def _check_copy_hashes(source, output, start, splice, source_packet_data=None, o
     if copied_keys:
         src_indices = [pair[0] for pair in copied_keys]
         out_indices = [pair[1] for pair in copied_keys]
-        if _framemd5_indices(source, src_indices) != _framemd5_indices(output, out_indices):
+        hashes = hashes or _FrameHashes()
+        src_hashes = hashes.get(source, src_indices)
+        out_hashes = hashes.get(output, out_indices)
+        if any(value is None for value in src_hashes) or any(value is None for value in out_hashes):
+            return False
+        if src_hashes != out_hashes:
             return False
     return True
 
 
-def _framemd5_indices(path, indices):
-    if not indices:
-        return []
-    hashes = []
-    # Chunk select expressions to stay well below Windows's 32 KiB CreateProcess limit on long videos.
-    chunk_size = 150
-    for start_idx in range(0, len(indices), chunk_size):
-        chunk = indices[start_idx:start_idx + chunk_size]
-        selection = "+".join(f"eq(n\\,{int(i)})" for i in chunk)
+# Windows takes 32,767 characters on a command line; leave room for the paths.
+_SELECT_LIMIT = 24000
+
+
+def _any_of(terms):
+    """The terms added up as a balanced tree. FFmpeg refuses an expression more
+    than about 100 operations deep, which a plain `a+b+c...` soon is."""
+    while len(terms) > 1:
+        terms = [f"({terms[i]}+{terms[i + 1]})" if i + 1 < len(terms) else terms[i]
+                 for i in range(0, len(terms), 2)]
+    return terms[0]
+
+
+def _selections(indices):
+    """`select` expressions that together match `indices`, each with its frames."""
+    chunk, terms, size = [], [], 0
+    runs = []
+    for index in indices:
+        if runs and index == runs[-1][-1] + 1:
+            runs[-1].append(index)
+        else:
+            runs.append([index])
+    for run in runs:
+        term = f"eq(n\\,{run[0]})" if len(run) == 1 else f"between(n\\,{run[0]}\\,{run[-1]})"
+        if terms and size + len(term) >= _SELECT_LIMIT:
+            yield _any_of(terms), chunk
+            chunk, terms, size = [], [], 0
+        chunk = chunk + run
+        terms.append(term)
+        size += len(term) + 3     # the sign and the brackets around a pair
+    if terms:
+        yield _any_of(terms), chunk
+
+
+def _framemd5(path, indices):
+    """{frame number: hash of the decoded picture}. Decoding stops at the last
+    frame asked for, and a frame past the end of the file is left out."""
+    found = {}
+    for selection, frames in _selections(sorted({int(index) for index in indices if index >= 0})):
         command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", *_INPUT_OPTIONS,
                    "-i", str(path), "-map", "0:v:0", "-an", "-vf", f"select='{selection}'",
-                   "-vsync", "0", "-f", "framemd5", "-"]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False, **NO_WINDOW)
+                   "-vsync", "0", "-frames:v", str(len(frames)), "-f", "framemd5", "-"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=max(180, frames[-1] // 6),
+                                check=False, **NO_WINDOW)
         if result.returncode:
-            raise ValueError((result.stderr or "framemd5 keyframe decode failed").strip())
-        hashes.extend(line.rsplit(",", 1)[-1].strip() for line in result.stdout.splitlines()
-                      if line and not line.startswith("#"))
-    return hashes
+            raise ValueError((result.stderr or "framemd5 decode failed").strip())
+        hashes = [line.rsplit(",", 1)[-1].strip() for line in result.stdout.splitlines()
+                  if line and not line.startswith("#")]
+        found.update(zip(frames, hashes))
+    return found
 
 
-def _framemd5(path, first, end):
-    first, end = max(0, int(first)), max(0, int(end))
-    if end <= first:
-        return []
-    selection = f"between(n\\,{first}\\,{end - 1})"
-    command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", *_INPUT_OPTIONS,
-               "-i", str(path), "-map", "0:v:0", "-an", "-vf", f"select='{selection}'",
-               "-vsync", "0", "-f", "framemd5", "-"]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False, **NO_WINDOW)
-    if result.returncode:
-        raise ValueError((result.stderr or "framemd5 decode failed").strip())
-    return [line.rsplit(",", 1)[-1].strip() for line in result.stdout.splitlines()
-            if line and not line.startswith("#")]
+class _FrameHashes:
+    """The frame hashes already decoded, so one pass per file serves every check."""
+
+    def __init__(self):
+        self.seen = {}
+        self.lock = threading.Lock()
+
+    def load(self, path, indices):
+        key = str(path)
+        with self.lock:
+            known = self.seen.setdefault(key, {})
+            wanted = [index for index in indices if index not in known]
+        if wanted:
+            found = _framemd5(path, wanted)
+            with self.lock:
+                self.seen.setdefault(key, {}).update((index, found.get(index)) for index in wanted)
+
+    def get(self, path, indices):
+        indices = list(indices)
+        self.load(path, indices)
+        with self.lock:
+            known = self.seen[str(path)]
+            return [known.get(index) for index in indices]
 
 
-def _check_seams(source, output, start, end, splice):
+def _seam_windows(start, end, splice):
+    for seam in splice.get("seams") or ():
+        yield max(start, int(seam) - 2), min(end, int(seam) + 2)
+
+
+def _copied_keys(splice, start, source_rows, output_count):
+    """(source, output) numbers of the copied keyframes. Rows are in display order."""
+    pairs = []
+    for first, end in splice.get("copy_ranges") or ():
+        for index in range(int(first), int(end)):
+            if index < len(source_rows) and 0 <= index - start < output_count and source_rows[index]["key"]:
+                pairs.append((index, index - start))
+    return pairs
+
+
+def _prepare_hashes(hashes, source, output, start, end, splice, source_packet_data, output_packet_data):
+    """Decode, at the same time, each file's frames for the copy and seam checks."""
+    source_frames, output_frames = [], []
+    for first, last in _seam_windows(start, end, splice):
+        source_frames.extend(range(first, last))
+        output_frames.extend(range(first - start, last - start))
+    if splice.get("mode") == "copy" and source_packet_data and output_packet_data:
+        source_rows = sorted(source_packet_data[1], key=lambda row: row["pts"])
+        for source_index, output_index in _copied_keys(splice, start, source_rows, len(output_packet_data[1])):
+            source_frames.append(source_index)
+            output_frames.append(output_index)
+    with ThreadPoolExecutor(2) as pool:
+        for job in [pool.submit(hashes.load, source, source_frames),
+                    pool.submit(hashes.load, output, output_frames)]:
+            job.result()
+
+
+def _check_seams(source, output, start, end, splice, hashes=None):
     if not splice:
         return True
-    seams = [int(value) for value in splice.get("seams") or ()]
+    hashes = hashes or _FrameHashes()
     copy_ranges = [(int(a), int(b)) for a, b in splice.get("copy_ranges") or ()]
     encoded_hashes = {int(key): value for key, value in (splice.get("encoded_seam_hashes") or {}).items()}
-    for seam in seams:
-        first, last = max(start, seam - 2), min(end, seam + 2)
-        source_hashes = _framemd5(source, first, last)
-        output_hashes = _framemd5(output, first - start, last - start)
-        if len(source_hashes) != len(output_hashes):
+    for first, last in _seam_windows(start, end, splice):
+        source_hashes = hashes.get(source, range(first, last))
+        output_hashes = hashes.get(output, range(first - start, last - start))
+        expected_len = last - first
+        if len(source_hashes) != expected_len or len(output_hashes) != expected_len:
             return False
         for source_index in range(first, last):
+            offset = source_index - first
+            if output_hashes[offset] is None:
+                return False
             if any(copy_first <= source_index < copy_end for copy_first, copy_end in copy_ranges):
-                offset = source_index - first
-                if source_hashes[offset] != output_hashes[offset]:
+                if source_hashes[offset] is None or source_hashes[offset] != output_hashes[offset]:
                     return False
             else:
                 expected = encoded_hashes.get(source_index - start)
-                if expected is not None and expected != output_hashes[source_index - first]:
+                if expected is not None and expected != output_hashes[offset]:
                     return False
     return True
 
@@ -665,7 +760,7 @@ def _decode_range(path, first, end, packet_data=None):
     if end <= first:
         return True
     base, rows = packet_data or _packet_rows(path)
-    rows.sort(key=lambda row: row["pts"])
+    rows = sorted(rows, key=lambda row: row["pts"])
     if first < 0 or end > len(rows):
         return False
     start_time = rows[first]["pts"] * float(base)

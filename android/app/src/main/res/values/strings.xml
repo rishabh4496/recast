@@ -47,6 +47,7 @@
     <string name="scan_cancel">Close</string>
     <string name="scan_manual">Type it instead</string>
     <string name="scan_permission_denied">Allow camera access to scan the QR code. Or enter the address and code by hand.</string>
+    <string name="scan_open_settings">Open camera settings</string>
 
     <!-- Main screen & unreachable -->
     <string name="unreachable_title">Computer not reachable</string>
@@ -60,6 +61,10 @@
     <string name="chooser_title">Choose photos, videos, or take one</string>
     <string name="chooser_photo">Take a photo</string>
     <string name="chooser_video">Record a video</string>
+    <string name="camera_off_title">Camera is off</string>
+    <string name="camera_off_message">Recast can\'t use the camera, so photos and videos can\'t be taken here. To turn it on, open Settings, choose Permissions, then allow Camera. Then try again.</string>
+    <string name="camera_off_settings">Open settings</string>
+    <string name="camera_off_files_only">Choose files only</string>
     <string name="loading">Loading…</string>
     <string name="external_open_failed">No app found to open this link.</string>
     <string name="url_blocked">Blocked a request to a different address.</string>

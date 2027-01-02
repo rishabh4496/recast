@@ -3,7 +3,7 @@ import { api } from "../api/client";
 import type { About, UpdateSignatureStatus } from "../api/types";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
-import { canInstallInApp, effectiveInstallMode, formatUpdateSummary, isOnlineInstaller } from "../updates/helpers";
+import { canInstallInApp, cleanNoteText, effectiveInstallMode, formatUpdateSummary, isOnlineInstaller } from "../updates/helpers";
 import { commitTime, errorText, formatBytes } from "./format";
 import "./about.css";
 
@@ -154,7 +154,7 @@ export function AboutSection() {
                   {formatUpdateSummary(updates.update)} · from{" "}
                   <a href={updates.update.release_url} target="_blank" rel="noreferrer">GitHub Releases</a>
                 </p>
-                {updates.update.notes && <p className="update-notes">{updates.update.notes}</p>}
+                {updates.update.notes && <p className="update-notes">{cleanNoteText(updates.update.notes)}</p>}
                 {inAppInstall ? (
                   <>
                     {updates.download.state === "downloading" && (

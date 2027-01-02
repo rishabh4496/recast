@@ -16,7 +16,7 @@ import numpy as np
 
 from .frame_times import key_index
 from .ffmpeg_writer import quality_args, usable
-from .util_ffmpeg import restore_audio
+from .util_ffmpeg import restore_audio, restore_subtitles
 
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 _INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,avi,nut,webm"]
@@ -211,6 +211,8 @@ def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output
                             continue
                         value = segment_parts.get(segment.first)
                         if value is None:
+                            if _allow_partial:      # a partial save keeps the original there
+                                continue
                             raise RuntimeError(f"legacy fallback has no AI part for {segment.first}:{segment.end}")
                         count = segment.length
                         if isinstance(value, tuple):
@@ -252,6 +254,8 @@ def merge(source_path, plan, segment_parts: dict[int, Path | list[Path]], output
     if not output_path.is_file() or output_path.stat().st_size == 0:
         raise RuntimeError("FFmpeg did not produce the merged video")
     spans = [_source_span(kx, plan.frame_start, plan.frame_end)] if plan.total else []
+    if spans:
+        restore_subtitles(str(source_path), spans, str(output_path))
     report_path = output_path.with_name(output_path.name + ".splice.json")
     temporary_report = report_path.with_suffix(report_path.suffix + ".new")
     temporary_report.write_text(json.dumps(report.to_json(), separators=(",", ":")), "utf-8")
@@ -578,7 +582,7 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
             if found != segment.length:
                 raise RuntimeError(f"encoded piece {segment.first}:{segment.end} has {found} packets, expected {segment.length}")
         else:
-            if segment.kind == "encode" and segment.ai:
+            if segment.kind == "encode" and segment.ai and not allow_partial:
                 raise RuntimeError(f"missing encoded part for frames {segment.first}:{segment.end}")
             _make_encode_piece(source, segment, None, piece, kx, encoder, quality, native=True,
                                source_timing=source_timing)
@@ -591,11 +595,10 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
             frame_numbers = sorted({frame for boundary in boundaries
                                     for frame in range(max(segment.first, boundary - 2),
                                                        min(segment.end, boundary + 2))})
-            for frame in frame_numbers:
-                local = frame - segment.first
-                digest = _framemd5_piece(piece, local, local + 1)
-                if digest:
-                    seam_info[frame - plan.frame_start] = digest[0]
+            if frame_numbers:
+                digests = _framemd5_piece(piece, [frame - segment.first for frame in frame_numbers])
+                for frame, digest in zip(frame_numbers, digests):
+                    seam_info[frame - plan.frame_start] = digest
         pieces.append(piece)
         durations.append(_segment_duration(kx, segment.first, segment.end))
         if on_progress is not None:
@@ -621,12 +624,23 @@ def _assemble(source_path, plan, segment_parts, silent_path, kx, encoder, qualit
     return Path(silent_path)
 
 
-def _framemd5_piece(path, first, end):
-    expression = f"between(n\\,{int(first)}\\,{int(end) - 1})"
+def _any_of(terms):
+    """Balanced sum so FFmpeg does not hit its expression recursion limit."""
+    while len(terms) > 1:
+        terms = [f"({terms[i]}+{terms[i + 1]})" if i + 1 < len(terms) else terms[i]
+                 for i in range(0, len(terms), 2)]
+    return terms[0]
+
+
+def _framemd5_piece(path, frames):
+    """Hashes of the decoded `frames` (numbers in rising order), from one pass."""
+    if not frames:
+        return []
+    expression = _any_of([f"eq(n\\,{int(frame)})" for frame in frames])
     command = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", *_INPUT_OPTIONS,
                "-i", str(path), "-map", "0:v:0", "-an", "-vf", f"select='{expression}'",
-               "-vsync", "0", "-f", "framemd5", "-"]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120,
+               "-vsync", "0", "-frames:v", str(len(frames)), "-f", "framemd5", "-"]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=max(120, int(frames[-1]) // 6),
                             check=False, **NO_WINDOW)
     if result.returncode:
         raise RuntimeError((result.stderr or "could not calculate encoded seam hash").strip())

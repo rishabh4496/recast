@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -25,15 +27,16 @@ API_VERSION = "2022-11-28"
 MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024
 MAX_ASSET_BYTES = 2_000_000_000
 MAX_UPDATE_BYTES = 16_000_000_000
+MAX_DOWNLOAD_ATTEMPTS = 3
 SHA256 = re.compile(r"^sha256:([0-9a-f]{64})$")
-VERSION = re.compile(r"^(\d+(?:\.\d+){1,3})$")
+VERSION = re.compile(r"^(\d+(?:\.\d+){1,3})$", re.ASCII)
 ASSET_NAME = re.compile(
     r"^Recast-(Online-Setup|Setup|Patch)-v(\d+(?:\.\d+){1,3})"
     r"(?:-from-v(\d+(?:\.\d+){1,3}))?"
     r"(?:-(\d+))?\.(exe|bin)$",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
-PORTABLE_ASSET_NAME = re.compile(r"^Recast-Portable-v(\d+(?:\.\d+){1,3})-win64\.7z\.(\d{3})$", re.IGNORECASE)
+PORTABLE_ASSET_NAME = re.compile(r"^Recast-Portable-v(\d+(?:\.\d+){1,3})-win64\.7z\.(\d{3})$", re.IGNORECASE | re.ASCII)
 REDIRECT_HOSTS = {
     "github.com",
     "objects.githubusercontent.com",
@@ -388,6 +391,8 @@ def compare_versions(left: str, right: str) -> int:
 
 
 def _checked_asset(raw: dict) -> dict | None:
+    if not isinstance(raw, dict):
+        raise UpdateError("GitHub returned an invalid release asset entry.")
     name = raw.get("name")
     match = ASSET_NAME.fullmatch(name) if isinstance(name, str) else None
     if not match:
@@ -395,9 +400,9 @@ def _checked_asset(raw: dict) -> dict | None:
     asset_id = raw.get("id")
     size = raw.get("size")
     digest = raw.get("digest")
-    if not isinstance(asset_id, int) or asset_id <= 0:
+    if isinstance(asset_id, bool) or not isinstance(asset_id, int) or asset_id <= 0:
         raise UpdateError(f"GitHub returned an invalid asset ID for {name}.")
-    if not isinstance(size, int) or not 0 < size < MAX_ASSET_BYTES:
+    if isinstance(size, bool) or not isinstance(size, int) or not 0 < size < MAX_ASSET_BYTES:
         raise UpdateError(f"The release asset {name} is missing a valid size or exceeds GitHub's per-file limit.")
     parsed_digest = SHA256.fullmatch(digest) if isinstance(digest, str) else None
     if not parsed_digest:
@@ -408,6 +413,8 @@ def _checked_asset(raw: dict) -> dict | None:
     kind, version, base, part, extension = match.groups()
     if kind.lower() == "patch" and not base:
         raise UpdateError(f"The patch asset {name} does not declare its base version.")
+    if kind.lower() != "patch" and base:
+        raise UpdateError(f"The release asset {name} has an unexpected base version.")
     return {
         "name": name,
         "id": asset_id,
@@ -509,7 +516,7 @@ def _portable_size(release: dict, version: str) -> int | None:
             continue
         part = int(match.group(2))
         size = raw.get("size")
-        if part in parts or not isinstance(size, int) or not 0 < size < MAX_ASSET_BYTES:
+        if part in parts or isinstance(size, bool) or not isinstance(size, int) or not 0 < size < MAX_ASSET_BYTES:
             return None
         parts[part] = size
     if not parts or sorted(parts) != list(range(1, len(parts) + 1)):
@@ -529,7 +536,11 @@ class _GitHubAssetRedirect(urllib.request.HTTPRedirectHandler):
         if (parsed.scheme != "https" or parsed.hostname not in REDIRECT_HOSTS
                 or parsed.username or parsed.password or parsed.port not in (None, 443)):
             raise UpdateError("GitHub returned an unsafe installer download address.")
-        return urllib.request.Request(newurl, headers={"Accept": "application/octet-stream", "User-Agent": "Recast-Windows-Updater"})
+        redirected_headers = {"Accept": "application/octet-stream", "User-Agent": "Recast-Windows-Updater"}
+        range_header = req.get_header("Range")
+        if range_header:
+            redirected_headers["Range"] = range_header
+        return urllib.request.Request(newurl, headers=redirected_headers)
 
 
 class GitHubReleaseClient:
@@ -554,7 +565,7 @@ class GitHubReleaseClient:
             if exc.code in (403, 429):
                 raise UpdateError("GitHub is limiting requests from this network. Try again in an hour.") from exc
             raise UpdateError(f"GitHub update check failed (HTTP {exc.code}). Try again later.") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (http.client.HTTPException, urllib.error.URLError, TimeoutError, OSError) as exc:
             raise UpdateError("Could not reach GitHub. Check the connection and try again.") from exc
         try:
             release = json.loads(body)
@@ -565,39 +576,101 @@ class GitHubReleaseClient:
         return release
 
     def download_asset(self, asset: dict, destination: Path, progress) -> None:
-        request = urllib.request.Request(asset["url"], headers={
-            "Accept": "application/octet-stream",
-            "X-GitHub-Api-Version": API_VERSION,
-            "User-Agent": "Recast-Windows-Updater",
-        })
         opener = urllib.request.build_opener(_GitHubAssetRedirect)
         partial = destination.with_suffix(destination.suffix + ".part")
-        digest = hashlib.sha256()
-        copied = 0
-        try:
-            with opener.open(request, timeout=60) as response, partial.open("wb") as output:
-                while True:
-                    chunk = response.read(4 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    copied += len(chunk)
-                    if copied > asset["size"] or copied > MAX_ASSET_BYTES:
-                        raise UpdateError(f"The download for {asset['name']} exceeded GitHub's published size.")
-                    digest.update(chunk)
-                    output.write(chunk)
-                    progress(copied, asset["size"], asset["name"])
-                output.flush()
-                os.fsync(output.fileno())
-            if copied != asset["size"]:
-                raise UpdateError(f"The download for {asset['name']} was incomplete.")
-            if digest.hexdigest() != asset["sha256"]:
-                raise UpdateError(f"The download for {asset['name']} failed its SHA-256 check.")
-            os.replace(partial, destination)
-        finally:
+        last_error = None
+        for attempt in range(MAX_DOWNLOAD_ATTEMPTS):
             try:
-                partial.unlink()
+                offset = partial.stat().st_size
             except FileNotFoundError:
-                pass
+                offset = 0
+            if offset >= asset["size"] or offset > MAX_ASSET_BYTES:
+                partial.unlink(missing_ok=True)
+                offset = 0
+
+            headers = {
+                "Accept": "application/octet-stream",
+                "X-GitHub-Api-Version": API_VERSION,
+                "User-Agent": "Recast-Windows-Updater",
+            }
+            if offset:
+                headers["Range"] = f"bytes={offset}-"
+            request = urllib.request.Request(asset["url"], headers=headers)
+            try:
+                with opener.open(request, timeout=60) as response:
+                    status = response.status
+                    append = False
+                    if offset and status == 206:
+                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+                        if (not match or int(match.group(1)) != offset
+                                or int(match.group(3)) != asset["size"]
+                                or not int(match.group(1)) <= int(match.group(2)) < int(match.group(3))):
+                            partial.unlink(missing_ok=True)
+                            last_error = UpdateError(f"GitHub returned an invalid byte range for {asset['name']}.")
+                            continue
+                        append = True
+                    elif status != 200:
+                        raise UpdateError(f"GitHub returned HTTP {status} for {asset['name']}.")
+
+                    if not append:
+                        offset = 0
+                    digest = hashlib.sha256()
+                    if append:
+                        with partial.open("rb") as prefix:
+                            for chunk in iter(lambda: prefix.read(4 * 1024 * 1024), b""):
+                                digest.update(chunk)
+                    copied = offset
+                    exceeded = False
+                    with partial.open("ab" if append else "wb") as output:
+                        while True:
+                            chunk = response.read(4 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            copied += len(chunk)
+                            if copied > asset["size"] or copied > MAX_ASSET_BYTES:
+                                exceeded = True
+                                break
+                            digest.update(chunk)
+                            output.write(chunk)
+                            progress(copied, asset["size"], asset["name"])
+                        if not exceeded:
+                            output.flush()
+                            os.fsync(output.fileno())
+                    if exceeded:
+                        partial.unlink(missing_ok=True)
+                        raise UpdateError(f"The download for {asset['name']} exceeded GitHub's published size.")
+                if copied != asset["size"]:
+                    last_error = UpdateError(f"The download for {asset['name']} was incomplete.")
+                    if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                        continue
+                    partial.unlink(missing_ok=True)
+                    raise last_error
+                if digest.hexdigest() != asset["sha256"]:
+                    partial.unlink(missing_ok=True)
+                    last_error = UpdateError(f"The download for {asset['name']} failed its SHA-256 check.")
+                    if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                        continue
+                    raise last_error
+                os.replace(partial, destination)
+                return
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and offset:
+                    partial.unlink(missing_ok=True)
+                    last_error = exc
+                    continue
+                if exc.code in (408, 429) or exc.code >= 500:
+                    last_error = exc
+                    if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                        time.sleep(0.25 * (attempt + 1))
+                        continue
+                raise UpdateError(f"The download for {asset['name']} failed (HTTP {exc.code}).") from exc
+            except (http.client.HTTPException, urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_error = exc
+                if attempt + 1 < MAX_DOWNLOAD_ATTEMPTS:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                raise UpdateError(f"The download for {asset['name']} failed after {MAX_DOWNLOAD_ATTEMPTS} attempts.") from exc
+        raise UpdateError(f"The download for {asset['name']} failed after {MAX_DOWNLOAD_ATTEMPTS} attempts.") from last_error
 
 
 class UpdateManager:
@@ -702,16 +775,28 @@ class UpdateManager:
         with self.lock:
             if self.state["state"] == "downloading":
                 return self.status()
+            if (self.state["state"] == "ready" and self.installer_path is not None
+                    and self.installer_path.is_file()):
+                return self.status()
         if self.update is None:
             self.check()
         with self.lock:
+            if self.state["state"] == "downloading":
+                return self.status()
+            if (self.state["state"] == "ready" and self.installer_path is not None
+                    and self.installer_path.is_file()):
+                return self.status()
             if self.update is None:
                 raise UpdateError("Recast is already up to date.")
             update = self.update
             if self.thread and self.thread.is_alive():
                 raise UpdateError("An update download is already running.")
             folder = self.data_dir / "updates"
-            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise UpdateError("Could not prepare the update download folder.") from exc
+            self._remove_old_partials(folder)
             try:
                 free = shutil.disk_usage(folder).free
             except OSError as exc:
@@ -728,9 +813,27 @@ class UpdateManager:
         return self.status()
 
     @staticmethod
+    def _remove_old_partials(folder: Path) -> None:
+        """Discard resumable fragments left by a previous failed updater run."""
+        try:
+            entries = list(folder.iterdir())
+        except OSError as exc:
+            raise UpdateError("Could not read the update folder. Close Recast and try again.") from exc
+        for path in entries:
+            if path.is_file() and path.name.endswith(".part") and ASSET_NAME.fullmatch(path.name[:-5]):
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    raise UpdateError("Could not clear an incomplete update download. Close Recast and try again.") from exc
+
+    @staticmethod
     def _remove_old_installers(folder: Path) -> None:
         """Bound disk use to one downloaded release while leaving unrelated files alone."""
-        for path in folder.iterdir():
+        try:
+            entries = list(folder.iterdir())
+        except OSError as exc:
+            raise UpdateError("Could not read the update folder. Close Recast and try again.") from exc
+        for path in entries:
             if not path.is_file():
                 continue
             candidate = path.name[:-5] if path.name.endswith(".part") else path.name
@@ -739,6 +842,23 @@ class UpdateManager:
                     path.unlink()
                 except OSError as exc:
                     raise UpdateError("Could not clear an older installer from the update folder. Close it and try again.") from exc
+
+    def _remove_download_assets(self, update: dict) -> None:
+        folder = self.data_dir / "updates"
+        try:
+            base = folder.resolve()
+        except OSError:
+            return
+        for asset in update.get("assets", []):
+            name = asset.get("name")
+            if not isinstance(name, str) or not ASSET_NAME.fullmatch(name):
+                continue
+            for path in (folder / name, folder / f"{name}.part"):
+                try:
+                    if path.resolve().parent == base:
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _run_signature_verifier(self, path: Path) -> tuple[dict, dict[str, str]]:
         try:
@@ -894,8 +1014,10 @@ class UpdateManager:
                               "filename": exe_path.name, "message": "Installer downloaded and verified.",
                               "signature": exe_signature}
         except _SignatureUpdateError as exc:
+            self._remove_download_assets(update)
             self._record_signature_failure(exc)
         except Exception as exc:
+            self._remove_download_assets(update)
             with self.lock:
                 self.installer_path = None
                 self.state = {"state": "error", "done": 0, "total": self.state["total"],
@@ -903,7 +1025,7 @@ class UpdateManager:
                               "message": str(exc) if isinstance(exc, UpdateError) else "The update download failed. Try again.",
                               "signature": None}
 
-    def launch_installer(self) -> dict:
+    def launch_installer(self, guard=None) -> dict:
         if self.install_mode == "pinokio":
             raise UpdateError(self.PINOKIO_MESSAGE)
         if self.install_mode == "portable":
@@ -946,23 +1068,32 @@ class UpdateManager:
                     or self.update is not update):
                 raise UpdateError("The update changed while its installer was being verified.")
             self.state["signature"] = signature
-        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
-        flags = (breakaway | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                 | getattr(subprocess, "DETACHED_PROCESS", 0))
-        args = {"cwd": str(path.parent), "close_fds": True}
-        if os.name == "nt":
-            args["creationflags"] = flags
-            try:
-                subprocess.Popen([str(path)], **args)
-            except OSError as exc:
-                if not breakaway:
-                    raise UpdateError("Windows could not start the verified Recast installer.") from exc
-                args["creationflags"] = flags & ~breakaway
+        def spawn():
+            breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+            flags = (breakaway | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                     | getattr(subprocess, "DETACHED_PROCESS", 0))
+            args = {"cwd": str(path.parent), "close_fds": True}
+            if os.name == "nt":
+                args["creationflags"] = flags
                 try:
                     subprocess.Popen([str(path)], **args)
-                except OSError as fallback_exc:
-                    raise UpdateError("Windows could not start the verified Recast installer.") from fallback_exc
+                except OSError as exc:
+                    if not breakaway:
+                        raise UpdateError("Windows could not start the verified Recast installer.") from exc
+                    args["creationflags"] = flags & ~breakaway
+                    try:
+                        subprocess.Popen([str(path)], **args)
+                    except OSError as fallback_exc:
+                        raise UpdateError("Windows could not start the verified Recast installer.") from fallback_exc
+            else:
+                subprocess.Popen([str(path)], **args)
+
+        # The caller's short guard excludes new work only around process creation. The large
+        # release-asset hashes above must not hold the swap engine lock.
+        if guard is None:
+            spawn()
         else:
-            subprocess.Popen([str(path)], **args)
+            with guard():
+                spawn()
         return {"started": True, "filename": path.name}
 

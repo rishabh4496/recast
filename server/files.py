@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from . import media
-from .settings import read_json, write_json
+from .settings import keep_copy, read_saved, write_json
 
 PAGE = 200      # entries per answer
 MAX_FOLDERS = 30
@@ -73,7 +73,10 @@ def inside(root: Path, path: str):
     at = base
     for part in found.relative_to(base).parts:
         at /= part
-        flags = getattr(at.stat(), "st_file_attributes", 0)
+        try:
+            flags = getattr(at.stat(), "st_file_attributes", 0)
+        except OSError:
+            raise HTTPException(404, "This file does not exist")
         if part.startswith((".", "$")) or flags & 0x6:
             raise HTTPException(404, "This file does not exist")
     return found
@@ -82,7 +85,9 @@ def inside(root: Path, path: str):
 def add_routes(ctx):
     app, store = ctx.app, ctx.data / "shared.json"
     lock, picking = threading.Lock(), threading.Lock()
-    saved = read_json(store, [])
+    saved, broken = read_saved(store, [])
+    if broken or not isinstance(saved, list):
+        keep_copy(store)    # the next share or unshare would replace it with an empty list
     folders = {one["id"]: one["path"] for one in saved if isinstance(one, dict) and {"id", "path"} <= one.keys()} if isinstance(saved, list) else {}
 
     def only_here(request: Request):
@@ -115,7 +120,11 @@ def add_routes(ctx):
 
     def file(key, path):
         found = inside(folder(key), path)
-        if not found.is_file() or found.suffix.lower() not in KINDS:
+        try:
+            is_file = found.is_file()
+        except OSError:
+            raise HTTPException(404, "This file does not exist any more")
+        if not is_file or found.suffix.lower() not in KINDS:
             raise HTTPException(404, "This file does not exist")
         return found
 
@@ -133,8 +142,14 @@ def add_routes(ctx):
         home = Path.home()
         places = [home / name for name in ("Pictures", "Videos", "Downloads", "Desktop")] + [ctx.saved.output]
         taken = {os.path.normcase(path) for path in folders.values()}
-        return [{"name": "Recast results" if place == ctx.saved.output else place.name, "path": str(place)}
-                for place in places if place.is_dir() and os.path.normcase(str(place.resolve())) not in taken]
+        ideas = []
+        for place in places:
+            try:
+                if place.is_dir() and os.path.normcase(str(place.resolve())) not in taken:
+                    ideas.append({"name": "Recast results" if place == ctx.saved.output else place.name, "path": str(place)})
+            except OSError:
+                continue
+        return ideas
 
     @app.post("/api/shared/pick")
     def pick_folder(request: Request):
@@ -150,11 +165,15 @@ def add_routes(ctx):
     def share_folder(new: NewFolder, request: Request):
         only_here(request)
         path = Path(new.path.strip().strip('"'))
-        if not path.is_absolute() or not path.is_dir():
-            raise HTTPException(422, "This folder does not exist. Give the whole path, for example D:\\Videos")
-        path = path.resolve()
-        data = ctx.data.resolve()
-        if path == data or path in data.parents or (data in path.parents and path != ctx.saved.output.resolve()):
+        try:
+            if not path.is_absolute() or not path.is_dir():
+                raise HTTPException(422, "This folder does not exist. Give the whole path, for example D:\\Videos")
+            path = path.resolve()
+            data = ctx.data.resolve()
+            output_root = ctx.saved.output.resolve()
+        except (OSError, ValueError):
+            raise HTTPException(422, "This folder cannot be used. Give the whole path, for example D:\\Videos")
+        if path == data or path in data.parents or (data in path.parents and path != output_root):
             raise HTTPException(422, "Recast keeps its own data in there. Choose a folder with your photos or videos")
         with lock:
             if any(os.path.normcase(str(path)) == os.path.normcase(other) for other in folders.values()):
@@ -198,32 +217,47 @@ def add_routes(ctx):
         return {"folder": key, "path": path, "entries": entries[offset:offset + PAGE], "total": len(entries), "offset": offset}
 
     small = {}      # (path, written) -> JPEG, the last few hundred
+    small_lock = threading.Lock()
     busy = threading.Semaphore(3)   # a page of videos asks for 200 at once
 
     @app.get("/api/shared/{key}/thumb")
     def shared_thumb(key: str, path: str):
         found = file(key, path)
-        name = str(found), found.stat().st_mtime_ns
-        if name not in small:
+        try:
+            name = str(found), found.stat().st_mtime_ns
+        except OSError:
+            raise HTTPException(404, "This file does not exist any more")
+        with small_lock:
+            cached = small.get(name)
+        if cached is None:
             with busy:
-                small[name] = thumb(found)
-            while len(small) > 600:
-                small.pop(next(iter(small)), None)
-        return Response(small[name], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+                with small_lock:
+                    cached = small.get(name)
+                if cached is None:
+                    cached = thumb(found)
+                    with small_lock:
+                        small[name] = cached
+                        while len(small) > 600:
+                            small.pop(next(iter(small)), None)
+        return Response(cached, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
     def thumb(path):
         import cv2
         import numpy as np
         frame = None
-        if KINDS[path.suffix.lower()] == "image" and path.stat().st_size <= MAX_THUMB:
-            frame = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
-        elif KINDS[path.suffix.lower()] == "video":
-            from roop.colour import Video
-            capture = Video(path)
-            try:
-                frame = capture.read()[1]
-            finally:
-                capture.release()
+        try:
+            if KINDS[path.suffix.lower()] == "image" and path.stat().st_size <= MAX_THUMB:
+                frame = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
+            elif KINDS[path.suffix.lower()] == "video":
+                media.verify_video_format(path)
+                from roop.colour import Video
+                capture = Video(path)
+                try:
+                    frame = capture.read()[1]
+                finally:
+                    capture.release()
+        except (media.MediaError, cv2.error, OSError, ValueError, MemoryError):
+            raise HTTPException(404, "There is no small picture of this file") from None
         if frame is None:
             raise HTTPException(404, "There is no small picture of this file")
         return media.jpeg(frame, 360, 80)
@@ -242,7 +276,11 @@ def add_routes(ctx):
         if wanted.as_ == "source":
             if KINDS[found.suffix.lower()] == "video":
                 raise HTTPException(422, "A face comes from a photo or a face set, not from a video")
-            if found.stat().st_size > MAX_THUMB and ext != ".fsz":
+            try:
+                size = found.stat().st_size
+            except OSError:
+                raise HTTPException(404, "This file does not exist any more")
+            if size > MAX_THUMB and ext != ".fsz":
                 raise media.MediaError(f"{stem}{ext} is too large")
             return {"sources": ctx.add_sources(found, stem + ext)}
         if KINDS[found.suffix.lower()] == "faceset":

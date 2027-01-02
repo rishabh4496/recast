@@ -249,6 +249,14 @@ class StepTests(SetupFixture):
         self.assertEqual(calls, ["run"])
 
 
+class PipAvailabilityTests(unittest.TestCase):
+    def test_pip_install_reports_missing_pip_when_uv_is_absent(self):
+        with mock.patch.object(setup.shutil, "which", return_value=None), \
+                mock.patch.object(setup.importlib.util, "find_spec", return_value=None):
+            with self.assertRaisesRegex(setup.SetupFailure, "pip is not available"):
+                setup.pip_install()
+
+
 class CommandTests(SetupFixture):
     def test_network_failure_is_retried_once(self):
         responses = [setup.CommandResult(1, ["fetch failed"]), setup.CommandResult(0, ["ok"])]
@@ -305,12 +313,20 @@ class CommandTests(SetupFixture):
 class RunTests(SetupFixture):
     def test_python_310_update_explains_the_required_install_without_running_setup(self):
         output = io.StringIO()
-        with mock.patch.object(setup, "python_version", return_value=(3, 10)), \
+        with mock.patch.object(setup, "python_version", return_value="3.10.11"), \
                 mock.patch.object(setup, "Setup") as constructor, \
                 contextlib.redirect_stdout(output):
             self.assertEqual(setup.main([]), 0)
         constructor.assert_not_called()
         self.assertIn("click Install Python 3.12", output.getvalue())
+
+    def test_the_real_python_version_is_understood(self):
+        with mock.patch.object(setup.sys, "version_info", (3, 12, 4, "final", 0)), \
+                mock.patch.object(setup, "Setup") as constructor, \
+                mock.patch.object(setup, "choose_screen"):
+            constructor.return_value.run.return_value = 0
+            self.assertEqual(setup.main(["--all"]), 0)
+        constructor.return_value.run.assert_called_once_with(True)
 
     def test_preflight_flag_routes_to_the_read_only_check(self):
         with mock.patch.object(setup, "Setup") as constructor, \
@@ -320,7 +336,7 @@ class RunTests(SetupFixture):
         constructor.return_value.preflight.assert_called_once_with()
 
     def test_install_all_uses_an_installing_panel_title(self):
-        with mock.patch.object(setup, "python_version", return_value=(3, 12)), \
+        with mock.patch.object(setup, "python_version", return_value="3.12.4"), \
                 mock.patch.object(setup, "choose_screen") as choose_screen, \
                 mock.patch.object(setup, "Setup") as constructor:
             constructor.return_value.run.return_value = 0
@@ -328,7 +344,7 @@ class RunTests(SetupFixture):
         self.assertEqual(choose_screen.call_args.args[1], "Installing Recast")
 
     def test_all_flag_requests_repair_mode(self):
-        with mock.patch.object(setup, "python_version", return_value=(3, 12)), \
+        with mock.patch.object(setup, "python_version", return_value="3.12.4"), \
                 mock.patch.object(setup, "Setup") as constructor:
             constructor.return_value.run.return_value = 0
             self.assertEqual(setup.main(["--all"]), 0)

@@ -78,7 +78,12 @@ export function Bin() {
   const [group, setGroup] = useState<Group>("files");
   const [addingResult, setAddingResult] = useState<string | null>(null);
   const resultLock = useRef(false);
+  const mountedRef = useRef(true);
   const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const targets = useStore((s) => s.targets);
   const results = useStore((s) => s.results);
@@ -120,15 +125,16 @@ export function Bin() {
   }, [clips, targets]);
 
   const addResult = async (name: string) => {
-    if (resultLock.current) return;
+    if (resultLock.current || adding) return;
     resultLock.current = true;
     setAddingResult(name);
     try {
       const target = await useStore.getState().useResult(name);
+      if (!mountedRef.current) return;
       if (target) useEditor.getState().add([target.id]);
     } finally {
       resultLock.current = false;
-      setAddingResult(null);
+      if (mountedRef.current) setAddingResult(null);
     }
   };
 
@@ -194,7 +200,7 @@ export function Bin() {
             <ul className="bin-list" aria-label="Finished files">
               {newestResults.map((result) => (
                 <ResultCard key={result.name} result={result} count={resultCounts.get(result.name) ?? 0}
-                  busy={addingResult === result.name} disabled={addingResult !== null}
+                  busy={addingResult === result.name} disabled={addingResult !== null || adding}
                   onAdd={() => void addResult(result.name)} />
               ))}
             </ul>

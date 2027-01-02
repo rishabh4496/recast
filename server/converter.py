@@ -1,5 +1,6 @@
 """Perceptual video conversion jobs and their small HTTP API."""
 import json
+import math
 import os
 import re
 import shutil
@@ -9,6 +10,7 @@ import tempfile
 import time
 import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -25,7 +27,7 @@ NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 MADE = re.compile(r" (recast|draft|edited|partial recast|compressed) \d{8}-\d{6}( \(\d+\))?$")
 VIDEO_ENTRIES = (
     "format=duration,size,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,"
-    "nb_frames,pix_fmt,color_space,color_primaries,color_transfer,color_range,bit_rate:"
+    "nb_frames,pix_fmt,color_space,color_primaries,color_transfer,color_range,bit_rate,channels:"
     "stream_disposition=attached_pic"
 )
 
@@ -36,31 +38,115 @@ PROFILES = {
     "b": {"preset": "smallest", "goal": "auto", "max_shrink": False, "smooth_gradients": True},
     "c": {"preset": "smallest", "goal": "max_quality", "max_shrink": True, "smooth_gradients": False},
 }
+# Quality samples encoded and scored at once. Each holds one NVENC session.
+PARALLEL_SAMPLES = 3
 MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac", "opus", "flac"}  # can go into an MP4 as they are
+
+
+TEXT_SUBTITLES = {"ass", "mov_text", "srt", "ssa", "subrip", "text", "webvtt"}     # those MP4 can take as text
+
+
+def subtitle_args(path: Path) -> list[str]:
+    """Keeps every text subtitle track. Picture subtitles cannot go into an MP4."""
+    try:
+        found = subprocess.run(["ffprobe", "-v", "error", *INPUT_OPTIONS, "-of", "json", "-select_streams", "s",
+                                "-show_entries", "stream=codec_name", str(path)],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=20, check=True, **NO_WINDOW)
+        streams = json.loads(found.stdout).get("streams", [])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    args = []
+    for number, stream in enumerate(streams):
+        if stream.get("codec_name") in TEXT_SUBTITLES:
+            args += ["-map", f"0:s:{number}"]
+    return [*args, "-c:s", "mov_text"] if args else []
 
 
 def audio_codecs(path: Path) -> list[str]:
     """The codec of every audio track."""
+    return [stream["codec"] for stream in _audio_streams(path)]
+
+
+def _audio_streams(path: Path) -> list[dict]:
+    """The codec and duration (when reported) of every audio track."""
     try:
-        found = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-select_streams", "a",
-                                "-show_entries", "stream=codec_name", str(path)],
-                               capture_output=True, text=True, timeout=20, check=True, **NO_WINDOW)
-        return [stream.get("codec_name") or "unknown" for stream in json.loads(found.stdout).get("streams", [])]
+        found = subprocess.run(["ffprobe", "-v", "error", *INPUT_OPTIONS, "-of", "json", "-select_streams", "a",
+                                "-show_entries", "stream=codec_name,duration", str(path)],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=20, check=True, **NO_WINDOW)
+        streams = json.loads(found.stdout).get("streams", [])
+        result = []
+        for stream in streams:
+            try:
+                duration = float(stream["duration"]) if stream.get("duration") not in (None, "N/A") else None
+                if duration is not None and (not math.isfinite(duration) or duration < 0):
+                    duration = None
+            except (TypeError, ValueError):
+                duration = None
+            result.append({"codec": stream.get("codec_name") or "unknown", "duration": duration})
+        return result
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise RuntimeError("ffprobe could not inspect the sound of this video") from exc
 
 
+def _verify_decodes(path: Path, duration: float):
+    """Reads every packet and decodes the start, middle and end, so a corrupt or cut-off file cannot pass.
+
+    A full decode would add minutes to the conversion of a long video.
+    """
+    if not math.isfinite(duration) or duration < 0:
+        duration = 0.0
+    checks = [["-map", "0:v:0", "-map", "0:a?", "-c", "copy"]]
+    starts = [0.0] if duration <= 6 else [0.0, duration / 2, duration - 2]
+    timeout = max(120, int(duration) + 60)
+    commands = [["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror", *INPUT_OPTIONS,
+                 "-i", str(path), *checks[0], "-f", "null", "-"]]
+    for at in starts:
+        commands.append(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror", *INPUT_OPTIONS,
+                         "-ss", f"{at:.3f}", "-i", str(path), *([] if duration <= 6 else ["-t", "2"]),
+                         "-map", "0:v:0", "-map", "0:a?", "-fps_mode", "passthrough", "-f", "null", "-"])
+    for command in commands:
+        try:
+            check = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=timeout, check=False, **NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("Could not verify the converted video by decoding it") from exc
+        detail = "\n".join(
+            line for line in (check.stderr or "").splitlines()
+            if "non monotonically increasing dts" not in line
+        ).strip()
+        if check.returncode or detail:
+            raise RuntimeError("The converted video did not decode cleanly")
+
+
 def check_replacement(source: Path, result: Path):
-    """Raises unless `result` has everything `source` has. Only then may `source` be deleted."""
+    """Raises unless `result` has everything `source` has and decodes cleanly. Only then may `source` be deleted."""
     before, after = probe_video(source), probe_video(result)
-    if abs(after["frames"] - before["frames"]) > 2:
+    if before["frames"] <= 0 or after["frames"] <= 0 or after["size_bytes"] <= 0:
+        raise RuntimeError("The converted video is empty or has no frames")
+    frame_slack = 2 if before["frames"] >= 100 else 1 if before["frames"] >= 10 else 0
+    if abs(after["frames"] - before["frames"]) > frame_slack:
         raise RuntimeError(f"The converted video has {after['frames']} frames instead of {before['frames']}")
-    if abs(after["duration"] - before["duration"]) > 0.5:
+    fps = before["fps"] if before["fps"] > 0 else 30.0
+    dur_tolerance = 0.5 if before["duration"] >= 5 else max(2.0 / fps, before["duration"] * 0.1)
+    if abs(after["duration"] - before["duration"]) > dur_tolerance:
         raise RuntimeError("The converted video has another length")
     if abs(after["width"] - before["width"]) > 1 or abs(after["height"] - before["height"]) > 1:
         raise RuntimeError("The converted video has another picture size")
-    if len(audio_codecs(result)) != len(audio_codecs(source)):
+    src_audio, out_audio = _audio_streams(source), _audio_streams(result)
+    if len(out_audio) != len(src_audio):
         raise RuntimeError("The converted video lost a sound track")
+    for old_track, new_track in zip(src_audio, out_audio):
+        old_dur, new_dur = old_track["duration"], new_track["duration"]
+        if old_dur is not None and (not math.isfinite(old_dur) or old_dur < 0):
+            raise RuntimeError("The original video has an invalid sound track length")
+        if old_dur is not None and old_dur > 0:
+            if new_dur is None or not math.isfinite(new_dur) or new_dur <= 0:
+                raise RuntimeError("The converted video lost a sound track length")
+            if abs(new_dur - old_dur) > max(0.25, old_dur * 0.05):
+                raise RuntimeError("The converted video has a shorter sound track")
+    _verify_decodes(result, max(before["duration"], after["duration"]))
 
 
 class ConvertRequest(BaseModel):
@@ -88,6 +174,26 @@ def _fraction(value):
         return None
 
 
+def _safe_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _fps_fraction(value) -> Fraction:
+    if value is None:
+        return Fraction(30, 1)
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return Fraction(30, 1)
+    if not math.isfinite(num) or num <= 0:
+        return Fraction(30, 1)
+    parsed = _fraction(str(num))
+    return parsed.limit_denominator(1001) if parsed is not None else Fraction(30, 1)
+
+
 def probe_video(path: Path) -> dict:
     """Read the main video/audio stream metadata, with stable defaults for sparse files."""
     command = [
@@ -95,62 +201,72 @@ def probe_video(path: Path) -> dict:
         *INPUT_OPTIONS, str(path),
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=20, **NO_WINDOW)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=20, **NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError("ffprobe could not inspect this video") from exc
     if result.returncode:
         raise RuntimeError("ffprobe could not inspect this video")
     try:
         data = json.loads(result.stdout)
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise RuntimeError("ffprobe returned invalid video information") from exc
-    streams = data.get("streams", [])
-    video = next((item for item in streams if item.get("codec_type") == "video"
-                  and not item.get("disposition", {}).get("attached_pic")), None)
+    if not isinstance(data, dict):
+        raise RuntimeError("ffprobe returned invalid video information")
+    streams = data.get("streams") or []
+    video = next((item for item in streams if isinstance(item, dict) and item.get("codec_type") == "video"
+                  and not (item.get("disposition") or {}).get("attached_pic")), None)
     if video is None:
         raise RuntimeError("This file has no video stream")
-    audio = next((item for item in streams if item.get("codec_type") == "audio"), None)
+    audio = next((item for item in streams if isinstance(item, dict) and item.get("codec_type") == "audio"), None)
     rate = _fraction(video.get("avg_frame_rate")) or _fraction(video.get("r_frame_rate"))
-    fps = float(rate) if rate else 30.0
-    if not 0 < fps < 1000:
+    try:
+        fps = float(rate) if rate else 30.0
+    except OverflowError:
+        fps = 30.0
+    if not math.isfinite(fps) or not 0 < fps < 1000:
         fps, rate = 30.0, Fraction(30, 1)
-    format_info = data.get("format", {})
+    format_info = data.get("format") or {}
     try:
         duration = float(format_info.get("duration"))
-    except (TypeError, ValueError):
-        duration = 0
-    try:
-        frames = int(video.get("nb_frames"))
-    except (TypeError, ValueError):
-        frames = 0
+        if not math.isfinite(duration):
+            duration = 0.0
+    except (TypeError, ValueError, OverflowError):
+        duration = 0.0
+    frames = _safe_int(video.get("nb_frames"), 0)
     if duration <= 0 and frames > 0:
         duration = frames / fps
     if frames <= 0 and duration > 0:
-        frames = max(1, round(duration * fps))
+        try:
+            frames = max(1, round(duration * fps))
+        except OverflowError:
+            frames = 0
     try:
         size_bytes = path.stat().st_size
     except OSError:
         size_bytes = 0
-    try:
-        bitrate = int(video.get("bit_rate") or format_info.get("bit_rate") or 0)
-    except (TypeError, ValueError):
-        bitrate = 0
+    bitrate = _safe_int(video.get("bit_rate") or format_info.get("bit_rate"), 0)
     if bitrate <= 0 and duration > 0:
-        bitrate = round(size_bytes * 8 / duration)
-    try:
-        audio_bitrate = int(audio.get("bit_rate") or 0) if audio else 0
-    except (TypeError, ValueError):
-        audio_bitrate = 0
+        try:
+            bps = size_bytes * 8 / duration
+            bitrate = round(bps) if math.isfinite(bps) else 0
+        except OverflowError:
+            bitrate = 0
+    audio_bitrate = _safe_int(audio.get("bit_rate"), 0) if audio else 0
     color_transfer = video.get("color_transfer")
     color_primaries = video.get("color_primaries")
     return {
-        "width": int(video.get("width") or 0), "height": int(video.get("height") or 0),
+        "width": _safe_int(video.get("width"), 0), "height": _safe_int(video.get("height"), 0),
         "fps": fps, "duration": max(0.0, duration), "frames": max(0, frames), "size_bytes": size_bytes,
         "bitrate_bps": max(0, bitrate), "codec": video.get("codec_name") or "unknown", "pix_fmt": video.get("pix_fmt"),
         "color_space": video.get("color_space"), "color_primaries": color_primaries,
         "color_transfer": color_transfer, "color_range": video.get("color_range"),
         "is_hdr": color_transfer in ("smpte2084", "arib-std-b67") or color_primaries == "bt2020",
-        "has_audio": audio is not None, "audio_codec": audio.get("codec_name") if audio else None,
+        "has_audio": audio is not None,
+        "audio_count": sum(isinstance(item, dict) and item.get("codec_type") == "audio" for item in streams),
+        "audio_channels": [_safe_int(item.get("channels"), 2) or 2 for item in streams
+                           if isinstance(item, dict) and item.get("codec_type") == "audio"],
+        "audio_codec": audio.get("codec_name") if audio else None,
         "audio_bitrate": audio_bitrate,
     }
 
@@ -160,7 +276,7 @@ def detect_capabilities(engine=None) -> dict:
     def listing(*args):
         try:
             result = subprocess.run(["ffmpeg", "-hide_banner", *args], capture_output=True,
-                                    text=True, timeout=12, **NO_WINDOW)
+                                    text=True, encoding="utf-8", errors="replace", timeout=12, **NO_WINDOW)
             return (result.stdout or "") + (result.stderr or "")
         except (OSError, subprocess.TimeoutExpired):
             return ""
@@ -179,9 +295,10 @@ def detect_capabilities(engine=None) -> dict:
     if not gpu_name:
         try:
             result = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                                    capture_output=True, text=True, timeout=3, **NO_WINDOW)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                    timeout=3, **NO_WINDOW)
             if result.returncode == 0:
-                gpu_name = next((line.strip() for line in result.stdout.splitlines() if line.strip()), None)
+                gpu_name = next((line.strip() for line in (result.stdout or "").splitlines() if line.strip()), None)
         except (OSError, subprocess.TimeoutExpired):
             pass
     return {
@@ -268,7 +385,12 @@ def build_encoder_args(spec: EncoderSpec, info: dict, q: int | None = None, *, v
     if spec.profile:
         args += ["-profile:v", spec.profile]
     if spec.key.endswith("nvenc"):
-        args += ["-preset", "p7", "-tune", "hq", "-multipass", "fullres", "-rc", "vbr"]
+        if spec.key == "hevc_nvenc" and preset == "everywhere" and video_bps is None:
+            # One pass at p6 scores the same VMAF as p7 with a full first pass
+            # at the same quality number, and encodes a third faster.
+            args += ["-preset", "p6", "-tune", "hq", "-rc", "vbr"]
+        else:
+            args += ["-preset", "p7", "-tune", "hq", "-multipass", "fullres", "-rc", "vbr"]
         if video_bps is None:
             args += ["-cq", str(q if q is not None else spec.default_q), "-b:v", "0"]
         else:
@@ -299,14 +421,20 @@ def build_encoder_args(spec: EncoderSpec, info: dict, q: int | None = None, *, v
         args += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
     fps = info.get("fps") or 30.0
     args += ["-g", str(max(24, min(240, round(fps * 2))))]
-    args += ["-map", "0:v:0", "-map", "0:a:0?" if audio is None else "0:a?"]
+    args += ["-map", "0:v:0", "-map", "0:a?"]
     if audio == "copy":     # every track, untouched
         args += ["-c:a", "copy"]
     elif audio == "aac":    # every track, with its own number of channels
         args += ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "192000"]
     elif info.get("has_audio"):
         rate = audio_bps if audio_bps is not None else 160_000
-        args += ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(rate), "-ac", "2", "-ar", "48000"]
+        if audio_bps is not None:
+            rate //= max(1, int(info.get("audio_count") or 1))
+        args += ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(rate)]
+        if audio_bps is None:       # surround needs more than the stereo rate
+            for track, channels in enumerate(info.get("audio_channels") or []):
+                if channels > 2:
+                    args += [f"-b:a:{track}", str(64_000 * channels)]
     args += ["-movflags", "+faststart"]
     return args
 
@@ -382,9 +510,12 @@ class ConvertJob:
     warning: str | None = None
     created: float = field(default_factory=time.time)
     finished: float | None = None
+    began: float | None = None      # when its turn came
     cancelled: bool = False
+    replacing: bool = False     # the old file is being taken over: too late to stop
     replaces: str | None = None     # the result that this conversion takes the place of
     audio: str | None = None        # how a replacement carries the sound: "copy" or "aac"
+    input_mtime_ns: int | None = None
     on_replaced: object = field(default=None, repr=False)   # told before the replaced file is deleted
 
     def info(self):
@@ -416,8 +547,8 @@ class Converter:
         self.jobs: dict[str, ConvertJob] = {}
         self.waiting: Queue = Queue()
         self.lock = threading.RLock()
-        self.process = None
-        self.process_job = None
+        self.closing = False
+        self.processes = {}     # the running ffmpeg processes and their job ids
         self.thread = threading.Thread(target=self._work, name="convert", daemon=True)
         self.thread.start()
 
@@ -456,7 +587,9 @@ class Converter:
             stem, _ = clean_name(name)
             stem = MADE.sub("", stem)
             try:
-                size = source.stat().st_size
+                source_stat = source.stat()
+                size = source_stat.st_size
+                mtime_ns = source_stat.st_mtime_ns
             except OSError as exc:
                 raise HTTPException(404, "This video is no longer available") from exc
             try:
@@ -468,10 +601,18 @@ class Converter:
             estimate_info = estimate(info, req, self.caps)
             job = ConvertJob(req, source, stem, target_id, size,
                              encoder_label=estimate_info["encoder_label"], warning=estimate_info["warning"],
-                             replaces=replaces, on_replaced=on_replaced)
+                             replaces=replaces, input_mtime_ns=mtime_ns, on_replaced=on_replaced)
             if replaces:
-                job.audio = "copy" if all(codec in MP4_AUDIO for codec in audio_codecs(source)) else "aac"
+                try:
+                    codecs = audio_codecs(source)
+                except RuntimeError as exc:
+                    if not source.exists():
+                        raise HTTPException(404, "This file does not exist any more") from exc
+                    raise HTTPException(422, "Only videos can be compressed") from exc
+                job.audio = "copy" if all(codec in MP4_AUDIO for codec in codecs) else "aac"
             with self.lock:
+                if self.closing:
+                    raise HTTPException(503, "Recast is closing")
                 self.jobs[job.id] = job
                 self._prune_locked()
                 self.publish(job)
@@ -489,16 +630,13 @@ class Converter:
             job = self.jobs.get(job_id)
             if job is None:
                 raise HTTPException(404, "This conversion job does not exist")
-            if job.state in ("queued", "running"):
+            if job.state in ("queued", "running") and not job.replacing:
                 job.cancelled = True
                 if job.state == "queued":
                     job.state, job.message = "cancelled", "Stopped"
                     job.finished = time.time()
-                elif self.process is not None and self.process_job == job.id:
-                    try:
-                        self.process.kill()
-                    except OSError:
-                        pass
+                else:
+                    self._kill(job.id)
                 self.publish(job)
             return job.info()
 
@@ -513,22 +651,29 @@ class Converter:
 
     def close(self):
         with self.lock:
+            self.closing = True
             for job in self.jobs.values():
-                if job.state in ("queued", "running"):
+                if job.state in ("queued", "running") and not job.replacing:
                     job.cancelled = True
                     if job.state == "queued":
                         job.state, job.message = "cancelled", "Stopped"
                         job.finished = time.time()
-                    elif self.process is not None:
-                        try:
-                            self.process.kill()
-                        except OSError:
-                            pass
+                    else:
+                        self._kill(job.id)
             self.waiting.put(None)
         if self.thread.is_alive():
             self.thread.join(30)
         if self._temp_fallback:
             shutil.rmtree(self.temp, ignore_errors=True)
+
+    def _kill(self, job_id):
+        """Stop the ffmpeg processes of one job. The caller holds the lock."""
+        for process, owner in list(self.processes.items()):
+            if owner == job_id:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
 
     def _run(self, job, args, cwd=None, progress=False):
         if progress:
@@ -539,7 +684,8 @@ class Converter:
             process = subprocess.Popen(["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
                                          *map(str, args)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, cwd=cwd, **NO_WINDOW)
-            self.process, self.process_job = process, job.id
+            self.processes[process] = job.id
+        reader = None
         try:
             if progress:
                 stderr_chunks = []
@@ -596,12 +742,12 @@ class Converter:
             raise RuntimeError("ffmpeg could not run") from exc
         finally:
             with self.lock:
-                if self.process is process:
-                    self.process = None
-                    self.process_job = None
+                self.processes.pop(process, None)
             if process.poll() is None:
                 process.kill()
                 process.wait()
+            if reader is not None:
+                reader.join(timeout=5)
             if process.stdout:
                 process.stdout.close()
             if process.stderr:
@@ -620,11 +766,12 @@ class Converter:
         else:
             args += build_encoder_args(spec, info, q, video_bps=video_bps, audio_bps=audio_bps,
                                        smooth_gradients=job.request.smooth_gradients,
-                                       preset=job.request.preset, audio=job.audio) + [str(output)]
+                                       preset=job.request.preset, audio=job.audio)
+            args += subtitle_args(source) + [str(output)]
         return args
 
     def _encode_with_fallback(self, job, source, output, info, spec, q=None, video_bps=None, audio_bps=None,
-                              *, sample=False, progress=False):
+                              *, sample=False, progress=False, fall_back=True):
         attempted = set()
         while True:
             attempted.add(spec.key)
@@ -638,6 +785,8 @@ class Converter:
             except Stopped:
                 raise
             except Exception:
+                if not fall_back:
+                    raise
                 fallback = _fallback_spec(spec, job.request.preset, self.caps)
                 if fallback is None or fallback.key in attempted:
                     raise
@@ -671,10 +820,11 @@ class Converter:
             samples.append(sample)
         return samples
 
-    def _score(self, job, ref, info, spec, q, folder, index, video_bps=None):
+    def _score(self, job, ref, info, spec, q, folder, index, video_bps=None, fall_back=True):
         candidate = folder / f"candidate-{index}.mkv"
-        chosen = self._encode_with_fallback(job, ref, candidate, info, spec, q, video_bps, sample=True)
-        fps = _fraction(str(info["fps"])).limit_denominator(1001) if info["fps"] else Fraction(30, 1)
+        chosen = self._encode_with_fallback(job, ref, candidate, info, spec, q, video_bps, sample=True,
+                                            fall_back=fall_back)
+        fps = _fps_fraction(info.get("fps"))
         fps_expr = str(fps.numerator) if fps.denominator == 1 else f"{fps.numerator}/{fps.denominator}"
         smooth_ref = "hqdn3d=1.2:1.2:3:3,gradfun=1.2:8," if job.request.smooth_gradients else ""
         graph = (f"[0:v]settb=expr=1/({fps_expr}),setpts=N,format=yuv420p10le[dist];"
@@ -699,39 +849,49 @@ class Converter:
         if _progress is None:
             _progress = {"completed": 0, "total": max(1, len(samples) * 5)}
 
-        def score_sample(sample, chosen_q, index, current_spec):
-            score, chosen = self._score(job, sample, info, current_spec, chosen_q, folder, index)
-            _progress["completed"] += 1
-            value = 0.05 + 0.20 * min(1.0, _progress["completed"] / _progress["total"])
+        def score_sample(sample, chosen_q, index, current_spec, fall_back):
+            score, chosen = self._score(job, sample, info, current_spec, chosen_q, folder, index,
+                                        fall_back=fall_back)
             with self.lock:
+                _progress["completed"] += 1
+                value = 0.05 + 0.20 * min(1.0, _progress["completed"] / _progress["total"])
                 job.progress = max(job.progress, value)
             self.publish(job)
             return score, chosen
 
+        def score_samples(chosen_q, current_spec):
+            """Mean VMAF over the samples, and the encoder that made them."""
+            with ThreadPoolExecutor(min(PARALLEL_SAMPLES, len(samples))) as pool:
+                running = [pool.submit(score_sample, sample, chosen_q, index, current_spec, False)
+                           for index, sample in enumerate(samples)]
+            # Several encodes at once can run out of NVENC sessions or video memory, which says
+            # nothing about the encoder: what failed runs again alone, and only then may fall back.
+            scored = []
+            for index, one in enumerate(running):
+                failure = one.exception()
+                if isinstance(failure, Stopped) or job.cancelled:
+                    raise Stopped
+                scored.append(score_sample(samples[index], chosen_q, index, current_spec, True)
+                              if failure else one.result())
+                if scored[-1][1].key != current_spec.key:
+                    break      # the search starts over with that encoder, so the rest would be thrown away
+            chosen = next((used for _, used in scored if used.key != current_spec.key), current_spec)
+            return sum(score for score, _ in scored) / len(samples), chosen
+
         # Check the best-quality endpoint first. If it misses the target, no higher q can meet it.
-        q, vmaf_sum, chosen = spec.low_q, 0.0, spec
-        for index, sample in enumerate(samples):
-            score, chosen = score_sample(sample, q, index, chosen)
-            if chosen.key != spec.key:
-                return self._tune(job, info, chosen, folder, samples, _progress)
-            vmaf_sum += score
-        low_score = vmaf_sum / len(samples)
-        best_q, best_score = q, low_score
-        spec = chosen
+        low_score, chosen = score_samples(spec.low_q, spec)
+        if chosen.key != spec.key:
+            return self._tune(job, info, chosen, folder, samples, _progress)
+        best_q, best_score = spec.low_q, low_score
         if low_score >= target:
             low, high = best_q + 1, spec.high_q
             for iteration in range(4):
                 if low > high:
                     break
                 q = (low + high) // 2
-                score_sum, chosen = 0.0, spec
-                for index, sample in enumerate(samples):
-                    score, chosen = score_sample(sample, q, index, chosen)
-                    if chosen.key != spec.key:
-                        return self._tune(job, info, chosen, folder, samples, _progress)
-                    score_sum += score
-                score = score_sum / len(samples)
-                spec = chosen
+                score, chosen = score_samples(q, spec)
+                if chosen.key != spec.key:
+                    return self._tune(job, info, chosen, folder, samples, _progress)
                 if score >= target:
                     best_q, best_score, low = q, score, q + 1
                 else:
@@ -785,7 +945,7 @@ class Converter:
 
     def _score_result(self, job, result, ref, info, folder, index, start, length):
         """Score the final encoded output segment without re-encoding or changing its encoder."""
-        fps = _fraction(str(info["fps"])).limit_denominator(1001) if info["fps"] else Fraction(30, 1)
+        fps = _fps_fraction(info.get("fps"))
         fps_expr = str(fps.numerator) if fps.denominator == 1 else f"{fps.numerator}/{fps.denominator}"
         graph = (f"[0:v]settb=expr=1/({fps_expr}),setpts=N,format=yuv420p10le[dist];"
                  f"[1:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,settb=expr=1/({fps_expr}),setpts=N,"
@@ -799,17 +959,39 @@ class Converter:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise RuntimeError("FFmpeg did not return a VMAF score") from exc
 
+    def _source_unchanged(self, job):
+        try:
+            st = job.source.stat()
+        except OSError:
+            return False
+        if st.st_size != job.input_bytes:
+            return False
+        if job.input_mtime_ns is not None and st.st_mtime_ns != job.input_mtime_ns:
+            return False
+        return True
+
     def _replace(self, job, saved, output_bytes):
         """Points everything at the new file, then deletes the old one. Returns what to say when a file stays."""
-        replaced = saved != job.source
-        if replaced and not job.source.is_file():   # deleted by hand meanwhile: do not bring it back
-            saved.unlink(missing_ok=True)
-            raise Stopped
+        try:
+            same = saved.exists() and job.source.exists() and os.path.samefile(saved, job.source)
+        except OSError:
+            same = saved == job.source
+        replaced = not same and saved != job.source
+        if replaced:
+            if not self._source_unchanged(job):   # deleted or overwritten meanwhile: do not delete or revive it
+                saved.unlink(missing_ok=True)
+                raise Stopped
+            try:
+                if not saved.is_file() or saved.stat().st_size <= 0:
+                    raise Stopped
+            except OSError:
+                raise Stopped
         if job.on_replaced:
             job.on_replaced({"source": job.replaces, "result": saved.name, "input_bytes": job.input_bytes,
                              "output_bytes": output_bytes if replaced else job.input_bytes,
                              "encoder": job.encoder_label,
-                             "kept_original": not replaced})
+                             "kept_original": not replaced, "vmaf": job.vmaf,
+                             "seconds": round(time.time() - job.began, 2) if job.began else None})
         if not replaced:
             return "Kept the swap as it was: converting would not have made it smaller"
         for attempt in range(20):   # a player in the window may still be reading it
@@ -818,6 +1000,8 @@ class Converter:
                 return None
             except PermissionError:
                 time.sleep(0.5)
+            except OSError as exc:     # the converted video is already in its place
+                return f"Converted, but {job.replaces} could not be deleted ({exc.strerror or exc})"
         return f"Converted, but {job.replaces} is open elsewhere and could not be deleted"
 
     def busy(self):
@@ -829,6 +1013,7 @@ class Converter:
             with self.lock:
                 if job.cancelled:
                     continue
+                job.began = time.time()
                 job.state, job.stage, job.message = "running", "analyzing", "Preparing"
             self.publish(job)
             folder = self.temp / job.id[:8]
@@ -841,7 +1026,11 @@ class Converter:
                 stamp = time.strftime("%Y%m%d-%H%M%S")
                 smaller = True
                 if job.replaces:
+                    if not self._source_unchanged(job):
+                        raise Stopped
                     check_replacement(job.source, result)
+                    if not self._source_unchanged(job):
+                        raise Stopped
                     smaller = output_bytes < job.input_bytes
                 saved = (save_result(result, self.ctx.saved.output, f"{job.source_name} compressed {stamp}.mp4")
                          if smaller else job.source)
@@ -850,11 +1039,12 @@ class Converter:
                         if smaller:
                             saved.unlink(missing_ok=True)
                         raise Stopped
+                    job.replacing = job.replaces is not None
+                    job.vmaf = vmaf if smaller else None    # set before _replace, which reports it to the audit
                 kept_note = self._replace(job, saved, output_bytes) if job.replaces else None
                 with self.lock:
                     job.result = saved.name
                     job.output_bytes = output_bytes if smaller else job.input_bytes
-                    job.vmaf = vmaf if smaller else None
                     job.progress = 1.0
                     job.state = "done"
                     job.stage = "done"

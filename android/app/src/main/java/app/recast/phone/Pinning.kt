@@ -207,7 +207,13 @@ object Pinning {
             .substringAfterLast('\\')
             .replace(UNSAFE_FILE_CHARS, "_")
             .trim('.', ' ')
-        return candidate.takeIf { it.isNotEmpty() }?.take(120) ?: fallback
+        if (candidate.isEmpty()) return fallback
+        if (candidate.length <= 120) return candidate
+        // Shorten the name, but keep its extension: the server decides the file type from the extension,
+        // and a name cut to 120 characters without it is rejected as an unsupported file.
+        val dot = candidate.lastIndexOf('.')
+        val extension = if (dot > 0 && candidate.length - dot <= 12) candidate.substring(dot) else ""
+        return candidate.take(120 - extension.length) + extension
     }
 
     private fun parseKeyValues(raw: String?): Map<String, String> {

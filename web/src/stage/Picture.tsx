@@ -62,6 +62,7 @@ export function useStill(target: Target | null, viewport: Viewport): Still | nul
         const next = { url: pendingUrl, key };
         if (current.current && current.current.url !== next.url) URL.revokeObjectURL(current.current.url);
         current.current = next;
+        if (failedKey.current === key) failedKey.current = null;
         setStill(next);
         pendingUrl = null;
       } catch (error) {
@@ -162,6 +163,8 @@ function Player({ target, still }: { target: Target; still: Still | null }) {
       setPlaying(false);
       toast("Your browser cannot play this video, but it can still be swapped. Use the arrow keys to move through it 🎞️");
     };
+    const supportsVfc = typeof element.requestVideoFrameCallback === "function";
+    let rafId = 0;
     const onFrame = (_: number, { mediaTime }: VideoFrameCallbackMetadata) => {
       if (!active) return;
       const frame = frameAt(target, mediaTime), [start, end] = trim();
@@ -170,12 +173,21 @@ function Player({ target, still }: { target: Target; still: Still | null }) {
       setVisible(true);
       request = element.requestVideoFrameCallback(onFrame);
     };
+    const onRaf = () => {
+      if (!active) return;
+      const frame = frameAt(target, element.currentTime), [start, end] = trim();
+      if (frame >= end) restart();
+      else if (frame >= start) report(frame);
+      if (element.readyState >= 2) setVisible(true);
+      rafId = requestAnimationFrame(onRaf);
+    };
     const stopWatching = useStore.subscribe((state) => { // somebody else moved the playhead
       if (state.playing && state.frame !== reported) { reported = state.frame; seek(state.frame); }
     });
     const [start, end] = trim();
     seek(reported >= start && reported < end - 1 ? reported : start);
-    request = element.requestVideoFrameCallback(onFrame);
+    if (supportsVfc) request = element.requestVideoFrameCallback(onFrame);
+    else rafId = requestAnimationFrame(onRaf);
     element.addEventListener("ended", restart);
     element.addEventListener("error", fail);
     if (element.error) fail();
@@ -183,7 +195,8 @@ function Player({ target, still }: { target: Target; still: Still | null }) {
     return () => {
       active = false;
       stopWatching();
-      element.cancelVideoFrameCallback(request);
+      if (supportsVfc) element.cancelVideoFrameCallback(request);
+      else cancelAnimationFrame(rafId);
       element.removeEventListener("ended", restart);
       element.removeEventListener("error", fail);
       element.pause();

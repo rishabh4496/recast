@@ -36,6 +36,10 @@ class Mask_XSeg():
 
 
     def Run(self, img1, keywords:str) -> Frame:
+        if img1.ndim == 2:
+            img1 = cv2.cvtColor(img1, cv2.COLOR_GRAY2BGR)
+        elif img1.ndim == 3 and img1.shape[2] == 4:
+            img1 = cv2.cvtColor(img1, cv2.COLOR_BGRA2BGR)
         temp_frame = cv2.resize(img1, (256, 256), cv2.INTER_CUBIC).astype(np.float32)
         temp_frame /= 255.0
         temp_frame = temp_frame[None, ...]
@@ -53,7 +57,6 @@ class Mask_XSeg():
 
 
     def Release(self):
-        del self.model_xseg
         self.model_xseg = None
 
 

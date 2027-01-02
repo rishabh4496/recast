@@ -72,12 +72,49 @@ def _populate_bundle(root: Path) -> None:
 
 
 class WindowsBundleAuditTests(unittest.TestCase):
+    def test_patch_build_checks_release_asset_size_and_omits_install_markers(self):
+        script = (ROOT / "packaging" / "windows" / "build_patch_artifacts.ps1").read_text(encoding="utf-8")
+        self.assertIn("$maxReleaseBytes = [long]2000000000", script)
+        self.assertIn("$relative -ieq 'portable.marker'", script)
+        self.assertIn("$relative -ieq 'allow-model-downloads.marker'", script)
+        self.assertIn("if ($file.Length -ge $maxReleaseBytes)", script)
+
+    def test_release_workspace_is_removed_from_a_finally_block(self):
+        script = (ROOT / "packaging" / "windows" / "build_release_artifacts.ps1").read_text(encoding="utf-8")
+        self.assertRegex(script, r"(?s)\$InstallerSourceDir = \$SourceDir\s+try\s*\{.*?\} finally \{.*?\$CoreSourceWorkspace")
+
+    def test_patch_elevation_reuses_silent_and_log_arguments(self):
+        script = (ROOT / "packaging" / "windows" / "recast.iss").read_text(encoding="utf-8")
+        self.assertIn("RelaunchParams := GetCmdTail", script)
+        self.assertIn("ShellExec('runas', ExpandConstant('{srcexe}'), RelaunchParams", script)
+
     def test_setup_keeps_model_preferences_per_user_without_all_users_override(self):
         script = (ROOT / "packaging" / "windows" / "recast.iss").read_text(encoding="utf-8")
         self.assertIn("PrivilegesRequired=lowest", script)
         self.assertNotIn("PrivilegesRequiredOverridesAllowed", script)
         self.assertIn("{localappdata}\\Recast\\data\\models.path", script)
 
+    def test_signed_patch_passes_inno_arguments_in_a_variable_that_is_not_args(self):
+        # $args is an automatic variable. Inside the scriptblock that runs ISCC it is empty, so the
+        # signed patch build would compile with no arguments.
+        script = (ROOT / "packaging" / "windows" / "build_patch_artifacts.ps1").read_text(encoding="utf-8")
+        self.assertNotRegex(script, r"\$args\b")
+        self.assertIn("& $IsccPath @isccArgs", script)
+
+    def test_signing_switch_keeps_the_script_path_in_one_argument(self):
+        # Windows PowerShell 5.1 splits an argument with spaces and no escaped quotes, so the quotes
+        # around the signing script must be written as \" for the repository path with spaces.
+        for name in ("build_release_artifacts.ps1", "build_patch_artifacts.ps1"):
+            with self.subTest(script=name):
+                script = (ROOT / "packaging" / "windows" / name).read_text(encoding="utf-8")
+                self.assertIn(r'-File \`"$SignScript\`" -Path `$f"', script)
+
+    def test_uninstall_removes_downloaded_update_installers(self):
+        script = (ROOT / "packaging" / "windows" / "recast.iss").read_text(encoding="utf-8")
+        self.assertIn(r'Type: filesandordirs; Name: "{localappdata}\Recast\data\updates"', script)
+    def test_failed_signing_command_reports_the_tool_output(self):
+        script = (ROOT / "packaging" / "windows" / "sign_binary.ps1").read_text(encoding="utf-8")
+        self.assertIn("Last output: $detail", script)
     def test_tier_one_catalogue_has_all_24_files_and_clean_fixture_passes(self):
         self.assertEqual(len(verify.MODEL_FILES), 24)
         with tempfile.TemporaryDirectory() as temporary:
@@ -275,6 +312,11 @@ class WindowsReleaseToolTests(unittest.TestCase):
             installer = output / "Recast-Setup-v9.8.7-test.exe"
             self.assertTrue(installer.is_file(), compiled.stdout + compiled.stderr)
             self.assertTrue((output / "Recast-Setup-v9.8.7-test-1.bin").is_file(), compiled.stdout + compiled.stderr)
+
+            # The fixture has the real app's ID: running it would take over an installed Recast's
+            # uninstall entry and shortcuts. Only for a machine that is thrown away afterwards.
+            if os.environ.get("RECAST_RUN_INSTALLER_FIXTURE") != "1":
+                self.skipTest("The fixture installer compiled. Set RECAST_RUN_INSTALLER_FIXTURE=1 to run it too.")
 
             try:
                 installed = subprocess.run(

@@ -61,6 +61,35 @@ class KeptCastTest(ApiCase):
         self.restart()
         self.assertEqual(self.client.get("/api/sources").json(), [])
 
+    def test_a_blank_set_name_is_refused(self):
+        _, kept = self.keep()
+        self.assertEqual(self.client.patch(f"/api/facesets/{kept['id']}", json={"name": "   "}).status_code, 422)
+        self.assertEqual(self.client.post("/api/facesets", json={"name": "  "}).status_code, 422)
+        self.assertEqual(self.client.patch(f"/api/facesets/{kept['id']}", json={"name": " bea "}).json()["name"], "bea")
+
+    def test_a_results_folder_that_cannot_be_listed_does_not_fail_the_page(self):
+        with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            answer = self.client.get("/api/results")
+        self.assertEqual((answer.status_code, answer.json()), (200, []))
+
+    def test_one_unreadable_result_entry_does_not_hide_the_rest(self):
+        output = self.client.app.state.context.saved.output
+        good = output / "good recast 20270101-000000.mp4"
+        bad = output / "bad recast 20270101-000000.mp4"
+        _video(good)
+        _video(bad)
+        real_is_file = Path.is_file
+
+        def flaky(path):
+            if path == bad:
+                raise PermissionError("denied")
+            return real_is_file(path)
+
+        with patch.object(Path, "is_file", flaky):
+            answer = self.client.get("/api/results")
+        self.assertEqual(answer.status_code, 200)
+        self.assertEqual([item["name"] for item in answer.json()], [good.name])
+
     def test_unkept_face_does_not_come_back_and_new_studio_keeps_the_kept_ones(self):
         _, kept = self.keep()
         self.assertEqual(len(self.client.post("/api/projects/new").json()["sources"]), 1)
@@ -185,6 +214,45 @@ class AutoConvertTest(ApiCase):
         self.assertEqual(self.results(), [conversion["result"]])
         self.assertEqual(audio_codecs(output / conversion["result"]), ["aac", "aac"])
         self.assertEqual(outcomes[0]["source"], name)
+
+    def _old_result(self):
+        output = self.client.app.state.context.saved.output
+        name = "old recast 20270101-000000.mp4"
+        _video(output / name, audio=True)
+        return output / name
+
+    def test_stopping_is_too_late_once_the_old_file_is_being_replaced(self):
+        old = self._old_result()
+        converter = self.client.app.state.converter
+        replace, answers = converter._replace, []
+
+        def stop_midway(job, saved, size):
+            answers.append(converter.cancel(job.id))
+            self.assertFalse(job.cancelled)
+            return replace(job, saved, size)
+
+        with patch.object(converter, "_replace", side_effect=stop_midway):
+            converter.add_replacement(old.name, "a", lambda outcome: None)
+            conversion = self.conversion()
+        self.assertEqual(conversion["state"], "done", conversion["message"])
+        self.assertEqual(len(answers), 1)
+        self.assertFalse(old.exists())
+
+    def test_a_failing_delete_does_not_claim_the_swap_was_the_only_file_kept(self):
+        old = self._old_result()
+        unlink = Path.unlink
+
+        def refuse(path, *args, **kwargs):
+            if path == old:
+                raise OSError("the drive went away")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", refuse):
+            self.client.app.state.converter.add_replacement(old.name, "a", lambda outcome: None)
+            conversion = self.conversion()
+        self.assertEqual(conversion["state"], "done", conversion["message"])
+        self.assertIn("could not be deleted", conversion["message"])
+        self.assertTrue((old.parent / conversion["result"]).is_file())
 
     def test_night_mode_waits_for_a_running_conversion(self):
         night = Night(self.client.app.state.context)

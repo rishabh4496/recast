@@ -21,7 +21,7 @@ namespace RecastBootstrapper.UI
 
         public EngineRunner(RuntimeManifest runtime, ModelSelection models) { this.runtime = runtime; this.models = models; }
 
-        private OnlineInstallEngine Engine() { return new OnlineInstallEngine(runtime, models, Program.OpenEmbeddedAppSetup); }
+        private OnlineInstallEngine Engine() { return new OnlineInstallEngine(runtime, models, Program.OpenEmbeddedAppSetup, Program.OpenEmbeddedAppInputs); }
         public IList<ItemProgress> Plan(InstallOptions options) { return Engine().PlanItems(options); }
         public void Check(InstallOptions options) { Preflight.Check(options, models); }
         public Task Run(InstallOptions options, IProgress<SetupStatus> progress, CancellationToken token)
@@ -125,7 +125,7 @@ namespace RecastBootstrapper.UI
                     };
 
                 string[] wheels = { "onnxruntime-gpu 1.23.2", "opencv-python 4.12.0", "scipy 1.16.3", "scikit-image 0.25.2", "fastapi 0.121.0" };
-                int[] starts = { 0, 3, 47, 50, 54, 76, 88, 94, 99 };
+                int[] starts = { 0, 44, 47, 51, 73, 85, 91, 94, 99 };
                 for (int index = 0; index < stages.Count; index++)
                 {
                     string id = stages[index].Id, title = stages[index].Title;

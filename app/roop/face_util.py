@@ -239,12 +239,9 @@ def estimate_norm(lmk, image_size=112):
     if image_size % 112 == 0:
         ratio = float(image_size) / 112.0
         diff_x = 0
-    elif image_size % 128 == 0:
+    else:
         ratio = float(image_size) / 128.0
         diff_x = 8.0 * ratio
-    elif image_size % 512 == 0:
-        ratio = float(image_size) / 512.0
-        diff_x = 32.0 * ratio
 
     dst = arcface_dst * ratio
     dst[:, 0] += diff_x

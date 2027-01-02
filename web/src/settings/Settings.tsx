@@ -1,4 +1,4 @@
-import { useRef, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useStore } from "../store";
 import { Panel } from "../ui/ui";
 import { AboutSection } from "./AboutSection";
@@ -34,6 +34,18 @@ export function Settings() {
   const active = useStore((s) => s.settingsSection);
   const setActive = useStore((s) => s.setSettingsSection);
   const tabs = useRef<(HTMLButtonElement | null)[]>([]);
+  const navRef = useRef<HTMLElement>(null);
+  const [horizontal, setHorizontal] = useState(false);
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const update = () => setHorizontal(getComputedStyle(nav).flexDirection === "row");
+    update();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(update) : null;
+    observer?.observe(nav);
+    window.addEventListener("resize", update);
+    return () => { observer?.disconnect(); window.removeEventListener("resize", update); };
+  }, []);
   const index = Math.max(0, SECTIONS.findIndex((item) => item.id === active));
   const { Section } = SECTIONS[index];
 
@@ -54,7 +66,7 @@ export function Settings() {
         <p className="set-sub">Choose how Recast looks, sounds and works. Everything here is kept on this computer.</p>
       </header>
       <div className="set-body">
-        <nav className="set-nav" role="tablist" aria-label="Settings sections" aria-orientation="vertical">
+        <nav ref={navRef} className="set-nav" role="tablist" aria-label="Settings sections" aria-orientation={horizontal ? "horizontal" : "vertical"}>
           {SECTIONS.map((item, at) => {
             const selected = item.id === active;
             return (

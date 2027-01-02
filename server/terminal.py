@@ -12,6 +12,7 @@ import threading
 import time
 import webbrowser
 from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 
 from . import screen
@@ -103,6 +104,7 @@ class Terminal:
         self._url_lock = threading.Lock()
         self._key_lock = threading.Lock()
         self._listen_lock = threading.Lock()
+        self._downloads_lock = threading.Lock()
         self.latest = None
         self.notes, self.words, self.downloads = Notes(), (Translator(), Translator()), {}
         self.console = Console(sieve=self._sieve, log_path=data / "logs" / "details.log")
@@ -226,8 +228,22 @@ class Terminal:
             return FAST if now - self.busy < 30 else STEADY if now - self.busy < 600 else SLOW
         return IDLE if now - self.touched < 900 else 6 * IDLE
 
+    @staticmethod
+    def _locked_list(source, lock=None):
+        with lock if lock is not None else nullcontext():
+            return list(source)
+
+    def _downloads_snapshot(self):
+        lock = getattr(self, "_downloads_lock", None)
+        with lock if lock is not None else nullcontext():
+            return [{k: v for k, v in d.items() if k != "began"} for d in self.downloads.values()]
+
     def _running(self):
-        return self._jobs() and any(job.state == "running" for job in list(self._jobs().jobs.values()))
+        jobs = self._jobs()
+        if not jobs:
+            return False
+        items = self._locked_list(jobs.jobs.values(), getattr(jobs, "lock", None))
+        return any(job.state == "running" for job in items)
 
     def _jobs(self):
         return getattr(self.ctx.app.state, "jobs", None) if self.ctx else None
@@ -242,15 +258,22 @@ class Terminal:
 
     def _download(self, path, received, total, state):
         name, now = os.path.basename(str(path)), time.time()
+        lock = getattr(self, "_downloads_lock", None)
         if state == "running":
-            began = self.downloads.get(name, {}).get("began", (now, received))
-            speed = (received - began[1]) / (now - began[0]) if now > began[0] else 0
-            new = name not in self.downloads
-            self.downloads[name] = {"name": name, "done": received, "total": total, "speed": speed, "began": began}
+            with lock if lock is not None else nullcontext():
+                previous = self.downloads.get(name)
+                began = previous.get("began", (now, received)) if previous else (now, received)
+                if received < began[1] or now < began[0]:
+                    began = (now, received)
+                speed = max(0, (received - began[1]) / (now - began[0])) if now > began[0] else 0
+                new = previous is None
+                self.downloads[name] = {"name": name, "done": received, "total": total, "speed": speed, "began": began}
             if new:
                 self._wake()
             return
-        if self.downloads.pop(name, None):
+        with lock if lock is not None else nullcontext():
+            removed = self.downloads.pop(name, None)
+        if removed:
             self.notes.add("good" if state == "done" else "warn", f"{name} is downloaded" if state == "done" else f"The download of {name} stopped", now)
             self._wake()
 
@@ -264,7 +287,7 @@ class Terminal:
                 "state": engine_state, "message": engine.message if engine else "Starting",
                 "phone": self._phones(), "system": self.meters.read(), "gpu_history": list(self.meters.gpu_history),
                 "job": None, "last": self.last, "queue": [], "queue_paused": bool(jobs and jobs.paused), "queue_left": None,
-                "downloads": [{k: v for k, v in d.items() if k != "began"} for d in list(self.downloads.values())],
+                "downloads": self._downloads_snapshot(),
                 "notes": self.notes.latest(50 if self.detailed else 6)[::-1], "keys": [], "flash": None}
         if jobs:
             self._add_jobs(snap, jobs)
@@ -279,10 +302,14 @@ class Terminal:
         return snap
 
     def _add_jobs(self, snap, jobs):
-        everything = sorted(list(jobs.jobs.values()), key=lambda job: job.created)
+        jobs_lock = getattr(jobs, "lock", None)
+        with jobs_lock if jobs_lock is not None else nullcontext():
+            everything = sorted(list(jobs.jobs.values()), key=lambda job: job.created)
+            waiting_jobs = list(jobs.waiting)
+            finished_watch = jobs.jobs.get(self.watch.id) if self.watch else None
         running = next((job for job in everything if job.state == "running"), None)
         if self.watch and (not running or running.id != self.watch.id):
-            self._finished(jobs.jobs.get(self.watch.id))
+            self._finished(finished_watch)
             self.watch = None
         if running:
             info = running.info(False)
@@ -294,19 +321,20 @@ class Terminal:
             snap["job"] = self._job(running, info, self.watch.stages(running))
         else:
             edits = getattr(self.ctx.app.state, "editor", None)
-            edit = next((e for e in list(edits.jobs.values()) if e.state == "running"), None) if edits else None
+            edit_items = self._locked_list(edits.jobs.values(), getattr(edits, "lock", None)) if edits else []
+            edit = next((e for e in edit_items if e.state == "running"), None)
             if edit:
                 snap["job"] = {"name": edit.name, "kind": "edit", "message": edit.message, "done": round(edit.progress * 100), "total": 100,
                                "fps": None, "fps_history": [], "elapsed": None, "seconds_left": None, "looks": [],
                                "stages": [{"name": "Make the edited file", "state": "running", "seconds": None, "note": edit.message}]}
-        order = {job.id: index for index, job in enumerate(list(jobs.waiting))}
+        order = {job.id: index for index, job in enumerate(waiting_jobs)}
         ended = [job for job in everything if job.state not in ("running", "queued") and job.finished > self.started]
         rows = sorted(ended, key=lambda job: job.finished) + [running] * bool(running) \
             + sorted((job for job in everything if job.state == "queued"), key=lambda job: order.get(job.id, 1e9))
         if len(rows) > bool(running):
             snap["queue"] = [self._row(job) for job in rows]
         if running and snap["job"]["seconds_left"] is not None and snap["job"]["fps"]:
-            waiting = sum(job.total - job.done for job in jobs.waiting)
+            waiting = sum(max(0, job.total - job.done) for job in waiting_jobs)
             snap["queue_left"] = snap["job"]["seconds_left"] + waiting / snap["job"]["fps"] if waiting else None
 
     @staticmethod
@@ -440,7 +468,8 @@ class Terminal:
 
     def _stop(self):
         jobs = self._jobs()
-        job = next((job for job in list(jobs.jobs.values()) if job.state == "running"), None) if jobs else None
+        items = self._locked_list(jobs.jobs.values(), getattr(jobs, "lock", None)) if jobs else []
+        job = next((job for job in items if job.state == "running"), None)
         if not job:
             return None
         if not self.stop_asked or self.stop_asked[0] != job.id or time.time() - self.stop_asked[1] > FLASH:

@@ -43,6 +43,7 @@ const CHOICES: Choice[] = [
 export function Expression({ options }: { options: SwapOptions }) {
   const setOption = useStore((s) => s.setOption);
   const setOptions = useStore((s) => s.setOptions);
+  const gridRef = useRef<HTMLDivElement>(null);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
 
   const choose = (id: SwapOptions["expression"]) => {
@@ -63,9 +64,14 @@ export function Expression({ options }: { options: SwapOptions }) {
       case "ArrowLeft":
       case "ArrowRight":
       case "ArrowUp":
-      case "ArrowDown":
-        next = expressionArrowIndex(index, event.key, CHOICES.length, COLUMNS);
+      case "ArrowDown": {
+        const template = gridRef.current && typeof getComputedStyle === "function"
+          ? getComputedStyle(gridRef.current).gridTemplateColumns.trim()
+          : "";
+        const measured = template ? template.split(/\s+/).length : 0;
+        next = expressionArrowIndex(index, event.key, CHOICES.length, measured > 0 ? measured : COLUMNS);
         break;
+      }
       case "Home":
         next = 0;
         break;
@@ -82,7 +88,7 @@ export function Expression({ options }: { options: SwapOptions }) {
 
   return (
     <div className="ctl-expression">
-      <div className="ctl-expr-grid" role="radiogroup" aria-label="Expression">
+      <div ref={gridRef} className="ctl-expr-grid" role="radiogroup" aria-label="Expression">
         {CHOICES.map((choice, index) => {
           const on = choice.id === options.expression;
           return (

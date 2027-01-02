@@ -3,6 +3,7 @@ import hashlib
 import http.server
 import json
 import os
+import socket
 import struct
 import subprocess
 import tempfile
@@ -206,6 +207,48 @@ class UpdatePolicyTests(unittest.TestCase):
             self.assertEqual(manager.status()["download"]["state"], "ready")
             self.assertEqual(client.downloaded, ["Recast-Online-Setup-v1.1.exe"])
             self.assertFalse(old.exists())
+            ready_path = Path(folder, "updates", "Recast-Online-Setup-v1.1.exe")
+            ready_bytes = ready_path.read_bytes()
+            manager.start_download()
+            self.assertEqual(ready_path.read_bytes(), ready_bytes)
+            self.assertEqual(client.downloaded, ["Recast-Online-Setup-v1.1.exe"])
+
+    def test_concurrent_download_starts_share_one_worker(self):
+        entered = threading.Event()
+        release_event = threading.Event()
+
+        class BlockingClient(FakeClient):
+            def download_asset(self, item, destination, progress):
+                entered.set()
+                release_event.wait(3)
+                super().download_asset(item, destination, progress)
+
+        client = BlockingClient(release("1.1", assets=[asset("Recast-Online-Setup-v1.1.exe", 1)]))
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"RECAST_STANDALONE": "1", "RECAST_PORTABLE": "0"}):
+            manager = updates.UpdateManager(Path(folder), "1.0.0", client=client,
+                                            signature_verifier=unsigned_signature)
+            manager.update = updates.select_update(client.latest, "1.0.0")
+            responses, failures = [], []
+
+            def start():
+                try:
+                    responses.append(manager.start_download())
+                except Exception as exc:
+                    failures.append(exc)
+
+            first = threading.Thread(target=start)
+            second = threading.Thread(target=start)
+            first.start()
+            self.assertTrue(entered.wait(2))
+            second.start()
+            first.join(2)
+            second.join(2)
+            release_event.set()
+            manager.thread.join(3)
+            self.assertEqual(failures, [])
+            self.assertEqual(len(responses), 2)
+            self.assertEqual(client.downloaded, ["Recast-Online-Setup-v1.1.exe"])
+
 
     def test_patch_base_versions_are_compared_after_zero_padding(self):
         full = asset("Recast-Setup-v0.4.5.exe", 1, b"F" * 1000)
@@ -323,6 +366,8 @@ class UpdatePolicyTests(unittest.TestCase):
             self.assertEqual(status["state"], "error")
             self.assertEqual(status["done"], 0)
             self.assertFalse((Path(folder, "updates", part["name"] + ".part")).exists())
+            self.assertFalse((Path(folder, "updates", exe["name"])).exists())
+            self.assertFalse((Path(folder, "updates", part["name"])).exists())
 
     def test_insufficient_space_does_not_delete_a_verified_older_installer(self):
         setup = asset("Recast-Setup-v0.4.5.exe", 1)
@@ -337,10 +382,13 @@ class UpdatePolicyTests(unittest.TestCase):
             update_folder.mkdir()
             previous = update_folder / "Recast-Setup-v0.4.3.exe"
             previous.write_bytes(b"verified prior setup")
+            stale_part = update_folder / "Recast-Setup-v0.4.2-1.bin.part"
+            stale_part.write_bytes(b"partial old download")
             with mock.patch.object(updates.shutil, "disk_usage", return_value=SimpleNamespace(free=0)):
                 with self.assertRaisesRegex(updates.UpdateError, "not enough free space"):
                     manager.start_download()
             self.assertEqual(previous.read_bytes(), b"verified prior setup")
+            self.assertFalse(stale_part.exists())
 
     def test_launch_verifies_every_asset_and_uses_windows_breakaway_flags_with_fallback(self):
         exe_body, part_body = b"verified setup", b"verified setup data"
@@ -622,7 +670,62 @@ class LocalReleaseHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class ResumableAssetHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = self.server.body
+        requested = self.headers.get("Range")
+        self.server.ranges.append(requested)
+        if requested:
+            start = int(requested.removeprefix("bytes=").removesuffix("-"))
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+            payload = body[start:]
+        else:
+            self.send_response(200)
+            payload = body
+        self.send_header("Content-Length", str(len(body) if not requested else len(payload)))
+        self.end_headers()
+        if not requested and self.server.drop_once:
+            self.server.drop_once = False
+            self.wfile.write(body[:4 * 1024 * 1024 + 31])
+            self.wfile.flush()
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_WR)
+            return
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
 class UpdateHttpIntegrationTests(unittest.TestCase):
+    def test_asset_download_retries_with_range_after_a_dropped_connection(self):
+        body = b"R" * (9 * 1024 * 1024 + 17)
+        local_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResumableAssetHandler)
+        local_server.body = body
+        local_server.ranges = []
+        local_server.drop_once = True
+        thread = threading.Thread(target=local_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            item = asset("Recast-Online-Setup-v1.1.exe", 1, body)
+            item["sha256"] = item["digest"].removeprefix("sha256:")
+            item["url"] = f"http://127.0.0.1:{local_server.server_port}/asset"
+            with tempfile.TemporaryDirectory() as folder:
+                destination = Path(folder, item["name"])
+                progress = []
+                updates.GitHubReleaseClient().download_asset(
+                    item, destination, lambda done, total, _name: progress.append((done, total)),
+                )
+                self.assertEqual(destination.read_bytes(), body)
+                self.assertEqual(local_server.ranges[0], None)
+                self.assertEqual(local_server.ranges[1], f"bytes={4 * 1024 * 1024 + 31}-")
+                self.assertEqual(progress[-1], (len(body), len(body)))
+        finally:
+            local_server.shutdown()
+            local_server.server_close()
+            thread.join(2)
+
     def test_local_http_release_check_patch_download_hash_and_prelaunch_tamper_check(self):
         payloads = {
             1: b"F" * 200,

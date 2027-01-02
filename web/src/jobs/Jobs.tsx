@@ -125,7 +125,7 @@ function Running() {
   const queueActionPending = useStore((s) => s.queueActionPending);
   if (!job) return null;
 
-  const progress = Math.min(1, Math.max(0, job.progress));
+  const progress = Number.isFinite(job.progress) ? Math.min(1, Math.max(0, job.progress)) : 0;
   const percent = Math.round(progress * 100);
   const photos = arePhotos(job, targets);
   const finalizing = isFinalizingJob(job);
@@ -160,7 +160,7 @@ function Running() {
       ) : stale ? (
         <p className="job-stale" role="status">{copy.jobStale}</p>
       ) : null}
-      {!photos && <Button look="ghost" onClick={() => void setPaused(true, true)} disabled={stopping || Boolean(queueActionPending) || job.can_cancel === false}
+      {!photos && <Button look="ghost" onClick={() => void setPaused(true, true)} disabled={stopping || cancelPending || Boolean(queueActionPending) || job.can_cancel === false}
         title={job.can_cancel === false ? "The running clip is finishing, so it cannot be stopped now." : "Stops this clip and pauses the queue. It can continue later from its saved frames."}>
         {queueActionPending === "pause-now" ? "Stopping clip…" : "Pause queue now"}
       </Button>}
@@ -198,7 +198,7 @@ function Converting() {
               <span className="job-row-name" title={job.name}>{job.name}</span>
               <span className="job-row-note" role="status">{stageLabel(job)} {job.state === "running" ? `${Math.round(job.progress * 100)}%` : ""}</span>
             </span>
-            <Button look="ghost" aria-label={`Keep ${job.name} unconverted`} onClick={() => void cancelConvert(job.id)}>Skip</Button>
+            <Button look="ghost" aria-label={`Skip, keep ${job.name} unconverted`} onClick={() => void cancelConvert(job.id)}>Skip</Button>
           </li>
         ))}
       </ul>
@@ -240,6 +240,7 @@ function describeProgress(job: Job, photos: boolean) {
 function Queue() {
   const jobs = useStore((s) => s.jobs);
   const cancelJob = useStore((s) => s.cancelJob);
+  const cancelPending = useStore((s) => s.cancelPending);
   const setPaused = useStore((s) => s.setPaused);
   const queued = useMemo(
     () => jobs.filter((job) => job.state === "queued").sort((a, b) => a.created - b.created),
@@ -253,6 +254,7 @@ function Queue() {
       <ul className="job-list">
         {queued.map((job) => {
           const names = jobNames(job);
+          const cancelling = Boolean(cancelPending[job.id]);
           return (
             <li key={job.id} className="job-row">
               <span aria-hidden>⏳</span>
@@ -262,7 +264,7 @@ function Queue() {
                 {job.kept > 0 && <span className="job-row-note">{job.message === "Paused" ? `Paused at ${keptPercent(job)}%` : `Goes on at ${keptPercent(job)}%`}</span>}
               </span>
               {job.message === "Paused" && <Button look="soft" onClick={() => void setPaused(false)}>Resume</Button>}
-              <Button look="ghost" aria-label={`Cancel ${names}`} onClick={() => void cancelJob(job.id)}>Cancel</Button>
+              <Button look="ghost" disabled={cancelling} aria-label={`Cancel ${names}`} onClick={() => void cancelJob(job.id)}>{cancelling ? "Cancelling…" : "Cancel"}</Button>
               {job.message === "Paused" && <JobPreview job={job} />}
             </li>
           );
@@ -380,6 +382,9 @@ function Shelf() {
   const newest = useMemo(() => [...results].sort((a, b) => b.created - a.created), [results]);
   const [arrived, setArrived] = useState<string[]>([]);
   const previous = useRef<string[] | null>(null);
+  const arrivedTimer = useRef<number | null>(null);
+
+  useEffect(() => () => { if (arrivedTimer.current !== null) clearTimeout(arrivedTimer.current); }, []);
 
   useEffect(() => {
     const before = previous.current;
@@ -392,7 +397,8 @@ function Shelf() {
       .map((result) => result.name);
     if (!added.length) return;
     setArrived(added);
-    window.setTimeout(() => setArrived([]), 2500);
+    if (arrivedTimer.current !== null) clearTimeout(arrivedTimer.current);
+    arrivedTimer.current = window.setTimeout(() => { setArrived([]); arrivedTimer.current = null; }, 2500);
   }, [results]);
 
   if (!newest.length) return null; // the launch button already says what to do

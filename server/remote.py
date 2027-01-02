@@ -5,16 +5,19 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
 import socket
+import tempfile
 import time
 import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from urllib.parse import unquote
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import cv2
 import uvicorn
@@ -36,7 +39,8 @@ PHONE_PATHS = (
     ("GET", r"/api/jobs"), ("POST", r"/api/jobs"), ("POST", r"/api/jobs/batch"),
     ("PUT", r"/api/jobs/order"), ("GET", r"/api/queue"), ("PUT", r"/api/queue"),
     ("POST", r"/api/jobs/[^/]+/(?:retry|full|resume|cancel)"),
-    ("DELETE", r"/api/jobs/[^/]+"), ("GET", r"/api/jobs/[^/]+/preview"), ("GET", r"/api/jobs/[^/]+"),
+    ("DELETE", r"/api/jobs/[^/]+"), ("GET", r"/api/jobs/[^/]+/preview"), ("GET", r"/api/jobs/[^/]+/audit"),
+    ("GET", r"/api/jobs/[^/]+"),
     ("GET", r"/api/results"), ("GET", r"/api/results/[^/]+"),
     ("GET", r"/api/results/[^/]+/frames/[^/]+"), ("DELETE", r"/api/results/[^/]+"),
     ("POST", r"/api/results/[^/]+/use"),
@@ -52,7 +56,7 @@ PHONE_PATHS = (
     ("POST", r"/api/facesets/[^/]+/capture-angles"),
     ("GET", r"/api/facesets/[^/]+/capture-angles/[^/]+"),
     ("POST", r"/api/facesets/[^/]+/capture-angles/[^/]+/cancel"),
-    ("GET", r"/api/audits"), ("GET", r"/api/audits/[^/]+"),
+    ("GET", r"/api/audits"), ("GET", r"/api/audits/[^/]+"), ("GET", r"/api/audits/[^/]+/file"),
     ("GET", r"/api/facesets/[^/]+/pictures/[^/]+"),
     ("DELETE", r"/api/facesets/[^/]+/pictures/[^/]+"), ("GET", r"/api/facesets/[^/]+/file"),
     ("POST", r"/api/facesets/[^/]+/use"), ("GET", r"/api/facesets/[^/]+/check"),
@@ -95,6 +99,50 @@ class Rename(BaseModel):
 
 def phone_route_allowed(method, path):
     return any(wanted == method and pattern.fullmatch(path) for wanted, pattern in COMPILED_PHONE_PATHS)
+
+
+_SINGLE_HEADERS = frozenset((
+    "host", "origin", "authorization", "cookie", "content-length", "transfer-encoding",
+    "x-http-method-override", "x-method-override", "x-http-method",
+))
+
+
+def has_duplicate_headers(scope):
+    seen = set()
+    for raw_key, _ in scope.get("headers", ()):
+        key = raw_key.decode("latin-1").lower()
+        if key in _SINGLE_HEADERS:
+            if key in seen:
+                return True
+            seen.add(key)
+    return False
+
+
+def _host_allowed(host):
+    """Refuses a public web name pointed at this computer (DNS rebinding), not the ways a home network names a PC."""
+    if not host or not re.fullmatch(r"(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?", host):
+        return False
+    try:
+        parsed = urlsplit("//" + host)
+        parsed.port
+        name = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if not name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True     # an address cannot be rebound, and who may connect is checked by the caller's address
+    except ValueError:
+        pass
+    # A name without a dot cannot be registered publicly, and neither can these endings.
+    if "." not in name or name.endswith((".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".ts.net")):
+        return True
+    try:
+        own = socket.gethostname().lower()
+    except OSError:
+        return False
+    return name == own.rstrip(".")
 
 
 def _headers(scope):
@@ -200,7 +248,7 @@ class Gate:
                 if not group:
                     self.sessions.pop(device_id, None)
 
-    async def revoke(self, device_id, keep_task=None):
+    async def revoke(self, device_id, keep_task=None, code=1008):
         for key in tuple(self.sessions.get(device_id, ())):
             found = getattr(self, "_entries", {}).get(key)
             if not found:
@@ -208,7 +256,7 @@ class Gate:
             _, entry = found
             if entry["send"]:
                 try:
-                    await entry["send"]({"type": "websocket.close", "code": 1008})
+                    await entry["send"]({"type": "websocket.close", "code": code})
                 except Exception:
                     pass
             task = entry["task"]
@@ -216,8 +264,11 @@ class Gate:
                 task.cancel()
 
     async def close_all(self):
+        # Recast is stopping or phone access is off: the device is still paired, so close with
+        # 1001 ("going away") rather than 1008 (unpaired). The phone page then retries instead of
+        # forgetting the connection.
         for device_id in tuple(self.sessions):
-            await self.revoke(device_id)
+            await self.revoke(device_id, code=1001)
 
     async def __call__(self, original_scope, receive, send):
         kind = original_scope["type"]
@@ -239,8 +290,9 @@ class Gate:
                 await self._answer(scope, receive, send, 403, "Phone access is only for a private network")
             return
         path = _safe_path(scope)
-        if path is None or not _origin_matches(headers) or any(k in headers for k in (
-                "x-http-method-override", "x-method-override", "x-http-method")):
+        if (path is None or has_duplicate_headers(scope) or not _host_allowed(headers.get("host", ""))
+                or not _origin_matches(headers) or any(k in headers for k in (
+                    "x-http-method-override", "x-method-override", "x-http-method"))):
             if kind == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
             else:
@@ -278,7 +330,7 @@ class Gate:
                 return
         if public_api and method == "POST":
             length = headers.get("content-length", "")
-            if not length.isdigit() or int(length) > PAIR_BODY:
+            if not length.isascii() or not length.isdigit() or int(length) > PAIR_BODY:
                 await self._answer(scope, receive, send, 413, "This request is too large")
                 return
         if device:
@@ -349,7 +401,12 @@ class PhoneAccess:
         self.cert_path, self.key_path = ctx.data / "phone-cert.pem", ctx.data / "phone-key.pem"
         saved = self._read()
         self.on = bool(saved.get("on", False))
-        self.port = int(saved.get("port", first_port) or first_port)
+        raw_port = saved.get("port", first_port)
+        try:
+            port = int(raw_port) if not isinstance(raw_port, bool) and raw_port else first_port
+        except (TypeError, ValueError):
+            port = first_port
+        self.port = port if 1 <= port <= 65535 else first_port
         self.devices = [d for d in saved.get("devices", []) if self._valid_device(d)][:20]
         self.pairing = None
         self.error = None
@@ -362,9 +419,11 @@ class PhoneAccess:
 
     @staticmethod
     def _valid_device(device):
+        def valid_time(value):
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
         return (isinstance(device, dict) and isinstance(device.get("id"), str) and
-                isinstance(device.get("name"), str) and isinstance(device.get("created"), (int, float)) and
-                isinstance(device.get("last_seen"), (int, float)) and
+                isinstance(device.get("name"), str) and valid_time(device.get("created")) and
+                valid_time(device.get("last_seen")) and
                 isinstance(device.get("token_hash"), str) and re.fullmatch(r"[0-9a-f]{64}", device["token_hash"]))
 
     def _read(self):
@@ -376,9 +435,16 @@ class PhoneAccess:
 
     def _save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_suffix(".tmp")
-        temp.write_text(json.dumps({"on": self.on, "port": self.port, "devices": self.devices}, indent=1), "utf-8")
-        os.replace(temp, self.path)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent)
+        temp = Path(temp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"on": self.on, "port": self.port, "devices": self.devices}, indent=1))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, self.path)
+        finally:
+            temp.unlink(missing_ok=True)
 
     def _check_available(self):
         if self._available is not None:
@@ -599,7 +665,7 @@ class PhoneAccess:
 
     async def start(self):
         async with self._lock:
-            if not self.on:
+            if not self.on or (self.server is not None and self.server.started):
                 return
             if not self._check_available():
                 self.on, self.error = False, self.error or "Phone access is unavailable."
@@ -703,7 +769,14 @@ class PhoneAccess:
 
     def pair(self, code, name, scope):
         # this runs on the event loop and does not wait for anything, so that no code works twice
-        address = (scope.get("client") or ("unknown",))[0]
+        raw_address = str((scope.get("client") or ("unknown",))[0]).split("%", 1)[0]
+        try:
+            parsed_address = ipaddress.ip_address(raw_address)
+            if getattr(parsed_address, "ipv4_mapped", None):
+                parsed_address = parsed_address.ipv4_mapped
+            address = str(parsed_address)
+        except ValueError:
+            address = raw_address
         limited = self._too_many(address)
         if limited:
             raise HTTPException(429, "Too many pairing attempts. Try again shortly.", headers={"Retry-After": str(limited)})

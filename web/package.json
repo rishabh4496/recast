@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit",
-    "test": "node --disable-warning=DEP0205 --import ./tests/register-loader.mjs --test ./tests/store-preview.test.mjs ./tests/phone-settings-a11y.test.mjs ./tests/convert.test.mjs ./tests/capture-angles.test.mjs ./tests/audit-history.test.mjs ./tests/updates.test.mjs ./tests/terminal.test.mjs ./src/standalone-copy.test.ts"
+    "test": "node --disable-warning=DEP0205 --import ./tests/register-loader.mjs --test ./tests/store-preview.test.mjs ./tests/phone-settings-a11y.test.mjs ./tests/convert.test.mjs ./tests/capture-angles.test.mjs ./tests/audit-history.test.mjs ./tests/audit-view.test.mjs ./tests/updates.test.mjs ./tests/terminal.test.mjs ./tests/round4-ui.test.mjs ./tests/round6-library.test.mjs ./tests/round6-ui.test.mjs ./tests/round7-store-api.test.mjs ./tests/round7-settings-facesets.test.mjs ./tests/round7-phone-terminal.test.mjs ./tests/round7-studio-ui.test.mjs ./tests/round7-studio-ui-cw1.test.mjs ./tests/round7-studio-ui-cw2.test.mjs ./src/standalone-copy.test.ts"
   },
   "dependencies": {
     "@fontsource-variable/bricolage-grotesque": "^6.0.1",

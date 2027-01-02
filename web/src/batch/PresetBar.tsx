@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { Preset, SwapOptions } from "../api/types";
 import { QUICK_LOOKS } from "../controls/modelInfo";
 import { useStore } from "../store";
@@ -10,8 +10,14 @@ export function PresetBar({ targetIds }: { targetIds: string[] }) {
   const [name, setName] = useState("");
   const [emoji, setEmoji] = useState("✨");
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const confirmTimer = useRef<number | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameName, setRenameName] = useState("");
+  useEffect(() => () => { if (confirmTimer.current !== null) clearTimeout(confirmTimer.current); }, []);
+  const clearConfirm = () => {
+    if (confirmTimer.current !== null) { clearTimeout(confirmTimer.current); confirmTimer.current = null; }
+    setConfirmDelete(null);
+  };
   const presets = useStore((s) => s.presets);
   const setups = useStore((s) => s.setups);
   const shared = useStore((s) => s.shared);
@@ -23,32 +29,36 @@ export function PresetBar({ targetIds }: { targetIds: string[] }) {
 
   const applyOptions = (options: Partial<SwapOptions>) => editClips(targetIds, { options });
   const applyPreset = (preset: Preset) => applyOptions(preset.options);
-  const saveCurrent = (event: FormEvent<HTMLFormElement>) => {
+  const saveCurrent = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const cleanName = name.trim();
     if (!cleanName || !activeSetup) return;
-    void savePreset(cleanName, emoji.trim() || "✨", activeSetup.options);
-    setName("");
+    const beforeIds = new Set(useStore.getState().presets.map((item) => item.id));
+    await savePreset(cleanName, emoji.trim() || "✨", activeSetup.options);
+    if (useStore.getState().presets.some((item) => !beforeIds.has(item.id))) setName("");
   };
   const updatePreset = (preset: Preset) => {
     if (activeSetup) void changePreset({ ...preset, options: activeSetup.options });
   };
   const startRename = (preset: Preset) => {
+    clearConfirm();
     setRenaming(preset.id);
     setRenameName(preset.name);
   };
-  const saveRename = (preset: Preset) => {
+  const saveRename = async (preset: Preset) => {
     const cleanName = renameName.trim();
     if (!cleanName) return;
-    void changePreset({ ...preset, name: cleanName });
-    setRenaming(null);
+    await changePreset({ ...preset, name: cleanName });
+    if (useStore.getState().presets.find((item) => item.id === preset.id)?.name === cleanName) setRenaming(null);
   };
   const removePreset = (preset: Preset) => {
     if (confirmDelete === preset.id) {
-      setConfirmDelete(null);
+      clearConfirm();
       void deletePreset(preset.id);
     } else {
+      clearConfirm();
       setConfirmDelete(preset.id);
+      confirmTimer.current = window.setTimeout(() => { setConfirmDelete(null); confirmTimer.current = null; }, 4000);
     }
   };
 
@@ -73,7 +83,7 @@ export function PresetBar({ targetIds }: { targetIds: string[] }) {
         </div>
       </div>
 
-      <form className="bat-preset-save" onSubmit={saveCurrent}>
+      <form className="bat-preset-save" onSubmit={(event) => void saveCurrent(event)}>
         <label htmlFor={nameId}>Preset name</label>
         <div className="bat-preset-save-row">
           <input id={nameId} type="text" value={name} maxLength={48} placeholder="Name this setup"
@@ -98,8 +108,12 @@ export function PresetBar({ targetIds }: { targetIds: string[] }) {
                   <>
                     <label className="bat-sr-only" htmlFor={`bat-rename-${preset.id}`}>New name for {preset.name}</label>
                     <input id={`bat-rename-${preset.id}`} className="bat-preset-rename" value={renameName} maxLength={48}
-                      onChange={(event) => setRenameName(event.target.value)} />
-                    <Button look="soft" emoji="✅" disabled={!renameName.trim()} onClick={() => saveRename(preset)}>Save name</Button>
+                      onChange={(event) => setRenameName(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") { event.preventDefault(); void saveRename(preset); }
+                        else if (event.key === "Escape") { event.preventDefault(); setRenaming(null); }
+                      }} />
+                    <Button look="soft" emoji="✅" disabled={!renameName.trim()} onClick={() => void saveRename(preset)}>Save name</Button>
                     <Button look="ghost" onClick={() => setRenaming(null)}>Keep current name</Button>
                   </>
                 ) : (
@@ -110,6 +124,7 @@ export function PresetBar({ targetIds }: { targetIds: string[] }) {
                     <Button className="bat-preset-update" emoji="🔄" disabled={!activeSetup} onClick={() => updatePreset(preset)}
                       title="Replace these saved settings with the current setup">Update setup</Button>
                     <Button look="ghost" emoji="✏️" onClick={() => startRename(preset)}>Rename</Button>
+                    {confirmDelete === preset.id && <Button look="ghost" onClick={clearConfirm}>Keep</Button>}
                     <Button className="bat-preset-delete" emoji={confirmDelete === preset.id ? "🗑️" : "✖️"}
                       look={confirmDelete === preset.id ? "solid" : "ghost"} onClick={() => removePreset(preset)}>
                       {confirmDelete === preset.id ? "Delete for good" : "Delete"}

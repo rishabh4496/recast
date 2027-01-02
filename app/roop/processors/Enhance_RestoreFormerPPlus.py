@@ -50,11 +50,10 @@ class Enhance_RestoreFormerPPlus():
         result += 1
         result /= 2
         result *= 255.0
-        scale_factor = int(result.shape[1] / input_size)       
+        scale_factor = result.shape[1] / max(1, input_size)
         return result.astype(np.uint8), scale_factor
 
 
     def Release(self):
-        del self.model_restoreformerpplus
         self.model_restoreformerpplus = None
 

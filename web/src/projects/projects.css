@@ -42,6 +42,7 @@
   .project-menu-actions { justify-content: flex-start; }
   .project-name-form { grid-template-columns: 1fr auto; }
   .project-name-form label { grid-column: 1 / -1; }
+  .project-name-form .project-delete { grid-column: 1 / -1; justify-self: start; }
   .project-cards { grid-template-columns: 1fr; max-height: 38vh; }
   .project-card { grid-template-columns: 66px minmax(0, 1fr) 18px; }
   .project-card img { width: 66px; height: 46px; }

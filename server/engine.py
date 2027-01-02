@@ -165,9 +165,8 @@ class Engine:
         self.engine_choice, self.precision, self.faster = "cuda", "mixed", "off"  # the settings choice; what the faster engine did at start
         self.runtime_settings = None  # snapshot of settings used to initialize this engine
         self._cancel = threading.Event()
-        self._pipeline_manager = None
+        self._metrics_live, self._metrics_done = False, {}     # the timings of the batch that runs, or ran last
         self.on_status = None
-        self.on_metrics = None
 
     def _status(self, text):
         """Publish the current preparation operation to the server and terminal."""
@@ -184,18 +183,15 @@ class Engine:
             self._status(f"Downloading model weights: {os.path.basename(str(path))}")
 
     def pipeline_metrics(self):
-        """Return the current batch processor's live timing snapshot, if available."""
-        manager = self._pipeline_manager
-        metrics = getattr(manager, "pipeline_metrics", None)
+        """Where the time of the running batch went so far, or of the last one. Read about once a second."""
+        if not self._metrics_live:
+            return self._metrics_done
+        metrics = getattr(getattr(self.core, "process_mgr", None), "pipeline_metrics", None)
         return metrics() if callable(metrics) else {}
 
-    def _metrics_changed(self, metrics):
-        callback = getattr(self, "on_metrics", None)
-        if callback:
-            try:
-                callback(metrics)
-            except Exception:
-                logging.getLogger(__name__).debug("A pipeline metrics callback failed", exc_info=True)
+    def forget_metrics(self):
+        """A new job starts: the timings of the one before are not its own."""
+        self._metrics_done = {}
 
     # ── start ────────────────────────────────────────────────────────────────
     def start(self):
@@ -723,7 +719,6 @@ class Engine:
         g.CFG.output_image_format = options.image_format
         g.CFG.output_video_format = options.video_format
         g.on_status = self._status
-        g.on_pipeline_metrics = self._metrics_changed
         g.INPUT_FACESETS = list(face_sets)
         g.TARGET_FACES = list(target_faces)
         for face_set in face_sets:
@@ -778,7 +773,6 @@ class Engine:
         """
         core, g = self.core, self.g
         manager = None
-        self._pipeline_manager = None
         if draft:
             options = options.model_copy(update=DRAFT)
             if self.provider not in ("CUDA", "Tensorrt") or not all(encodes_on_gpu(path) for path, *_ in items):
@@ -789,17 +783,11 @@ class Engine:
         def progress(position, **_):
             nonlocal manager
             manager = core.process_mgr
-            self._pipeline_manager = manager
             if self._cancel.is_set():
                 g.processing = False
             on_progress(position[0])
-            on_stage = getattr(self, "on_stage", None)
-            metrics = getattr(manager, "pipeline_metrics", None)
-            if on_stage and metrics:
-                on_stage("swap", "running", stats=metrics())
 
         try:
-            self._pipeline_manager = None
             with self._batch_turn():
                 self._apply(options, face_sets, target_faces)
                 # Settings may have changed after startup. _apply restores other
@@ -810,6 +798,11 @@ class Engine:
                     requested_threads = min(requested_threads, thread_cap)
                 g.execution_threads = requested_threads
                 g.output_path, g.draft = str(output_dir), draft
+                meter = getattr(getattr(core, "process_mgr", None), "meter", None)
+                if meter is not None:
+                    meter.reset()
+                    core.process_mgr.num_failed_frames = 0
+                self._metrics_live = True
                 try:
                     core.batch_process_regular(
                         [core.ProcessEntry(str(path), start, end, fps, paints) for path, start, end, fps, paints in items],
@@ -823,6 +816,10 @@ class Engine:
                     raise
                 finally:
                     g.processing = g.draft = False
+                    try:
+                        self._metrics_done = self.pipeline_metrics()
+                    finally:
+                        self._metrics_live = False
         except _BatchCancelled:
             return 0
         finally:

@@ -3,6 +3,7 @@ import { api, ApiError, captureAnglesProgressText, captureFailureText, FACESET_A
 import { frameStart } from "../api/timing";
 import type { Catalogue, Faceset, Source, SwapOptions, Target, TargetFace } from "../api/types";
 import { CODEC_LINES, CODEC_NAMES, modelCards, NO_FACE_OPTIONS, QUICK_LOOKS, RESOLUTIONS } from "../controls/modelInfo";
+import { create } from "zustand";
 import { missingFor, useRunningJob, useStore, useTarget } from "../store";
 import { useHdrStore } from "../hdr/store";
 import { Button, Segmented, Slider, Toggle } from "../ui/ui";
@@ -25,6 +26,15 @@ const EXPRESSIONS: SwapOptions["expression"][] = [
 const pct = (value: number) => `${Math.round(value * 100)}%`;
 
 type UploadState = { kind: "target" | "source"; progress: number; count: number; names: string[]; abort: () => void };
+
+// An upload outlives this tab: looking at another tab must not throw away a half-sent video.
+const useUpload = create<{ upload: UploadState | null }>(() => ({ upload: null }));
+let activeUpload: UploadTask<unknown> | null = null;
+const setUpload = (next: UploadState | null | ((current: UploadState | null) => UploadState | null)) =>
+  useUpload.setState((state) => ({ upload: typeof next === "function" ? next(state.upload) : next }));
+
+/** For leaving the computer behind altogether. */
+export function cancelUpload() { activeUpload?.abort(); }
 
 export function SwapTab({ onOpenFiles, onOpenQueue }: {
   onOpenFiles: () => void;
@@ -72,10 +82,11 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
 
   const targetInput = useRef<HTMLInputElement>(null);
   const sourceInput = useRef<HTMLInputElement>(null);
-  const activeUpload = useRef<UploadTask<unknown> | null>(null);
 
-  const [upload, setUpload] = useState<UploadState | null>(null);
+  const upload = useUpload((s) => s.upload);
   const [showOriginal, setShowOriginal] = useState(false);
+  // Another clip starts on its own swapped preview, not on the original picked for the last one.
+  useEffect(() => { setShowOriginal(false); }, [target?.id]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [facesetOpen, setFacesetOpen] = useState(false);
   const [angleCapture, setAngleCapture] = useState<{ face: TargetFace; number: number } | null>(null);
@@ -86,12 +97,16 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
   const handleUpload = async (kind: "target" | "source", fileList: FileList | null) => {
     const files = fileList ? Array.from(fileList) : [];
     if (!files.length) return;
-    activeUpload.current?.abort();
+    if (activeUpload) {
+      // A second upload used to cancel the first one without a word.
+      toast("An upload is already running. Wait for it, or cancel it first.", "info");
+      return;
+    }
     const url = kind === "target" ? "/api/targets" : "/api/sources";
     const task = uploadWithProgress<Target[] | Source[]>(url, files, (progress) => {
       setUpload((cur) => (cur ? { ...cur, progress } : null));
     });
-    activeUpload.current = task;
+    activeUpload = task;
     setUpload({ kind, progress: 0, count: files.length, names: files.map((file) => file.name), abort: task.abort });
     try {
       const added = await task.promise;
@@ -111,14 +126,12 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
         toast(error instanceof Error ? error.message : "Upload failed", "error");
       }
     } finally {
-      if (activeUpload.current === task) {
-        activeUpload.current = null;
+      if (activeUpload === task) {
+        activeUpload = null;
         setUpload(null);
       }
     }
   };
-
-  useEffect(() => () => activeUpload.current?.abort(), []);
 
   const canSwap = Boolean(target && !missing && engine.state === "ready" && !starting);
   const previewKey = target ? `${target.id}:${frame}` : null;
@@ -146,10 +159,12 @@ export function SwapTab({ onOpenFiles, onOpenQueue }: {
     if (!canSwap) return;
     setStarting(true);
     try {
-      const before = useStore.getState().jobs.length;
+      const beforeIds = new Set(useStore.getState().jobs.map((job) => job.id));
       if (draft) await startDraft();
       else await startJob("current");
-      if (useStore.getState().jobs.length > before) onOpenQueue();
+      if (useStore.getState().jobs.some((job) => !beforeIds.has(job.id) && job.state !== "done" && (!draft || job.kind === "draft"))) {
+        onOpenQueue();
+      }
     } finally {
       setStarting(false);
     }
@@ -802,14 +817,15 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
       if (!setId) throw new Error("Choose a face set first.");
 
       const result = await api.captureFacesetAngles(setId, targetId, face.id, (job) => {
-        setNote({ text: captureAnglesProgressText(job) });
+        if (scan.current === controller) setNote({ text: captureAnglesProgressText(job) });
       }, controller.signal);
       // Closed or cancelled just as the answer came in: the set is not selected, assigned or refreshed.
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || scan.current !== controller) return;
       await loadFacesets();
       await useStore.getState().useFaceset(setId);
       const updated = useStore.getState().sources.find((source) => source.faceset_id === setId);
       if (updated) useStore.getState().assign(face.id, updated.id);
+      if (scan.current !== controller) return;
 
       const views = result.views.length ? result.views.join(", ") : "none";
       const missing = result.missing.length ? ` Missing: ${result.missing.join(", ")}.` : " All five view groups were found.";
@@ -824,10 +840,14 @@ function CaptureAnglesSheet({ open, targetId, targetName, face, personNumber, on
         try { await api.deleteFaceset(createdId); } catch { /* Keep the scan error visible. */ }
       }
       if (!cancelled || createdId) await loadFacesets();
-      setNote(cancelled ? { text: "Scan cancelled." } : { text: captureFailureText(error), error: true });
+      if (scan.current === controller) {
+        setNote(cancelled ? { text: "Scan cancelled." } : { text: captureFailureText(error), error: true });
+      }
     } finally {
-      if (scan.current === controller) scan.current = null;
-      setBusy(false);
+      if (scan.current === controller) {
+        scan.current = null;
+        setBusy(false);
+      }
     }
   };
 

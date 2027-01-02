@@ -112,12 +112,12 @@ class Checker:
                 if self.stop.is_set():
                     raise Stopped
                 if not all([video.grab() for video in videos]):
-                    return
+                    raise RuntimeError("The video could not be read completely")
                 if wanted is not None and number not in wanted:
                     continue
                 pictures = [video.retrieve()[1] for video in videos]
                 if any(picture is None for picture in pictures):
-                    return
+                    raise RuntimeError("A video frame could not be decoded")
                 if len(pictures) == 2 and pictures[1].shape != pictures[0].shape:
                     pictures[1] = cv2.resize(pictures[1], pictures[0].shape[1::-1], interpolation=cv2.INTER_AREA)
                 yield number, pictures[0], pictures[1] if len(pictures) == 2 else None

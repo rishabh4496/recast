@@ -1,4 +1,4 @@
-import { useRef, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent, type PointerEvent } from "react";
 
 /** A bar between two panels: drag it, use the arrow keys, or double-click for the normal size. */
 export function Splitter({ label, upright, value, min, max, flip, onChange, onReset, open, onOpen, arrows, className = "" }: {
@@ -10,7 +10,13 @@ export function Splitter({ label, upright, value, min, max, flip, onChange, onRe
   className?: string;
 }) {
   const start = useRef<{ at: number; value: number } | null>(null);
-  const clamp = (next: number) => Math.min(max, Math.max(min, next));
+  useEffect(() => () => {
+    if (start.current) {
+      start.current = null;
+      delete document.documentElement.dataset.resizing;
+    }
+  }, []);
+  const clamp = (next: number) => Math.min(Math.max(min, max), Math.max(min, next));
   const place = (event: PointerEvent) => (upright ? event.clientX : event.clientY);
   const folded = open === false;
   const onKeyDown = (event: KeyboardEvent) => {

@@ -15,7 +15,7 @@ import "./phone.css";
 import { QueueTab } from "./QueueTab";
 import { ResultsTab } from "./ResultsTab";
 import { SettingsTab } from "./SettingsTab";
-import { SwapTab } from "./SwapTab";
+import { cancelUpload, SwapTab } from "./SwapTab";
 
 type TabId = "swap" | "files" | "queue" | "results" | "audit" | "settings";
 
@@ -102,9 +102,18 @@ export function PhoneApp() {
   // A lost connection may mean that this phone was removed on the computer: ask who it is.
   useEffect(() => {
     if (auth.kind !== "ready" || connected) return;
-    const ask = () => api.me().then((me) => { if (!me.local && !me.device) setAuth({ kind: "pair", computer: me.computer }); }, () => {});
+    let active = true;
+    const ask = () => api.me().then((me) => {
+      if (active && !me.local && !me.device) {
+        cancelUpload();
+        setAuth({ kind: "pair", computer: me.computer });
+      }
+    }, () => {});
     const timer = window.setInterval(ask, 3000);
-    return () => window.clearInterval(timer);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, [auth.kind, connected]);
 
   // The Android app has its own screen for pairing, which also gives its background work the new key.
@@ -117,6 +126,7 @@ export function PhoneApp() {
   useEffect(() => {
     if (auth.kind !== "ready") return;
     const unpaired = () => {
+      cancelUpload();
       setSeed({ code: "", fp: "" });
       setAuth({ kind: "pair" });
     };
@@ -127,8 +137,7 @@ export function PhoneApp() {
       if (response.status === 401) {
         const url = typeof input === "string" ? input : input instanceof URL ? input.pathname : input.url;
         if (url.includes("/api/") && !url.includes("/api/phone/pair") && !url.includes("/api/phone/me")) {
-          setSeed({ code: "", fp: "" });
-          setAuth({ kind: "pair" });
+          unpaired();
         }
       }
       return response;
@@ -266,6 +275,7 @@ export function PhoneApp() {
                 <SettingsTab
                   me={auth.me}
                   onDisconnected={() => {
+                    cancelUpload();
                     setSeed({ code: "", fp: "" });
                     setAuth({ kind: "pair" });
                   }}

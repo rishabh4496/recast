@@ -32,6 +32,7 @@ const PORT_START: u16 = 8600;
 const PORT_END: u16 = 8699;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(120); // 10s Uvicorn + 20s editor + 75s job, with margin
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RESTART_EXIT_CODE: i32 = 75;
 const MAX_AUTOMATIC_RESTARTS: u8 = 2;
@@ -273,7 +274,11 @@ fn resolve_models_dir(install_root: &Path, data_dir: &Path, portable: bool) -> i
                 continue;
             }
         };
-        let value = value.strip_prefix('\u{FEFF}').unwrap_or(&value).trim();
+        let first_line = value.lines().next().unwrap_or("");
+        let value = first_line
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(first_line)
+            .trim();
         if value.is_empty() {
             eprintln!(
                 "warning: ignoring empty model storage path {}; using the default models folder",
@@ -329,6 +334,7 @@ fn read_initial_model_picks(data_dir: &Path) -> io::Result<Vec<String>> {
     let Ok(contents) = fs::read_to_string(path) else {
         return Ok(Vec::new());
     };
+    let contents = contents.strip_prefix('\u{FEFF}').unwrap_or(&contents);
     let picks = contents
         .lines()
         .map(str::trim)
@@ -818,17 +824,15 @@ fn run_session(
         if stop_requested(requests, Duration::ZERO) {
             return Ok(());
         }
-        if let Some(existing) = find_healthy_existing_instance(&instance_file) {
-            if existing
-                .launcher_pid
-                .is_some_and(bring_existing_window_forward)
-            {
-                return Ok(());
-            }
-            return Err("Recast is already running for this data folder. Switch to the existing Recast window.".to_owned());
+        let existing = find_healthy_existing_instance(&instance_file);
+        if forward_existing_instance(existing.as_ref(), bring_existing_window_forward) {
+            return Ok(());
         }
+        // No visible window means the other instance is closing (its window is gone while
+        // the backend shuts down and releases the lock). Keep waiting for the lock instead of
+        // reporting "already running" with no window to switch to.
         if Instant::now() >= deadline {
-            return Err("Another Recast instance holds the startup lock but did not become healthy within 300 seconds.".to_owned());
+            return Err("Another Recast instance still holds the startup lock after 300 seconds. Close it, then select Retry.".to_owned());
         }
         mutex
             .wait_for_ownership(HEALTH_POLL_INTERVAL)
@@ -938,6 +942,26 @@ struct BackendExit {
     uptime: Option<Duration>,
 }
 
+fn send_shutdown_command(stdin: &mut impl Write) -> io::Result<()> {
+    stdin.write_all(b"shutdown\n")?;
+    stdin.flush()
+}
+
+/// Asks the backend to save its checkpoint and leave. One that does not answer in time is ended
+/// when the runtime is dropped, as it always was.
+fn request_backend_shutdown(runtime: &mut BackendRuntime) {
+    let Some(stdin) = runtime.child.stdin.as_mut() else {
+        return;
+    };
+    if send_shutdown_command(stdin).is_err() {
+        return;
+    }
+    let asked = Instant::now();
+    while asked.elapsed() < SHUTDOWN_WAIT && matches!(runtime.child.try_wait(), Ok(None)) {
+        thread::sleep(HEALTH_POLL_INTERVAL);
+    }
+}
+
 fn monitor_backend(
     window: &WebviewWindow,
     state: &AppState,
@@ -953,6 +977,11 @@ fn monitor_backend(
     );
     loop {
         if stop_requested(requests, Duration::ZERO) {
+            state.set_stage(
+                Stage::Backend,
+                "Saving the current checkpoint before closing.",
+            );
+            request_backend_shutdown(&mut runtime);
             return Ok(None);
         }
         if let Some(status) = runtime
@@ -976,6 +1005,11 @@ fn monitor_backend(
                         .is_some_and(|job| job.contains_process(pid))
             }) {
                 if stop_requested(requests, Duration::ZERO) {
+                    state.set_stage(
+                        Stage::Backend,
+                        "Saving the current checkpoint before closing.",
+                    );
+                    request_backend_shutdown(&mut runtime);
                     return Ok(None);
                 }
                 let record = InstanceRecord {
@@ -1006,6 +1040,11 @@ fn monitor_backend(
             }
         }
         if stop_requested(requests, HEALTH_POLL_INTERVAL) {
+            state.set_stage(
+                Stage::Backend,
+                "Saving the current checkpoint before closing.",
+            );
+            request_backend_shutdown(&mut runtime);
             return Ok(None);
         }
     }
@@ -1043,8 +1082,9 @@ fn spawn_backend(
         .current_dir(&paths.install_root)
         .env_clear()
         .envs(environment)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(stdout))
+        .env("RECAST_DESKTOP_SHUTDOWN_PIPE", "1")
         .stderr(Stdio::from(stderr))
         .creation_flags(CREATE_NO_WINDOW);
 
@@ -1205,6 +1245,16 @@ unsafe extern "system" fn find_recast_window(hwnd: HWND, context: LPARAM) -> BOO
     0
 }
 
+/// True only when the healthy instance has a visible window that was brought forward.
+fn forward_existing_instance(
+    existing: Option<&InstanceRecord>,
+    forward: impl FnOnce(u32) -> bool,
+) -> bool {
+    existing
+        .and_then(|record| record.launcher_pid)
+        .is_some_and(forward)
+}
+
 fn bring_existing_window_forward(launcher_pid: u32) -> bool {
     if launcher_pid == std::process::id() {
         return false;
@@ -1229,10 +1279,10 @@ fn bring_existing_window_forward(launcher_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_child_environment, find_free_port, instance_mutex_name, probe_backend,
-        read_initial_model_picks, read_log_tail, resolve_install_root, resolve_models_dir,
-        resolve_runtime_paths, strip_terminal_controls, truthy, RestartBudget, LOG_TAIL_BYTES,
-        STABLE_UPTIME,
+        build_child_environment, find_free_port, forward_existing_instance, instance_mutex_name,
+        probe_backend, read_initial_model_picks, read_log_tail, resolve_install_root,
+        resolve_models_dir, resolve_runtime_paths, send_shutdown_command, strip_terminal_controls,
+        truthy, InstanceRecord, RestartBudget, LOG_TAIL_BYTES, STABLE_UPTIME,
     };
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
@@ -1369,7 +1419,7 @@ mod tests {
         let selected = tempdir().expect("selected model folder");
         fs::write(
             data.path().join("models.path"),
-            format!("\u{FEFF}{}\r\n", selected.path().display()),
+            format!("\u{FEFF}{}\r\nignored\r\n", selected.path().display()),
         )
         .expect("write BOM-prefixed model path");
 
@@ -1421,7 +1471,7 @@ mod tests {
         let data = tempdir().expect("data folder");
         fs::write(
             data.path().join("initial-model-picks.txt"),
-            "swappers/inswapper\n../outside\nenhancers/dmdnet\nenhancers/gpen\nunknown/model\n",
+            "\u{FEFF}swappers/inswapper\n../outside\nenhancers/dmdnet\nenhancers/gpen\nunknown/model\n",
         )
         .expect("write selections");
         assert_eq!(
@@ -1572,6 +1622,31 @@ mod tests {
     }
 
     #[test]
+    fn second_launch_does_not_fail_when_the_owner_has_no_visible_window() {
+        let record = InstanceRecord {
+            port: 8600,
+            pid: 10,
+            launcher_pid: Some(20),
+        };
+        // The owner is closing: its window is gone but its record and lock remain.
+        // The second launch must wait for the lock, not stop with "already running".
+        assert!(!forward_existing_instance(Some(&record), |_| false));
+        assert!(forward_existing_instance(Some(&record), |pid| pid == 20));
+        assert!(!forward_existing_instance(None, |_| panic!(
+            "no record to forward"
+        )));
+
+        let legacy = InstanceRecord {
+            port: 8600,
+            pid: 10,
+            launcher_pid: None,
+        };
+        assert!(!forward_existing_instance(Some(&legacy), |_| panic!(
+            "no launcher to forward to"
+        )));
+    }
+
+    #[test]
     fn recast_portable_accepts_truthy_values() {
         assert!(
             truthy("true"),
@@ -1614,6 +1689,19 @@ mod tests {
     fn log_text_strips_ansi_color_cursor_and_hyperlink_sequences() {
         let log = "\x1b[2J\x1b[31mError\x1b[0m\r\n\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x07\rstep\t2\x1b(B\0\x1b[31";
         assert_eq!(strip_terminal_controls(log), "Error\nlink\nstep\t2");
+    }
+
+    #[test]
+    fn shutdown_pipe_uses_the_expected_command() {
+        let mut command = Vec::new();
+        send_shutdown_command(&mut command).expect("write shutdown command");
+        assert_eq!(command, b"shutdown\n");
+    }
+
+    #[test]
+    fn graceful_shutdown_wait_covers_the_configured_server_cleanup_budget() {
+        let server_cleanup_budget = Duration::from_secs(10 + 20 + 75);
+        assert!(super::SHUTDOWN_WAIT > server_cleanup_budget);
     }
 
     #[test]

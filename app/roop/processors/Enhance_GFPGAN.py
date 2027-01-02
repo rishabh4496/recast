@@ -17,6 +17,7 @@ class Enhance_GFPGAN():
 
     model_gfpgan = None
     name = None
+    output_name = None
     devicename = None
 
     processorname = 'gfpgan'
@@ -37,6 +38,7 @@ class Enhance_GFPGAN():
             self.devicename = self.plugin_options["devicename"].replace('mps', 'cpu')
 
         self.name = self.model_gfpgan.get_inputs()[0].name
+        self.output_name = self.model_gfpgan.get_outputs()[0].name
 
     def Run(self, source_faceset: FaceSet, target_face: Face, temp_frame: Frame) -> Frame:
         # preprocess
@@ -50,9 +52,9 @@ class Enhance_GFPGAN():
         temp_frame /= 0.5
         temp_frame = temp_frame[None].transpose(0, 3, 1, 2)
 
-        io_binding = self.model_gfpgan.io_binding()           
-        io_binding.bind_cpu_input("input", temp_frame)
-        io_binding.bind_output("1288", self.devicename)
+        io_binding = self.model_gfpgan.io_binding()
+        io_binding.bind_cpu_input(self.name, temp_frame)
+        io_binding.bind_output(self.output_name, self.devicename)
         self.model_gfpgan.run_with_iobinding(io_binding)
         ort_outs = io_binding.copy_outputs_to_cpu()
         result = ort_outs[0][0]
@@ -63,12 +65,11 @@ class Enhance_GFPGAN():
         result += 1
         result /= 2
         result *= 255.0
-        scale_factor = int(result.shape[1] / input_size)       
+        scale_factor = result.shape[1] / max(1, input_size)
         return result.astype(np.uint8), scale_factor
 
 
     def Release(self):
-        del self.model_gfpgan
         self.model_gfpgan = None
 
 

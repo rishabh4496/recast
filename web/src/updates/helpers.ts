@@ -44,21 +44,26 @@ export function formatUpdateSummary(update: UpdateOffer): string {
   return `${method} · ${formatBytes(update.size)}`;
 }
 
-/** First clean non-empty line of release notes for compact banner summaries. */
-export function firstNoteLine(notes: string | null | undefined): string {
+/** Plain readable text for release notes, stripping common markdown markers. */
+export function cleanNoteText(notes: string | null | undefined): string {
   if (!notes) return "";
-  for (const raw of notes.split(/\r?\n/)) {
-    const cleaned = raw
+  return notes
+    .split(/\r?\n/)
+    .map((raw) => raw
       .trim()
       .replace(/^(?:#{1,6}\s+|[>*\-+]\s+)/, "")
       .replace(/\*\*(.+?)\*\*/g, "$1")
       .replace(/__(.+?)__/g, "$1")
       .replace(/`([^`]+)`/g, "$1")
       .replace(/\*([^*]+)\*/g, "$1")
-      .trim();
-    if (cleaned) return cleaned;
-  }
-  return "";
+      .trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** First clean non-empty line of release notes for compact banner summaries. */
+export function firstNoteLine(notes: string | null | undefined): string {
+  return cleanNoteText(notes).split("\n")[0] ?? "";
 }
 
 export function readDismissedUpdateVersion(): string | null {

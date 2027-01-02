@@ -65,8 +65,8 @@
   min-width: 0;
   flex: 0 1 280px;
   overflow-x: auto;
-  overflow-y: visible;
-  padding: 2px 5px 3px;
+  overflow-y: hidden;
+  padding: 5px 5px 6px;
   perspective: 520px;
   scrollbar-width: none;
 }

@@ -5,6 +5,7 @@ import io
 import os
 import re
 import shutil
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -47,6 +48,21 @@ def fake_install(target, runtime_version=None):
     (bindings / f"tensorrt_rtx.cp{runtime_version[0]}{runtime_version[1]}-win_amd64.pyd").write_bytes(b"binding")
 
 
+class TensorRTRemovalTests(unittest.TestCase):
+    def test_remove_detaches_folder_before_cleanup_can_partially_fail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / setup.TENSORRT_DIR
+            bindings = target / "tensorrt_rtx_bindings"
+            bindings.mkdir(parents=True)
+            (bindings / "locked.pyd").write_bytes(b"binding")
+            with mock.patch.object(setup.shutil, "rmtree", side_effect=PermissionError("locked DLL")):
+                self.assertEqual(setup.remove_tensorrt(folder), 1)
+            self.assertFalse(target.exists())
+            quarantine = list(target.parent.glob(".recast-tensorrt-remove-*"))
+            self.assertEqual(len(quarantine), 1)
+            self.assertTrue((quarantine[0] / "tensorrt_rtx_bindings" / "locked.pyd").is_file())
+
+
 class TensorRTTests(SetupFixture):
     def test_engine_setup_writes_to_the_data_folder_without_rotating_the_installer_log(self):
         data = self.root / "writable"
@@ -82,31 +98,40 @@ class TensorRTTests(SetupFixture):
             self.assertEqual(names, [setup.TENSORRT_STEP])
 
     def test_install_command_touches_only_its_own_folder(self):
+        def install_into_target(command, cwd):
+            fake_install(command[command.index("--target") + 1])
+            return setup.CommandResult(0, [])
+
         executor = RecordingExecutor()
-        runner = self.runner(executor=executor)
+        runner = self.runner(executor=lambda cmd, cwd: (executor(cmd, cwd), install_into_target(cmd, cwd))[1])
         runner.log = io.StringIO()
         step = runner._tensorrt_step()
         step.action()
         command = executor.calls[0]
         self.assertIn("--target", command)
-        self.assertEqual(command[command.index("--target") + 1], str(self.target()))
+        staged = Path(command[command.index("--target") + 1])
+        self.assertEqual(staged.name, "next")
+        self.assertEqual(staged.parent.parent, self.target().parent)
         self.assertIn("--no-deps", command)
         names = {item.partition("==")[0] for item in command if not item.startswith("-")}
         self.assertFalse(names & {"torch", "torchvision", "onnxruntime-gpu", "insightface", "fastapi"})
 
     def test_install_preserves_engine_cache_on_success(self):
+        fake_install(self.target())
         cache_file = self.target() / "cache" / "hyperswap.mixed.plan"
         cache_file.parent.mkdir(parents=True)
         cache_file.write_bytes(b"existing engine plan")
-        runner = self.runner(executor=RecordingExecutor())
+        runner = self.runner(executor=lambda cmd, cwd: (fake_install(cmd[cmd.index("--target") + 1]), setup.CommandResult(0, []))[1])
         runner.log = io.StringIO()
         step = runner._tensorrt_step()
 
         step.action()
 
+        self.assertTrue(setup.tensorrt_satisfied(self.target()))
         self.assertEqual(cache_file.read_bytes(), b"existing engine plan")
 
     def test_install_preserves_engine_cache_on_failure(self):
+        fake_install(self.target())
         cache_file = self.target() / "cache" / "hyperswap.mixed.plan"
         cache_file.parent.mkdir(parents=True)
         cache_file.write_bytes(b"existing engine plan")
@@ -117,7 +142,14 @@ class TensorRTTests(SetupFixture):
         with self.assertRaises(setup.SetupFailure):
             step.action()
 
+        self.assertTrue(setup.tensorrt_satisfied(self.target()))
         self.assertEqual(cache_file.read_bytes(), b"existing engine plan")
+
+    def test_corrupt_metadata_is_not_satisfied(self):
+        fake_install(self.target())
+        meta = next(self.target().glob("*.dist-info/METADATA"))
+        meta.write_bytes(b"\xff\xfe\x00invalid")
+        self.assertFalse(setup.tensorrt_satisfied(self.target()))
 
     def test_pins_name_the_faster_engine_build(self):
         self.assertFalse([p for p in setup.TENSORRT_PACKAGES if p.startswith("onnxruntime")], "a second onnxruntime would hide the app's own")
@@ -152,6 +184,15 @@ class TensorRTTests(SetupFixture):
         self.assertFalse(self.target().exists())
         self.assertNotIn("Error:", out.getvalue())
         self.assertTrue((self.root / "app/models/xseg.onnx").is_file())
+
+    def test_remove_detaches_folder_before_cleanup_can_partially_fail(self):
+        fake_install(self.target())
+        with mock.patch.object(setup.shutil, "rmtree", side_effect=PermissionError("locked DLL")):
+            self.assertEqual(setup.remove_tensorrt(self.root), 1)
+        self.assertFalse(self.target().exists())
+        quarantine = list(self.target().parent.glob(".recast-tensorrt-remove-*"))
+        self.assertEqual(len(quarantine), 1)
+        self.assertTrue((quarantine[0] / "tensorrt_rtx_bindings").is_dir())
 
     def test_optional_update_failure_does_not_fail_setup(self):
         screen = CollectingScreen()

@@ -125,6 +125,13 @@ def frontalize_crop(
 
     if M is None:
         return aligned_img, None
+    linear = M[:, :2]
+    det = float(np.linalg.det(linear))
+    if not np.isfinite(det) or det <= 1e-3:
+        return aligned_img, None
+    svals = np.linalg.svd(linear, compute_uv=False)
+    if svals.min() < 0.4 or svals.max() > 2.5:
+        return aligned_img, None
 
     frontalized = cv2.warpAffine(
         aligned_img, M, (w, h),
@@ -145,6 +152,9 @@ def defrontalize_crop(
     frontal → actual, putting the swapped face back in the original crop pose.
     """
     h, w = swapped_img.shape[:2]
+    det = float(np.linalg.det(M_forward[:, :2]))
+    if not np.isfinite(det) or abs(det) < 1e-6:
+        return swapped_img
     M_inv = cv2.invertAffineTransform(M_forward)
     return cv2.warpAffine(
         swapped_img, M_inv, (w, h),

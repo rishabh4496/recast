@@ -215,7 +215,7 @@ export function QueueTab({ onOpenSwap }: { onOpenSwap: () => void }) {
                 </p>
                 <StageSteps stages={job.stages} current={job.stage} />
                 <JobPreview job={job} />
-                <div className="ph-row-actions">
+                <div className="ph-row-actions ph-wrap">
                   <Button look="solid" emoji="▶️" onClick={() => void resumeJob(job.id)}>Carry on</Button>
                   {job.partial_result && <a className="ph-partial-link" href={resultUrl(job.partial_result)} target="_blank" rel="noreferrer">Open partial output</a>}
                   <Button look="ghost" emoji="🗑️" onClick={() => setThrowAway(job)}>Throw away</Button>

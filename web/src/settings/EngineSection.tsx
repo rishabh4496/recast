@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type CSSProperties } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { api } from "../api/client";
 import type { ServerSettings } from "../api/types";
 import { useStore } from "../store";
@@ -24,10 +24,19 @@ export function EngineSection() {
       : engine.provider ? `Swaps run on ${engine.provider}.` : "Ready for swaps.")
     : engine.message || "Loading the models.";
 
+  const threadsTicket = useRef(0);
+  const threadsInFlight = useRef(false);
   const applyThreads = async (value: number) => {
     const current = useStore.getState().settings;
-    if (!current || current.threads === value) return;
-    await changeSettings({ threads: value });
+    if (!current || (current.threads === value && !threadsInFlight.current)) return;
+    const ticket = ++threadsTicket.current;
+    threadsInFlight.current = true;
+    try {
+      await changeSettings({ threads: value });
+    } finally {
+      if (ticket === threadsTicket.current) threadsInFlight.current = false;
+    }
+    if (ticket !== threadsTicket.current) return;
     const saved = useStore.getState().settings;
     if (saved && saved.threads !== value) setDraft(saved.threads);
   };
@@ -39,15 +48,33 @@ export function EngineSection() {
 
   const [notice, setNotice] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
+  const [fasterPending, setFasterPending] = useState(false);
+  const fasterBusyRef = useRef(false);
   const installed = settings?.faster_installed ?? false;
   const busy = settings?.faster_busy ?? false;
   useEffect(() => {
     if (!busy) { setPollError(null); return; }
+    let alive = true;
+    let inFlight = false;
     const timer = setInterval(() => {
-      void api.settings().then((s) => { useStore.setState({ settings: s }); setPollError(null); })
-        .catch(() => setPollError("Could not check the faster engine yet. Trying again."));
+      if (inFlight) return;
+      inFlight = true;
+      void api.settings().then((fresh) => {
+        if (!alive) return;
+        // Only the faster-engine fields: an answer read before a change must not undo that change.
+        useStore.setState((state) => (state.settings ? {
+          settings: {
+            ...state.settings,
+            faster_installed: fresh.faster_installed, faster_busy: fresh.faster_busy,
+            faster_note: fresh.faster_note, faster_can_remove: fresh.faster_can_remove,
+          },
+        } : {}));
+        setPollError(null);
+      })
+        .catch(() => { if (alive) setPollError("Could not check the faster engine yet. Trying again."); })
+        .finally(() => { inFlight = false; });
     }, 2000);
-    return () => clearInterval(timer);
+    return () => { alive = false; clearInterval(timer); };
   }, [busy]);
   const chooseEngine = (choice: "cuda" | "tensorrt") => {
     if (choice === "tensorrt" && !installed) { setNotice("Install the faster engine first. Until then Recast uses CUDA."); return; }
@@ -55,12 +82,24 @@ export function EngineSection() {
     void changeSettings({ engine: choice });
   };
   const changeFaster = async (action: "install" | "remove") => {
+    if (fasterBusyRef.current) return;
+    fasterBusyRef.current = true;
+    setFasterPending(true);
     setNotice(null);
     try {
       const next = action === "install" ? await api.installFaster() : await api.removeFaster();
-      useStore.setState({ settings: next });
+      useStore.setState((state) => (state.settings ? {
+        settings: {
+          ...state.settings,
+          faster_installed: next.faster_installed, faster_busy: next.faster_busy,
+          faster_note: next.faster_note, faster_can_remove: next.faster_can_remove,
+        },
+      } : { settings: next }));
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "The faster engine could not be changed.");
+    } finally {
+      fasterBusyRef.current = false;
+      setFasterPending(false);
     }
   };
 
@@ -137,7 +176,7 @@ export function EngineSection() {
               </>
             ) : installed ? (
               <div>
-                <Button look="ghost" emoji="🗑️" disabled={!settings.faster_can_remove} onClick={() => void changeFaster("remove")}>Remove faster engine</Button>
+                <Button look="ghost" emoji="🗑️" disabled={!settings.faster_can_remove || fasterPending} onClick={() => void changeFaster("remove")}>{fasterPending ? "Removing…" : "Remove faster engine"}</Button>
                 {!settings.faster_can_remove && <p className="set-hint">
                   {engine.state === "starting" ? "Wait for the engine to finish starting before removing it."
                     : "Choose CUDA and restart Recast before removing the faster engine."}
@@ -145,7 +184,7 @@ export function EngineSection() {
               </div>
             ) : (
               <div>
-                <Button look="soft" emoji="📦" onClick={() => void changeFaster("install")}>Install faster engine</Button>
+                <Button look="soft" emoji="📦" disabled={fasterPending} onClick={() => void changeFaster("install")}>{fasterPending ? "Starting…" : "Install faster engine"}</Button>
                 <p className="set-hint">Optional. It downloads about 0.2 GB and needs 1 GB free. Recast works without it. A compatible NVIDIA RTX GPU is required to use it.</p>
               </div>
             )}

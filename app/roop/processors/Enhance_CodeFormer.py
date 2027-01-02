@@ -57,11 +57,10 @@ class Enhance_CodeFormer():
         result /= 2
         result *= 255.0
         np.rint(result, out=result)
-        scale_factor = int(result.shape[1] / input_size)       
+        scale_factor = result.shape[1] / max(1, input_size)
         return result.astype(np.uint8), scale_factor
 
 
     def Release(self):
-        del self.model_codeformer
         self.model_codeformer = None
 

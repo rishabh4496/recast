@@ -37,6 +37,10 @@ export function PhoneSection() {
   const mounted = useRef(true);
   const pairingRef = useRef<Pairing | null>(null);
   const pairingDeviceIds = useRef<Set<string> | null>(null);
+  const removingNow = useRef<string | null>(null);
+  const renamingNow = useRef<string | null>(null);
+  const unsharingNow = useRef<string | null>(null);
+  const pickerBusy = useRef(false);
 
   pairingRef.current = access?.pairing ?? null;
 
@@ -87,10 +91,16 @@ export function PhoneSection() {
   }, []);
 
   useEffect(() => {
-    if (!access?.pairing) return;
-    const timer = window.setInterval(() => setNow(Date.now() / 1000), 1000);
+    const expires = access?.pairing?.expires;
+    if (!expires) return;
+    if (expirySeconds(expires) <= Date.now() / 1000) return;
+    const timer = window.setInterval(() => {
+      const current = Date.now() / 1000;
+      setNow(current);
+      if (expirySeconds(expires) <= current) window.clearInterval(timer);
+    }, 1000);
     return () => window.clearInterval(timer);
-  }, [access?.pairing?.code]);
+  }, [access?.pairing?.code, access?.pairing?.expires]);
 
   useEffect(() => {
     if (!access?.on || wifiHintSeen) return;
@@ -100,22 +110,34 @@ export function PhoneSection() {
 
   const switchAccess = async (on: boolean) => {
     if (switching) return;
+    const ticket = ++latest.current;
     setSwitching(true);
     try {
       const next = await api.switchPhones(on);
+      if (ticket !== latest.current) return;
       setAccess(next);
-      if (on && !wifiHintSeen) {
+      if (!on) {
+        pairingRef.current = null;
+        pairingDeviceIds.current = null;
+        setEditing(null);
+        setEditName("");
+        setRemoving(null);
+        setConnectedName(null);
+        setShowFingerprint(false);
+      } else if (!wifiHintSeen) {
         setShowWifiHint(true);
         setWifiHintSeen(true);
         try { window.sessionStorage.setItem("recast-phone-wifi-hint", "seen"); } catch { /* browser storage may be off */ }
       }
-    } catch (error) { toast(errorText(error), "error"); }
-    finally { setSwitching(false); }
+    } catch (error) { if (mounted.current) toast(errorText(error), "error"); }
+    finally { if (mounted.current) setSwitching(false); }
   };
 
   const startPairing = async (address?: string) => {
     if (pairingBusy) return;
+    const ticket = ++latest.current;
     const chosenAddress = address ?? (pairingAddress || access?.addresses[0]);
+    const previousIds = pairingDeviceIds.current;
     pairingDeviceIds.current = new Set((access?.devices ?? []).map((device) => device.id));
     setPairingBusy(true);
     setConnectedName(null);
@@ -125,64 +147,98 @@ export function PhoneSection() {
         void api.stopPairing().catch(() => {});
         return;
       }
+      if (ticket !== latest.current) return;
       if (chosenAddress) setPairingAddress(chosenAddress);
       setAccess((current) => current ? { ...current, pairing } : current);
       setNow(Date.now() / 1000);
       setShowFingerprint(false);
-    } catch (error) { if (mounted.current) toast(errorText(error), "error"); }
+    } catch (error) {
+      pairingDeviceIds.current = previousIds;
+      if (mounted.current) toast(errorText(error), "error");
+    }
     finally { if (mounted.current) setPairingBusy(false); }
   };
 
   const stopPairing = async () => {
+    latest.current++;
     pairingRef.current = null;
     pairingDeviceIds.current = null;
     setAccess((current) => current ? { ...current, pairing: null } : current);
-    try { await api.stopPairing(); } catch (error) { toast(errorText(error), "error"); }
+    try { await api.stopPairing(); } catch (error) { if (mounted.current) toast(errorText(error), "error"); }
   };
 
   const rename = async (event: FormEvent, id: string) => {
     event.preventDefault();
+    if (renamingNow.current) return;
     const name = editName.trim();
     if (!name) { toast("Give this phone a name first", "error"); return; }
+    renamingNow.current = id;
+    const ticket = ++latest.current;
     try {
-      setAccess(await api.renamePhone(id, name));
-      setEditing(null);
-      setEditName("");
-    } catch (error) { toast(errorText(error), "error"); }
+      const next = await api.renamePhone(id, name);
+      if (ticket === latest.current) setAccess(next);
+      if (mounted.current) {
+        setEditing(null);
+        setEditName("");
+      }
+    } catch (error) { if (mounted.current) toast(errorText(error), "error"); }
+    finally { renamingNow.current = null; }
   };
 
   const removePhone = async (id: string) => {
+    // A second click while the first request is on its way would ask again and be told "no longer paired".
+    if (removingNow.current) return;
+    removingNow.current = id;
+    const ticket = ++latest.current;
     try {
-      setAccess(await api.removePhone(id));
+      const next = await api.removePhone(id);
+      if (ticket !== latest.current) return;
+      setAccess(next);
       setRemoving(null);
       if (editing === id) setEditing(null);
-    } catch (error) { toast(errorText(error), "error"); }
+    } catch (error) { if (mounted.current) toast(errorText(error), "error"); }
+    finally { removingNow.current = null; }
   };
 
   const addFolder = async (path: string) => {
     const clean = path.trim().replace(/^"+|"+$/g, "");
     if (!clean || sharing) return;
+    const ticket = ++latest.current;
     setSharing(true);
     try {
-      setFolders(await api.shareFolder(clean));
-      setFolderPath("");
-    } catch (error) { toast(errorText(error), "error"); }
-    finally { setSharing(false); }
+      const next = await api.shareFolder(clean);
+      if (ticket === latest.current) setFolders(next);
+      if (mounted.current) setFolderPath("");
+    } catch (error) { if (mounted.current) toast(errorText(error), "error"); }
+    finally { if (mounted.current) setSharing(false); }
   };
 
   const chooseFolder = async () => {
+    if (pickerBusy.current || sharing) return;
+    pickerBusy.current = true;
     setPickerOpen(true);
     try {
       const result = await api.pickFolder();
+      if (!mounted.current) return;
       if (result.path) await addFolder(result.path);
       else toast("The folder window closed without a choice");
-    } catch (error) { toast(errorText(error), "error"); }
-    finally { setPickerOpen(false); }
+    } catch (error) { if (mounted.current) toast(errorText(error), "error"); }
+    finally {
+      pickerBusy.current = false;
+      if (mounted.current) setPickerOpen(false);
+    }
   };
 
   const unshare = async (id: string) => {
-    try { setFolders(await api.unshareFolder(id)); }
-    catch (error) { toast(errorText(error), "error"); }
+    if (unsharingNow.current) return;
+    unsharingNow.current = id;
+    const ticket = ++latest.current;
+    try {
+      const next = await api.unshareFolder(id);
+      if (ticket !== latest.current) return;
+      setFolders(next);
+    } catch (error) { if (mounted.current) toast(errorText(error), "error"); }
+    finally { unsharingNow.current = null; }
   };
 
   const sharedPaths = new Set(folders.map((folder) => normalPath(folder.path ?? "")));
@@ -230,7 +286,7 @@ export function PhoneSection() {
                       {access.addresses.length > 1 ? (
                         <label className="phone-address-label">Wi-Fi address
                           <select className="set-input phone-address-select" value={pairingAddress || access.addresses[0]} disabled={pairingBusy}
-                            onChange={(event) => { setPairingAddress(event.target.value); void startPairing(event.target.value); }}>
+                            onChange={(event) => { void startPairing(event.target.value); }}>
                             {access.addresses.map((address) => <option key={address} value={address}>{address}</option>)}
                           </select>
                         </label>

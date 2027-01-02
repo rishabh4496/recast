@@ -46,7 +46,7 @@ class Enhance_DMDNet():
         input_size = temp_frame.shape[1]
 
         result = self.enhance_face(source_faceset, temp_frame, target_face)
-        scale_factor = int(result.shape[1] / input_size)       
+        scale_factor = result.shape[1] / max(1, input_size)
         return result.astype(np.uint8), scale_factor
 
 
@@ -111,7 +111,12 @@ class Enhance_DMDNet():
             if known is None:       # the same for every frame
                 if len(self.dictionaries) >= MAX_DICTIONARIES:
                     self.dictionaries.clear()
-                known = self.dictionaries[id(ref_faceset)] = (ref_faceset, self.specific_dictionary(ref_faceset))
+                try:
+                    spec_dict = self.specific_dictionary(ref_faceset)
+                except Exception as e:
+                    print(f'Error {e} building DMDNet specific dictionary; using generic.')
+                    spec_dict = (None, None, None)
+                known = self.dictionaries[id(ref_faceset)] = (ref_faceset, spec_dict)
             sp_256, sp_128, sp_64 = known[1]
             try:
                 generic, specific = self.model_dmdnet(lq=read_img_tensor(temp_frame).to(self.torchdevice),
@@ -152,6 +157,29 @@ def read_img_tensor(Img): #bgr picture -> rgb -1~1
     Img -= 0.5
     Img /= 0.5
     return torch.from_numpy(Img).unsqueeze(0)
+
+
+def _clamp_box(box, size=512, min_side=8):
+    x1, y1, x2, y2 = [int(v) for v in box]
+    w = max(min_side, x2 - x1)
+    h = max(min_side, y2 - y1)
+    if x1 < 0:
+        x1 = 0
+        x2 = min(size - 1, w)
+    elif x1 + w >= size:
+        x2 = size - 1
+        x1 = max(0, x2 - w)
+    else:
+        x2 = x1 + w
+    if y1 < 0:
+        y1 = 0
+        y2 = min(size - 1, h)
+    elif y1 + h >= size:
+        y2 = size - 1
+        y1 = max(0, y2 - h)
+    else:
+        y2 = y1 + h
+    return np.array([x1, y1, x2, y2], dtype=np.int64)
 
 
 def get_component_location(Landmarks, re_read=False):
@@ -209,6 +237,10 @@ def get_component_location(Landmarks, re_read=False):
     MO_T = Mean_MO + L_MO
     MO_T[MO_T>510]=510
     Location_MO = np.hstack((MO_O, MO_T)).astype(int)
+    Location_LE = _clamp_box(Location_LE)
+    Location_RE = _clamp_box(Location_RE)
+    Location_NO = _clamp_box(Location_NO)
+    Location_MO = _clamp_box(Location_MO)
     return torch.cat([torch.FloatTensor(Location_LE).unsqueeze(0), torch.FloatTensor(Location_RE).unsqueeze(0), torch.FloatTensor(Location_NO).unsqueeze(0), torch.FloatTensor(Location_MO).unsqueeze(0)], dim=0)
 
 
@@ -804,10 +836,7 @@ class DMDNet(nn.Module):
         return self.memorize(sp_imgs, sp_locs)
 
     def forward(self, lq=None, loc=None, sp_256 = None, sp_128 = None, sp_64 = None):
-        try:
-            fs_in = self.E_lq(lq, loc) # low quality images
-        except Exception as e:
-            print(e)
+        fs_in = self.E_lq(lq, loc) # low quality images
 
         GeMemNorm256, GeMemNorm128, GeMemNorm64, Ind256, Ind128, Ind64 = self.enhancer(fs_in)
         GeOut = self.reconstruct(fs_in, loc, memstar = [GeMemNorm256, GeMemNorm128, GeMemNorm64])

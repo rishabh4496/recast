@@ -1,13 +1,16 @@
 import { useId, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { frameUrl } from "../api/client";
 import type { Target } from "../api/types";
+import { isVideoFileName } from "../convert/helpers";
 import { modelCards } from "../controls/modelInfo";
 import { isPainted } from "../paint/strokes";
 import { missingFor, setupFor, useStore } from "../store";
 import { Button, Panel } from "../ui/ui";
 
-const MEDIA_TYPES = "image/*,video/*";
-const isMediaFile = (file: File) => file.type.startsWith("image/") || file.type.startsWith("video/");
+const MEDIA_TYPES = "image/*,video/*,.mp4,.m4v,.mkv,.mov,.webm,.avi,.mpeg,.mpg,.wmv,.ts";
+const isImageFileName = (name: string) => /\.(?:png|jpe?g|webp|bmp|gif|avif|tiff?)$/i.test(name);
+export const isMediaFile = (file: Pick<File, "name" | "type">) =>
+  file.type.startsWith("image/") || file.type.startsWith("video/") || isVideoFileName(file.name) || isImageFileName(file.name);
 const isFileDrag = (event: DragEvent) => event.dataTransfer.types.includes("Files");
 
 export function ClipBoard({ selectedIds, onSelectionChange }: {
@@ -32,7 +35,7 @@ export function ClipBoard({ selectedIds, onSelectionChange }: {
   };
   const pickAll = () => onSelectionChange(allSelected ? [] : targets.map((target) => target.id));
   const updateSelection = (id: string, checked: boolean) => onSelectionChange(
-    checked ? [...selectedIds, id] : selectedIds.filter((other) => other !== id),
+    checked ? (selectedIds.includes(id) ? selectedIds : [...selectedIds, id]) : selectedIds.filter((other) => other !== id),
   );
   const setSelectedSkipped = (value: boolean) => selectedIds.forEach((id) => setSkipped(id, value));
 

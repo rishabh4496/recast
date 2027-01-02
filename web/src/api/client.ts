@@ -146,6 +146,7 @@ export const api = {
   status: () => get<Status>("/api/status"),
   swapAudits: (limit = 25) => get<SwapAudit[]>(`/api/audits?limit=${Math.max(0, Math.min(500, Math.trunc(limit)))}`),
   swapAudit: (id: string) => get<SwapAudit>(`/api/audits/${encodeURIComponent(id)}`),
+  liveJobAudit: (id: string) => get<SwapAudit>(`/api/jobs/${encodeURIComponent(id)}/audit`),
   /** Saves the audit into Downloads on the computer that runs Recast, and shows it there. Not for phones. */
   exportSwapAudit: (id: string) => send<{ path: string; shown: boolean }>("POST", `/api/audits/${encodeURIComponent(id)}/export`),
   options: () => get<Catalogue>("/api/options"),
@@ -381,6 +382,8 @@ export const frameUrl = (targetId: string, frame: number, width?: number) =>
   `/api/targets/${targetId}/frames/${frame}${width ? `?width=${Math.round(width)}` : ""}`;
 /** The set as a .fsz file, to download. */
 export const facesetFileUrl = (id: string) => `/api/facesets/${id}/file`;
+/** A swap audit as a JSON file, to download. A link, so the phone app saves it like a face set. */
+export const swapAuditFileUrl = (id: string) => `/api/audits/${encodeURIComponent(id)}/file`;
 /** A backup that is ready, to download. */
 export const backupFileUrl = (id: string) => `/api/backup/${id}/file`;
 /** The original upload, for <video>. */
@@ -404,11 +407,19 @@ export const terminalStreamUrl = (cols: number, rows: number) => `/api/terminal/
 
 /** Live events, reconnecting for as long as the page is open. */
 export function listen(onEvent: (event: ServerEvent) => void, onConnection: (connected: boolean) => void, onUnauthorized?: () => void) {
-  let socket: WebSocket, timer = 0, closed = false;
+  let socket: WebSocket | null = null, timer = 0, closed = false;
   const connect = () => {
-    socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/events`);
-    socket.onopen = () => onConnection(true);
+    if (closed) return;
+    try {
+      socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/events`);
+    } catch {
+      onConnection(false);
+      timer = window.setTimeout(connect, 1500);
+      return;
+    }
+    socket.onopen = () => { if (!closed) onConnection(true); };
     socket.onmessage = (message) => {
+      if (closed) return;
       let event: ServerEvent;
       try { event = JSON.parse(message.data) as ServerEvent; } catch { return; }
       onEvent(event);
@@ -421,5 +432,5 @@ export function listen(onEvent: (event: ServerEvent) => void, onConnection: (con
     };
   };
   connect();
-  return () => { closed = true; clearTimeout(timer); socket.close(); };
+  return () => { closed = true; clearTimeout(timer); socket?.close(); };
 }

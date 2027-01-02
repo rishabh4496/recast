@@ -28,8 +28,18 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   const titleId = useId(), selectId = useId(), dialog = useRef<HTMLDialogElement>(null);
   /** The angle scan that is running, if any. Closing the picker or leaving the page stops it. */
   const scan = useRef<AbortController | null>(null);
-  useEffect(() => dialog.current?.showModal(), []);
-  useEffect(() => () => scan.current?.abort(), []);
+  const addingRef = useRef(false);
+  const findTicket = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+    return () => {
+      mounted.current = false;
+      findTicket.current++;
+      scan.current?.abort();
+    };
+  }, []);
   const targets = useStore((s) => s.targets);
   const faceset = useStore((s) => s.facesets?.find((item) => item.id === setId));
   const changeFacesets = useStore((s) => s.changeFacesets);
@@ -65,8 +75,11 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   }, [clipId, frame]);
 
   const moveTo = (value: number) => {
+    if (scanning) return;
     const next = Math.min(last, Math.max(0, value));
     if (next === frame) return;
+    findTicket.current++;
+    setFinding(false);
     setFrame(next);
     if (faces) {
       setFound(null);
@@ -75,6 +88,9 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   };
 
   const pickClip = (id: string) => {
+    if (scanning) return;
+    findTicket.current++;
+    setFinding(false);
     setClipId(id);
     setFrame(0);
     if (faces) {
@@ -84,54 +100,71 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   };
 
   const findFaces = async () => {
-    if (!target) return;
+    if (!target || finding) return;
+    const ticket = ++findTicket.current;
+    const targetWhere = where;
     setFinding(true);
     setNote(null);
     try {
-      setFound({ where, faces: await api.findFaces(target.id, frame) });
+      const result = await api.findFaces(target.id, frame);
+      if (!mounted.current || ticket !== findTicket.current) return;
+      setFound({ where: targetWhere, faces: result });
     } catch (error) {
+      if (!mounted.current || ticket !== findTicket.current) return;
       const busy = error instanceof ApiError && error.status === 409;
       setNote({ text: busy ? BUSY : error instanceof Error ? error.message : String(error), error: true });
     } finally {
-      setFinding(false);
+      if (mounted.current && ticket === findTicket.current) setFinding(false);
     }
   };
 
   const addFace = async (face: TargetFace, number: number) => {
-    if (!target) return;
+    if (!target || addingRef.current) return;
+    addingRef.current = true;
     setAdding(true);
-    const changed = await changeFacesets(() => api.addFacesetFace(setId, target.id, face.id));
-    setAdding(false);
-    setNote(changed
-      ? { text: `Added face ${number} to ${changed.name}. The set has ${count(changed.pictures.length)} now.` }
-      : { text: "That face could not be added. Try again.", error: true });
+    try {
+      const changed = await changeFacesets(() => api.addFacesetFace(setId, target.id, face.id));
+      if (!mounted.current) return;
+      setNote(changed
+        ? { text: `Added face ${number} to ${changed.name}. The set has ${count(changed.pictures.length)} now.` }
+        : { text: "That face could not be added. Try again.", error: true });
+    } finally {
+      addingRef.current = false;
+      if (mounted.current) setAdding(false);
+    }
   };
 
   const captureAngles = async (face: TargetFace, number: number) => {
-    if (!target || target.kind !== "video" || adding) return;
+    if (!target || target.kind !== "video" || addingRef.current) return;
     const controller = new AbortController();
     scan.current = controller;
+    addingRef.current = true;
     setAdding(true);
     setScanning(true);
     setNote({ text: `Scanning up to ${FACESET_ANGLE_MAX_FRAMES} spaced frames for face ${number}…` });
     try {
       const answer = await api.captureFacesetAngles(setId, target.id, face.id, (job) => {
-        setNote({ text: captureAnglesProgressText(job) });
+        if (mounted.current && !controller.signal.aborted) setNote({ text: captureAnglesProgressText(job) });
       }, controller.signal);
       // Closed or cancelled just as the answer came in: the set is not refreshed or changed any more.
       if (controller.signal.aborted) return;
       await loadFacesets();
+      if (!mounted.current || controller.signal.aborted) return;
       const foundViews = answer.views.length ? answer.views.join(", ") : "none";
       const missing = answer.missing.length ? ` Missing: ${answer.missing.join(", ")}.` : " All five view groups were found.";
       const timeNote = answer.timed_out ? ` Scan reached the ${FACESET_ANGLE_LIMIT_SECONDS}-second limit.` : "";
       setNote({ text: `Scanned ${answer.scanned} frames and added ${answer.added} clear views (${foundViews}).${missing}${timeNote}` });
     } catch (error) {
+      if (!mounted.current) return;
       if (isAbortError(error) || controller.signal.aborted) setNote({ text: "Scan cancelled." });
       else setNote({ text: captureFailureText(error), error: true });
     } finally {
       if (scan.current === controller) scan.current = null;
-      setAdding(false);
-      setScanning(false);
+      addingRef.current = false;
+      if (mounted.current) {
+        setAdding(false);
+        setScanning(false);
+      }
     }
   };
 
@@ -142,6 +175,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     // The slider and the clip list handle the arrow keys themselves.
     const typing = event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement;
     if (!typing && event.key === "ArrowLeft") moveTo(frame - 1);
@@ -172,7 +206,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
           <>
             <div className="fs-picker-clip">
               <label htmlFor={selectId}>Photo or video</label>
-              <select id={selectId} value={target.id} autoFocus onChange={(event) => pickClip(event.target.value)}>
+              <select id={selectId} value={target.id} autoFocus disabled={scanning} onChange={(event) => pickClip(event.target.value)}>
                 {targets.map((item) => (
                   <option key={item.id} value={item.id}>{item.name}{item.kind === "video" ? " (video)" : ""}</option>
                 ))}
@@ -199,14 +233,14 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
 
             <div className="fs-picker-controls">
               {/* A photo has one frame; the slider still needs a range to draw. */}
-              <Slider emoji="🎞️" label="Frame" value={frame} min={0} max={Math.max(1, last)} step={1} disabled={last === 0}
+              <Slider emoji="🎞️" label="Frame" value={frame} min={0} max={Math.max(1, last)} step={1} disabled={last === 0 || scanning}
                 format={(value) => frameText(value, target)} onChange={moveTo} />
-              <Button emoji="⬅️" disabled={frame === 0} onClick={() => moveTo(frame - 1)}>Earlier frame</Button>
-              <Button emoji="➡️" disabled={frame === last} onClick={() => moveTo(frame + 1)}>Later frame</Button>
+              <Button emoji="⬅️" disabled={frame === 0 || scanning} onClick={() => moveTo(frame - 1)}>Earlier frame</Button>
+              <Button emoji="➡️" disabled={frame === last || scanning} onClick={() => moveTo(frame + 1)}>Later frame</Button>
             </div>
 
             <div className="fs-picker-find">
-              <Button look="solid" emoji={finding ? "⏳" : "🔍"} disabled={finding || !ready} onClick={() => void findFaces()}>
+              <Button look="solid" emoji={finding ? "⏳" : "🔍"} disabled={finding || scanning || !ready} onClick={() => void findFaces()}>
                 {finding ? "Looking…" : "Find faces in this frame"}
               </Button>
             </div>
@@ -239,7 +273,7 @@ export function FramePicker({ setId, onClose }: { setId: string; onClose(): void
                   <div className="fs-face-actions">
                     <Button look="soft" disabled={adding} onClick={() => void addFace(face, index + 1)}>Add face</Button>
                     {target?.kind === "video" && <Button look="solid" disabled={adding} onClick={() => void captureAngles(face, index + 1)}>
-                      {adding ? "Scanning…" : "Capture angles"}
+                      {scanning ? "Scanning…" : "Capture angles"}
                     </Button>}
                   </div>
                 </div>

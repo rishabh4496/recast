@@ -109,7 +109,11 @@ def preserve_relief(fake_face, original, matte, lm_crop=None, kps_crop=None, pro
     groups = _landmark_groups(lm_crop)
     profile = _is_profile(kps_crop, profile_dx, size)
     if profile and kps_crop is not None and len(kps_crop) >= 2:
-        vis_idx = 0 if profile_dx <= 0.0 else 1
+        if profile_dx == 0.0 and len(kps_crop) >= 3:
+            facing_right = float(kps_crop[2, 0] - 0.5 * (kps_crop[0, 0] + kps_crop[1, 0])) >= 0.0
+        else:
+            facing_right = profile_dx <= 0.0
+        vis_idx = 0 if facing_right else 1
         cx = int(round(float(kps_crop[vis_idx, 0]) * scale_128))
         cy = int(round(float(kps_crop[vis_idx, 1]) * scale_128))
         cv2.ellipse(weight, (cx, cy), (9, 6), 0, 0, 360, 0.15, -1)
@@ -165,11 +169,15 @@ def preserve_blinks(fake_face, original, matte, lm_crop=None, kps_crop=None, pro
     if profile:
         if kps_crop is None or len(kps_crop) < 2:
             return fake_face
-        vis_idx = 0 if profile_dx <= 0.0 else 1
+        if profile_dx == 0.0 and len(kps_crop) >= 3:
+            facing_right = float(kps_crop[2, 0] - 0.5 * (kps_crop[0, 0] + kps_crop[1, 0])) >= 0.0
+        else:
+            facing_right = profile_dx <= 0.0
+        vis_idx = 0 if facing_right else 1
         cx, cy = float(kps_crop[vis_idx, 0]), float(kps_crop[vis_idx, 1])
         # In a steep profile the visible eye's outer canthus extends backward toward the temple
         # (left for right-facing profile_dx <= 0, right for left-facing profile_dx > 0).
-        temple_dir = -1.0 if profile_dx <= 0.0 else 1.0
+        temple_dir = -1.0 if facing_right else 1.0
         cx_bld = cx + temple_dir * 5.0 * scale
         rx_det, ry_det = max(4, round(15.0 * scale)), max(3, round(9.0 * scale))
         rx_bld, ry_bld = max(8, round(23.0 * scale)), max(5, round(14.0 * scale))

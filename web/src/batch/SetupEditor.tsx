@@ -72,6 +72,7 @@ export function SetupEditor({ targetIds }: { targetIds: string[] }) {
   const trimStart = common(trimStarts);
   const trimEnd = common(trimEnds);
   const copyChoices = targets.filter((target) => !targetIds.includes(target.id));
+  const validCopyTo = copyChoices.some((target) => target.id === copyTo) ? copyTo : "";
   const label = selectedTargets.length === 1 ? `Changing ${selectedTargets[0].name}` : selectedTargets.length ? `Changing ${selectedTargets.length} clips together`
     : `Shared by ${sharedUsers} of ${targets.length} ${targets.length === 1 ? "clip" : "clips"}. Tick clips to change only those.`;
 
@@ -215,13 +216,13 @@ export function SetupEditor({ targetIds }: { targetIds: string[] }) {
           <div className="bat-copy-row">
             <label className="bat-field">
               <span>Copy these settings to…</span>
-              <select value={copyTo} onChange={(event) => setCopyTo(event.target.value)} disabled={!activeSetup || !copyChoices.length}>
+              <select value={validCopyTo} onChange={(event) => setCopyTo(event.target.value)} disabled={!activeSetup || !copyChoices.length}>
                 <option value="">Choose another clip</option>
                 {copyChoices.map((target) => <option key={target.id} value={target.id}>{target.name}</option>)}
               </select>
             </label>
-            <Button look="soft" emoji="📋" disabled={!copyTo || !selectedTargets.length}
-              onClick={() => { copySetup(selectedTargets[0].id, [copyTo]); setCopyTo(""); }}>
+            <Button look="soft" emoji="📋" disabled={!validCopyTo || !selectedTargets.length}
+              onClick={() => { copySetup(selectedTargets[0].id, [validCopyTo]); setCopyTo(""); }}>
               Copy settings
             </Button>
           </div>
@@ -264,13 +265,20 @@ function MixedSlider({ label, emoji, value, mixed, min = 0, max = 1, step = 0.01
     format={mixed ? () => "Mixed" : format} onChange={onChange} disabled={disabled} />;
 }
 
+export function parseTrimDraft(draft: string | null): number | null {
+  if (draft === null || !draft.trim()) return null;
+  const parsed = Number(draft);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 /** Keeps what is typed until Enter or leaving the field, so half a number never moves the trim. */
 function MixedNumberField({ label, value, mixed, min, max, onChange }: {
   label: string; value: number | undefined; mixed: boolean; min: number; max: number; onChange(value: number): void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const commit = () => {
-    if (draft) onChange(Number(draft));
+    const parsed = parseTrimDraft(draft);
+    if (parsed !== null) onChange(parsed);
     setDraft(null);
   };
   return (

@@ -217,8 +217,19 @@ def pre_check() -> bool:
         model_files.fetch('buffalo_l.zip')
         packed = os.path.join(model_folder, 'buffalo_l.zip')
         try:
+            os.makedirs(buffalo, exist_ok=True)
+            buffalo_root = os.path.realpath(buffalo)
             with zipfile.ZipFile(packed) as archive:
-                archive.extractall(buffalo)
+                for info in archive.infolist():
+                    leaf = os.path.basename(info.filename.replace("\\", "/"))
+                    if info.is_dir() or not leaf.lower().endswith('.onnx'):
+                        continue
+                    target = os.path.realpath(os.path.join(buffalo_root, leaf))
+                    if os.path.dirname(target) != buffalo_root:
+                        raise IOError('The buffalo_l model archive contains an unsafe path.')
+                    with archive.open(info) as src, open(target, 'wb') as dst:
+                        while chunk := src.read(1024 * 1024):
+                            dst.write(chunk)
         finally:
             os.remove(packed)   # of no use any more, and a broken one must not be tried again
         if not all(os.path.isfile(os.path.join(buffalo, file)) for file in required):
@@ -297,7 +308,7 @@ def batch_process_regular(files:list[ProcessEntry], masking_engine:str, new_clip
                           expression_preset=None, steady_video=False, match_light=0.0) -> None:
     limit_resources()
     _start_manager(progress)
-    if len(roop.globals.INPUT_FACESETS) <= selected_index:
+    if selected_index < 0 or len(roop.globals.INPUT_FACESETS) <= selected_index:
         selected_index = 0
     options = ProcessOptions(get_processing_plugins(masking_engine, swap_model=swap_model),
                               roop.globals.distance_threshold, roop.globals.blend_ratio,
@@ -404,9 +415,13 @@ def batch_process(files:list[ProcessEntry]) -> None:
                     update_status('Creating final GIF')
                     # Pass fps explicitly so the GIF matches the original source
                     # timing — avoids a lossy re-detect from the intermediate MP4.
-                    ffmpeg.create_gif_from_video(video_file_name, destination, target_fps=fps)
-                    if os.path.isfile(destination):
+                    # An older GIF of the same name must not pass for a new one and cost the finished MP4.
+                    if ffmpeg.create_gif_from_video(video_file_name, destination, target_fps=fps,
+                                                    preserve_timing=True) and os.path.isfile(destination):
                         os.remove(video_file_name)
+                    else:
+                        update_status('The GIF could not be made. The video was kept.')
+                        destination = ''
                 else:
                     skip_audio = roop.globals.skip_audio
                     destination = util.replace_template(video_file_name, index=index)

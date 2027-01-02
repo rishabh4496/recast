@@ -50,6 +50,7 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
     music.loop = loop;
     loudness(music, chosen.volume);
     if (!loop && time >= sound.duration) return music.pause();
+    if (!(sound.duration > 0) || !Number.isFinite(sound.duration)) return music.pause();
     const wanted = loop ? time % sound.duration : time;
     if (Math.abs(music.currentTime - wanted) > 0.25 && Math.abs(music.currentTime - wanted) < sound.duration - 0.25) music.currentTime = wanted;
     if (music.paused && !musicFailure) music.play().then(() => { musicFailure = false; }, (error: DOMException) => {
@@ -93,7 +94,8 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
   };
 
   const start = (at: number, frame: number) => {
-    const mine = ++run, clip = state().clips[at], target = targetMap().get(clip.target_id)!;
+    const mine = ++run, clip = state().clips[at], target = clip && targetMap().get(clip.target_id);
+    if (!clip || !target) return halt();
     index = at;
     // The other element may also have played this part before, and stand at the end of it.
     const waiting = other(slot), standby = videos[waiting], ready = clips[waiting]?.key === clip.key && standby.readyState >= 2 && !standby.seeking
@@ -119,7 +121,9 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
     const video = videos[slot];
     const watch = (_: number, { mediaTime }: { mediaTime: number }) => {
       if (mine !== run) return;
-      const seen = frameAt(targetMap().get(clip.target_id) ?? target, mediaTime), { end } = state().clips[at];
+      const active = state().clips[at];
+      if (!active) return;
+      const seen = frameAt(targetMap().get(clip.target_id) ?? target, mediaTime), { end } = active;
       if (seen >= end) return next();
       if (seen >= frame) { // not the last frame from before a jump
         write(timeOf(state().clips, at, seen, targetMap()));
@@ -147,9 +151,12 @@ function startPlayer(videos: [HTMLVideoElement, HTMLVideoElement], music: HTMLAu
   for (const which of [0, 1] as Slot[]) {
     videos[which].addEventListener("ended", () => { if (which === slot && state().playing) next(); }, { signal }); // a file can end a little early
     videos[which].addEventListener("error", () => {
-      if (videos[which].error?.code !== MediaError.MEDIA_ERR_NETWORK) return giveUp(which);
-      delete videos[which].dataset.id; // the connection broke, not the file: load it again next time
-      if (which === slot) state().setPlaying(false);
+      const code = videos[which].error?.code;
+      if (code === MediaError.MEDIA_ERR_DECODE || code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) return giveUp(which);
+      if (code === MediaError.MEDIA_ERR_NETWORK) {
+        delete videos[which].dataset.id; // the connection broke, not the file: load it again next time
+        if (which === slot) state().setPlaying(false);
+      }
     }, { signal });
     videos[which].addEventListener("loadedmetadata", () => { if (!videos[which].videoWidth) giveUp(which); }, { signal }); // only its sound plays
   }
@@ -191,7 +198,7 @@ function loudness(element: HTMLMediaElement, volume: number) {
   }
   if (gain) {
     gain.gain.value = volume;
-    if (audio?.state === "suspended") void audio.resume();
+    if (audio?.state === "suspended") audio.resume().catch(() => {});
   }
   element.volume = gain ? 1 : volume;
   element.muted = volume === 0;

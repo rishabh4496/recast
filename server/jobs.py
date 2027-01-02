@@ -6,17 +6,19 @@ import logging
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from .finalize import promote, verify_output
+from .monitor import Machine, Monitor
 from .stages import Stages
 from .media import clean_name, save_result
 from .options import SwapOptions
 from .unfinished import (
-    _parts, frame_counts, is_done, load, mark, prepare, record_published,
-    result_of, reopen_unverified,
+    FACES_FILE, JOB_FILE, _parts, frame_counts, is_done, load, mark, prepare, record_published,
+    result_of, reopen_unverified, repair_missing_parts,
 )
 
 
@@ -57,8 +59,14 @@ def _prune_preview_files(folder, keep):
             logger.warning("Could not remove older preview %s: %s", path.name, exc)
 
 
+class UserFacingError(RuntimeError):
+    """An error whose message is safe to show directly to the user."""
+
+
 def _failure_message(exc, can_resume=True):
     """Turn common finalization failures into concise instructions for the user."""
+    if isinstance(exc, UserFacingError):
+        return str(exc) or "This job could not be completed. Try again."
     if (isinstance(exc, PermissionError) or
             isinstance(exc, OSError) and
             (getattr(exc, "winerror", None) in (5, 32) or exc.errno in (errno.EACCES, errno.EPERM))):
@@ -188,9 +196,12 @@ class Job:
     audit_saved: bool = field(default=False, repr=False)
     wrapping_up: bool = field(default=False, repr=False)  # done, but what follows it has not started yet
     stages: Stages = field(default_factory=Stages, repr=False)
+    monitor: Monitor | None = field(default=None, repr=False)      # watches it while it runs, see server/monitor.py
+    usual: dict | None = field(default=None, repr=False)           # what earlier runs like it did, see diagnose.py
     pausing: bool = False  # stopped to pause the queue: it waits again at the front
     again: Callable | None = field(default=None, repr=False)  # makes this job anew, for one with files of its own
     frame_counts_at: float | None = field(default=None, repr=False)
+    resume_broken: bool = field(default=False, repr=False)
 
     @property
     def lasts(self):
@@ -207,7 +218,9 @@ class Job:
 
     @property
     def can_resume(self):
-        return self.state in {"cancelled", "error"} and not self.finishing and self.lasts and self.folder is not None and self.folder.is_dir()
+        return (self.state in {"cancelled", "error"} and not self.finishing and not self.resume_broken
+                and self.lasts and self.folder is not None and self.folder.is_dir()
+                and (bool(self.face_sets) or (self.folder / FACES_FILE).is_file()))
 
     def info(self, can_resume=None):
         elapsed = (self.finished or time.time()) - self.started if self.started else 0
@@ -232,6 +245,8 @@ class Job:
 
 
 class JobQueue:
+    machine = None      # what the computer does, opened by the first job that runs, see server/monitor.py
+
     def __init__(self, engine, work_dir: Path, store, publish, restored=()):
         self.engine, self.work_dir, self.store, self.publish = engine, work_dir, store, publish
         for job in restored:
@@ -247,6 +262,7 @@ class JobQueue:
         self.on_change = None  # called after every change, from any thread: it must not wait for a lock
         self.on_terminal = None  # saves a durable audit record after a terminal state
         self.lock = threading.Condition()
+        self.partial_threads = []
         self.thread = threading.Thread(target=self._work, name="jobs", daemon=True)
         self.thread.start()
 
@@ -282,14 +298,14 @@ class JobQueue:
                 running.pausing = running.cancelled = stopping = True
                 running.message = "Stopping"
                 self._tell(running)
+                # Keep the next queue transition behind the cancellation request.
+                self.engine.cancel()
             if not paused:
                 for job in self.waiting:
                     if job.message == "Paused":
                         job.message = "Waiting"
                         self._tell(job)
             self._changed()
-        if stopping:
-            self.engine.cancel()
 
     def reorder(self, ids):
         """False when the queue has changed in the meantime."""
@@ -310,6 +326,9 @@ class JobQueue:
             running = job.state == "running"
             if running:
                 job.message = "Stopping"
+                # The engine has one process-wide cancel flag. Signal it before
+                # the worker can finish this job and advance the queue.
+                self.engine.cancel()
             else:
                 self.waiting.remove(job)
                 folder = job.folder or self.work_dir / job.id
@@ -320,16 +339,18 @@ class JobQueue:
                     job.finishing = finish_queued = True
                     job.message = "Putting the partial video together"
                 self._changed()
-        if running:
-            self.engine.cancel()
-        elif not finish_queued and not job.lasts:
+        if not running and not finish_queued and not job.lasts:
             shutil.rmtree(self.work_dir / job.id, ignore_errors=True)
         elif not finish_queued and job.folder:
             mark(job.folder, "Stopped")
         self._tell(job)
         if finish_queued:
-            threading.Thread(target=self._finish_queued_stop, args=(job, job.folder),
-                             name=f"partial-{job.id[:8]}", daemon=True).start()
+            worker = threading.Thread(target=self._finish_queued_stop, args=(job, job.folder),
+                                      name=f"partial-{job.id[:8]}", daemon=True)
+            with self.lock:
+                self.partial_threads = [t for t in self.partial_threads if t.is_alive()]
+                self.partial_threads.append(worker)
+            worker.start()
         elif not running:
             self._save_audit(job)
 
@@ -360,7 +381,12 @@ class JobQueue:
             self.lock.notify_all()
         if running:
             self.engine.cancel()
-        self.thread.join(30)
+        # Long enough for the engine to save its checkpoint; the desktop app waits longer than this.
+        self.thread.join(75)
+        with self.lock:
+            partials = list(getattr(self, "partial_threads", ()))
+        for worker in partials:
+            worker.join(15)
 
     def _changed(self):
         self.publish({"type": "queue", "queue": self.state()})
@@ -415,15 +441,12 @@ class JobQueue:
         try:
             query = getattr(self.engine, "pipeline_metrics", None)
             metrics = query() if callable(query) else {}
-            if not metrics:
-                manager = getattr(getattr(self.engine, "core", None), "process_mgr", None)
-                query = getattr(manager, "pipeline_metrics", None)
-                metrics = query() if callable(query) else {}
-            if not isinstance(metrics, dict):
+            if not isinstance(metrics, dict) or not metrics:
                 return
             job.stages.record_metrics(
                 metrics.get("model_timings_ms"), metrics.get("model_calls"),
-                metrics.get("active_step"), metrics.get("model_names"),
+                metrics.get("active_step"), metrics.get("model_names"), metrics.get("model_stats"),
+                metrics.get("pipeline"), metrics.get("failed_frames"),
             )
             if isinstance(job.report, dict):
                 job.report.update(job.stages.model_metrics())
@@ -541,8 +564,10 @@ class JobQueue:
                     replacement = joined
                 else:
                     parts.closer.shutdown(wait=False)
+            if not positions:
+                continue
             output = folder / f"{job.id}-{target.id}-partial.{job.options.video_format}"
-            replacements = [(positions[0], positions[-1] + 1, replacement, positions)] if positions else []
+            replacements = [(positions[0], positions[-1] + 1, replacement, positions)]
             try:
                 try:
                     splice_result(target.path, replacements, output,
@@ -588,6 +613,9 @@ class JobQueue:
             if not job.cancelled:
                 mark(folder, "Interrupted")     # unless it gets any further
             state, message = "error", "Something went wrong"
+            forget = getattr(self.engine, "forget_metrics", None)
+            if callable(forget):
+                forget()
             try:
                 state, message = self._run(job, folder)
             except Exception as exc:
@@ -595,6 +623,8 @@ class JobQueue:
                 message = _failure_message(exc, can_resume=job.lasts)
             finally:
                 self._record_job_metrics(job)
+                if job.monitor is not None:
+                    job.monitor.stop()
             if state == "error" and not job.cancelled:
                 active = job.stages.current()
                 if active:
@@ -624,7 +654,10 @@ class JobQueue:
                         logging.getLogger(__name__).exception("Could not save partial result for job %s", job.id)
                         message = "Stopped; the partial video could not be assembled."
                 else:
-                    mark(folder, "Stopped" if message == "Stopped" else "Interrupted")
+                    if state == "error" and not job.shutting_down:
+                        mark(folder, message)
+                    else:
+                        mark(folder, "Stopped" if message == "Stopped" else "Interrupted")
             else:
                 shutil.rmtree(folder, ignore_errors=True)
                 job.folder = None
@@ -661,23 +694,29 @@ class JobQueue:
     def resume(self, job):
         """Load heavy state outside the queue lock, then publish once."""
         with self.lock:
-            if job.state not in {"cancelled", "error"} or job.finishing or not job.lasts or not job.folder:
+            if (job.state not in {"cancelled", "error"} or job.finishing or job.resume_broken
+                    or not job.lasts or not job.folder or not job.folder.is_dir()):
                 return False
             if job.resuming or job in self.waiting:
                 return False
             job.resuming = True
         try:
             _cleanup_preview_artifacts(job.folder)
+            if repair_missing_parts(job, job.folder):
+                job.kept, job.preview_frames = self._frame_counts(job, job.folder, force=True)
+                job.done = job.kept
             if not job.face_sets:
                 load(job)
-        except Exception:
+        except Exception as exc:
             logging.getLogger(__name__).exception("Could not resume job %s", job.id)
             with self.lock:
                 job.resuming = False
+                job.resume_broken = not isinstance(exc, PermissionError)
+            self._tell(job)
             return False
         folder_present = job.folder.is_dir()
         with self.lock:
-            if self.jobs.get(job.id) is not job or self.closing:
+            if self.jobs.get(job.id) is not job or self.closing or not folder_present:
                 job.resuming = False
                 return False
             job.state, job.message, job.finished = "queued", "Waiting", 0
@@ -691,8 +730,13 @@ class JobQueue:
 
     def _run(self, job, folder):
         folder.mkdir(parents=True, exist_ok=True)
-        job.report = {}
+        job.report, job.usual = {}, None
         job.stages = Stages(job.has_video)
+        if self.machine is None:
+            self.machine = Machine()
+        self.machine.meters.folder = folder     # free space where this job writes
+        job.monitor = Monitor(job, self.engine, self.machine)
+        job.monitor.start()
         last_progress_published = [None]
 
         def tell_progress(force=False):
@@ -715,13 +759,6 @@ class JobQueue:
             last_progress_published[0] = time.monotonic()
             self._tell(job)
 
-        def metrics_changed(metrics):
-            if isinstance(metrics, dict):
-                job.stages.record_metrics(
-                    metrics.get("model_timings_ms"), metrics.get("model_calls"),
-                    metrics.get("active_step"), metrics.get("model_names"),
-                )
-
         def progress(done):
             job.done = min(max(done, job.start_done), job.total)
             if job.done > job.start_done:
@@ -734,19 +771,40 @@ class JobQueue:
                                f"Swapped {job.done:,} / {job.total:,} frames ({max(0, job.total - job.done):,} left)",
                                done=job.done, total=job.total, baseline=job.start_done)
                 job.kept, job.preview_frames = self._frame_counts(job, folder)
-            self._record_job_metrics(job)
             tell_progress()
 
-        # A video that is done but has no file was handed out just before the computer went off.
-        handed_out = {target.id for target, *_ in job.items if is_done(target, folder) and not result_of(target, folder)}
+        # A video that is done with no file in the job folder was handed out before shutdown,
+        # unless job.json recorded a published output that is now missing from the output folder.
+        recorded_published_ids = set()
+        job_json = folder / JOB_FILE
+        if job_json.is_file():
+            try:
+                saved_info = json.loads(job_json.read_text("utf-8"))
+                for row in (saved_info.get("published") or []):
+                    if isinstance(row, dict) and isinstance(row.get("target_id"), str):
+                        recorded_published_ids.add(row["target_id"])
+            except (OSError, ValueError, TypeError):
+                pass
+        live_published_ids = {target_id for name, target_id, *_ in job.made if (self.store.output / name).is_file()}
+        missing_published_ids = recorded_published_ids - live_published_ids
+        handed_out = {
+            target.id for target, *_ in job.items
+            if is_done(target, folder) and not result_of(target, folder) and target.id not in missing_published_ids
+        }
         prior_stage = getattr(self.engine, "on_stage", None)
         prior_status = getattr(self.engine, "on_status", None)
-        prior_metrics = getattr(self.engine, "on_metrics", None)
         self.engine.on_stage = stage
         self.engine.on_status = preparing
-        self.engine.on_metrics = metrics_changed
         preparing("Preparing selected swap models")
         last_progress_published[0] = time.monotonic()
+        # A cancel can land just after the engine returned and cleared its
+        # process-wide flag. Drop that stale signal before a later job starts,
+        # unless this job itself has already been cancelled.
+        with getattr(self, "lock", nullcontext()):
+            cancel_flag = getattr(self.engine, "_cancel", None)
+            clear_cancel = getattr(cancel_flag, "clear", None)
+            if not job.cancelled and callable(clear_cancel):
+                clear_cancel()
         try:
             failed = self.engine.run([(t.path, start, end, t.fps, paints) for t, start, end, paints in job.items], folder,
                                      job.options, job.face_sets, job.target_faces, progress, draft=job.kind == "draft")
@@ -756,7 +814,6 @@ class JobQueue:
             if getattr(self.engine, "g", None) is not None:
                 self.engine.g.on_stage = prior_stage
             self.engine.on_status = prior_status
-            self.engine.on_metrics = prior_metrics
             job.stages.set_preparing("")
         with self.lock:
             if job.cancelled:
@@ -802,7 +859,7 @@ class JobQueue:
             if isinstance(previous, dict) and "verified" in previous:
                 record_finalize(previous)
 
-        def remember_published(target, target_path, target_report=None):
+        def remember_published(target, target_path=None, target_report=None):
             if (folder / "job.json").is_file():
                 rows_by_target = {}
                 for name, target_id, *_ in job.made:
@@ -810,10 +867,11 @@ class JobQueue:
                     if target_id in job.published_reports:
                         row["finalize"] = job.published_reports[target_id]
                     rows_by_target[target_id] = row
-                row = {"name": target_path.name, "target_id": target.id}
-                if target_report is not None:
-                    row["finalize"] = target_report
-                rows_by_target[target.id] = row
+                if target_path is not None:
+                    row = {"name": target_path.name, "target_id": target.id}
+                    if target_report is not None:
+                        row["finalize"] = target_report
+                    rows_by_target[target.id] = row
                 record_published(folder, list(rows_by_target.values()))
 
         for target, start, end, _ in job.items:
@@ -874,15 +932,29 @@ class JobQueue:
                     job.report.update(job.stages.report(job.total, time.time() - job.started, job.report["finalize"]))
                     return "error", "The result did not pass its checks. Try this file again."
                 target_report = report
+                try:
+                    result = save_result(
+                        made, self.store.output, f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}", promote,
+                        before_publish=lambda target_path: remember_published(target, target_path, target_report),
+                    )
+                except Exception:
+                    try:
+                        remember_published(target, None)
+                    except Exception:
+                        pass
+                    raise
                 record_finalize(report)
-                result = save_result(
-                    made, self.store.output, f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}", promote,
-                    before_publish=lambda target_path: remember_published(target, target_path, target_report),
-                )
             else:
-                result = save_result(made, self.store.output,
-                                     f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}",
-                                     before_publish=lambda target_path: remember_published(target, target_path, target_report))
+                try:
+                    result = save_result(made, self.store.output,
+                                         f"{clean_name(target.name)[0]} {word} {stamp}{made.suffix}",
+                                         before_publish=lambda target_path: remember_published(target, target_path, target_report))
+                except Exception:
+                    try:
+                        remember_published(target, None)
+                    except Exception:
+                        pass
+                    raise
             if target_report is not None:
                 job.published_reports[target.id] = target_report
             previous_names = {name for name, target_id, *_ in job.made if target_id == target.id}
@@ -892,6 +964,7 @@ class JobQueue:
             job.made.append((result.name, target.id, start, end))
         if missing:
             shutil.rmtree(folder, ignore_errors=True)   # the results are out, so there is nothing to go on with
+            job.folder = None
             return "error", f"No result for: {', '.join(missing)}"
         job.done = job.total
         finalize_report = job.report.get("finalize")

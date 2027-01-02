@@ -24,6 +24,7 @@ $OutputDir = [IO.Path]::GetFullPath($OutputDir)
 $BaseRoot = Join-Path $BaseStageDir "Recast"
 $TargetRoot = Join-Path $TargetStageDir "Recast"
 $PatchRoot = Join-Path $OutputDir "patch-stage\Recast"
+$maxReleaseBytes = [long]2000000000
 $CertThumbprint = if ($CertThumbprint) { $CertThumbprint } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_THUMBPRINT") }
 $PfxPath = if ($PfxPath) { $PfxPath } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_PFX") }
 $SignCommand = if ($SignCommand) { $SignCommand } else { [Environment]::GetEnvironmentVariable("RECAST_SIGN_COMMAND") }
@@ -108,6 +109,8 @@ function Get-RelativeFiles([string]$Root) {
         $relative = (Get-RelativePath $Root $file.FullName).Replace('\', '/')
         if ($relative -match '(^|/)__pycache__(/|$)' -or
             $relative -match '^data/' -or
+            $relative -ieq 'portable.marker' -or
+            $relative -ieq 'allow-model-downloads.marker' -or
             $relative -match '^app/models/' -or
             $relative -match '^app/optional/tensorrt-rtx/cache/' -or
             $relative -match '[.]pyc$') { continue }
@@ -160,7 +163,7 @@ $manifestPath = Join-Path (Split-Path -Parent $PatchRoot) "patch-manifest.json"
 [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5) + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
 
 $installerScript = Join-Path $PSScriptRoot "recast.iss"
-$args = @(
+$isccArgs = @(
     "/DSourceDir=$($PatchRoot.TrimEnd('\'))",
     "/DOutputDir=$OutputDir",
     "/DMyAppVersion=$TargetVersion",
@@ -171,18 +174,26 @@ $args = @(
     $installerScript
 )
 if ($signingConfigured) {
-    $args += @(
+    $isccArgs += @(
         "/DSignedBuild=yes",
-        "/SRecastSign=powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$SignScript`" -Path `$f"
+        "/SRecastSign=powershell.exe -NoProfile -ExecutionPolicy Bypass -File \`"$SignScript\`" -Path `$f"
     )
     Invoke-WithSigningEnvironment {
-        & $IsccPath @args
+        & $IsccPath @isccArgs
         if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
     }
 } else {
-    & $IsccPath @args
+    & $IsccPath @isccArgs
     if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
 }
 $patchExe = Join-Path $OutputDir "Recast-Patch-v$TargetVersion-from-v$BaseVersion.exe"
 if (-not (Test-Path -LiteralPath $patchExe -PathType Leaf)) { throw "The patch installer was not created: $patchExe" }
+$patchAssetPrefix = "Recast-Patch-v$TargetVersion-from-v$BaseVersion"
+$patchAssetPattern = '^' + [regex]::Escape($patchAssetPrefix) + '(?:-\d+\.bin|\.exe)$'
+$patchAssets = @(Get-ChildItem -LiteralPath $OutputDir -File | Where-Object { $_.Name -match $patchAssetPattern })
+foreach ($file in $patchAssets) {
+    if ($file.Length -ge $maxReleaseBytes) {
+        throw "Patch asset $($file.Name) is $($file.Length) bytes; each asset must be strictly smaller than $maxReleaseBytes bytes."
+    }
+}
 Write-Host "Built exact-base patch $patchExe with $($changed.Count) changed files."

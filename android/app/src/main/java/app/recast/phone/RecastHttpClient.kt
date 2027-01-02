@@ -36,7 +36,8 @@ data class UploadPart(
     val fileName: String,
     val mimeType: String,
     val sizeBytes: Long, // -1 if unknown
-    val openStream: () -> InputStream
+    val openStream: () -> InputStream,
+    val fixedLength: Boolean = true
 )
 
 data class DownloadResult(
@@ -56,6 +57,9 @@ class RecastHttpClient(
     private val token: String? = null
 ) {
     private val tlsConfig = PinnedTls.create(fingerprintHex)
+
+    @Volatile
+    private var uploadConnection: HttpsURLConnection? = null
 
     private fun openConnection(path: String, connectTimeoutMs: Int = 10_000, readTimeoutMs: Int = 20_000): HttpsURLConnection {
         val targetUrl = Pinning.resolveSameOriginUrl(path, origin)
@@ -161,9 +165,11 @@ class RecastHttpClient(
      */
     fun uploadTargets(
         parts: List<UploadPart>,
+        isCancelled: () -> Boolean = { false },
         onProgress: (fileIndex: Int, fileCount: Int, fileName: String, bytesSent: Long, totalBytes: Long) -> Unit
     ) {
         if (parts.isEmpty()) return
+        if (isCancelled()) throw IOException("Upload cancelled")
         val boundary = "----RecastBoundary${UUID.randomUUID().toString().replace("-", "")}"
         val crlf = "\r\n".toByteArray(StandardCharsets.US_ASCII)
 
@@ -185,7 +191,7 @@ class RecastHttpClient(
         }
         val closing = "--$boundary--\r\n".toByteArray(StandardCharsets.US_ASCII)
 
-        val allSizesKnown = parts.all { it.sizeBytes >= 0L }
+        val allSizesKnown = parts.all { it.sizeBytes >= 0L && it.fixedLength }
         val totalLength = if (allSizesKnown) {
             var sum = closing.size.toLong()
             for (i in parts.indices) {
@@ -197,7 +203,10 @@ class RecastHttpClient(
         }
 
         val conn = openConnection("/api/targets", connectTimeoutMs = 15_000, readTimeoutMs = UPLOAD_READ_TIMEOUT_MS)
+        uploadConnection = conn
         try {
+            // Checked after the connection is published, so a cancel that lands first is never missed.
+            if (isCancelled()) throw IOException("Upload cancelled")
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
@@ -224,6 +233,7 @@ class RecastHttpClient(
                         while (true) {
                             val read = readSharedFileChunk(source, buffer)
                             if (read <= 0) break
+                            if (isCancelled()) throw IOException("Upload cancelled")
                             out.write(buffer, 0, read)
                             sent += read
                             val now = System.currentTimeMillis()
@@ -242,8 +252,17 @@ class RecastHttpClient(
 
             readBodyOrThrow(conn)
         } finally {
+            uploadConnection = null
             conn.disconnect()
         }
+    }
+
+    /**
+     * Closes the connection of the upload in progress, if any. Closing the socket makes a blocked
+     * write or read fail at once; without it, an upload keeps sending after its caller gave up.
+     */
+    fun cancelUpload() {
+        uploadConnection?.disconnect()
     }
 
     /**

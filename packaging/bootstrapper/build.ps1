@@ -79,6 +79,8 @@ function Copy-RequiredFile([string]$Source, [string]$Destination) {
 $workspace = Join-Path $env:TEMP ("Recast-bootstrapper-build-" + [guid]::NewGuid().ToString("N"))
 $appStage = Join-Path $workspace "app-stage"
 $innoOutput = Join-Path $workspace "inno-out"
+$appInputsStage = Join-Path $workspace "app-inputs"
+$appInputsZip = Join-Path $workspace "app-inputs.zip"
 $versionFile = Join-Path $workspace "app-version.txt"
 
 New-Item -ItemType Directory -Force -Path $appStage | Out-Null
@@ -127,6 +129,15 @@ try {
 
     [IO.File]::WriteAllText($versionFile, $Version + "`n", [Text.UTF8Encoding]::new($false))
 
+    # Embed the small runtime inputs so libraries and TensorRT probe install before Inno registers the app.
+    $runtimeCfg = Get-Content -LiteralPath $runtimeManifest -Raw | ConvertFrom-Json
+    New-Item -ItemType Directory -Force -Path $appInputsStage | Out-Null
+    foreach ($rel in @($runtimeCfg.insightfaceWheel, $runtimeCfg.engineRequirements, $runtimeCfg.serverRequirements, "server/setup.py")) {
+        $relWin = $rel -replace '/', '\'
+        Copy-RequiredFile (Join-Path $appStage $relWin) (Join-Path $appInputsStage $relWin)
+    }
+    Compress-Archive -Path (Join-Path $appInputsStage "*") -DestinationPath $appInputsZip -Force
+
     # Compile self-contained credential-free online bootstrapper with embedded app setup
     $frameworkDir = Split-Path -Parent $compiler
     $wpfDir = Join-Path $frameworkDir "WPF"
@@ -144,6 +155,7 @@ try {
         "/resource:$runtimeManifest,RecastBootstrapper.runtime-assets.json",
         "/resource:$versionFile,RecastBootstrapper.app-version.txt",
         "/resource:$embeddedSetupExe,RecastBootstrapper.Recast-App-Setup.exe",
+        "/resource:$appInputsZip,RecastBootstrapper.app-inputs.zip",
         "/resource:$(Join-Path $uiDir 'Theme.xaml'),RecastBootstrapper.ui.Theme.xaml",
         "/resource:$(Join-Path $uiDir 'SetupWindow.xaml'),RecastBootstrapper.ui.SetupWindow.xaml",
         $core, $program

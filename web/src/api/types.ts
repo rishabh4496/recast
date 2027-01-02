@@ -173,7 +173,7 @@ export type SwapAudit = {
   created: number;
   started: number | null;
   finished: number;
-  outcome: "done" | "cancelled" | "error";
+  outcome: "running" | "done" | "cancelled" | "error";
   kind: "swap" | "draft" | "redo";
   targets: { name: string; kind: "image" | "video"; start: number; end: number; frames: number }[];
   frame_counts: { done: number; total: number; saved: number };
@@ -191,13 +191,45 @@ export type SwapAudit = {
   model_timings_ms: Record<string, number>;
   model_calls: Record<string, number>;
   timing_basis: string;
-  stage_details: { id: string; label: string; state: string; progress: number; detail: string }[];
+  stage_details: { id: string; label: string; state: string; progress: number; detail: string; done?: number; total?: number | null; rate?: number | null; eta_s?: number | null }[];
   results: string[];
-  conversion?: { source: string; result: string; input_bytes: number; output_bytes: number; encoder: string | null; kept_original: boolean }[];
+  conversion?: { source: string; result: string; input_bytes: number; output_bytes: number; encoder: string | null; kept_original: boolean; seconds?: number | null; vmaf?: number | null }[];
+  /* Newer records also say where the time went and what it means, see server/audit_record.py. */
+  video?: { width: number | null; height: number | null; fps: number | null } | null;
+  prepare_s?: number | null;
+  stage_spans?: Record<string, [number, number]>;
+  model_names?: Record<string, string>;
+  active_step?: string | null;
+  pipeline?: Record<string, AuditTiming>;
+  failed_frames?: number;
+  host?: AuditHost;
+  telemetry?: { interval_s?: number; columns?: string[]; rows?: (number | null)[][] };
+  analysis?: AuditAnalysis;
   report: Record<string, unknown>;
   batch?: string | null;
   format?: string;
   version?: number;
+};
+export type AuditTiming = { calls: number; ms: number; avg_ms: number | null; p50_ms: number | null; p95_ms: number | null; max_ms: number };
+export type AuditHost = {
+  gpu_name?: string | null; vram_total_gb?: number | null; vram_peak_gb?: number; vram_start_gb?: number | null;
+  outside_peak_gb?: number; shared_peak_gb?: number; others?: [string, number][]; temp_peak?: number | null;
+  thermal_s?: number; hardware_throttle_s?: number; cpu_avg?: number; ram_free_min_gb?: number | null;
+  disk_free_gb?: number | null; longest_stall_s?: number;
+};
+export type AuditModel = {
+  id: string; label: string; model: string | null; calls: number; total_ms: number; avg_ms: number | null;
+  p50_ms: number | null; p95_ms: number | null; max_ms: number | null; usual_ms: number | null; ratio: number | null;
+  verdict: "normal" | "slow" | "very_slow" | "fast" | "no_reference"; share: number;
+};
+export type AuditFinding = { level: "bad" | "warn" | "info" | "ok"; id: string; title: string; detail: string; action: string };
+export type AuditBottleneck = { id: string; label: string; detail: string; share: number; workers_busy: number; shares: Record<string, number> };
+export type AuditForecast = { eta_s: number | null; total_s: number | null; parts: Record<string, number>; unknown: string[]; basis: string | null };
+export type AuditAnalysis = {
+  models: AuditModel[]; bottleneck: AuditBottleneck | null; findings: AuditFinding[];
+  usual: { runs: number; fps: number | null };
+  forecast?: AuditForecast | null;
+  live?: { t?: number; done?: number; fps?: number | null; stalled_s?: number; gpu?: number | null; vram_gb?: number | null; temp?: number | null; watts?: number | null; cpu?: number | null };
 };
 /** Answer of an import of many files: the sets made, and the files that could not be read. */
 export type FacesetImport = { facesets: Faceset[]; failed: { name: string; why: string }[] };

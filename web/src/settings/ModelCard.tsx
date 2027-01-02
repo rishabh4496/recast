@@ -69,6 +69,7 @@ export function ModelCard({
   const deleteBtnRef = useRef<HTMLButtonElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const mountedRef = useRef(true);
+  const actionBusyRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -81,6 +82,19 @@ export function ModelCard({
       setConfirming(false);
     }
   }, [confirming, model.busy, model.download, model.installed, model.standard]);
+
+  // Drop stale local errors once the action they describe is no longer valid for the model's current state.
+  useEffect(() => {
+    if (!localError) return;
+    const isActiveNow = model.download !== null;
+    if (
+      (localError.action === "download" && (model.installed || isActiveNow)) ||
+      (localError.action === "remove" && (!model.installed || isActiveNow)) ||
+      (localError.action === "stop" && !isActiveNow)
+    ) {
+      setLocalError(null);
+    }
+  }, [localError, model.download, model.installed]);
 
   // Move focus to the sensible control after actions that swap or toggle buttons.
   useEffect(() => {
@@ -129,7 +143,8 @@ export function ModelCard({
   const working = pendingAction !== null;
 
   const runAction = async (action: ActionKind, fn: () => Promise<void>, afterSuccess?: () => void) => {
-    if (working) return;
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setLocalError(null);
     setPendingAction(action);
     try {
@@ -138,6 +153,7 @@ export function ModelCard({
     } catch (caught) {
       if (mountedRef.current) setLocalError({ action, message: errorText(caught) });
     } finally {
+      actionBusyRef.current = false;
       if (mountedRef.current) setPendingAction(null);
     }
   };
@@ -180,15 +196,15 @@ export function ModelCard({
     });
 
   const handleRetry = () => {
-    if (localError?.action === "remove") {
+    if (localError?.action === "remove" && model.installed && !isActive) {
       void handleRemove();
       return;
     }
-    if (localError?.action === "stop") {
+    if (localError?.action === "stop" && isActive) {
       void handleStop();
       return;
     }
-    void handleDownload();
+    if (!model.installed && !isActive) void handleDownload();
   };
 
   const eta = isDownloading && download && download.speed > 0 && download.total > download.done

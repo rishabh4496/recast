@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { resultFrameUrl } from "../api/client";
 import type { Problem, Result, SwapOptions } from "../api/types";
 import { useStore } from "../store";
@@ -32,17 +32,37 @@ export function ProblemFinder({ result, open, onClose, onJump, duration, current
   const [filter, setFilter] = useState<Kind>("all");
   const [selected, setSelected] = useState<string[]>([]);
   const [method, setMethod] = useState<"harder" | "calmer" | "studio">("harder");
+  const [startFailed, setStartFailed] = useState(false);
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const currentResultRef = useRef(result.name);
+  currentResultRef.current = result.name;
   const startScan = !scan;
+  // The store answers false when the check could not start. The panel then offers a retry instead of waiting forever.
+  const startFind = useCallback(() => {
+    const target = result.name;
+    setStartFailed(false);
+    return find(target).then((started) => {
+      if (!started && currentResultRef.current === target) setStartFailed(true);
+    });
+  }, [find, result.name]);
   useEffect(() => {
-    if (open && startScan) void find(result.name);
-  }, [open, result.name, startScan, find]);
+    setStartFailed(false);
+    setFilter("all");
+  }, [result.name]);
+  useEffect(() => {
+    if (open && startScan) void startFind();
+  }, [open, startScan, startFind]);
   useEffect(() => {
     if (scan?.state === "done") setSelected(scan.problems.slice(0, 5).map((problem) => problem.id));
   }, [result.name, scan?.state]);
 
-  const problems = useMemo(() => scan?.problems.filter((problem) => filter === "all" || problem.kind === filter) ?? [], [scan, filter]);
   const there = kinds.filter(({ value }) => value === "all" || scan?.problems.some((problem) => problem.kind === value));
+  const activeFilter: Kind = there.some((item) => item.value === filter) ? filter : "all";
+  const problems = useMemo(() => scan?.problems.filter((problem) => activeFilter === "all" || problem.kind === activeFilter) ?? [], [scan, activeFilter]);
   const picked = scan?.problems.filter((problem) => selected.includes(problem.id)) ?? [];
+  // Picks the filter hides are still swapped, so the panel says how many.
+  const hiddenPicks = picked.filter((problem) => !problems.includes(problem)).length;
   const selectedOptions = (): SwapOptions | null => {
     const base = scan?.options ?? currentOptions;
     if (!base) return null;
@@ -52,9 +72,17 @@ export function ProblemFinder({ result, open, onClose, onJump, duration, current
   };
   const sendRedo = async () => {
     const options = selectedOptions();
-    if (!options || !picked.length) return;
-    const ok = await redo(result.name, picked.map(({ start, end }) => [start, end]), options);
-    if (ok) onClose();
+    if (!options || !picked.length || sendingRef.current) return;
+    const target = result.name;
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      const ok = await redo(target, picked.map(({ start, end }) => [start, end]), options);
+      if (ok && currentResultRef.current === target) onClose();
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
   };
   const seconds = (frame: number) => duration && scan?.frames ? duration * frame / scan.frames : frame / (scan?.fps || 25);
   if (!open) return null;
@@ -62,7 +90,10 @@ export function ProblemFinder({ result, open, onClose, onJump, duration, current
     <div className="stage-problems stage-ui" role="region" aria-label="Problem finder">
       <Panel title="Problem finder" emoji="🔎" actions={<Button look="ghost" aria-label="Close problem finder" onClick={onClose}>Close</Button>} className="problem-panel">
         <div className="problem-body">
-        {!scan || scan.state === "running" ? (
+        {!scan && startFailed ? (
+          <div className="problem-empty" role="alert"><p>We could not start checking this video.</p>
+            <Button emoji="🔎" onClick={() => void startFind()}>Try again</Button></div>
+        ) : !scan || scan.state === "running" ? (
           <div className="problem-progress">
             <p>{scan?.message ?? "Getting ready"}</p>
             <div className="problem-progress-track" role="progressbar" aria-label="Frames checked" aria-valuemin={0} aria-valuemax={100}
@@ -71,9 +102,12 @@ export function ProblemFinder({ result, open, onClose, onJump, duration, current
           </div>
         ) : scan.state === "error" ? (
           <div className="problem-empty" role="alert"><p>We could not check this video.</p><small>{scan.message}</small>
-            <Button emoji="🔎" onClick={() => void find(result.name)}>Try again</Button></div>
+            {startFailed && <small role="alert">Could not start checking this video again.</small>}
+            <Button emoji="🔎" onClick={() => void startFind()}>Try again</Button></div>
         ) : scan.state === "cancelled" ? (
-          <div className="problem-empty"><p>The scan stopped.</p><Button emoji="🔎" onClick={() => void find(result.name)}>Check again</Button></div>
+          <div className="problem-empty"><p>The scan stopped.</p>
+            {startFailed && <small role="alert">Could not start checking this video again.</small>}
+            <Button emoji="🔎" onClick={() => void startFind()}>Check again</Button></div>
         ) : scan.problems.length === 0 ? (
           <div className="problem-empty"><p>✨ This video looks good. We didn’t find any problem frames.</p>
             {!scan.can_redo && scan.why_not && <small>{scan.why_not}</small>}</div>
@@ -90,7 +124,7 @@ export function ProblemFinder({ result, open, onClose, onJump, duration, current
                 aria-label={`${labels[problem.kind].name} at ${clock(seconds(problem.start))}`} title={`${labels[problem.kind].name} · ${clock(seconds(problem.start))}`}
                 onClick={() => onJump(seconds(problem.start), seconds(problem.end))} />)}
             </div>
-            {there.length > 2 && <Segmented label="Filter problems" value={filter} options={there} onChange={setFilter} />}
+            {there.length > 2 && <Segmented label="Filter problems" value={activeFilter} options={there} onChange={setFilter} />}
             <div className="problem-list">
               {problems.map((problem) => <ProblemRow key={problem.id} problem={problem} name={result.name} selected={selected.includes(problem.id)}
                 disabled={!scan.can_redo} start={seconds(problem.start)} end={seconds(problem.end)} onToggle={() => setSelected((before) =>
@@ -101,9 +135,10 @@ export function ProblemFinder({ result, open, onClose, onJump, duration, current
             {scan.can_redo && <div className="problem-redo">
               <Segmented label="How to swap again" value={method} options={methods} onChange={setMethod} />
               <small>{methods.find(({ value }) => value === method)?.hint}</small>
-              <Button look="solid" emoji="🔁" disabled={!picked.length || !selectedOptions()} onClick={() => void sendRedo()}>
-                Swap these {picked.length} {picked.length === 1 ? "place" : "places"} again
+              <Button look="solid" emoji="🔁" disabled={!picked.length || !selectedOptions() || sending} onClick={() => void sendRedo()}>
+                {sending ? "Starting…" : `Swap these ${picked.length} ${picked.length === 1 ? "place" : "places"} again`}
               </Button>
+              {hiddenPicks > 0 && <small>Includes {hiddenPicks} hidden by the filter above.</small>}
             </div>}
           </>
         )}

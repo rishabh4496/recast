@@ -1,4 +1,4 @@
-import { useId, useState, type CSSProperties } from "react";
+import { useEffect, useId, useState, type CSSProperties } from "react";
 import { useStore } from "../store";
 import { EffectCards, ThemeCards } from "../ui/Cards";
 import { Button, Toggle } from "../ui/ui";
@@ -45,6 +45,7 @@ function TextSize() {
   const id = useId();
   const size = useStore((s) => s.prefs.textSize), setPrefs = useStore((s) => s.setPrefs);
   const [draft, setDraft] = useState(size);
+  useEffect(() => { setDraft(size); }, [size]);
   const apply = (value: number) => {
     if (value !== useStore.getState().prefs.textSize) setPrefs({ textSize: value });
   };

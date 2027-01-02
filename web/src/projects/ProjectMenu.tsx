@@ -28,20 +28,40 @@ export function ProjectMenu() {
   const atRisk = useStore((state) => state.projectDirty || (!state.projectId && state.sources.length + state.targets.length > 0));
   const [saveName, setSaveName] = useState(""), [renameName, setRenameName] = useState("");
   const [pending, setPending] = useState<Pending | null>(null);
-  const root = useRef<HTMLDivElement>(null), saveField = useRef<HTMLInputElement>(null);
+  const root = useRef<HTMLDivElement>(null), saveField = useRef<HTMLInputElement>(null), dialog = useRef<HTMLElement>(null);
+  useEffect(() => { setRenameName(""); }, [id]);
   useEffect(() => {
     if (!pending) return;
     const clearOutside = (event: PointerEvent) => {
-      if (!root.current?.contains(event.target as Node)) setPending(null);
+      // A press anywhere else, the menu button included, drops the question. Otherwise it comes back when the menu reopens.
+      if (!dialog.current?.contains(event.target as Node)) setPending(null);
     };
-    const clearEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPending(null);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPending(null);
+        return;
+      }
+      if (event.key === "Tab" && dialog.current) {
+        const buttons = Array.from(dialog.current.querySelectorAll<HTMLElement>("button:not([disabled]), [tabindex]:not([tabindex=\"-1\"])"));
+        if (!buttons.length) return;
+        const first = buttons[0], last = buttons[buttons.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey && (!dialog.current.contains(active) || active === first)) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (!dialog.current.contains(active) || active === last)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
     addEventListener("pointerdown", clearOutside);
-    addEventListener("keydown", clearEscape);
+    addEventListener("keydown", onKeyDown, true);
     return () => {
       removeEventListener("pointerdown", clearOutside);
-      removeEventListener("keydown", clearEscape);
+      removeEventListener("keydown", onKeyDown, true);
     };
   }, [pending]);
 
@@ -92,10 +112,16 @@ export function ProjectMenu() {
                 <input id="project-save-name" ref={saveField} value={saveName} maxLength={120} placeholder="Name this project" onChange={(event) => setSaveName(event.target.value)} />
                 <Button type="submit" emoji={"\u2795"} disabled={!saveName.trim()}>Save a copy</Button>
               </form>
-              <form className="project-name-form" onSubmit={(event) => { event.preventDefault(); void rename(renameName); }}>
+              <form className="project-name-form" onSubmit={(event) => {
+                event.preventDefault();
+                const submitted = renameName;
+                void rename(submitted).then((ok) => {
+                  if (ok) setRenameName((current) => current === submitted ? "" : current);
+                });
+              }}>
                 <label htmlFor="project-rename-name">Rename</label>
                 <input id="project-rename-name" value={renameName} maxLength={120} placeholder={name} disabled={!id}
-                  onFocus={() => setRenameName(name)} onChange={(event) => setRenameName(event.target.value)} />
+                  onFocus={() => { if (!renameName) setRenameName(name); }} onChange={(event) => setRenameName(event.target.value)} />
                 <Button type="submit" emoji={"\u270F\uFE0F"} disabled={!id || !renameName.trim()}>Rename</Button>
                 {id && <Button look="ghost" className="project-delete" emoji={"\u{1F5D1}\uFE0F"}
                   onClick={() => setPending({ kind: "delete", id, name })}>Delete</Button>}
@@ -126,7 +152,7 @@ export function ProjectMenu() {
             </section>
 
             {pending && <div className="project-confirm-backdrop">
-              <section className="project-confirm" role="dialog" aria-modal="true" aria-labelledby="project-confirm-title" aria-describedby="project-confirm-copy">
+              <section ref={dialog} className="project-confirm" role="dialog" aria-modal="true" aria-labelledby="project-confirm-title" aria-describedby="project-confirm-copy">
                 <h2 id="project-confirm-title">{pending.kind === "delete" ? "Delete project?" : pending.kind === "new" ? "Start a new project?" : "Open this project?"}</h2>
                 <p id="project-confirm-copy">{pending.kind === "delete" ? `Delete ${pending.name}? This cannot be undone.`
                   : pending.kind === "new" ? "Your unsaved Studio changes will be replaced."

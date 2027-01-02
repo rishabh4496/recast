@@ -203,6 +203,41 @@ class DesktopHealthTests(ApiCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["detail"], "The real update message")
 
+    def test_update_install_hashes_without_the_engine_lock_and_guards_active_work(self):
+        from server.updates import UpdateManager
+
+        engine_lock_was_free = []
+
+        def launch(_manager, guard=None):
+            acquired = self.engine.lock.acquire(blocking=False)
+            engine_lock_was_free.append(acquired)
+            if acquired:
+                self.engine.lock.release()
+            with guard():
+                return {"started": True, "filename": "verified.exe"}
+
+        app = self.client.app
+        with mock.patch.object(UpdateManager, "launch_installer", launch):
+            response = self.client.post("/api/updates/install")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), {"started": True, "filename": "verified.exe"})
+            self.assertEqual(engine_lock_was_free, [True])
+
+            app.state.editor.jobs["busy-edit"] = SimpleNamespace(state="running")
+            response = self.client.post("/api/updates/install")
+            self.assertEqual(response.status_code, 409, response.text)
+            del app.state.editor.jobs["busy-edit"]
+
+            app.state.converter.jobs["busy-convert"] = SimpleNamespace(state="queued")
+            response = self.client.post("/api/updates/install")
+            self.assertEqual(response.status_code, 409, response.text)
+            del app.state.converter.jobs["busy-convert"]
+
+            app.state.models.downloads[("masks", "clip")] = {"state": "downloading"}
+            response = self.client.post("/api/updates/install")
+            self.assertEqual(response.status_code, 409, response.text)
+            app.state.models.downloads.clear()
+
 class InitialModelPickStartupTests(unittest.TestCase):
     def test_picks_are_queued_and_file_consumed_only_after_successful_engine_start(self):
         from server.models import Models

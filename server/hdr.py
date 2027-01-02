@@ -1,5 +1,6 @@
 """Make a normal-colour copy of HDR videos for Recast's 8-bit engine."""
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -53,24 +54,30 @@ def _probe(path):
         return None
 
 
+def _safe_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _hdr_details(info):
-    info = info or {}
-    streams = info.get("streams", [])
-    video = next((stream for stream in streams if stream.get("codec_type") == "video"), {})
+    info = info if isinstance(info, dict) else {}
+    streams = info.get("streams") or []
+    video = next((stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "video"), {})
     transfer = str(video.get("color_transfer", "")).lower()
-    side = video.get("side_data_list", [])
+    side = video.get("side_data_list") or []
     dolby = any("dolby vision" in str(item.get("side_data_type", "")).lower()
-                 or item.get("dv_profile") is not None for item in side)
-    profile = next((int(item["dv_profile"]) for item in side if item.get("dv_profile") is not None), None)
-    compatible = next((int(item["dv_bl_signal_compatibility_id"])
-                       for item in side if item.get("dv_bl_signal_compatibility_id") is not None), None)
+                 or item.get("dv_profile") is not None for item in side if isinstance(item, dict))
+    profile = next((parsed for item in side if isinstance(item, dict) and item.get("dv_profile") is not None
+                    and (parsed := _safe_int(item["dv_profile"])) is not None), None)
+    compatible = next((parsed for item in side if isinstance(item, dict)
+                       and item.get("dv_bl_signal_compatibility_id") is not None
+                       and (parsed := _safe_int(item["dv_bl_signal_compatibility_id"])) is not None), None)
     if profile is None:
-        try:
-            profile = int(video.get("dv_profile"))
-        except (TypeError, ValueError):
-            pass
+        profile = _safe_int(video.get("dv_profile"))
     hdr = transfer in {"arib-std-b67", "smpte2084"} or dolby
-    return hdr, transfer, profile, compatible, sum(stream.get("codec_type") == "audio" for stream in streams), video, info.get("format", {})
+    return hdr, transfer, profile, compatible, sum(isinstance(stream, dict) and stream.get("codec_type") == "audio" for stream in streams), video, info.get("format") or {}
 
 
 def _available_filters():
@@ -83,7 +90,7 @@ def _available_filters():
             return _filters
         try:
             output = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True,
-                                    text=True, timeout=15, **NO_WINDOW).stdout
+                                    text=True, encoding="utf-8", errors="replace", timeout=15, **NO_WINDOW).stdout or ""
         except (OSError, subprocess.SubprocessError):
             output = ""
         _filters = {name for name in ("zscale", "tonemap", "libplacebo", "lut3d")
@@ -95,12 +102,21 @@ def _estimate_bytes(path, video, fmt):
     try:
         width, height = int(video.get("width", 0)), int(video.get("height", 0))
         duration = float(video.get("duration") or fmt.get("duration") or 0)
-    except (TypeError, ValueError):
+        if not math.isfinite(duration) or duration < 0:
+            duration = 0.0
+    except (TypeError, ValueError, OverflowError):
         width = height = duration = 0
-    pixels = width * height
+    pixels = max(0, width) * max(0, height)
     # CRF 15 can be much larger than phone HEVC; leave headroom for motion and audio.
     source_size = path.stat().st_size
-    guess = max(int(duration * pixels * 0.04), source_size * 4) if pixels and duration else source_size * 4
+    if pixels and duration:
+        try:
+            estimated = duration * pixels * 0.04
+            guess = max(int(estimated), source_size * 4) if math.isfinite(estimated) else source_size * 4
+        except (ValueError, OverflowError):
+            guess = source_size * 4
+    else:
+        guess = source_size * 4
     return max(64 * 1024 * 1024, guess + 32 * 1024 * 1024)
 
 
@@ -192,11 +208,15 @@ def _lut_file(transfer, path, workspace=None):
         colors = np.stack([red, green, blue], axis=-1)
         mapped = _lut_rgb(colors, transfer).reshape(-1, 3)
         temporary = destination.with_suffix(f".{uuid.uuid4().hex}.tmp")
-        with temporary.open("w", encoding="ascii", newline="\n") as file:
-            file.write(f"TITLE \"Recast HDR {kind.upper()} to BT.709 {LUT_VERSION}\"\n")
-            file.write(f"LUT_3D_SIZE {LUT_SIZE}\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n")
-            np.savetxt(file, mapped, fmt="%.8f")
-        os.replace(temporary, destination)
+        try:
+            with temporary.open("w", encoding="ascii", newline="\n") as file:
+                file.write(f"TITLE \"Recast HDR {kind.upper()} to BT.709 {LUT_VERSION}\"\n")
+                file.write(f"LUT_3D_SIZE {LUT_SIZE}\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n")
+                np.savetxt(file, mapped, fmt="%.8f")
+            os.replace(temporary, destination)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
     return destination
 
 
@@ -212,14 +232,18 @@ def _command(source, destination, filter_graph, audio_count, audio_mode):
     global _encoders
     encoder = "libx264"
     if USE_NVENC:
-        if _encoders is None:
+        with _lock:
+            encoders = _encoders
+        if encoders is None:
             try:
                 result = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True,
-                                        text=True, timeout=15, **NO_WINDOW)
-                _encoders = result.stdout
+                                        text=True, encoding="utf-8", errors="replace", timeout=15, **NO_WINDOW)
+                encoders = result.stdout or ""
             except (OSError, subprocess.SubprocessError):
-                _encoders = ""
-        if "h264_nvenc" in _encoders:
+                encoders = ""
+            with _lock:
+                _encoders = encoders
+        if "h264_nvenc" in encoders:
             encoder = "h264_nvenc"
     args = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y", *INPUT_OPTIONS, "-i", str(source),
             "-map", "0:v:0", "-map", "0:a?", "-vf", filter_graph,
@@ -237,10 +261,11 @@ def _command(source, destination, filter_graph, audio_count, audio_mode):
     return args
 
 
-def _run(source, destination, filter_graph, duration, target_id, name, publish, audio_count, audio_mode, cwd):
+def _run(source, destination, filter_graph, duration, target_id, name, publish, audio_count, audio_mode, cwd,
+         cancel_key=None):
     command = _command(source, destination, filter_graph, audio_count, audio_mode)
     stderr = tempfile.TemporaryFile()
-    key = os.path.normcase(str(Path(source).resolve()))
+    key = cancel_key if cancel_key is not None else os.path.normcase(str(Path(source).resolve()))
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr, cwd=str(cwd), **NO_WINDOW)
     except OSError:
@@ -266,13 +291,26 @@ def _run(source, destination, filter_graph, duration, target_id, name, publish, 
         stderr.seek(0)
         detail = stderr.read()[-6000:].decode("utf-8", "replace")
     finally:
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                process.wait()
         if process.stdout and hasattr(process.stdout, "close"):
             process.stdout.close()
         stderr.close()
         with _lock:
             if _processes.get(key) is process:
                 _processes.pop(key, None)
-            was_cancelled = key in _cancelled
+            was_cancelled = _stopping or key in _cancelled
             _cancelled.discard(key)
     if was_cancelled:
         raise ConversionCancelled(f"Converting {name} was stopped")
@@ -409,13 +447,21 @@ def make_sdr_copy(path, target_id, name, publish=None, workspace=None):
     _publish(publish, target_id, name, 0, status="running")
     filter_graph = _tone_filter(video.get("color_range", "tv"), lut_path.name)
     try:
+        with _lock:
+            stopped = _stopping or key in _cancelled
+            if stopped:
+                _cancelled.discard(key)
+        if stopped:
+            raise ConversionCancelled(f"Converting {name} was stopped")
         try:
-            _run(path, temporary, filter_graph, duration, target_id, name, publish, audio_count, "copy", lut_path.parent)
+            _run(path, temporary, filter_graph, duration, target_id, name, publish, audio_count, "copy", lut_path.parent,
+                 cancel_key=key)
         except (OSError, RuntimeError):
             if not audio_count:
                 raise
             temporary.unlink(missing_ok=True)
-            _run(path, temporary, filter_graph, duration, target_id, name, publish, audio_count, "aac", lut_path.parent)
+            _run(path, temporary, filter_graph, duration, target_id, name, publish, audio_count, "aac", lut_path.parent,
+                 cancel_key=key)
         if not temporary.is_file() or temporary.stat().st_size == 0:
             raise RuntimeError("ffmpeg did not make a video")
         os.replace(temporary, final)

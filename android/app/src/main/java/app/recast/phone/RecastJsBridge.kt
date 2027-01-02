@@ -131,7 +131,9 @@ class RecastJsBridge(
         val builder = NotificationCompat.Builder(appContext, Notifications.CHANNEL_DOWNLOADS)
             .setSmallIcon(R.drawable.ic_stat_recast)
             .setContentTitle(appContext.getString(R.string.notif_saving, fileName))
-            .setOngoing(true)
+            // Not ongoing: this app does not run a foreground service for a save, so if the process is
+            // killed mid-save nothing can ever clear an ongoing notice, and on Android 10-13 the user cannot swipe it away.
+            .setOngoing(false)
             .setOnlyAlertOnce(true)
             .setProgress(0, 0, true)
         Notifications.notifyIfAllowed(appContext, notifId, builder)
@@ -241,6 +243,9 @@ class RecastJsBridge(
                 val mime: String
                 try {
                     mime = resolveMimeType(download.mimeType, fileName)
+                    if (download.totalBytes > 0L && sharedDir.usableSpace < download.totalBytes + 32L * 1024L * 1024L) {
+                        throw IllegalStateException("Not enough free storage to share this file")
+                    }
                     FileOutputStream(targetFile).use { out ->
                         RecastHttpClient.copyStreamWithProgress(download.inputStream, out, download.totalBytes) { _, _ -> }
                     }
@@ -256,11 +261,13 @@ class RecastJsBridge(
                         putExtra(Intent.EXTRA_STREAM, contentUri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    val chooser = Intent.createChooser(shareIntent, context.getString(R.string.share_chooser_title)).apply {
+                    val target = (context as? android.app.Activity)?.takeUnless { it.isFinishing || it.isDestroyed } ?: appContext
+                    val chooser = Intent.createChooser(shareIntent, appContext.getString(R.string.share_chooser_title)).apply {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (target === appContext) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     try {
-                        context.startActivity(chooser)
+                        target.startActivity(chooser)
                     } catch (_: Exception) {
                         shareDir.deleteRecursively()
                         Toast.makeText(appContext, R.string.share_failed, Toast.LENGTH_SHORT).show()

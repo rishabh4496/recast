@@ -1,0 +1,123 @@
+/* The audit screen. Only theme tokens, so every theme works. Movement is on changes only (AuditView.tsx); nothing
+   here loops, because the screen is watched while the graphics card renders. */
+.au, .au-now, .au-live { display: grid; gap: 14px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.au { container-type: inline-size; perspective: 900px; overflow-wrap: anywhere; }
+.au-now { perspective: 900px; }
+.audit-page-content > .au-now { width: min(100%, 1100px); margin: 0 auto 18px; }
+.au-live { padding: 14px; border: 1px solid var(--accent); border-radius: var(--radius); background: color-mix(in srgb, var(--accent) 7%, var(--raise)); box-shadow: var(--shadow); }
+.au-live-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.au-live-head > div { flex: 1; min-width: 0; }
+.au-live-head h3 { margin: 0; font: 650 15px/1.2 var(--font-display); }
+.au-live-head p { margin: 2px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: 12.5px; }
+.au-beat { flex: none; width: 11px; height: 11px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+.au-idle { margin: 0; padding: 14px; border: 1px dashed var(--line); border-radius: var(--radius); color: var(--ink-2); font-size: 13px; }
+.au-note { margin: 0; color: var(--ink-2); font-size: 11.5px; line-height: 1.45; }
+.au-detail { margin: 0; color: var(--ink); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+.au-block { display: grid; gap: 8px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.au-block h4 { margin: 0; color: var(--ink-2); font: 650 12px/1.3 var(--font-display); }
+.au-health { flex: none; display: inline-flex; gap: 6px; align-items: center; padding: 4px 12px; border: 1px solid var(--tone); border-radius: 999px; background: var(--raise-2); color: var(--ink); font-size: 12px; font-weight: 650; }
+.au-health.is-ok, .au-health.is-info { --tone: var(--ok); }
+.au-health.is-warn { --tone: var(--hot); }
+.au-health.is-bad { --tone: var(--bad); }
+
+.au-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
+.au-tile { display: grid; align-content: start; gap: 3px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); }
+.au-tile-label { color: var(--ink-2); font-size: 11px; font-weight: 600; }
+.au-tile-value { font: 650 21px/1.2 var(--font-display); font-variant-numeric: tabular-nums; }
+
+.au-findings { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.au-finding { display: flex; gap: 10px; min-width: 0; padding: 9px 12px; border: 1px solid var(--line); border-left: 4px solid var(--tone, var(--line)); border-radius: var(--radius-s); background: var(--raise); }
+.au-finding.is-ok { --tone: var(--ok); }
+.au-finding.is-warn { --tone: var(--hot); }
+.au-finding.is-bad { --tone: var(--bad); background: color-mix(in srgb, var(--bad) 12%, var(--raise)); }
+.au-finding-icon { flex: none; font-size: 15px; line-height: 1.3; }
+.au-finding b { font-size: 12.5px; }
+.au-finding p { margin: 2px 0 0; color: var(--ink-2); font-size: 12px; line-height: 1.45; }
+.au-finding p.au-do { color: var(--ink); }
+
+/* The stages hang on one rail, in the order they happen. */
+.au-pipeline { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.au-stage { position: relative; display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 10px; }
+.au-stage::before { content: ""; position: absolute; left: 16px; top: 34px; bottom: -8px; width: 2px; background: var(--line); }
+.au-stage:last-child::before { display: none; }
+.au-stage[data-state="done"]::before { background: color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.au-stage-mark { display: grid; place-items: center; width: 34px; height: 34px; border: 2px solid var(--line); border-radius: 50%; background: var(--raise-2); font-size: 16px; transition: transform 0.35s var(--spring), border-color 0.2s, box-shadow 0.2s; }
+.au-stage-body { display: grid; gap: 5px; min-width: 0; padding: 7px 12px 9px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); transition: border-color 0.2s, background 0.2s; }
+.au-stage[data-state="running"] .au-stage-mark { border-color: var(--accent); box-shadow: 0 0 18px color-mix(in srgb, var(--accent) 60%, transparent); transform: scale(1.12); }
+.au-stage[data-state="running"] .au-stage-body { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--raise)); }
+.au-stage[data-state="done"] .au-stage-mark { border-color: var(--ok); }
+.au-stage[data-state="failed"] .au-stage-mark, .au-stage[data-state="failed"] .au-stage-body { border-color: var(--bad); }
+.au-stage[data-state="pending"] .au-stage-body, .au-stage[data-state="skipped"] .au-stage-body { border-style: dashed; }
+.au-stage[data-state="pending"] .au-stage-mark, .au-stage[data-state="skipped"] .au-stage-mark { opacity: 0.6; }
+.au-stage-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 13px; }
+.au-chip { padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-2); font-size: 11px; font-weight: 600; }
+.au-stage-time { margin-left: auto; color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+.au-track { display: block; height: 6px; overflow: hidden; border-radius: 6px; background: var(--raise-2); }
+.au-fill { display: block; width: 100%; height: 100%; border-radius: inherit; background: var(--accent); transform-origin: 0 50%; transition: transform 0.45s var(--ease); }
+/* The page is long and read once a second while it runs: what is out of sight is not laid out or painted, and a
+   number that changes lays out only its own card. */
+.au-block { content-visibility: auto; contain-intrinsic-size: auto 220px; }
+.au-tile, .au-step, .au-chart { contain: layout paint; }
+
+.au-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 6px; margin: 4px 0 0; padding: 0; list-style: none; }
+.au-step { display: grid; gap: 2px; min-width: 0; padding: 7px 8px; border: 1px solid var(--line); border-radius: calc(var(--radius-s) - 2px); background: var(--panel); }
+.au-step.is-active { border-color: var(--accent); box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 45%, transparent); }
+.au-step-name { color: var(--ink-2); font-size: 11px; font-weight: 600; }
+.au-step b { font: 650 15px/1.2 var(--font-display); font-variant-numeric: tabular-nums; }
+.au-step .au-track { height: 4px; }
+
+.au-bars, .au-spans, .au-checks { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.au-bars li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.au-bars li .au-track { grid-column: 1 / -1; }
+
+.au-scroll { overflow-x: auto; }
+.au-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.au-table th, .au-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; vertical-align: top; }
+.au-table th:first-child, .au-table td:first-child { text-align: left; }
+.au-table thead th { color: var(--ink-2); font-size: 11px; font-weight: 600; }
+.au-table tbody th { font-weight: 650; white-space: normal; }
+.au-table small { display: block; color: var(--ink-2); font-weight: 500; }
+.au-verdict { display: inline-flex; gap: 4px; }
+.au-verdict > span { color: var(--ink-2); }
+.au-verdict.is-normal > span, .au-verdict.is-fast > span { color: var(--ok); }
+.au-verdict.is-slow > span { color: var(--hot); }
+.au-verdict.is-very_slow > span { color: var(--bad); }
+.au-share { display: grid; gap: 3px; min-width: 56px; }
+.au-share .au-track { height: 4px; }
+
+.au-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 10px; }
+.au-chart { margin: 0; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--raise); }
+.au-chart figcaption { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.au-chart figcaption span { flex: 1; color: var(--ink-2); font-weight: 600; }
+.au-chart figcaption small { color: var(--ink-2); font-size: 11px; }
+.au-chart svg { display: block; width: 100%; height: 96px; overflow: visible; touch-action: pan-y; cursor: crosshair; }
+.au-chart svg * { vector-effect: non-scaling-stroke; }
+.au-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
+.au-area { fill: var(--accent); opacity: 0.14; }
+.au-axis { stroke: var(--line); stroke-width: 1; }
+.au-usual { stroke: var(--ink-2); stroke-width: 1; stroke-dasharray: 4 4; }
+.au-cross { stroke: var(--ink-2); stroke-width: 1; }
+.au-axis-labels { display: flex; justify-content: space-between; gap: 8px; margin-top: 4px; color: var(--ink-2); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+
+.au-spans li { display: grid; grid-template-columns: minmax(90px, 150px) minmax(0, 1fr) auto; align-items: center; gap: 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.au-lane { position: relative; height: 12px; border-radius: 6px; background: var(--raise-2); }
+.au-span { position: absolute; top: 0; bottom: 0; min-width: 3px; border-radius: 6px; background: var(--accent); transform-origin: 0 50%; }
+
+.au-checks { grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); }
+.au-checks li { font-size: 12px; }
+.au-checks li > span { display: inline-block; width: 16px; font-weight: 700; }
+.au-checks li.is-ok > span { color: var(--ok); }
+.au-checks li.is-bad > span { color: var(--bad); }
+
+@container (max-width: 480px) {
+  .au-stage { grid-template-columns: minmax(0, 1fr); }
+  .au-stage-mark, .au-stage::before { display: none; }
+  .au-stage-time { margin-left: 0; }
+  /* The table keeps model, typical call, usual and verdict; the rest needs a wider screen. */
+  .au-table tr > :nth-child(n + 5) { display: none; }
+  .au-table th, .au-table td { padding-inline: 4px; white-space: normal; }
+}
+:root:is([data-rendering], [data-calm]) :is(.au-stage-mark, .au-stage-body, .au-fill) { transition: none; }
+@media (prefers-reduced-motion: reduce) { .au-stage-mark, .au-stage-body, .au-fill { transition: none; } }

@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { api } from "../api/client";
 import type { ConvertProfileId, Me } from "../api/types";
 import { ConverterProfileDetails } from "../convert/ConverterProfileDetails";
@@ -35,6 +35,16 @@ export function SettingsTab({ me, onDisconnected }: {
 
   const [sizeDraft, setSizeDraft] = useState(prefs.textSize);
   const [permission, setPermission] = useState<Permission>(readPermission);
+  // The browser can change this permission in its own settings while the page is open, so read it again when the page is back.
+  useEffect(() => {
+    const recheck = () => { if (!document.hidden) setPermission(readPermission()); };
+    window.addEventListener("focus", recheck);
+    document.addEventListener("visibilitychange", recheck);
+    return () => {
+      window.removeEventListener("focus", recheck);
+      document.removeEventListener("visibilitychange", recheck);
+    };
+  }, []);
   const [unpairOpen, setUnpairOpen] = useState(false);
   const [unpairing, setUnpairing] = useState(false);
   const [openConverterInfo, setOpenConverterInfo] = useState<ConvertProfileId | null>(null);

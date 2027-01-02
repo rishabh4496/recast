@@ -2,6 +2,7 @@
 import atexit
 import errno
 import logging
+import math
 import os
 import re
 import shutil
@@ -24,6 +25,8 @@ VIDEOS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".gif"}
 NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}
 SAFE_DEMUXERS = "mov,matroska,avi,gif,webp_pipe,mp3,wav,aac,flac,ogg"
 INPUT_OPTIONS = ["-protocol_whitelist", "file,pipe", "-format_whitelist", SAFE_DEMUXERS]
+# What a video may really be, whatever its name says. No playlists (hls, concat, dash): those read other files.
+VIDEO_FORMATS = SAFE_DEMUXERS + ",mpegts,mpeg,mpegvideo,flv,asf,h264,hevc,m4v,ivf,nut,mxf"
 
 
 # The timeline, the picture and the preview each ask for single frames, often several at once. Uncapped, every one of
@@ -321,12 +324,17 @@ def _close_path(path_str: str, decrement_ref: bool = False):
     with _pool_lock:
         state = _path_states.get(path_str)
         to_close = []
+        closing_now = False
         if state is not None:
             if decrement_ref:
                 state.refs = max(0, state.refs - 1)
-            state.closing = True
-            state.generation = _next_gen_locked()
-            to_close = _pop_idle_for_path_locked(path_str)
+            if state.refs <= 0:
+                closing_now = True
+                state.closing = True
+                state.generation = _next_gen_locked()
+                to_close = _pop_idle_for_path_locked(path_str)
+    if not closing_now:
+        return
     _close_captures(to_close)
     _drop_cache_for_path(path_str)
     with _pool_lock:
@@ -337,6 +345,9 @@ def _close_path(path_str: str, decrement_ref: bool = False):
         to_close = _pop_idle_for_path_locked(path_str)
         if state is not None and state.refs <= 0:
             _path_states.pop(path_str, None)
+        elif state is not None and state.closing:
+            state.closing = False
+            state.generation = _next_gen_locked()
     _close_captures(to_close)
     _drop_cache_for_path(path_str)
 
@@ -398,9 +409,9 @@ def _cache_put(cache_key, frame, path_gen=None, epoch=None, expected_cache_epoch
 
 def _decode_near_keyframe_ffmpeg(path_str: str, pts_seconds: float, width: int, height: int):
     """Exact single-frame decode via ffmpeg to bypass OpenCV's 16-frame backward seek overshoot near keyframes."""
-    expected = width * height * 3
-    if expected <= 0 or pts_seconds < 0:
+    if width <= 0 or height <= 0 or not math.isfinite(pts_seconds) or pts_seconds < 0:
         return None
+    expected = width * height * 3
     try:
         result = subprocess.run(
             [
@@ -620,7 +631,7 @@ class Target:
 
     def length(self):
         """Seconds from the start of the file to the end of its last frame, as the frames are timed."""
-        if not self.fps:
+        if not self.fps or not math.isfinite(self.fps) or self.fps <= 0:
             return 0
         if self.times and len(self.times) >= self.frames:
             return self.times[self.frames - 1] + 1 / self.fps
@@ -630,11 +641,17 @@ class Target:
         """Frame `index`, counting from 0."""
         if not 0 <= index < self.frames:
             raise MediaError(f"This file has frames 0 to {self.frames - 1}")
-        if self.path.suffix == ".webp" and self.kind == "video":
+        if self.path.suffix.lower() == ".webp" and self.kind == "video":
             from roop.capturer import get_video_frame
             frame = get_video_frame(str(self.path), index + 1)
         elif self.kind == "image":
-            frame = cv2.imdecode(np.fromfile(self.path, np.uint8), cv2.IMREAD_COLOR)
+            try:
+                data = np.fromfile(self.path, np.uint8)
+                if data.size == 0:
+                    raise MediaError("This frame could not be read")
+                frame = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            except (OSError, cv2.error):
+                raise MediaError("This frame could not be read") from None
         else:
             path_str = str(self.path)
             path_gen, epoch = _begin_read(self, path_str)
@@ -738,6 +755,23 @@ class Target:
             capture.release()
 
 
+def verify_video_format(path: Path):
+    """Refuses a playlist dressed up as a video before OpenCV, which would follow it, opens it."""
+    if path.suffix.lower() == ".webp" or not shutil.which("ffprobe"):
+        return
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", VIDEO_FORMATS,
+             "-show_entries", "format=format_name",
+             "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, **NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise MediaError(f"{path.name} is not a readable video") from None
+    if result.returncode != 0 or not (result.stdout or "").strip():
+        raise MediaError(f"{path.name} is not a supported video format")
+
+
 def open_target(target_id, name, path: Path, publish=None, workspace=None):
     """Check that an uploaded file really is a picture or video we can read."""
     from roop.utilities import detect_fps, is_animated_webp
@@ -762,13 +796,14 @@ def open_target(target_id, name, path: Path, publish=None, workspace=None):
         return Target(target_id, name, path, "image", frame.shape[1], frame.shape[0], 1, 0)
     if ext not in VIDEOS | {".webp"}:
         raise MediaError(f"{name}: this file type is not supported")
+    verify_video_format(path)
     from . import hdr
     path, was_hdr = hdr.make_sdr_copy(path, target_id, name, publish, workspace)
     from roop.capturer import get_video_frame_total
     from roop.frame_times import player_times
     frames = get_video_frame_total(str(path))
     fps = detect_fps(str(path)) or 0
-    if frames < 1:
+    if frames < 1 or not math.isfinite(fps) or not 0 < fps < 1000:
         raise MediaError(f"{name} is not a readable video")
     target = Target(target_id, name, path, "video", 0, 0, frames, fps, hdr=was_hdr)
     try:

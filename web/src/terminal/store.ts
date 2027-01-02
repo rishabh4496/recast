@@ -11,6 +11,7 @@ export type TerminalTab = "live" | "logs";
 export const DRAWER = { min: 180, normal: 320 } as const;
 const KEEP_LINES = 2000;
 const ARMED = 4000;     // the server takes a second S within 4 seconds as a yes
+const STOP_DOUBLE_CLICK_MS = 600; // two presses this close are one double click, not a confirmation
 
 const KEY = "recast.terminal";
 const remembered = (): { open: boolean; height: number } => {
@@ -49,7 +50,7 @@ type Actions = {
 };
 
 export const useTerminal = create<State & Actions>()((set, get) => {
-  let watchers = 0, lineId = 0, noteTimer = 0, armTimer = 0;
+  let watchers = 0, lineId = 0, noteTimer = 0, armTimer = 0, lastStopPress = 0, stopSending = false, launcherSeq = 0;
   const say = (note: string | null) => {
     clearTimeout(noteTimer);
     set({ note });
@@ -101,25 +102,36 @@ export const useTerminal = create<State & Actions>()((set, get) => {
     retry: () => stream.retry(),
     async press(key) {
       if (!get().local) return;
-      const second = get().stopArmed;
+      // The server takes a second S within 4 seconds as "yes". A double click is one press, so a second S that
+      // follows this one within the double-click time is dropped here instead of confirming the stop.
+      if (key === "s") {
+        const now = Date.now();
+        if (stopSending || now - lastStopPress < STOP_DOUBLE_CLICK_MS) return;
+        lastStopPress = now;
+        stopSending = true;     // a slow server has not yet asked for the second S
+      }
       try {
         const answer = await api.terminalKey(key);
         say(answer.message);
-        if (key === "s") arm(!second && !!answer.message);
+        if (key === "s") arm(typeof answer.message === "string" && /press s once more/i.test(answer.message));
       } catch (error) { fail(error); }
+      finally { if (key === "s") stopSending = false; }
     },
     async loadLauncher() {
+      const seq = ++launcherSeq;
       try {
         const [launcher, me] = await Promise.all([api.launcher(), api.me().catch(() => null)]);
+        if (seq !== launcherSeq) return;
         // The server takes this action off the menu only while it is at it.
         const before = get().repairing, repairing = launcher.actions.some((action) => action.id === "repair" && !action.enabled);
-        set({ launcher, launcherError: null, local: me?.local ?? true, repairing });
+        set({ launcher, launcherError: null, local: me?.local ?? get().local, repairing });
         if (before && !repairing) {
           const last = get().lines.findLast((line) => line.text.startsWith("[repair]"))?.text ?? "";
           if (/failed/i.test(last)) useStore.getState().toast(last.replace("[repair] ", ""), "error");
           else useStore.getState().toast("The check of the installation has ended. The terminal shows what it found.", "info");
         }
       } catch (error) {
+        if (seq !== launcherSeq) return;
         const status = error instanceof ApiError ? error.status : 0;
         set({
           launcher: null, ...(status === 403 || status === 401 ? { local: false } : {}),

@@ -39,7 +39,7 @@ button { font-family: inherit; }
 .zone-left { grid-area: left; } .zone-stage { grid-area: stage; position: relative; min-width: 0; min-height: 0; } .zone-right { grid-area: right; } .zone-timeline { grid-area: time; min-width: 0; }
 .zone-left, .zone-right { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .zone-right > :first-child { flex: 1; } .zone-left > :only-child { flex: 1; }
-.jobs-box { flex: none; display: flex; flex-direction: column; min-height: 0; max-height: max(calc(100% - 250px), 106px); } .jobs-box > * { flex: 1; }
+.jobs-box { flex: none; display: flex; flex-direction: column; min-height: 0; max-height: max(calc(100% - 250px), 160px); } .jobs-box > * { flex: 1; }
 
 .split-left { grid-area: sl; } .split-right { grid-area: sr; } .split-time { grid-area: st; }
 .splitter { position: relative; z-index: 6; flex: none; } .splitter-flat { height: 12px; }
@@ -147,7 +147,7 @@ button { font-family: inherit; }
 ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
 
 .toasts { position: fixed; z-index: 60; left: 50%; top: 10px; transform: translateX(-50%); display: grid; justify-items: center; gap: 8px; perspective: 600px; }
-.toast { max-width: 520px; padding: 11px 16px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--panel); color: var(--ink); backdrop-filter: blur(24px); box-shadow: var(--shadow); font-size: 14px; font-weight: 600; text-align: left; cursor: pointer; }
+.toast { max-width: min(520px, calc(100vw - 24px)); padding: 11px 16px; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--panel); color: var(--ink); backdrop-filter: blur(24px); box-shadow: var(--shadow); font-size: 14px; font-weight: 600; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
 .toast-error { border-color: var(--bad); }
 
 /* Smaller windows: the top bar gives up words first, then the panels are stacked. */
@@ -162,7 +162,7 @@ button { font-family: inherit; }
 @media (max-width: 1000px) {
   body { overflow: auto; }
   .shell { height: auto; min-height: 100%; }
-  .studio { grid-template: "stage stage" 60vh "time time" auto "left right" auto / 1fr 1fr; gap: 12px; perspective: none; }
+  .studio { flex: none; min-height: auto; grid-template: "stage stage" 60vh "time time" auto "left right" auto / 1fr 1fr; gap: 12px; perspective: none; }
   .splitter { display: none; } .zone-left, .zone-right { gap: 12px; }
   .zone-right > .ctl-panel { min-height: 520px; } .jobs-box { max-height: none; }
 }
@@ -177,5 +177,5 @@ button { font-family: inherit; }
 }
 /* Low windows: the settings get the height, and the panel below them keeps the swap button in view and scrolls to the results. */
 @media (min-width: 1001px) and (max-height: 780px) {
-  .job-panel .job-body { max-height: 102px; padding: 12px 16px; }
+  .job-panel .job-body { max-height: 136px; padding: 10px 16px; }
 }

@@ -133,8 +133,8 @@ class FFMPEG_VideoWriter:
         self.codec = codec
         self._frame_bytes = size[0] * size[1] * 3
         self.ext = self.filename.split(".")[-1]
-        w = size[0] - 1 if size[0] % 2 != 0 else size[0]
-        h = size[1] - 1 if size[1] % 2 != 0 else size[1]
+        w = max(2, size[0] - (size[0] % 2))
+        h = max(2, size[1] - (size[1] % 2))
 
 
         ffmpeg_bin = FFMPEG_BINARY if FFMPEG_BINARY != _DEFAULT_FFMPEG_BINARY else ffmpeg_executable("ffmpeg")

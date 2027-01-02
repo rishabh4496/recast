@@ -118,7 +118,8 @@ class JobMonitorService : Service() {
             val active = jobs.filter { it.state == "running" || it.state == "queued" }
             if (active.isNotEmpty()) {
                 active.forEach { trackedActiveIds.add(it.id) }
-                updateProgressNotification(active)
+                // On the main thread, where stopCleanly runs: a poll that ends after a stop must not post the notification again.
+                mainHandler.post { if (running.get()) updateProgressNotification(active) }
                 scheduleNextPoll()
             } else {
                 val finishedIds = JobMonitorPolicy.finishedTrackedIds(jobs, trackedActiveIds)
@@ -211,6 +212,8 @@ class JobMonitorService : Service() {
 
     private fun scheduleNextPoll() {
         if (running.get()) {
+            // One pending poll at a time. A check requested during a poll must not start a second chain of polls.
+            mainHandler.removeCallbacks(pollRunnable)
             mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
         }
     }

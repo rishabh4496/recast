@@ -3,7 +3,7 @@ param(
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$StageDir = "",
     [string]$OutputDir = "",
-    [string]$MyAppVersion = "1.0.0",
+    [string]$MyAppVersion = "1.1.0",
     [string]$AndroidVersionName = "",
     [string]$IsccPath = "",
     [string]$SevenZipPath = "",
@@ -155,11 +155,30 @@ if (Test-Path -LiteralPath $leftoverCoreSourceDir) {
     Remove-Item -LiteralPath $leftoverCoreSourceDir -Recurse -Force
 }
 
+$portableMarker = Join-Path $SourceDir "portable.marker"
+# Ensure prior smoke tests never leave machine-specific bytecode or portable markers in release artifacts.
+Get-ChildItem -LiteralPath $SourceDir -Directory -Recurse -Force -Filter "__pycache__" -ErrorAction SilentlyContinue |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $SourceDir -File -Recurse -Force -Filter "*.pyc" -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $portableMarker) {
+    try {
+        Remove-Item -LiteralPath $portableMarker -Force -ErrorAction Stop
+    } catch {
+        throw "Could not remove stale portable marker before ISCC: $portableMarker. $($_.Exception.Message)"
+    }
+    if (Test-Path -LiteralPath $portableMarker) {
+        throw "Stale portable marker still exists before ISCC: $portableMarker"
+    }
+}
+
 $InstallerSourceDir = $SourceDir
+try {
 if (-not $IncludeOfflineModels -or $signingConfigured) {
     New-Item -ItemType Directory -Force -Path $CoreInstallerSourceDir | Out-Null
     foreach ($file in Get-ChildItem -LiteralPath $SourceDir -File -Recurse -Force) {
         $relative = Get-RelativePath $SourceDir $file.FullName
+        if ($relative -ieq "portable.marker") { continue }
         if (-not $IncludeOfflineModels -and $relative -match '^app[\\/]models([\\/]|$)') { continue }
         if ($relative -match '(^|[\\/])__pycache__([\\/]|$)' -or $relative -match '[.]pyc$') { continue }
         $destination = Join-Path $CoreInstallerSourceDir $relative
@@ -191,23 +210,6 @@ if (-not $IncludeOfflineModels -or $signingConfigured) {
     }
 }
 
-$portableMarker = Join-Path $SourceDir "portable.marker"
-# Ensure prior smoke tests never leave machine-specific bytecode in the release artifacts.
-Get-ChildItem -LiteralPath $SourceDir -Directory -Recurse -Force -Filter "__pycache__" -ErrorAction SilentlyContinue |
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-Get-ChildItem -LiteralPath $SourceDir -File -Recurse -Force -Filter "*.pyc" -ErrorAction SilentlyContinue |
-    Remove-Item -Force -ErrorAction SilentlyContinue
-if (Test-Path -LiteralPath $portableMarker) {
-    try {
-        Remove-Item -LiteralPath $portableMarker -Force -ErrorAction Stop
-    } catch {
-        throw "Could not remove stale portable marker before ISCC: $portableMarker. $($_.Exception.Message)"
-    }
-    if (Test-Path -LiteralPath $portableMarker) {
-        throw "Stale portable marker still exists before ISCC: $portableMarker"
-    }
-}
-
 $isccArgs = @(
     "/DSourceDir=$InstallerSourceDir",
     "/DOutputDir=$OutputDir",
@@ -231,7 +233,7 @@ if ($signingConfigured) {
     }
     $isccArgs += @(
         "/DSignedBuild=yes",
-        "/SRecastSign=powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$SignScript`" -Path `$f"
+        "/SRecastSign=powershell.exe -NoProfile -ExecutionPolicy Bypass -File \`"$SignScript\`" -Path `$f"
     )
 }
 if ($signingConfigured) {
@@ -244,8 +246,10 @@ if ($signingConfigured) {
     if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
 }
 $appExecutableSignature = Get-ArtifactSignature (Join-Path $InstallerSourceDir "Recast.exe")
-if ($InstallerSourceDir -ne $SourceDir) {
-    Remove-Item -LiteralPath $CoreSourceWorkspace -Recurse -Force
+} finally {
+    if (Test-Path -LiteralPath $CoreSourceWorkspace) {
+        Remove-Item -LiteralPath $CoreSourceWorkspace -Recurse -Force -ErrorAction Stop
+    }
 }
 
 $portableArchive = Join-Path $OutputDir "Recast-Portable-v$MyAppVersion-win64.7z"

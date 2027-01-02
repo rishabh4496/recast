@@ -24,11 +24,12 @@ export function PresetsSection() {
     event.preventDefault();
     const clean = name.trim(), cleanEmoji = fallbackEmoji(emoji);
     if (!clean || !setup || saving) return;
+    const beforeIds = new Set(useStore.getState().presets.map((item) => item.id));
     setSaving(true);
     await savePreset(clean, cleanEmoji, setup.options);
     setSaving(false);
     const stored = useStore.getState().presets, last = stored[stored.length - 1];
-    if (last && last.name === clean && last.emoji === cleanEmoji) {
+    if (last && !beforeIds.has(last.id) && last.name === clean && last.emoji === cleanEmoji) {
       setName("");
       setEmoji(DEFAULT_EMOJI);
       toast(`Saved “${clean}” as a preset`, "success");
@@ -63,11 +64,14 @@ export function PresetsSection() {
   };
 
   const remove = async (preset: Preset) => {
+    if (deleting !== null) return;
     setDeleting(preset.id);
     await deletePreset(preset.id);
     setDeleting(null);
-    setConfirming(null);
-    if (!useStore.getState().presets.some((item) => item.id === preset.id)) toast(`Deleted “${preset.name}”`);
+    if (!useStore.getState().presets.some((item) => item.id === preset.id)) {
+      setConfirming((current) => (current === preset.id ? null : current));
+      toast(`Deleted “${preset.name}”`);
+    }
   };
 
   return (
@@ -110,7 +114,8 @@ export function PresetsSection() {
               return (
                 <li key={preset.id} className="set-preset" data-editing={isEditing || undefined} data-confirming={isConfirming || undefined}>
                   {isEditing && editing ? (
-                    <form className="set-preset-edit" onSubmit={(event) => void saveEdit(event)}>
+                    <form className="set-preset-edit" onSubmit={(event) => void saveEdit(event)}
+                      onKeyDown={(event) => { if (event.key === "Escape" && !editSaving) { event.preventDefault(); setEditing(null); } }}>
                       <label className="set-sr" htmlFor={`set-emoji-${preset.id}`}>Emoji for {preset.name}</label>
                       <input id={`set-emoji-${preset.id}`} className="set-input set-input-emoji" value={editing.emoji} maxLength={16} title="Emoji"
                         onChange={(event) => setEditing({ ...editing, emoji: event.target.value })} />
@@ -131,9 +136,9 @@ export function PresetsSection() {
                           <small>{summariseOptions(preset.options, catalogue)}</small>
                         </div>
                         <div className="set-row-actions">
-                          <Button look="solid" emoji="✨" disabled={!options} title="Use these settings on the clip in the studio" onClick={() => apply(preset)}>Apply</Button>
-                          <Button emoji="✏️" title="Change the name or emoji" aria-label={`Rename ${preset.name} or change its emoji`} onClick={() => startEdit(preset)}>Rename</Button>
-                          <Button emoji="🗑️" aria-label={`Delete ${preset.name}`} onClick={() => { setEditing(null); setConfirming(preset.id); }}>Delete</Button>
+                          <Button look="solid" emoji="✨" disabled={!options || busy} title="Use these settings on the clip in the studio" onClick={() => apply(preset)}>Apply</Button>
+                          <Button emoji="✏️" disabled={busy || editSaving} title="Change the name or emoji" aria-label={`Rename ${preset.name} or change its emoji`} onClick={() => startEdit(preset)}>Rename</Button>
+                          <Button emoji="🗑️" disabled={deleting !== null} aria-label={`Delete ${preset.name}`} onClick={() => { setEditing(null); setConfirming(preset.id); }}>Delete</Button>
                         </div>
                       </div>
                       {isConfirming && (

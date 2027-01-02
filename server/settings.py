@@ -1,6 +1,7 @@
 """What Recast remembers between starts: app settings and saved presets, as JSON files."""
 import json
 import os
+import tempfile
 import threading
 import uuid
 from pathlib import Path, PureWindowsPath
@@ -48,6 +49,20 @@ class AppSettings(BaseModel):
         return value
 
 
+def accepted_settings(found: dict, folder: Path):
+    """The settings this version accepts, one key at a time. A key it rejects gets its default; the others are kept.
+    Returns (settings, names of the rejected keys)."""
+    values, rejected = {}, []
+    for key, value in found.items():
+        try:
+            AppSettings.model_validate({**values, key: value}, context={"data": folder})
+        except ValidationError:
+            rejected.append(key)
+        else:
+            values[key] = value
+    return AppSettings.model_validate(values, context={"data": folder}), rejected
+
+
 class PresetData(BaseModel):
     name: Annotated[str, Field(min_length=1, max_length=60)]
     emoji: Annotated[str, Field(max_length=16)] = "🎛️"
@@ -61,9 +76,16 @@ class Preset(PresetData):
 def write_json(path: Path, data):
     """Never leaves a half-written file behind."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
-    os.replace(temp, path)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False, indent=1))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def read_json(path: Path, fallback):
@@ -71,6 +93,24 @@ def read_json(path: Path, fallback):
         return json.loads(path.read_text("utf-8"))
     except (OSError, ValueError):
         return fallback
+
+
+def read_saved(path: Path, fallback):
+    """(value, broken). A missing file is not broken. A file that cannot be read gives the fallback and broken=True."""
+    try:
+        return json.loads(path.read_text("utf-8")), False
+    except FileNotFoundError:
+        return fallback, False
+    except (OSError, ValueError):
+        return fallback, True
+
+
+def keep_copy(path: Path):
+    """Copies a saved file that could not be fully used to <name>.damaged.json, before a save replaces it."""
+    try:
+        path.with_name(f"{path.stem}.damaged{path.suffix}").write_bytes(path.read_bytes())
+    except OSError:
+        pass
 
 
 def tensorrt_ready() -> bool:
@@ -93,26 +133,34 @@ def tensorrt_ready() -> bool:
 class Store:
     def __init__(self, folder: Path):
         self.folder, self.lock = folder, threading.Lock()
-        try:
-            settings_path = folder / "settings.json"
-            found = read_json(settings_path, {})
-            # Fresh installs and older settings without an engine choice use the
-            # bundled faster engine when it is ready. Explicit saved choices stay.
-            if isinstance(found, dict) and "engine" not in found and tensorrt_ready():
-                found = {**found, "engine": "tensorrt"}
-            # a file of before: its 2 threads were the default then, and are not now
-            if isinstance(found, dict) and "version" not in found and found.get("threads") == 2:
-                found = {**found, "threads": 3}
-            self.settings = AppSettings.model_validate(found, context={"data": folder})
-        except ValidationError:
-            self.settings = AppSettings()
+        settings_path = folder / "settings.json"
+        found, broken = read_saved(settings_path, {})
+        if not isinstance(found, dict):
+            found, broken = {}, True
+        # Fresh installs and older settings without an engine choice use the
+        # bundled faster engine when it is ready. Explicit saved choices stay.
+        if "engine" not in found and tensorrt_ready():
+            found = {**found, "engine": "tensorrt"}
+        # a file of before: its 2 threads were the default then, and are not now
+        if "version" not in found and found.get("threads") == 2:
+            found = {**found, "threads": 3}
+        # One value this version rejects must not reset every other setting: only that key gets its default.
+        self.settings, rejected = accepted_settings(found, folder)
+        if broken or rejected:
+            keep_copy(settings_path)    # the next save replaces the file; its values stay in settings.damaged.json
         self.presets = []
-        saved = read_json(folder / "presets.json", [])
-        for item in saved if isinstance(saved, list) else []:
+        self.unread = []    # presets this version cannot read (made by another version): kept in the file, as they are
+        presets_path = folder / "presets.json"
+        saved, broken = read_saved(presets_path, [])
+        if not isinstance(saved, list):
+            saved, broken = [], True
+        for item in saved:
             try:
                 self.presets.append(TypeAdapter(Preset).validate_python(item))
             except ValidationError:
-                pass  # made by a version with other options
+                self.unread.append(item)
+        if broken or self.unread:
+            keep_copy(presets_path)     # a damaged file is copied aside before the next save can replace it
 
     @property
     def output(self):
@@ -128,7 +176,7 @@ class Store:
             return settings
 
     def _save_presets(self, presets):
-        write_json(self.folder / "presets.json", [preset.model_dump() for preset in presets])
+        write_json(self.folder / "presets.json", [preset.model_dump() for preset in presets] + self.unread)
         self.presets = presets
 
     def update_presets(self, update):
@@ -142,6 +190,8 @@ class Store:
     def put_preset(self, data: PresetData, key=None):
         """Add a preset, or replace the one with id `key`."""
         with self.lock:
+            if key is not None and not any(p.id == key for p in self.presets):
+                raise KeyError(key)
             preset = Preset(**data.model_dump(), **({"id": key} if key else {}))
             self._save_presets([preset if p.id == key else p for p in self.presets] if key else [*self.presets, preset])
             return preset

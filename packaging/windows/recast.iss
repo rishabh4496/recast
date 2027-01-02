@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.1.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\packaging\out\Recast"
@@ -75,6 +75,8 @@ Name: "{autodesktop}\Recast"; Filename: "{app}\Recast.exe"; WorkingDir: "{app}";
 [UninstallDelete]
 ; Saved faces are personal pictures: they go when the app is uninstalled. Upgrades and patches do not run this.
 Type: filesandordirs; Name: "{localappdata}\Recast\data\facesets"
+; Downloaded update installers are a cache. Nothing needs them after uninstall.
+Type: filesandordirs; Name: "{localappdata}\Recast\data\updates"
 #if IncludeRuntime == "no"
 Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\bin"
@@ -105,7 +107,7 @@ var
 #if IsPatch == "yes"
 function InitializeSetup(): Boolean;
 var
-  ExistingVersion, ExistingInstallDir: String;
+  ExistingVersion, ExistingInstallDir, RelaunchParams: String;
   RegistryPath: String;
   FoundInstall: Boolean;
   ErrorCode: Integer;
@@ -132,7 +134,10 @@ begin
   end;
   PatchInstallDir := RemoveBackslashUnlessRoot(ExistingInstallDir);
   if PatchNeedsElevation and not IsAdmin then begin
-    if not ShellExec('runas', ExpandConstant('{srcexe}'), '/PATCHELEVATED=1', '',
+    RelaunchParams := GetCmdTail;
+    if RelaunchParams <> '' then RelaunchParams := RelaunchParams + ' ';
+    RelaunchParams := RelaunchParams + '/PATCHELEVATED=1';
+    if not ShellExec('runas', ExpandConstant('{srcexe}'), RelaunchParams, '',
                      SW_SHOWNORMAL, ewNoWait, ErrorCode) then begin
       MsgBox('Windows could not elevate the installer for the machine-wide Recast install.', mbError, MB_OK);
     end;

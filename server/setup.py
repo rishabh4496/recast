@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -135,7 +136,11 @@ def python_version():
 def pip_install():
     """Pinokio has uv, which is much faster. Without it pip does the same."""
     uv = shutil.which("uv")
-    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
+    if uv:
+        return [uv, "pip", "install", "--python", sys.executable]
+    if importlib.util.find_spec("pip") is None:
+        raise SetupFailure("pip is not available in this Python environment and uv was not found.")
+    return [sys.executable, "-m", "pip", "install"]
 
 
 def _normalise_text(data):
@@ -418,8 +423,14 @@ def tensorrt_satisfied(target, runtime_version=None):
         if not extension.is_file():
             return False
     found = {}
-    for dist in importlib.metadata.distributions(path=[str(target)]):
-        found[_canonical(dist.metadata["Name"] or "")] = dist.version
+    try:
+        for dist in importlib.metadata.distributions(path=[str(target)]):
+            name = dist.metadata["Name"] if dist.metadata is not None else None
+            if not name:
+                continue
+            found[_canonical(name)] = dist.version
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+        return False
     for requirement in TENSORRT_PACKAGES:
         name, _, version = requirement.partition("==")
         if _canonical(name) not in found or (version and found[_canonical(name)] != version):
@@ -433,10 +444,23 @@ def remove_tensorrt(root):
     if not target.exists():
         print(f"✔ {TENSORRT_STEP} is not installed", flush=True)
         return 0
+    quarantine = None
     try:
-        shutil.rmtree(target)
+        quarantine = Path(tempfile.mkdtemp(prefix=".recast-tensorrt-remove-", dir=target.parent))
+        quarantine.rmdir()
+        os.replace(target, quarantine)
     except OSError:
+        if quarantine is not None:
+            try:
+                quarantine.rmdir()
+            except OSError:
+                pass
         print(f"Error: {TENSORRT_STEP} files are in use. Stop the faster engine and try again.", flush=True)
+        return 1
+    try:
+        shutil.rmtree(quarantine)
+    except OSError:
+        print(f"Error: {TENSORRT_STEP} was detached, but locked files remain in {quarantine}. Close Recast and remove that folder.", flush=True)
         return 1
     print(f"✔ {TENSORRT_STEP} removed", flush=True)
     return 0
@@ -520,14 +544,16 @@ class Setup:
             self.screen.finish(step.name, "unchanged", time.monotonic() - started)
             return False
         try:
-            step.stamp.unlink(missing_ok=True)
+            if step.name != TENSORRT_STEP:
+                step.stamp.unlink(missing_ok=True)
             self._space(step.target, step.minimum_free)
             step.action()
             if not step.verify():
                 raise SetupFailure(f"{step.name} did not pass its readiness check.", self.last_tail)
             write_stamp(step.stamp, step.fingerprint)
         except BaseException:
-            step.stamp.unlink(missing_ok=True)
+            if step.name != TENSORRT_STEP:
+                step.stamp.unlink(missing_ok=True)
             raise
         self.screen.finish(step.name, "done", time.monotonic() - started)
         return True
@@ -627,33 +653,42 @@ class Setup:
         target = self.root / TENSORRT_DIR
 
         def install():
-            preserved_cache = None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=".recast-tensorrt-update-", dir=target.parent))
+            pending = staging / "next"
+            previous = staging / "previous"
+            pending.mkdir()
+            committed = False
             try:
-                if target.exists():
-                    cache = target / "cache"
-                    if cache.is_dir():
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        candidate = Path(tempfile.mkdtemp(prefix=".recast-tensorrt-cache-", dir=target.parent))
-                        candidate.rmdir()
-                        os.replace(cache, candidate)
-                        preserved_cache = candidate
-                    shutil.rmtree(target)
-                command = pip_install() + ["--no-deps", "--target", str(target), *TENSORRT_PACKAGES]
+                command = pip_install() + ["--no-deps", "--target", str(pending), *TENSORRT_PACKAGES]
                 self._commands(TENSORRT_STEP, [(command, self.root)])
+                if not tensorrt_satisfied(pending):
+                    raise SetupFailure(f"{TENSORRT_STEP} did not pass its readiness check.", self.last_tail)
+                moved_old = False
+                if target.exists():
+                    os.replace(target, previous)
+                    moved_old = True
+                try:
+                    os.replace(pending, target)
+                    if moved_old and (previous / "cache").is_dir():
+                        cache_dest = target / "cache"
+                        if cache_dest.is_dir():
+                            shutil.rmtree(cache_dest)
+                        elif cache_dest.exists():
+                            cache_dest.unlink()
+                        os.replace(previous / "cache", cache_dest)
+                    committed = True
+                except BaseException:
+                    if not pending.exists() and target.exists():
+                        os.replace(target, pending)
+                    if moved_old and previous.exists() and not target.exists():
+                        os.replace(previous, target)
+                    raise
             except OSError as exc:
                 raise SetupFailure(f"{TENSORRT_STEP} files are in use or could not be updated. Stop the faster engine and try again.") from exc
             finally:
-                if preserved_cache is not None and preserved_cache.exists():
-                    try:
-                        target.mkdir(parents=True, exist_ok=True)
-                        cache = target / "cache"
-                        if cache.is_dir():
-                            shutil.rmtree(cache)
-                        elif cache.exists():
-                            cache.unlink()
-                        os.replace(preserved_cache, cache)
-                    except OSError as exc:
-                        raise SetupFailure(f"Could not restore the TensorRT engine cache: {exc}") from exc
+                if committed or not previous.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
 
         return Step(
             TENSORRT_STEP,
@@ -808,7 +843,7 @@ def main(argv=None):
             return 1
         print("✔ Install preflight passed.", flush=True)
         return 0
-    runtime = python_version()
+    runtime = tuple(int(part) for part in python_version().split(".")[:2])
     if runtime != (3, 12) and not args.tensorrt:
         print(
             f"This setup is running under Python {runtime[0]}.{runtime[1]}. "

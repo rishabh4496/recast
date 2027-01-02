@@ -107,6 +107,13 @@ export function clampTargetMb(value: number | string, fallback = 200): number {
   return Number.isFinite(parsed) ? Math.min(50_000, Math.max(1, Math.round(parsed))) : fallback;
 }
 
+/** The target size typed in the sheet, in MB, or null when it is not a size from 1 to 50,000 MB. Unlike clampTargetMb, nothing is guessed. */
+export function validTargetMb(value: string): number | null {
+  if (!value.trim()) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 1 && parsed <= 50_000 ? Math.round(parsed) : null;
+}
+
 export function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
   const total = Math.round(seconds);

@@ -29,6 +29,20 @@
             android:textColor="@android:color/white"
             android:textSize="15sp" />
 
+        <Button
+            android:id="@+id/scanSettingsButton"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_button_primary"
+            android:stateListAnimator="@null"
+            android:text="@string/scan_open_settings"
+            android:textAllCaps="false"
+            android:textColor="@color/accent_ink"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

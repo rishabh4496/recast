@@ -130,6 +130,10 @@ class Models:
             return list(blend.PARTS)
         return list(TABLES[kind][model_id][1])
 
+    def _event_files(self, key):
+        """The names a download reports, which for the CLIP mask include the weights in the CLIP cache."""
+        return [*self._files(key), "CLIP/ViT-B-16.pt"] if key == ("masks", "clip") else self._files(key)
+
     def _paths(self, key):
         paths = [self.models_dir / _relative(file) for file in self._files(key)]
         if key == ("masks", "clip"):
@@ -160,6 +164,7 @@ class Models:
             return self.snapshot
 
         entries = {}
+        all_files = []
         root = self.models_dir
         if root.is_dir():
             for folder, _, files in os.walk(root):
@@ -167,7 +172,9 @@ class Models:
                     path = Path(folder, name)
                     try:
                         stat = path.stat()
-                        entries[path.relative_to(root).as_posix()] = (stat.st_size, stat.st_mtime)
+                        rel = path.relative_to(root).as_posix()
+                        entries[rel] = (stat.st_size, stat.st_mtime)
+                        all_files.append((rel, stat.st_size, stat.st_mtime, path))
                     except OSError:
                         pass
 
@@ -185,11 +192,12 @@ class Models:
                             stat = path.stat()
                             name = (Path("fast") / path.relative_to(fast_dir)).as_posix()
                             entries[name] = (stat.st_size, stat.st_mtime)
+                            all_files.append((name, stat.st_size, stat.st_mtime, path))
                         except OSError:
                             pass
             except OSError:
                 pass
-        fast = [(name, size, mtime) for name, (size, mtime) in entries.items() if name.startswith("fast/")]
+        fast = [(name, size, mtime) for name, size, mtime, _ in all_files if name.startswith("fast/")]
         fast_module = sys.modules.get("roop.fast_models")
         fast_version = None
         if fast:
@@ -200,29 +208,34 @@ class Models:
         known_parts.update(file for table in TABLES.values() for _, files, _ in table.values() for file in files)
         known_parts.add(blend.FILE)
         known_parts.update(blend.PARTS)
+        known_normalized = {_relative(file).replace(os.sep, "/") for file in known_parts}
         active = {os.path.normcase(os.path.abspath(path)) for path in downloads.active_downloads()}
         held_locks = set(held_locks)
         blend_building = blend._LOCK.locked() and blend._LOCK not in held_locks
         fast_lock = fast_module._BUILD_LOCK if fast_module else None
         fast_building = bool(fast_lock and fast_lock.locked() and fast_lock not in held_locks)
         leftovers = []
+        leftover_paths = []
         buffalo_ok = all(exists(f"buffalo_l/{file}") for file in BUFFALO_FILES)
         zero_exists = exists(blend.FILE)
-        for name, (size, mtime) in entries.items():
-            path = root / Path(name)
+        for name, size, mtime, actual_path in all_files:
             if name.endswith(".part"):
                 target = name[:-5]
                 fast_target = target.removeprefix("fast/")
                 match = FAST_FILE.fullmatch(fast_target)
-                known = target in {_relative(file).replace(os.sep, "/") for file in known_parts}
+                known = target in known_normalized
                 known = known or bool(match and match.group(1) in FAST_STEMS)
                 building = (target == blend.FILE and blend_building) or (target.startswith("fast/") and fast_building)
-                if known and not building and os.path.normcase(os.path.abspath(root / Path(target))) not in active:
+                target_path = actual_path.with_name(actual_path.name[:-5])
+                if known and not building and os.path.normcase(os.path.abspath(target_path)) not in active:
                     leftovers.append((name, size))
+                    leftover_paths.append(actual_path)
             elif name == "buffalo_l.zip" and buffalo_ok:
                 leftovers.append((name, size))
+                leftover_paths.append(actual_path)
             elif zero_exists and name in ("hyperswap_1b_256.onnx", "hyperswap_1c_256.onnx"):
                 leftovers.append((name, size))
+                leftover_paths.append(actual_path)
             elif name.startswith("fast/"):
                 filename = Path(name).name
                 match = FAST_FILE.fullmatch(filename)
@@ -233,8 +246,10 @@ class Models:
                 if (original is None or int(version) != fast_version or int(length, 16) != original[0]
                         or int(changed, 16) != int(original[1])):
                     leftovers.append((name, size))
+                    leftover_paths.append(actual_path)
 
-        self.snapshot = {"entries": entries, "fast": fast, "leftovers": leftovers, "models": sum(size for size, _ in entries.values())}
+        self.snapshot = {"entries": entries, "fast": fast, "leftovers": leftovers,
+                         "leftover_paths": leftover_paths, "models": sum(size for _, size, _, _ in all_files)}
         self.snapshot_time = now
         return self.snapshot
 
@@ -313,6 +328,8 @@ class Models:
             return "A download is waiting or in progress that uses this model or a choice that shares its files."
         active_paths = {os.path.normcase(os.path.abspath(path)) for path in downloads.active_downloads()}
         own_paths = {os.path.normcase(os.path.abspath(self.models_dir / _relative(file))) for file in own_files}
+        if key == ("masks", "clip"):
+            own_paths.add(os.path.normcase(os.path.abspath(self._clip_base_path() / "ViT-B-16.pt")))
         if active_paths.intersection(own_paths):
             return "A download is already using one of this model's files."
         if self._job_uses(affected):
@@ -346,7 +363,7 @@ class Models:
         matched = []
         for kind, table in TABLES.items():
             for model_id in table:
-                if model_id != "none" and file in self._files((kind, model_id)):
+                if model_id != "none" and file in self._event_files((kind, model_id)):
                     matched.append((kind, model_id))
         return matched
 
@@ -375,20 +392,20 @@ class Models:
 
     def _download_event(self, file_path, received, total, state):
         path = os.path.abspath(file_path)
-        resolved = Path(path).resolve()
         try:
-            relative = resolved.relative_to(self.models_dir.resolve()).as_posix()
-        except (OSError, ValueError):
+            resolved = Path(path).resolve()
             clip_base = self._clip_base_path().resolve()
             resolved_clean = Path(str(resolved).removesuffix(".part"))
-            if resolved_clean == clip_base:
+            if resolved_clean == clip_base / "ViT-B-16.pt":
                 relative = "CLIP/ViT-B-16.pt"
             else:
-                return
+                relative = resolved.relative_to(self.models_dir.resolve()).as_posix()
+        except (OSError, ValueError):
+            return
         relative = relative.removesuffix(".part")
         with self.lock:
             active = self.active_key
-            active_files = set(self._files(active)) if active else set()
+            active_files = set(self._event_files(active)) if active else set()
             keys = [active] if active and relative in active_files else self._affected_for_file(relative)
             for key in keys:
                 if state == "running":
@@ -500,6 +517,8 @@ class Models:
                 else:
                     model_files.fetch(*self._files(key), folder=str(self.models_dir))
                     if key == ("masks", "clip"):
+                        if stopped.is_set():
+                            raise downloads.DownloadStopped()
                         model_files.fetch("ViT-B-16.pt", folder=str(self._clip_base_path()))
                 if stopped.is_set():
                     raise downloads.DownloadStopped()
@@ -510,7 +529,8 @@ class Models:
             except Exception as exc:
                 with self.lock:
                     self.downloads.pop(key, None)
-                    reason = str(exc).splitlines()[0].strip().replace(str(self.models_dir), "models")
+                    lines = str(exc).splitlines()
+                    reason = (lines[0].strip() if lines else "").replace(str(self.models_dir), "models")
                     self.errors[key] = f"The download failed: {reason or 'Try again'}".rstrip(".") + "."
             else:
                 with self.lock:
@@ -544,7 +564,8 @@ class Models:
                     targets = [self.models_dir / blend.FILE]
                 if key == ("swappers", "inswapper"):
                     targets.append(self.models_dir / "inswapper_128_emap.npy")
-                allowed_roots = [self.models_dir.resolve()]
+                # the CLIP weights are in the user's cache when the models folder has no copy: they are ours to delete
+                allowed_roots = [self.models_dir.resolve(), self._clip_base_path().resolve()]
                 clip_env = os.environ.get("RECAST_CLIP_CACHE_DIR", "").strip()
                 if clip_env:
                     allowed_roots.append(Path(clip_env).resolve())
@@ -552,13 +573,22 @@ class Models:
                     resolved_target = target.resolve()
                     if not any(resolved_target.is_relative_to(root) for root in allowed_roots):
                         continue
-                    self._remove(target)
-                    stem = target.stem
-                    fast = self._fast_models_dir()
-                    if fast.is_dir():
-                        for copy in fast.glob(f"{stem}.v*.onnx"):
-                            if FAST_FILE.fullmatch(copy.name):
-                                self._remove(copy)
+                    try:
+                        self._remove(target)
+                        stem = target.stem
+                        fast = self._fast_models_dir()
+                        if fast.is_dir():
+                            for copy in fast.glob(f"{stem}.v*.onnx"):
+                                if FAST_FILE.fullmatch(copy.name):
+                                    self._remove(copy)
+                    except OSError as exc:
+                        self.snapshot_time = 0
+                        self._publish()
+                        raise HTTPException(
+                            409,
+                            "Could not delete this model because one of its files is in use or protected. "
+                            "Close other programs using it and try again.",
+                        ) from exc
                 self.snapshot_time = 0
                 self._publish()
                 return self.info(force=True)
@@ -586,17 +616,20 @@ class Models:
             for lock in locks:
                 if lock.acquire(blocking=False):
                     held.append(lock)
-            snapshot = self._disk(force=True, held_locks=held)
-            for name, _ in snapshot["leftovers"]:
-                target = Path(name)
-                if target.parts and target.parts[0] == "fast":
-                    target = self._fast_models_dir() / Path(*target.parts[1:])
-                else:
-                    target = self.models_dir / target
-                self._remove(target, ignore_errors=True)
-            self.snapshot_time = 0
-            self._publish()
-            return self.info(force=True)
+            with self.lock:
+                snapshot = self._disk(force=True, held_locks=held)
+                allowed_roots = (self.models_dir.resolve(), self._fast_models_dir().resolve())
+                for target in snapshot.get("leftover_paths", ()):
+                    try:
+                        resolved_target = target.resolve()
+                        if not any(resolved_target.is_relative_to(root) for root in allowed_roots):
+                            continue
+                    except OSError:
+                        continue
+                    self._remove(target, ignore_errors=True)
+                self.snapshot_time = 0
+                self._publish_locked(force=True)
+                return self.info(force=True)
         finally:
             for lock in reversed(held):
                 lock.release()
@@ -610,8 +643,11 @@ def add_routes(ctx):
     ctx.on_stop.append(models.close)
 
     @ctx.app.get("/api/models")
-    def get_models():
-        return models.info()
+    def get_models(request: Request):
+        info = models.info()
+        if request.scope.get("recast.phone"):
+            return {**info, "models_dir": ""}
+        return info
 
     @ctx.app.post("/api/models/{kind}/{model_id}/download", status_code=202)
     def download_model(kind: str, model_id: str, request: Request):

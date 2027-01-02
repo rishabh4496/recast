@@ -16,7 +16,7 @@ from roop.expression_keep import preserve_blinks, preserve_open_mouth, preserve_
 from roop.face_track import RESEARCH, SEARCH_EVERY, Tracker
 from roop.paint import match as match_paint
 from roop.parts import WARM_UP, Parts, fingerprint
-from roop import frame_times, prescan, splice_merge, splice_plan
+from roop import frame_times, prescan, splice_merge, splice_plan, telemetry
 from roop.prescan import ranges_of, scan
 from roop.shots import Cuts, release as release_shots
 from roop.frame_times import go_to
@@ -337,12 +337,7 @@ class ProcessMgr():
         self._preview_stage_timings = None
         self._preview_cancelled = None
         self._preview_timing_lock = Lock()
-        self._pipeline_metrics_lock = Lock()
-        self._pipeline_times = {}
-        self._pipeline_calls = {}
-        self._pipeline_active = {}
-        self._pipeline_serial = 0
-        self._active_step = None
+        self.meter = telemetry.Meter()      # where the time goes, see roop/telemetry.py
         self._model_names = {}
         self.last_splice_report = None
         self._active_plan = None
@@ -363,48 +358,29 @@ class ProcessMgr():
             with self._preview_timing_lock:
                 self._preview_stage_timings[stage] = self._preview_stage_timings.get(stage, 0.0) + elapsed
 
-    def _record_pipeline_time(self, stage, started, preview_stage=None):
-        elapsed = max(0.0, time.perf_counter() - started)
-        with self._pipeline_metrics_lock:
-            self._pipeline_times[stage] = self._pipeline_times.get(stage, 0.0) + elapsed
-            self._pipeline_calls[stage] = self._pipeline_calls.get(stage, 0) + 1
-        self._add_preview_time(preview_stage or stage, elapsed)
-
     def _pipeline_start(self, stage):
-        with self._pipeline_metrics_lock:
-            self._pipeline_serial += 1
-            token = self._pipeline_serial
-            self._pipeline_active[token] = stage
-            self._active_step = stage
-        self._notify_pipeline_metrics()
-        return token, time.perf_counter()
+        """(token, started) for `_pipeline_finish`. Cheap enough for every model call."""
+        return self.meter.start(stage)
 
     def _pipeline_finish(self, token, stage, started, preview_stage=None):
-        # Record first, so a snapshot taken as the call exits includes its time.
-        self._record_pipeline_time(stage, started, preview_stage)
-        with self._pipeline_metrics_lock:
-            self._pipeline_active.pop(token, None)
-            self._active_step = next(reversed(self._pipeline_active.values()), None) if self._pipeline_active else None
-        self._notify_pipeline_metrics()
-
-    def _notify_pipeline_metrics(self):
-        tell = getattr(roop.globals, "on_pipeline_metrics", None)
-        if callable(tell):
-            try:
-                tell(self.pipeline_metrics())
-            except Exception as exc:
-                print(f"[ProcessMgr] Metrics callback failed: {exc}")
+        elapsed = self.meter.finish(stage, token, started)
+        if self._preview_stage_timings is not None:
+            self._add_preview_time(preview_stage or stage, elapsed / 1e9)
 
     def pipeline_metrics(self):
-        """Measured wall time around each actual per-face model/render operation."""
-        with self._pipeline_metrics_lock:
-            return {
-                "model_timings_ms": {name: round(seconds * 1000, 2)
-                                     for name, seconds in self._pipeline_times.items()},
-                "model_calls": dict(self._pipeline_calls),
-                "active_step": self._active_step,
-                "model_names": dict(self._model_names),
-            }
+        """Where the time went so far. Reading costs a little, recording next to nothing: ask about once a second."""
+        cells, running = self.meter.snapshot()
+        stats = telemetry.describe(cells)
+        models = {name: stats[name] for name in telemetry.MODELS if name in stats}
+        return {
+            "model_timings_ms": {name: one["ms"] for name, one in models.items()},
+            "model_calls": {name: one["calls"] for name, one in models.items()},
+            "active_step": running,
+            "model_names": dict(self._model_names),
+            "model_stats": models,
+            "pipeline": {name: one for name, one in stats.items() if name not in telemetry.MODELS},
+            "failed_frames": self.num_failed_frames,
+        }
 
     def reuseOldProcessor(self, name:str):
         for p in self.processors:
@@ -448,9 +424,7 @@ class ProcessMgr():
         self.scanned = []
         self.first_track = None
         self.options = options
-        with self._pipeline_metrics_lock:
-            self._pipeline_times, self._pipeline_calls = {}, {}
-            self._pipeline_active, self._active_step = {}, None
+        self.meter.reset()
         devicename = get_device()
 
         roop.globals.g_desired_face_analysis = ["landmark_3d_68", "landmark_2d_106", "detection", "recognition"]
@@ -479,7 +453,7 @@ class ProcessMgr():
             else:
                 print(f"Not using {module}")
         self.processors = newprocessors
-        names = {"analysis": "InsightFace buffalo_l"}
+        names = {"analysis": "InsightFace buffalo_l", "scan": "InsightFace detector"}
         for key, settings in options.processors.items():
             display = self._processor_display_name(key, settings)
             if key == "faceswap":
@@ -489,8 +463,7 @@ class ProcessMgr():
             elif key in {"gpen", "gfpgan", "codeformer", "dmdnet", "restoreformer++"}:
                 names["enhancer"] = display
         names["composite"] = "Face compositor"
-        with self._pipeline_metrics_lock:
-            self._model_names = names
+        self._model_names = names
         self._emit_status("Selected face swap models are initialized", on_status)
 
         # ── Pose-aware source crop warping ───────────────────────────────────
@@ -551,7 +524,8 @@ class ProcessMgr():
                                 and face.landmark_3d_68 is not None):
                             try:
                                 lm = face.landmark_3d_68[:, :2].astype(np.float32)
-                                rvec, _ = estimate_pose(lm, 512)
+                                img_size = max(fs.ref_images[0].shape[:2]) if getattr(fs, 'ref_images', None) and fs.ref_images[0] is not None else 512
+                                rvec, _ = estimate_pose(lm, img_size)
                                 y, p = decompose_yaw_pitch(rvec)
                                 yaw_d = _math.degrees(y)
                                 pitch_d = _math.degrees(p)
@@ -596,8 +570,16 @@ class ProcessMgr():
                 f = item
                 i = path_indices[f].popleft()
             decode_error = None
+            alpha = None
             try:
-                temp_frame = cv2.imdecode(np.fromfile(f, dtype=np.uint8), cv2.IMREAD_COLOR)
+                encoded = np.fromfile(f, dtype=np.uint8)
+                temp_frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+                if temp_frame is not None and os.path.splitext(os.fspath(f))[1].lower() in {'.png', '.webp'}:
+                    unchanged = cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED)
+                    if unchanged is not None and unchanged.ndim == 3 and unchanged.shape[2] == 4:
+                        alpha = unchanged[:, :, 3].copy()
+                        if alpha.dtype != np.uint8:
+                            alpha = np.right_shift(alpha, 8).astype(np.uint8)
             except Exception as exc:
                 temp_frame, decode_error = None, exc
             if temp_frame is None:
@@ -607,7 +589,10 @@ class ProcessMgr():
                     self.num_failed_frames += 1
             else:
                 try:
-                    with _gpu_turn():
+                    self.last_found_bboxes = None
+                    self.last_swapped_frame = None
+                    self.num_frames_no_face = 0
+                    with self.meter.turn(_gpu_turn()):
                         resimg = self.process_frame(temp_frame, paints=paints.get(f, ()))
                 except RuntimeError as exc:
                     # Catch per-frame GPU failures (CUDA error 999, OOM, etc.) so a
@@ -629,7 +614,17 @@ class ProcessMgr():
                 else:
                     write_error = None
                     try:
-                        written = cv2.imwrite(target_files[i], resimg)
+                        extension = os.path.splitext(os.fspath(target_files[i]))[1].lower()
+                        if alpha is not None and extension in {'.png', '.webp'}:
+                            if alpha.shape != resimg.shape[:2]:     # a processor may change the picture's size
+                                alpha = cv2.resize(alpha, (resimg.shape[1], resimg.shape[0]), interpolation=cv2.INTER_LINEAR)
+                            resimg = np.dstack((resimg, alpha))
+                        if os.fspath(target_files[i]).isascii():
+                            written = cv2.imwrite(target_files[i], resimg)
+                        else:       # OpenCV writes such a name as another one on Windows
+                            written, encoded = cv2.imencode(os.path.splitext(target_files[i])[1] or '.png', resimg)
+                            if written:
+                                encoded.tofile(target_files[i])
                     except Exception as exc:
                         written, write_error = False, exc
                     if not written:
@@ -649,7 +644,12 @@ class ProcessMgr():
                         if colour and key_index is None else
                         self._frames(source_video, frame_start, frame_end, counted_from,
                                      colour=colour, key_index=key_index))
+            kind = {"swap": "decode", "prepass": "decode_search"}.get(stage)
+            mark = telemetry.now()
             for frame, time in iterator:
+                decoded = telemetry.now()
+                if kind:
+                    self.meter.add(kind, decoded - mark)
                 if stage in self.stage_decode_counts:
                     with self.lock:
                         self.stage_decode_counts[stage] += 1
@@ -662,6 +662,9 @@ class ProcessMgr():
                         continue
                 else:
                     break
+                mark = telemetry.now()
+                if stage == "swap":     # the decoder was ahead and had to wait for room
+                    self.meter.add("full_queue", mark - decoded)
         except Exception as exc:
             self._fail(exc)
         out.put(None)
@@ -685,8 +688,26 @@ class ProcessMgr():
             with capturer._capture_lock:    # a preview may load another file
                 capturer._load_animated_webp(source_video)
                 frames = capturer._awebp_frames or []
-            for frame in frames[frame_start:frame_end if frame_end > frame_start else None]:
-                yield frame, None
+                times = capturer._awebp_times or []
+            end = frame_end if frame_end > frame_start else len(frames)
+            for index in range(frame_start, min(end, len(frames))):
+                yield frames[index], times[index] if index < len(times) else None
+            return
+        if source_video.lower().endswith('.gif'):
+            from roop.image import open_image
+            with open_image(source_video, formats=("GIF",)) as img:
+                total = getattr(img, "n_frames", 1)
+                end = frame_end if frame_end > frame_start else total
+                at = 0.0
+                for index in range(min(end, total)):
+                    img.seek(index)
+                    img.load()
+                    duration = img.info.get("duration")
+                    duration = duration if isinstance(duration, (int, float)) and duration > 0 else 100
+                    if index >= frame_start:
+                        rgb = np.asarray(img.convert("RGB"))
+                        yield cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), at
+                    at += duration / 1000.0
             return
         cap = (Video(source_video, RENDER_DECODE_THREADS) if colour else
                Video(source_video, RENDER_DECODE_THREADS, colour=False))
@@ -747,8 +768,12 @@ class ProcessMgr():
         if not roop.globals.processing:
             return frame
         try:
-            with _gpu_turn():
-                return self.process_frame(frame, chosen)
+            with self.meter.turn(_gpu_turn()):
+                started = telemetry.now()
+                try:
+                    return self.process_frame(frame, chosen)
+                finally:
+                    self.meter.add("frame", telemetry.now() - started)
         except Exception as exc:
             err_str = str(exc)
             if isinstance(exc, RuntimeError) and ('CUDA' in err_str or 'cuda' in err_str or 'onnxruntime' in err_str.lower()):
@@ -766,8 +791,13 @@ class ProcessMgr():
         The first `warm_up` frames have been written before the video was stopped."""
         last, reused = None, 0
         failed = self.num_failed_frames - parts.failed()
-        while (result := results.get()) is not None:
+        while True:
+            asked = telemetry.now()
+            result = results.get()
+            if result is None:
+                break
             source, frame = result[0].result()
+            self.meter.add("wait_swap", telemetry.now() - asked)
             time = times.popleft()
             if frame is REUSE_LAST:
                 reused += 1
@@ -779,7 +809,9 @@ class ProcessMgr():
                 continue
             if self.worker_error is None and roop.globals.processing:
                 try:
+                    handed = telemetry.now()
                     parts.add(source, frame, result[1], self.num_failed_frames - failed, time)
+                    self.meter.add("write", telemetry.now() - handed)
                     if getattr(parts, "count", 1) == 0:
                         _trim_cuda_cache_slack()
                     if (self._active_plan is not None and self._segment_state_root is not None
@@ -813,12 +845,12 @@ class ProcessMgr():
         serial = _gpu_turn() is _gpu_lock
 
         def look(frame):
-            token, started = self._pipeline_start("analysis")
-            try:
-                with _gpu_turn():
+            with self.meter.turn(_gpu_turn()):
+                token, started = self._pipeline_start("analysis")
+                try:
                     return self.find_faces(frame, skip, side_by_side=map if serial else followers.map)
-            finally:
-                self._pipeline_finish(token, "analysis", started)
+                finally:
+                    self._pipeline_finish(token, "analysis", started)
 
         def kick_ahead():
             if serial or not turned:
@@ -989,9 +1021,11 @@ class ProcessMgr():
             self._face_pool = None if serial else face_pool
             try:
                 while True:
+                    asked = telemetry.now()
                     frame = frames.get()
                     if frame is None:
                         break
+                    self.meter.add("wait_decode", telemetry.now() - asked)
                     if not roop.globals.processing:
                         continue
                     if records is None:     # nobody to swap with
@@ -1008,7 +1042,9 @@ class ProcessMgr():
                         done.set_result((frame, frame))
                         results.put((done, []))
                         continue
+                    asked = telemetry.now()
                     record = records.get(handed - first)
+                    self.meter.add("wait_tracking", telemetry.now() - asked)
                     if record is None:
                         if roop.globals.processing:
                             raise RuntimeError('The video gave more frames than when it was first read')
@@ -1020,7 +1056,10 @@ class ProcessMgr():
                     handed += 1
                     links = self._link_faces(tracked, chosen) if self.options.steady_video else []
                     people = [(track.identity, track.choice, track is self.first_track) for track, _ in tracked]
-                    results.put((swappers.submit(swap, frame, chosen, links), people))
+                    job = swappers.submit(swap, frame, chosen, links)
+                    asked = telemetry.now()
+                    results.put((job, people))
+                    self.meter.add("wait_workers", telemetry.now() - asked)
             except Exception as exc:
                 self._fail(exc)
                 while frame is not None:
@@ -1156,8 +1195,10 @@ class ProcessMgr():
             f"selected={getattr(opts, 'selected_index', 0)}",
             f"dist={round(float(getattr(opts, 'face_distance_threshold', 0.0) or 0.0), 4)}",
             f"det={round(float(getattr(roop.globals, 'det_score_threshold', 0.5) or 0.5), 4)}",
-            f"auto={bool(getattr(getattr(roop.globals, 'CFG', None), 'autorotate_faces', True))}",
+            f"auto={bool(getattr(roop.globals, 'autorotate_faces', True))}",
+            f"no_face={getattr(roop.globals, 'no_face_action', '')}",
             f"draft={bool(getattr(roop.globals, 'draft', False))}",
+            f"splice={getattr(opts, 'splice_mode', getattr(roop.globals, 'splice_mode', 'auto'))}",
             f"enc={getattr(roop.globals, 'video_encoder', '')}:{getattr(roop.globals, 'video_quality', '')}",
             f"enc_fam={getattr(encoder, 'codec_family', '') if encoder is not None else ''}",
         ]
@@ -1633,11 +1674,29 @@ class ProcessMgr():
         if kx is not None and kx.count > 0:
             frame_end = min(frame_end, kx.count)
         frame_end = max(frame_start, frame_end)
-        if source_video.lower().endswith('.webp'):
-            frames = [frame for frame, _ in self._frames(source_video, frame_start, frame_end)]
-            height, width = frames[0].shape[:2] if frames else (0, 0)
-            frame_count = len(frames)
-            del frames
+        animation_last_duration = None
+        suffix = source_video.lower()
+        if suffix.endswith(('.gif', '.webp')):
+            from roop.image import open_image
+            try:
+                fmt = "WEBP" if suffix.endswith('.webp') else "GIF"
+                with open_image(source_video, formats=(fmt,)) as img:
+                    width, height = img.width, img.height
+                    total = getattr(img, "n_frames", 1)
+                    selected_end = min(frame_end, total) if frame_end > frame_start else total
+                    if selected_end > frame_start:
+                        img.seek(selected_end - 1)
+                        img.load()
+                        duration = img.info.get("duration")
+                        if isinstance(duration, (int, float)) and duration > 0:
+                            animation_last_duration = duration / 1000.0
+                        else:
+                            animation_last_duration = 0.1
+                frame_count = max(0, selected_end - frame_start)
+                if roop.globals.draft and width > 0 and height > 0:
+                    width, height = draft_size(width, height)
+            except Exception:
+                width, height, frame_count = 0, 0, 0
         else:
             cap = cv2.VideoCapture(source_video)
             frame_count = frame_end - frame_start
@@ -1675,7 +1734,16 @@ class ProcessMgr():
             self._swap_rest(parts, source_video, frame_start, frame_end, threads, paints)
         self.skipped_frame_indices = parts.dropped()
         if roop.globals.processing:
-            self.sound_spans = parts.join(run_ffmpeg, target_video, fps, frame_start)
+            last_duration = animation_last_duration
+            if kx is not None and kx.count and frame_end > frame_start:
+                if frame_end < kx.count:
+                    ticks = int(kx.pts[frame_end]) - int(kx.pts[frame_end - 1])
+                else:
+                    ticks = getattr(kx, "last_duration", None)
+                if ticks and ticks > 0:
+                    last_duration = int(ticks) * float(kx.time_base)
+            self.sound_spans = parts.join(run_ffmpeg, target_video, fps, frame_start,
+                                          last_duration=last_duration)
 
 
     def _swap_rest(self, parts, source_video, frame_start, frame_end, threads, paints, segment_mode=False):
@@ -1775,16 +1843,16 @@ class ProcessMgr():
         threshold = getattr(roop.globals, 'det_score_threshold', 0.5) * SCAN_SHARE
 
         def has_face(picture):
-            token, started = self._pipeline_start("analysis")
+            token, started = self._pipeline_start("scan")
             try:
                 return search(picture)
             finally:
-                self._pipeline_finish(token, "analysis", started)
+                self._pipeline_finish(token, "scan", started)
 
         def search(picture):
             if not targets:     # anyone will do: the detector alone answers that
                 try:
-                    with _gpu_turn():
+                    with self.meter.turn(_gpu_turn()):
                         found = anyone(get_face_analyser(), picture, threshold, turned or len(turns) > 1)
                         if found is None:       # doubtful hits: measure them as the swap would
                             faces = get_all_faces_auto(picture, lenient=True, skip=skip | {'recognition'})
@@ -1794,7 +1862,7 @@ class ProcessMgr():
                     print(f'[ProcessMgr] The search failed: {exc!r}')
                     return True     # swap rather than guess
             for turn in turns:
-                with _gpu_turn():
+                with self.meter.turn(_gpu_turn()):
                     faces = get_all_faces_auto(picture if turn is None else np.ascontiguousarray(turn(picture)),
                                                lenient=True, skip=skip)
                 if faces is None:
@@ -1821,9 +1889,12 @@ class ProcessMgr():
             self._shot_cuts_tracker = cuts
             self._shot_cuts_origin = frame_start
             def scan_frames():
+                mark = telemetry.now()
                 for frame, _ in self._frames(source_video, frame_start, frame_end, colour=False):
+                    self.meter.add("decode_scan", telemetry.now() - mark)
                     self.stage_decode_counts["scan"] += 1
                     yield frame
+                    mark = telemetry.now()
 
             found = scan(scan_frames(), self._face_probe(), total, fps,
                          stopped=lambda: not roop.globals.processing, decided=gate.decided,
@@ -1965,9 +2036,9 @@ class ProcessMgr():
         """[(face set, face)] to swap. `faces` go from left to right."""
         mode, chosen = self.options.swap_mode, self.options.selected_index
         if mode == "first":
-            return [(chosen, faces[0])]
+            return [(chosen, faces[0])] if 0 <= chosen < len(self.input_face_datas) else []
         if mode == "all":
-            return [(chosen, face) for face in faces]
+            return [(chosen, face) for face in faces] if 0 <= chosen < len(self.input_face_datas) else []
         if mode == "all_input":
             return list(enumerate(faces[:len(self.input_face_datas)]))
         distances = [[compute_cosine_distance(target.embedding, face.embedding) for face in faces]
@@ -1978,6 +2049,11 @@ class ProcessMgr():
     def _match(self, distances):
         """[(face set, column)] for distances[target][person]: every target goes
         to the most similar person, and every person is used once."""
+        return [(index, person) for _, index, person in self._match_with_target(distances)]
+
+
+    def _match_with_target(self, distances):
+        """[(target, face set, column)] for distances[target][person]."""
         single = len(self.target_face_datas) == 1
         pairs, used = [], set()
         ranked = sorted((d, t, p) for t, row in enumerate(distances) for p, d in enumerate(row))
@@ -1986,8 +2062,8 @@ class ProcessMgr():
             if distance > self.options.face_distance_threshold or target in done or person in used:
                 continue
             index = self.options.selected_index if single else target
-            if index < len(self.input_face_datas):
-                pairs.append((index, person))
+            if 0 <= index < len(self.input_face_datas):
+                pairs.append((target, index, person))
                 done.add(target)
                 used.add(person)
         return pairs
@@ -2005,7 +2081,10 @@ class ProcessMgr():
             if self.first_track not in tracker.tracks:
                 known = self._met_before(tracked, lambda one: one["first"])
                 self.first_track = next(iter(known), None) or min(tracked, key=lambda pair: pair[1].bbox[0])[0]
-            pairs = [(self.options.selected_index, face) for track, face in tracked if track is self.first_track]
+            if 0 <= self.options.selected_index < len(self.input_face_datas):
+                pairs = [(self.options.selected_index, face) for track, face in tracked if track is self.first_track]
+            else:
+                pairs = []
         elif mode == "all_input":
             for track, one in self._met_before(tracked, lambda one: one["choice"] is not None).items():
                 if track.choice is None and one["choice"] not in {t.choice for t in tracker.tracks}:
@@ -2014,7 +2093,7 @@ class ProcessMgr():
                 if track.choice is None:
                     taken = {t.choice for t in tracker.tracks}
                     track.choice = next(i for i in range(len(tracker.tracks) + 1) if i not in taken)
-            pairs = [(track.choice, face) for track, face in tracked if track.choice < len(self.input_face_datas)]
+            pairs = [(track.choice, face) for track, face in tracked if 0 <= track.choice < len(self.input_face_datas)]
         else:
             # The identity of a track comes from its well visible frames, so it
             # still holds when the head is turned too far to recognise.
@@ -2022,9 +2101,9 @@ class ProcessMgr():
             distances = [[compute_cosine_distance(target.embedding, one) - (0.1 if track.choice == t else 0)
                           for (track, _), one in zip(tracked, known)] for t, target in enumerate(self.target_face_datas)]
             pairs = []
-            for index, person in self._match(distances):
+            for target_idx, index, person in self._match_with_target(distances):
                 track, face = tracked[person]
-                track.choice = int(np.argmin([row[person] for row in distances]))
+                track.choice = target_idx
                 pairs.append((index, face))
         return pairs, len(tracked)
 
@@ -2192,6 +2271,8 @@ class ProcessMgr():
         # Ensure subsample_size is an integer multiple of model_output_size
         if subsample_size < model_output_size:
             subsample_size = model_output_size
+        else:
+            subsample_size = (subsample_size // model_output_size) * model_output_size
         subsample_total = subsample_size // model_output_size
 
         # A tracked face brings its smoothed position along.
@@ -2235,7 +2316,9 @@ class ProcessMgr():
                 for i, (yaw_d, pitch_d) in enumerate(fs.face_poses):
                     if yaw_d is None:
                         continue
-                    dist = (tgt_yaw_deg - yaw_d) ** 2 + (tgt_pitch_deg - pitch_d) ** 2
+                    dy = (tgt_yaw_deg - yaw_d + 180.0) % 360.0 - 180.0
+                    dp = (tgt_pitch_deg - pitch_d + 180.0) % 360.0 - 180.0
+                    dist = dy * dy + dp * dp
                     if dist < best_dist:
                         best_dist = dist
                         best_idx  = i
@@ -2849,7 +2932,9 @@ class ProcessMgr():
                     img_mask = torch.as_tensor(img_mask, dtype=torch.float32, device=target.device)
                 else:
                     img_mask = img_mask.to(device=target.device, dtype=torch.float32)
-                if img_mask.ndim == 3 and img_mask.shape[-1] == 1:
+                if img_mask.ndim == 2:
+                    img_mask = img_mask.unsqueeze(0)
+                elif img_mask.ndim == 3 and img_mask.shape[-1] == 1:
                     img_mask = img_mask.permute(2, 0, 1)
                 elif img_mask.ndim == 4 and img_mask.shape[-1] == 1:
                     img_mask = img_mask[0].permute(2, 0, 1)
@@ -2935,7 +3020,10 @@ class ProcessMgr():
         radius, so pixels inside the returned box match a full-frame blur. At
         a frame edge the clipped ROI keeps OpenCV's original reflected border.
         """
-        pts = landmarks_2d[_INNER_LIP_IDX].astype(np.int32)
+        inner_pts = landmarks_2d[_INNER_LIP_IDX]
+        if not np.all(np.isfinite(inner_pts)):
+            return None, (0, 0, 0, 0)
+        pts = inner_pts.astype(np.int32)
         mouth_w = max(1, int(np.ptp(pts[:, 0])))
         mouth_h = max(1, int(np.ptp(pts[:, 1])))
         face_size = max(1, int(np.sqrt(mouth_w * mouth_h)))
@@ -3001,10 +3089,10 @@ class ProcessMgr():
                 # mouth_blend (0-30) controls dilation and edge softness.
                 # At 0: binary mask with only 3px anti-alias blur (hardest edge).
                 # Higher values expand the mask outward and soften the transition.
-                dilate_px = max(0, min(int(mouth_blend), box_width // 4))
+                dilate_px = max(0, min(int(mouth_blend), min(box_width, box_height) // 4))
                 if dilate_px > 0:
                     dilate_kernel = cv2.getStructuringElement(
-                        cv2.MORPH_ELLIPSE, (dilate_px * 2, dilate_px * 2))
+                        cv2.MORPH_ELLIPSE, (dilate_px * 2 + 1, dilate_px * 2 + 1))
                     mask = cv2.dilate(mask, dilate_kernel, iterations=1)
                     blur_k = dilate_px * 2 + 1
                 else:

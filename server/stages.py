@@ -17,6 +17,8 @@ class Stages:
         self.scans = []     # what Stage 1 found, per video
         self.model_timings_ms, self.model_calls = {}, {}
         self.active_step, self.model_names = None, {}
+        self.model_stats, self.pipeline, self.failed_frames = {}, {}, 0
+        self.origin, self.spans = time.monotonic(), {}      # when each step began and ended, from the job's start
         self.preparing, self.preparing_since = "", None
 
     def set(self, key, state, progress=None, detail="", stats=None, done=None, total=None, baseline=0):
@@ -34,8 +36,11 @@ class Stages:
             changed = step["state"] != state
             if changed and state == "running":
                 self.began[key] = time.monotonic()
+                self.spans.setdefault(key, [self.began[key] - self.origin, None])[1] = None
             elif changed and key in self.began:
-                self.wall[key] = self.wall.get(key, 0) + time.monotonic() - self.began.pop(key)
+                ended = time.monotonic()
+                self.wall[key] = self.wall.get(key, 0) + ended - self.began.pop(key)
+                self.spans[key][1] = ended - self.origin
             step["state"] = state
             if progress is not None:
                 step["progress"] = round(min(1.0, max(0.0, progress)), 3)
@@ -70,13 +75,34 @@ class Stages:
             self.active_step = values["active_step"]
         if isinstance(values.get("model_names"), dict):
             self.model_names = {str(name): str(value) for name, value in values["model_names"].items() if value}
+        if isinstance(values.get("model_stats"), dict):
+            self.model_stats = values["model_stats"]
+        if isinstance(values.get("pipeline"), dict):
+            self.pipeline = values["pipeline"]
+        if values.get("failed_frames") is not None:
+            self.failed_frames = max(0, int(values["failed_frames"]))
 
-    def record_metrics(self, model_timings_ms=None, model_calls=None, active_step=None, model_names=None):
+    def record_metrics(self, model_timings_ms=None, model_calls=None, active_step=None, model_names=None,
+                       model_stats=None, pipeline=None, failed_frames=None):
         """Store processor telemetry, including for jobs that have no video stages."""
         values = {"model_timings_ms": model_timings_ms, "model_calls": model_calls,
-                  "active_step": active_step, "model_names": model_names}
+                  "active_step": active_step, "model_names": model_names, "model_stats": model_stats,
+                  "pipeline": pipeline, "failed_frames": failed_frames}
         with self.lock:
             self._metrics_locked(values)
+
+    def detail_metrics(self):
+        """The per-model percentiles, the pipeline's own timers and the frames left unswapped."""
+        with self.lock:
+            return {"model_stats": dict(self.model_stats), "pipeline": dict(self.pipeline),
+                    "failed_frames": self.failed_frames}
+
+    def timespans(self):
+        """[start, end] of each step that ran, in seconds from the start of the job."""
+        now = time.monotonic() - self.origin
+        with self.lock:
+            return {key: [round(start, 2), round(now if end is None else end, 2)]
+                    for key, (start, end) in self.spans.items()}
 
     def set_preparing(self, text):
         """Set the exact model or preparation operation currently in progress."""

@@ -1,4 +1,5 @@
 """Projects: files, faces and Studio state, saved together."""
+import errno
 import json
 import math
 import os
@@ -328,6 +329,7 @@ def rename(folder, new_id, new_name):
             os.replace(temp, folder / "project.json")
         finally:
             temp.unlink(missing_ok=True)
+        return info
 
 
 def _write_json(path, value):
@@ -417,7 +419,11 @@ def _save(ctx, temp, project_id, name, state, created):
         with ctx.keep, ctx.table_lock:
             _make_project(temp, project_id, name, state, list(ctx.sources.values()), list(ctx.targets.values()), created)
     except OSError as error:
-        raise HTTPException(507, "The project could not be written. Is there enough free space on the disk?") from error
+        if error.errno == errno.ENOSPC:
+            raise HTTPException(507, "The project could not be written. Is there enough free space on the disk?") from error
+        if isinstance(error, PermissionError) or error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise HTTPException(403, "The project folder is read-only or access was denied.") from error
+        raise HTTPException(500, "The project could not be written.") from error
     info = _read(temp, allow_dot=True)
     if info is None:
         raise HTTPException(500, "The project could not be saved. The one from before is still there.")
@@ -568,34 +574,43 @@ def _open(ctx, folder, info):
         for record in info["targets"]:
             rows.append((record, _read_target(folder, record, arrays, files[record["id"]])))
         upload_root = Path(ctx.data) / "uploads"
-        with ctx.keep, lock, ctx.table_lock:
-            current = dict(ctx.targets)
-            wanted = set(files)
-            restored = []
-            for record, target in rows:
-                existing = current.get(target.id)
-                if existing is not None:
-                    values = {field.name: getattr(target, field.name) for field in _target_fields() if field.name != "path"}
-                    values["path"] = existing.path
-                    values["faces"] = {**target.faces, **existing.faces}
-                    values["people"] = {**target.people, **existing.people}
-                    target = media.Target(**values)
-                    shutil.rmtree(staging / record["id"], ignore_errors=True)
-                else:
-                    final = upload_root / f"project-{target.id}-{uuid.uuid4().hex}"
-                    os.replace(staging / record["id"], final)
-                    moved.append(final)
-                    target.path = final / files[target.id].name
-                restored.append(target)
-            ctx.sources.clear()
-            ctx.sources.update((source.id, source) for source in source_rows)
-            ctx.targets.clear()
-            ctx.targets.update((target.id, target) for target in restored)
-            stale = [target for target_id, target in current.items()
-                     if target_id not in wanted and not _used(ctx, target)]
-        for target in stale:
-            target.close()
-            shutil.rmtree(target.path.parent, ignore_errors=True)
+        with ctx.keep:
+            with lock, ctx.table_lock:
+                current = dict(ctx.targets)
+                wanted = set(files)
+                restored = []
+                for record, target in rows:
+                    existing = current.get(target.id)
+                    if existing is not None and existing.path.is_file():
+                        values = {field.name: getattr(target, field.name) for field in _target_fields()
+                                  if field.name != "path"}
+                        values["path"] = existing.path
+                        values["faces"] = dict(target.faces)
+                        values["people"] = dict(target.people)
+                        target.close()
+                        target = media.Target(**values)
+                        shutil.rmtree(staging / record["id"], ignore_errors=True)
+                    else:
+                        final = upload_root / f"project-{target.id}-{uuid.uuid4().hex}"
+                        os.replace(staging / record["id"], final)
+                        moved.append(final)
+                        values = {field.name: getattr(target, field.name) for field in _target_fields()
+                                  if field.name != "path"}
+                        values["path"] = final / files[target.id].name
+                        target.close()
+                        target = media.Target(**values)
+                    restored.append(target)
+                ctx.sources.clear()
+                ctx.sources.update((source.id, source) for source in source_rows)
+                ctx.targets.clear()
+                ctx.targets.update((target.id, target) for target in restored)
+                stale_candidates = [target for target_id, target in current.items() if target_id not in wanted]
+            # `problems._original_for` locks the queue before the target table.
+            # Check use after releasing table_lock, while `keep` still blocks new jobs.
+            stale = [target for target in stale_candidates if not _used(ctx, target)]
+            for target in stale:
+                target.close()
+                shutil.rmtree(target.path.parent, ignore_errors=True)
         ctx.restore_cast()  # the saved faces stay, whatever the project brings
         with ctx.table_lock:
             shown = [source.info() for source in ctx.sources.values()]
@@ -616,7 +631,10 @@ def add_routes(ctx):
 
     @ctx.app.get("/api/projects")
     def list_projects():
-        project_root.mkdir(parents=True, exist_ok=True)
+        try:
+            project_root.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise HTTPException(503, "The projects folder is not available.") from error
         result = []
         for folder in project_root.iterdir():
             info = _read(folder, verify_arrays=False)
@@ -657,14 +675,14 @@ def add_routes(ctx):
         if not _valid_id(project_id):
             raise HTTPException(404, "This project does not exist")
         destination = project_root / project_id
-        with lock:
-            old = check(destination)
-        if old is None:
-            raise HTTPException(404, "This project does not exist or is damaged")
-        name = _name(body.name) if body.name is not None else old["name"]
         temp = project_root / f".tmp-{project_id}-{uuid.uuid4().hex}"
         try:
             with saving:
+                with lock:
+                    old = check(destination)
+                if old is None:
+                    raise HTTPException(404, "This project does not exist or is damaged")
+                name = _name(body.name) if body.name is not None else old["name"]
                 info = _save(ctx, temp, project_id, name, body.state, old["created"])
                 _replace_folder(temp, destination)
             return {"id": info["id"], "name": info["name"], "created": info["created"], "updated": info["updated"]}
@@ -675,11 +693,16 @@ def add_routes(ctx):
     def rename_project(project_id: str, body: ProjectName):
         if not _valid_id(project_id):
             raise HTTPException(404, "This project does not exist")
-        try:
-            rename(project_root / project_id, project_id, _name(body.name))
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
-        info = check(project_root / project_id)
+        folder = project_root / project_id
+        with saving:
+            if not folder.is_dir():
+                raise HTTPException(404, "This project does not exist")
+            try:
+                info = rename(folder, project_id, _name(body.name))
+            except ValueError as error:
+                if not folder.is_dir():
+                    raise HTTPException(404, "This project does not exist") from error
+                raise HTTPException(400, str(error)) from error
         return {"id": info["id"], "name": info["name"], "created": info["created"], "updated": info["updated"]}
 
     @ctx.app.delete("/api/projects/{project_id}", status_code=204)
@@ -716,10 +739,13 @@ def add_routes(ctx):
 
     @ctx.app.post("/api/projects/new")
     def new_studio():
-        with ctx.keep, lock, ctx.table_lock:
-            current = list(ctx.targets.values())
-            ctx.sources.clear()
-            ctx.targets.clear()
+        with ctx.keep:
+            with lock, ctx.table_lock:
+                current = list(ctx.targets.values())
+                ctx.sources.clear()
+                ctx.targets.clear()
+            # Check queue/editor use after releasing table_lock; _original_for
+            # takes those locks in the opposite order while `keep` blocks new jobs.
             stale = [target for target in current if not _used(ctx, target)]
         for target in stale:
             target.close()

@@ -1,4 +1,4 @@
-import { useRef, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useRef, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import type { Target } from "../api/types";
 import { clamp } from "../timeline/view";
 import { cropToShape, turnedSize, type Clip, type Crop } from "./model";
@@ -13,6 +13,8 @@ const KNOBS: Knob[] = [
 ];
 
 const move = ([x, y, w, h]: Crop, dx: number, dy: number): Crop => [clamp(x + dx, 0, 1 - w), clamp(y + dy, 0, 1 - h), w, h];
+const sameCrop = (a: Crop | null, b: Crop | null) =>
+  a === b || (a !== null && b !== null && a.every((v, i) => Math.abs(v - b[i]) < 1e-7));
 
 /** `shape` is width / height counted in shares of the picture, null is free. `least` is the smallest width and height. */
 function resize([x, y, w, h]: Crop, knob: Knob, dx: number, dy: number, shape: number | null, least: [number, number]): Crop {
@@ -34,12 +36,15 @@ export function CropFrame({ clip, target }: { clip: Clip; target: Target }) {
   const drag = useRef<{ knob: Knob | null; crop: Crop; x: number; y: number } | null>(null), room = useRef<HTMLDivElement>(null);
   const size = turnedSize(clip, target), crop = clip.crop ?? ([0, 0, 1, 1] as Crop);
   const least: [number, number] = [Math.min(1, 16 / size.width), Math.min(1, 16 / size.height)], kept = shape && (shape * size.height) / size.width;
+  useEffect(() => () => { if (drag.current) { drag.current = null; hold(false); } }, [hold]);
 
   const apply = (from: Crop, knob: Knob | null, dx: number, dy: number) => {
     // A frame of another shape first takes the chosen one.
     const base = kept && knob && Math.abs(from[2] / from[3] / kept - 1) > 0.02 ? (cropToShape({ ...clip, crop: from }, target, shape!) ?? from) : from;
     const next = knob ? resize(base, knob, dx, dy, kept, least) : move(base, dx, dy);
-    changeClip(clip.key, { crop: next[2] > 0.9995 && next[3] > 0.9995 ? null : next }, "crop");
+    const normalized = next[2] > 0.9995 && next[3] > 0.9995 ? null : next;
+    if (sameCrop(clip.crop, normalized)) return;
+    changeClip(clip.key, { crop: normalized }, "crop");
   };
   const grab = (event: PointerEvent, knob: Knob | null) => {
     if (event.button !== 0) return;
@@ -49,8 +54,10 @@ export function CropFrame({ clip, target }: { clip: Clip; target: Target }) {
     hold(true);
   };
   const pull = (event: PointerEvent) => {
-    if (!drag.current) return;
-    const box = room.current!.getBoundingClientRect(), { knob, crop: from, x, y } = drag.current;
+    if (!drag.current || !room.current) return;
+    const box = room.current.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return;
+    const { knob, crop: from, x, y } = drag.current;
     apply(from, knob, (event.clientX - x) / box.width, (event.clientY - y) / box.height);
   };
   const drop = () => {
@@ -60,6 +67,7 @@ export function CropFrame({ clip, target }: { clip: Clip; target: Target }) {
   const key = (event: KeyboardEvent, knob: Knob | null) => {
     const step = event.shiftKey ? 0.05 : 0.01, way = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[event.key];
     if (!way) return;
+    if (knob !== null && ((knob.x === 0 && way[0] !== 0) || (knob.y === 0 && way[1] !== 0))) return;
     event.preventDefault();
     event.stopPropagation();
     apply(crop, knob, way[0], way[1]);

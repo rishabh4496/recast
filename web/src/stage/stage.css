@@ -42,10 +42,10 @@
 .stage-face-options img { width: 100%; height: 100%; object-fit: cover; display: block; }
 
 /* Floating bars */
-.stage-top, .stage-bottom { position: absolute; left: 10px; right: 10px; display: flex; justify-content: center; pointer-events: none; }
+.stage-top, .stage-bottom { position: absolute; left: 10px; right: 10px; display: flex; justify-content: center; pointer-events: none; min-width: 0; }
 .stage-top { top: 8px; }
 .stage-bottom { bottom: 8px; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 10px; }
-.stage-bar { pointer-events: auto; display: flex; align-items: center; gap: 3px; min-width: 0; min-height: 44px; padding: 4px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); backdrop-filter: blur(var(--blur)) saturate(1.3); box-shadow: 0 10px 30px rgb(0 0 0 / 0.18); color: var(--ink); }
+.stage-bar { pointer-events: auto; display: flex; align-items: center; gap: 3px; min-width: 0; max-width: 100%; min-height: 44px; padding: 4px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); backdrop-filter: blur(var(--blur)) saturate(1.3); box-shadow: 0 10px 30px rgb(0 0 0 / 0.18); color: var(--ink); }
 .stage-tool, .stage-text { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px; border: 0; border-radius: max(var(--radius-s), calc(var(--radius) - 5px)); background: none; color: var(--ink-2); font: 650 12px/1 var(--font-body); white-space: nowrap; cursor: pointer; transition: background 0.2s, color 0.2s, transform 0.35s var(--spring); }
 .stage-tool > span:first-child { font-size: 15px; }
 :is(.stage-tool, .stage-text):hover { background: var(--raise-2); color: var(--ink); } .stage-tool:active { transform: scale(0.94); }
@@ -61,7 +61,7 @@
 .is-busy { display: inline-block; animation: stage-wand 0.7s ease-in-out infinite alternate; } @keyframes stage-wand { from { transform: rotate(-18deg); } to { transform: rotate(22deg) scale(1.15); } }
 :root[data-rendering] .is-busy { animation: none; }
 .stage-result-facts { justify-self: end; } .stage-danger.btn { color: var(--bad); }
-.stage-result-name { min-width: 0; padding: 0 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.stage-result-name { flex: 0 1 auto; min-width: 0; max-width: 240px; padding: 0 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .stage-bar .btn { min-height: 34px; text-decoration: none; }
 .stage-player { font-size: 12px; } .stage-player input[type="range"] { flex: 1; width: 60px; min-width: 40px; } .stage-player .mono { padding: 0 6px; white-space: nowrap; }
 .stage-notice { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 14px 18px; border-radius: var(--radius-s); background: var(--panel); }
@@ -82,7 +82,7 @@
 
 /* Less room: the word goes under its emoji, then the bars wrap. */
 @container stage (max-width: 880px) { .stage-tool { flex-direction: column; justify-content: center; gap: 4px; height: 44px; padding: 0 9px; } .stage-facts > :not(strong) { display: none; } }
-@container stage (max-width: 560px) { .stage-top .stage-bar { flex-wrap: wrap; justify-content: center; } .stage-gap { display: none; } .stage-tool { height: 40px; padding: 0 7px; } }
+@container stage (max-width: 780px) { .stage-top .stage-bar { flex-wrap: wrap; justify-content: center; } .stage-gap { display: none; } .stage-tool { height: 40px; padding: 0 7px; } .stage-result-name { max-width: 100%; } }
 @container stage (max-width: 880px) { .stage-bottom:has(.stage-player) { grid-template-columns: minmax(0, 1fr) auto; } .stage-result-facts { display: none; } }
 @container stage (max-width: 620px) { .stage-bottom { grid-template-columns: minmax(0, 1fr) auto; } .stage-facts, .stage-bar input[type="range"]:not(.stage-player *) { display: none; } .stage-status { justify-self: start; } .stage-status { order: -1; } .stage-invite { flex-direction: column; align-items: stretch; text-align: center; gap: 12px; } }
 @container stage (min-width: 400px) and (max-width: 480px) { .stage-top .stage-bar { gap: 0; } .stage-top .stage-tool { padding: 0 4px; font-size: 11.5px; } }

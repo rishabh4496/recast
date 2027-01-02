@@ -13,6 +13,15 @@ const JOB_DRAG = "application/x-recast-batch-job";
 const isResumable = (job: Job) => (job.state === "cancelled" || job.state === "error") && job.can_resume;
 const keptPercent = (job: Job) => (job.total > 0 ? Math.min(100, Math.round((job.kept / job.total) * 100)) : 0);
 
+/** Keeps non-queued jobs in place and fills queued slots strictly by waitingPosition (total order, no sort cycle). */
+export function orderGroupJobs(jobs: readonly Job[], waitingPosition: ReadonlyMap<string, number>): Job[] {
+  const orderedQueued = jobs
+    .filter((job) => job.state === "queued")
+    .sort((a, b) => (waitingPosition.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (waitingPosition.get(b.id) ?? Number.MAX_SAFE_INTEGER));
+  let cursor = 0;
+  return jobs.map((job) => (job.state === "queued" ? orderedQueued[cursor++] : job));
+}
+
 function unfinishedReason(job: Job) {
   if (job.state === "cancelled") {
     return job.message === "Interrupted" || job.message === "Did not start yet" ? job.message : "Stopped";
@@ -135,10 +144,7 @@ export function Queue() {
                 <span>{group.jobs.filter((job) => job.state === "done").length} of {group.jobs.length} finished</span>
               </div>
               <ul className="bat-job-list">
-                {[...group.jobs].sort((a, b) => {
-                  if (a.state === "queued" && b.state === "queued") return (waitingPosition.get(a.id) ?? 0) - (waitingPosition.get(b.id) ?? 0);
-                  return group.jobs.indexOf(a) - group.jobs.indexOf(b);
-                }).map((job) => {
+                {orderGroupJobs(group.jobs, waitingPosition).map((job) => {
                   const position = queued.findIndex((item) => item.id === job.id);
                   return <JobRow key={job.id} job={job} position={position} queueLength={queued.length}
                     onMove={(to) => void moveJob(job.id, to)} />;
@@ -199,8 +205,8 @@ function JobRow({ job, position, queueLength, onMove }: { job: Job; position: nu
     event.preventDefault();
     const id = event.dataTransfer.getData(JOB_DRAG);
     if (!id || id === job.id || position < 0) return;
-    const source = useStore.getState().queue.order.indexOf(id);
-    if (source >= 0) onMove(position);
+    const state = useStore.getState();
+    if (state.jobs.some((item) => item.id === id && item.state === "queued")) void state.moveJob(id, position);
   };
 
   return (

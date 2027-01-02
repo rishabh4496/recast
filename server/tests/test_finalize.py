@@ -56,6 +56,36 @@ class FinalizeTest(unittest.TestCase):
         self.assertEqual(len(report["sha256"]), 64)
         self.assertGreaterEqual(report["wall_s"], 0)
 
+    def test_many_frames_are_hashed_in_one_pass(self):
+        # A long video compares hundreds of frames; FFmpeg refuses a plain `a+b+...` that long.
+        long_video = self.folder / "long.mp4"
+        self._ffmpeg("-f", "lavfi", "-i", "testsrc=size=64x48:rate=25:duration=20",
+                     "-c:v", "mpeg4", "-q:v", "4", str(long_video))
+        wanted = [*range(0, 400, 2), 401, 402, 403, 499, 5000]
+        with mock.patch.object(finalize.subprocess, "run", wraps=subprocess.run) as run:
+            found = finalize._framemd5(long_video, wanted)
+        self.assertEqual(sorted(found), [frame for frame in wanted if frame < 500])
+        self.assertEqual(run.call_count, 1)
+
+    def test_missing_frame_hashes_fail_copy_and_seam_checks_without_shifting(self):
+        hashes = finalize._FrameHashes()
+        hashes.seen["src.mp4"] = {10: None, 11: "h11", 12: "h12", 13: "h13"}
+        hashes.seen["out.mp4"] = {10: None, 11: "h11", 12: "h12", 13: "h13"}
+        self.assertFalse(finalize._check_seams(
+            "src.mp4", "out.mp4", 0, 20,
+            {"seams": [12], "copy_ranges": [[10, 14]], "encoded_seam_hashes": {}},
+            hashes=hashes,
+        ))
+        copy_hashes = finalize._FrameHashes()
+        copy_hashes.seen["src.mp4"] = {0: "k0", 30: None, 60: "SAME"}
+        copy_hashes.seen["out.mp4"] = {0: "k0", 30: "SAME", 60: None}
+        src_rows = [{"pts": i, "key": i in (0, 30, 60), "hash": f"h{i}"} for i in range(70)]
+        out_rows = [{"pts": i, "key": i in (0, 30, 60), "hash": f"h{i}"} for i in range(70)]
+        self.assertFalse(finalize._check_copy_hashes(
+            "src.mp4", "out.mp4", 0, {"mode": "copy", "copy_ranges": [[0, 70]]},
+            source_packet_data=(1, src_rows), output_packet_data=(1, out_rows), hashes=copy_hashes,
+        ))
+
     def test_truncated_file_fails(self):
         truncated = self.folder / "truncated.mp4"
         contents = self.output.read_bytes()

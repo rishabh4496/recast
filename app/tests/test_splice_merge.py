@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import cv2
@@ -84,6 +85,26 @@ class SpliceMergeTest(unittest.TestCase):
         verified = verify_output(self.source, output, 0, 90, False, 30, splice=report.to_json())
         self.assertTrue(verified["verified"], verified["errors"])
 
+    def test_merge_without_audio_restores_text_subtitles(self):
+        captions = self.root / "captions.srt"
+        captions.write_text("1\n00:00:00,300 --> 00:00:00,900\nkept cue\n", "utf-8")
+        source = self.root / "source-with-subs.mp4"
+        self.ffmpeg("-i", self.source, "-i", captions, "-map", "0:v:0", "-map", "1:s:0",
+                    "-c:v", "copy", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng", source)
+        kx = key_index(source)
+        plan = build_plan(np.zeros(kx.count, dtype=bool), 0, kx.count, kx, 30, "copy", min_copy_s=0)
+        output = self.root / "subtitle-merge.mp4"
+        settings = encoder_settings(source, output, "libx264")
+        merge(source, plan, {}, output, kx, settings, keep_audio=False, quality=20, work_dir=self.root)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s:0", "-show_entries",
+                                "stream=codec_name", "-of", "default=nw=1:nk=1", str(output)],
+                               check=True, capture_output=True, text=True)
+        self.assertEqual(probe.stdout.strip(), "mov_text")
+        decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-map", "0:s:0",
+                                  "-c:s", "srt", "-f", "srt", "pipe:1"], check=True,
+                                 capture_output=True, text=True).stdout
+        self.assertIn("kept cue", decoded)
+
     def test_open_gop_cra_is_not_assumed_safe(self):
         path = make_open_gop_hevc(self.root / "open-gop.mp4", frames=120, gop=30)
         kx = key_index(path)
@@ -98,6 +119,22 @@ class SpliceMergeTest(unittest.TestCase):
         self.assertEqual(len(every.safe), 30)
         single = key_index(make_single_keyframe(self.root / "single-key.mp4", frames=30))
         self.assertEqual(single.safe.tolist(), [0])
+
+    def test_merge_keeps_descriptive_tags_and_drops_location_and_device_tags(self):
+        source = self.root / "tagged-source.mp4"
+        self.ffmpeg("-i", self.source, "-map", "0:v:0", "-c:v", "copy",
+                    "-metadata", "title=Summer clip", "-metadata", "artist=Sample Artist",
+                    "-metadata", "location=+12.34+56.78/", "-metadata", "make=Camera maker", source)
+        kx = key_index(source)
+        plan = build_plan(np.zeros(kx.count, dtype=bool), 0, kx.count, kx, 30, "copy", min_copy_s=0)
+        output = self.root / "tagged-output.mp4"
+        settings = encoder_settings(source, output, "libx264")
+        merge(source, plan, {}, output, kx, settings, keep_audio=True, quality=20, work_dir=self.root)
+        info = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", str(output)],
+                              check=True, capture_output=True, text=True)
+        tags = {key.casefold(): value for key, value in json.loads(info.stdout)["format"].get("tags", {}).items()}
+        self.assertEqual((tags.get("title"), tags.get("artist")), ("Summer clip", "Sample Artist"))
+        self.assertFalse([key for key in tags if "location" in key or key == "make"])
 
     def test_writer_uses_source_full_range_color_settings(self):
         source = make_full_range_bt601(self.root / "full-range.mp4", frames=30)
@@ -155,6 +192,51 @@ class SpliceMergeTest(unittest.TestCase):
         self.assertEqual(self.count(output), 90)
         self.assertEqual(report.copied_frames, 60)
         self.assertEqual(report.encoded_frames, 30)
+
+    def test_partial_save_keeps_the_original_where_a_later_face_segment_was_not_started(self):
+        kx = key_index(self.source)
+        mask = np.zeros(90, dtype=bool)
+        mask[5:8] = mask[65:68] = True
+        plan = build_plan(mask, 0, 90, kx, 30, "copy", min_copy_s=0)
+        first, later = plan.encode_segments()
+        partial = self.root / "partial.mp4"
+        self.ffmpeg("-i", self.source, "-frames:v", "10", "-an",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", partial)
+        output = self.root / "partial-joined.mp4"
+        settings = encoder_settings(self.source, output, "libx264")
+        merge_partial(self.source, plan, {first.first: (partial, 10)}, output, kx, settings,
+                      keep_audio=False, quality=20, work_dir=self.root)
+        self.assertEqual(self.count(output), 90)
+        with self.assertRaisesRegex(RuntimeError, "60:90"):      # a finished render may not have gaps
+            merge(self.source, plan, {first.first: partial}, self.root / "whole.mp4", kx, settings,
+                  keep_audio=False, quality=20, work_dir=self.root / "whole")
+
+    def test_partial_save_survives_down_to_the_last_fallback(self):
+        kx = key_index(self.source)
+        mask = np.zeros(90, dtype=bool)
+        mask[5:8] = mask[65:68] = True
+        plan = build_plan(mask, 0, 90, kx, 30, "copy", min_copy_s=0)
+        first, later = plan.encode_segments()
+        partial = self.root / "partial.mp4"
+        self.ffmpeg("-i", self.source, "-frames:v", "30", "-an",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", partial)
+        output = self.root / "legacy-joined.mp4"
+        settings = encoder_settings(self.source, output, "libx264")
+        with mock.patch("roop.splice_merge._assemble", side_effect=RuntimeError("no")):
+            report = merge_partial(self.source, plan, {first.first: partial}, output, kx, settings,
+                                   keep_audio=False, quality=20, work_dir=self.root)
+        self.assertEqual(report.mode, "legacy")
+        self.assertEqual(self.count(output), 90)
+
+    def test_framemd5_piece_handles_more_than_100_frames(self):
+        long_video = self.root / "long.mp4"
+        self.ffmpeg("-f", "lavfi", "-i", "testsrc=size=32x32:rate=25:duration=10",
+                    "-c:v", "mpeg4", "-q:v", "4", long_video)
+        from roop.splice_merge import _framemd5_piece
+        frames = list(range(0, 240, 2))
+        digests = _framemd5_piece(long_video, frames)
+        self.assertEqual(len(digests), len(frames))
+        self.assertEqual(_framemd5_piece(long_video, []), [])
 
     def test_compatibility_copy_and_transcode_gates(self):
         self.assertEqual(compatibility(self.source, self.root / "out.mp4", "libx264")[0], "copy")

@@ -46,11 +46,12 @@ export function isJobStale(lastUpdateAt: number, now = Date.now()): boolean {
 }
 
 /** A connected server may still be alive while a running job has stopped reporting progress. */
-export function useJobStale(job: Pick<Job, "id" | "state" | "message" | "done" | "stage"> | null): boolean {
+export function useJobStale(job: Pick<Job, "id" | "state" | "message" | "done" | "stage"> & Partial<Pick<Job, "progress" | "preview_frames" | "stages">> | null): boolean {
   const lastUpdateAt = useRef(Date.now());
   const [now, setNow] = useState(Date.now());
   const [visible, setVisible] = useState(() => !document.hidden);
-  const activity = job ? `${job.id}\0${job.state}\0${job.message}\0${job.done}\0${job.stage ?? ""}` : "";
+  const stageKey = job?.stages?.map((stage) => `${stage.id}:${stage.state}:${stage.progress}:${stage.detail}`).join("|") ?? "";
+  const activity = job ? `${job.id}\0${job.state}\0${job.message}\0${job.done}\0${job.stage ?? ""}\0${job.progress ?? ""}\0${job.preview_frames ?? ""}\0${stageKey}` : "";
 
   useEffect(() => {
     lastUpdateAt.current = Date.now();

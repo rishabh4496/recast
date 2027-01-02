@@ -55,6 +55,22 @@ class HubDeliveryTests(unittest.TestCase):
         self.assertEqual(client.qsize(), hub.LIMIT)
         self.assertIn(terminal, client._queue)
 
+    def test_full_client_queue_keeps_queue_pause_snapshot(self):
+        hub, client = Hub(), asyncio.Queue()
+        hub.clients.add(client)
+        queued = []
+        for index in range(hub.LIMIT):
+            event = {"type": "job", "job": {"id": str(index), "state": "running"}}
+            queued.append(event)
+            client.put_nowait(event)
+
+        paused = {"type": "queue", "queue": {"paused": True, "order": ["queued"]}}
+        hub._send(paused)
+
+        self.assertEqual(client.qsize(), hub.LIMIT)
+        self.assertIn(paused, client._queue)
+        self.assertNotIn(queued[0], client._queue)
+
     def test_phone_path_allows_percent_but_rejects_encoded_traversal_and_nul(self):
         self.assertEqual(remote._safe_path({"path": "/api/results/50%.mp4", "raw_path": b"/api/results/50%25.mp4"}),
                          "/api/results/50%.mp4")

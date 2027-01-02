@@ -40,20 +40,30 @@ export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [moreError, setMoreError] = useState<string | null>(null);
+  // Counts the listings asked for. An answer that is not for the newest one is dropped, so a slow folder cannot overwrite the one on screen.
+  const listSeq = useRef(0);
 
   const [viewing, setViewing] = useState<{ folder: SharedFolder; path: string; entry: SharedFile } | null>(null);
   const [openingAs, setOpeningAs] = useState<"target" | "source" | "convert" | null>(null);
   const [compressing, setCompressing] = useState<{ target: Target; size: number } | null>(null);
+  const viewingKeyRef = useRef<string | null>(null);
+  viewingKeyRef.current = viewing ? `${viewing.folder.id}:${viewing.path}` : null;
+  const foldersSeq = useRef(0);
 
   // Track pushed history steps so navigating via UI cleans them up accurately.
   const backSteps = useRef<(() => void)[]>([]);
 
   const loadFolders = useCallback(async () => {
+    const seq = ++foldersSeq.current;
+    setFolders(null);
     setFoldersError(null);
     try {
       const list = await api.sharedFolders();
+      if (seq !== foldersSeq.current) return;
       setFolders(list);
     } catch (error) {
+      if (seq !== foldersSeq.current) return;
       setFoldersError(error instanceof Error ? error.message : "Could not load shared folders.");
       setFolders([]);
     }
@@ -61,33 +71,51 @@ export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void
 
   useEffect(() => {
     void loadFolders();
+    return () => {
+      foldersSeq.current++;
+    };
   }, [loadFolders, phonesChanged]);
 
   const loadList = useCallback(async (folder: SharedFolder, path: string, offset = 0, append = false) => {
-    if (append) setLoadingMore(true);
-    else {
+    const seq = ++listSeq.current;
+    if (append) {
+      setLoadingMore(true);
+      setMoreError(null);
+    } else {
       setLoading(true);
       setListError(null);
     }
     try {
       const res = await api.sharedList(folder.id, path, offset);
+      if (seq !== listSeq.current) return; // another folder or page was asked for since
       setEntries((prev) => (append ? [...prev, ...res.entries] : res.entries));
       setTotal(res.total);
     } catch (error) {
-      setListError(error instanceof Error ? error.message : "Could not open this folder.");
-      if (!append) {
+      if (seq !== listSeq.current) return;
+      const message = error instanceof Error ? error.message : "Could not open this folder.";
+      if (append) {
+        // The files already on screen stay; only the next page failed.
+        setMoreError(message);
+      } else {
+        setListError(message);
         setEntries([]);
         setTotal(0);
       }
     } finally {
-      setLoading(false);
-      setLoadingMore(false);
+      if (seq === listSeq.current) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     if (!loc) return;
     void loadList(loc.folder, loc.path, 0, false);
+    // Leaving this location, or leaving the tab, drops any answer that is still on its way.
+    return () => {
+      listSeq.current++;
+    };
   }, [loc, loadList]);
 
   useEffect(() => {
@@ -138,20 +166,28 @@ export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void
 
   const handleOpen = async (as: "target" | "source") => {
     if (!viewing) return;
+    const requestedKey = `${viewing.folder.id}:${viewing.path}`;
     setOpeningAs(as);
     try {
       const res = await api.openShared(viewing.folder.id, viewing.path, as);
-      if (as === "target" && res.target) {
+      const stillViewing = viewingKeyRef.current === requestedKey;
+      if (as === "target") {
+        if (!res.target) throw new Error("Could not open that file.");
         acceptTargets([res.target]);
-        selectTarget(res.target.id);
-        toast(`Opened ${res.target.name}`, "success");
-        setViewing(null);
-        onOpenSwap();
-      } else if (as === "source" && res.sources?.length) {
+        if (stillViewing) {
+          selectTarget(res.target.id);
+          toast(`Opened ${res.target.name}`, "success");
+          setViewing(null);
+          onOpenSwap();
+        }
+      } else {
+        if (!res.sources?.length) throw new Error("Could not find a face in that file.");
         acceptSources(res.sources);
-        toast(`Face ready: ${res.sources[0].name}`, "success");
-        setViewing(null);
-        onOpenSwap();
+        if (stillViewing) {
+          toast(`Face ready: ${res.sources[0].name}`, "success");
+          setViewing(null);
+          onOpenSwap();
+        }
       }
     } catch (error) {
       toast(error instanceof Error ? error.message : "Could not open that file", "error");
@@ -162,13 +198,17 @@ export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void
 
   const handleCompress = async () => {
     if (!viewing || viewing.entry.kind !== "video") return;
+    const requestedKey = `${viewing.folder.id}:${viewing.path}`;
+    const size = viewing.entry.size;
     setOpeningAs("convert");
     try {
       const res = await api.openShared(viewing.folder.id, viewing.path, "target");
       if (!res.target) throw new Error("Could not open that video.");
       acceptTargets([res.target]);
-      setCompressing({ target: res.target, size: viewing.entry.size });
-      setViewing(null);
+      if (viewingKeyRef.current === requestedKey) {
+        setCompressing({ target: res.target, size });
+        setViewing(null);
+      }
     } catch (error) {
       toast(error instanceof Error ? error.message : "Could not open that video", "error");
     } finally { setOpeningAs(null); }
@@ -319,13 +359,14 @@ export function FilesTab({ onOpenSwap, onOpenResults }: { onOpenSwap: () => void
 
               {entries.length < total && (
                 <div className="ph-load-more">
+                  {moreError && <p className="ph-small-note ph-text-bad" role="alert">{moreError}</p>}
                   <Button
                     look="soft"
                     disabled={loadingMore}
                     emoji={loadingMore ? "⏳" : "⬇️"}
                     onClick={() => void loadList(loc.folder, loc.path, entries.length, true)}
                   >
-                    {loadingMore ? "Loading…" : `Load more (${total - entries.length} left)`}
+                    {loadingMore ? "Loading…" : moreError ? "Try again" : `Load more (${total - entries.length} left)`}
                   </Button>
                 </div>
               )}

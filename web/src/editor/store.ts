@@ -114,20 +114,21 @@ export const useEditor = create<State & Actions>()((set, get) => {
       const alone = photo !== undefined || (old[0] && map.get(old[0].target_id)?.kind === "image");
       const added = (photo ? [photo] : files).map(newClip), clips = alone ? added : [...old, ...added];
       if (alone && old.length) useStore.getState().toast("Photos are edited one at a time. Undo brings the last edit back ↩️");
+      else if (photo && files.length > 1) useStore.getState().toast("Photos are edited one at a time, so only the photo was added");
       change({ clips });
-      set({ playing: false, cropping: false });
+      set({ playing: false, cropping: false, ...(alone ? { shape: null } : {}) });
       show(clips, clips.length - added.length, added[0].start);
     },
-    addFiles: (files) => busy("adding", async () => {
+    addFiles: (files) => files.length ? busy("adding", async () => {
       const added = await useStore.getState().uploadTargets(files);
       get().add(added.map((target) => target.id));
-    }),
+    }) : Promise.resolve(),
     open(targetId) {
       const target = targetMap().get(targetId);
       if (!target) return;
       const clips = [newClip(target)];
       change({ clips });
-      set({ playing: false, cropping: false, editId: null });
+      set({ playing: false, cropping: false, shape: null, editId: null });
       show(clips, 0, 0);
       useStore.getState().setPage("editor");
     },
@@ -136,10 +137,14 @@ export const useEditor = create<State & Actions>()((set, get) => {
       if (target) get().open(target.id);
     }),
     select(key) {
-      const { clips, time } = get(), at = clips.findIndex((clip) => clip.key === key);
+      const { clips, time, selected } = get(), at = clips.findIndex((clip) => clip.key === key);
       if (at < 0) return;
-      if (locate(clips, time, targetMap())?.index === at) set({ selected: key });
-      else show(clips, at, clips[at].start);
+      const resetShape = key !== selected ? { shape: null } : {};
+      if (locate(clips, time, targetMap())?.index === at) set({ selected: key, ...resetShape });
+      else {
+        set(resetShape);
+        show(clips, at, clips[at].start);
+      }
     },
     seek(time) {
       const { clips } = get(), at = Math.min(Math.max(0, time), totalSeconds(clips, targetMap()));
@@ -191,9 +196,10 @@ export const useEditor = create<State & Actions>()((set, get) => {
       show(next, at, edge === "start" ? value : value - 1);
     },
     split() {
-      const { clips, time } = get(), here = locate(clips, time, targetMap());
+      const { clips, time } = get(), map = targetMap(), here = locate(clips, time, map);
       if (!here) return;
       const { clip, frame, index: at } = here;
+      if (map.get(clip.target_id)?.kind === "image") return;
       if (frame <= clip.start) return useStore.getState().toast("Move the playhead into the part, to where it should be cut ✂️");
       const second = { ...clip, key: newKey(), start: frame };
       const next = [...clips.slice(0, at), { ...clip, end: frame }, second, ...clips.slice(at + 1)];
@@ -225,7 +231,7 @@ export const useEditor = create<State & Actions>()((set, get) => {
     },
     clear() {
       if (get().clips.length) change({ clips: [] });
-      set({ time: 0, editId: null });
+      set({ time: 0, shape: null, editId: null });
     },
     setOut: (patch, tag) => change({ out: { ...get().out, ...patch } }, tag),
     addMusic: (file) => busy("sound", async () => {

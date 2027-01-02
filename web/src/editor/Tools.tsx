@@ -136,7 +136,7 @@ function CropSection() {
 
   const pickShape = (value: Shape) => {
     if (value === "original") {
-      store().changeClip(clip.key, { crop: null });
+      if (clip.crop !== null) store().changeClip(clip.key, { crop: null });
       store().setShape(null);
       store().setCropping(false);
       return;
@@ -237,6 +237,16 @@ function CopySection() {
 function SizeSection() {
   const clips = useEditor((s) => s.clips), out = useEditor((s) => s.out), targets = useTargets();
   const [lock, setLock] = useState(true);
+  const lockedRatio = useRef<number | null>(null);
+  const lastWritten = useRef<{ width: number; height: number } | null>(null);
+  useEffect(() => {
+    if (out.size !== "custom") { lastWritten.current = null; return; }
+    const last = lastWritten.current;
+    if (last && (last.width !== out.width || last.height !== out.height)) {
+      lockedRatio.current = out.height / out.width;
+      lastWritten.current = { width: out.width, height: out.height };
+    }
+  }, [out.size, out.width, out.height]);
   if (!clips.length) return null;
   const size = outputSize({ clips, out }, targets);
   const original = outputSize({ clips, out: { ...out, size: "original" } }, targets);
@@ -251,14 +261,21 @@ function SizeSection() {
   });
 
   const pickSize = (choice: SizeChoice) => {
-    if (choice === "custom" && out.size !== "custom") return store().setOut({ size: choice, width: original.width, height: original.height });
+    if (choice === "custom" && out.size !== "custom") {
+      lockedRatio.current = original.height / original.width;
+      lastWritten.current = { width: original.width, height: original.height };
+      return store().setOut({ size: choice, width: original.width, height: original.height });
+    }
     store().setOut({ size: choice });
   };
   const setSide = (side: "width" | "height", value: number) => {
-    const { width, height } = store().out, ratio = height / width;
+    const { width, height } = store().out;
+    const ratio = lock ? (lockedRatio.current ?? (height / width)) : (height / width);
+    if (lock) lockedRatio.current = ratio;
     const next = side === "width"
       ? { width: value, height: lock ? clampSide(value * ratio) : height }
       : { width: lock ? clampSide(value / ratio) : width, height: value };
+    lastWritten.current = next;
     store().setOut({ size: "custom", ...next });
   };
 
@@ -273,7 +290,7 @@ function SizeSection() {
             <span className="tool-times" aria-hidden>×</span>
             <SideField label="Height" value={out.height} onCommit={(height) => setSide("height", height)} />
           </div>
-          <Toggle label="Keep the shape" emoji="🔗" checked={lock} onChange={setLock} hint="Changing one side changes the other to match" />
+          <Toggle label="Keep the shape" emoji="🔗" checked={lock} onChange={(on) => { if (on) lockedRatio.current = store().out.height / store().out.width; setLock(on); }} hint="Changing one side changes the other to match" />
         </>
       )}
       {area > base && <p className="tool-note">Larger than the original: it will not get sharper.</p>}
@@ -300,7 +317,10 @@ function SideField({ label, value, onCommit }: { label: string; value: number; o
     if (draft === null) return;
     setDraft(null);
     const typed = Number(draft);
-    if (draft.trim() !== "" && Number.isFinite(typed)) onCommit(clampSide(typed));
+    if (draft.trim() !== "" && Number.isFinite(typed)) {
+      const clamped = clampSide(typed);
+      if (clamped !== value) onCommit(clamped);
+    }
   };
   return (
     <div className="tool-side">

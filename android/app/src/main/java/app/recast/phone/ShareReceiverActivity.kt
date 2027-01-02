@@ -25,11 +25,16 @@ class ShareReceiverActivity : AppCompatActivity() {
         const val STATE_APPROVED_FOR_LATER = "share_approved_for_later"
         const val STATE_AWAITING_NOTIFICATION_PERMISSION = "share_awaiting_notification_permission"
         const val STATE_URIS = "share_uris"
+        private const val MAX_COMPLETED_MESSAGES = 32
+        private val saveLock = Any()
+        private val saveIo = Executors.newSingleThreadExecutor()
+        private val activeSaveIds = mutableSetOf<String>()
+        private val activeSaveCallbacks = mutableMapOf<String, (String) -> Unit>()
+        private val completedSaveMessages = LinkedHashMap<String, String>()
     }
 
     private lateinit var store: SecureStore
     private lateinit var statusText: TextView
-    private val io = Executors.newSingleThreadExecutor()
     private var startedUpload = false
     private var approved = false
     private var approvedForLater = false
@@ -115,8 +120,8 @@ class ShareReceiverActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        synchronized(saveLock) { activeSaveCallbacks.remove(requestId) }
         UploadService.removeListener(requestId, uploadListener)
-        io.shutdownNow()
         super.onDestroy()
     }
 
@@ -145,7 +150,7 @@ class ShareReceiverActivity : AppCompatActivity() {
         }
         val positiveLabel = if (connected) R.string.share_send else R.string.share_save_for_later
 
-        val names = uris.map { uri -> Pinning.sanitizeFileName(queryDisplayName(uri), "shared file") }
+        val names = uris.map { uri -> Pinning.sanitizeFileName(queryDisplayName(contentResolver, uri), "shared file") }
         val dialogMessage = buildString {
             append(message)
             if (names.isNotEmpty()) append("\n\n").append(names.joinToString("\n") { "• $it" })
@@ -190,22 +195,45 @@ class ShareReceiverActivity : AppCompatActivity() {
 
     private fun saveForLaterAndOpenConnect(uris: List<Uri>) {
         statusText.setText(R.string.share_saved_for_later)
-        io.execute {
-            val dir = store.pendingShareDir()
+        val finishUi: (String) -> Unit = { msg ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                startActivity(Intent(this, ConnectActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                })
+                finish()
+            }
+        }
+        val shouldStart = synchronized(saveLock) {
+            completedSaveMessages.remove(requestId)?.let { msg ->
+                finishUi(msg)
+                return
+            }
+            activeSaveCallbacks[requestId] = finishUi
+            activeSaveIds.add(requestId)
+        }
+        if (!shouldStart) return
+        val appCtx = applicationContext
+        val saveRequestId = requestId
+        val appResolver = appCtx.contentResolver
+        val appStore = SecureStore(appCtx)
+        saveIo.execute {
+            val dir = appStore.pendingShareDir()
             var copiedCount = 0
-            val existingNames = store.getPendingSharedFiles().map { it.name }.toMutableSet()
-            val requestPrefix = "share_${requestId}_"
+            val existingNames = appStore.getPendingSharedFiles().map { it.name }.toMutableSet()
+            val requestPrefix = "share_${saveRequestId}_"
             val availableSlots = (MAX_SAVED - existingNames.count { !it.startsWith(requestPrefix) }).coerceAtLeast(0)
             uris.take(availableSlots).forEachIndexed { index, uri ->
                 try {
-                    val originalName = queryDisplayName(uri) ?: "shared_${System.currentTimeMillis()}"
+                    val originalName = queryDisplayName(appResolver, uri) ?: "shared_${System.currentTimeMillis()}"
                     val safeName = Pinning.sanitizeFileName(originalName, "shared_${System.currentTimeMillis()}")
                     val savedName = "${requestPrefix}${index}_$safeName"
                     if (savedName in existingNames) {
                         copiedCount++
                         return@forEachIndexed
                     }
-                    contentResolver.openInputStream(uri)?.use { input ->
+                    appResolver.openInputStream(uri)?.use { input ->
                         PendingShareFiles.copyAtomically(dir, savedName) { output ->
                             val buf = ByteArray(RecastHttpClient.BUFFER_SIZE)
                             while (true) {
@@ -224,19 +252,24 @@ class ShareReceiverActivity : AppCompatActivity() {
                     // copy remains hidden and is reaped later by PendingShareFiles.
                 }
             }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                val msg = when {
-                    copiedCount == 0 -> getString(R.string.share_copy_failed)
-                    allSharedFilesCopied(copiedCount, uris.size) -> getString(R.string.share_saved_for_later)
-                    else -> getString(R.string.share_partially_saved_for_later, copiedCount, uris.size)
-                }
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                startActivity(Intent(this, ConnectActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                })
-                finish()
+            val msg = when {
+                copiedCount == 0 -> appCtx.getString(R.string.share_copy_failed)
+                allSharedFilesCopied(copiedCount, uris.size) -> appCtx.getString(R.string.share_saved_for_later)
+                else -> appCtx.getString(R.string.share_partially_saved_for_later, copiedCount, uris.size)
             }
+            val callback = synchronized(saveLock) {
+                activeSaveIds.remove(saveRequestId)
+                val listener = activeSaveCallbacks.remove(saveRequestId)
+                if (listener == null) {
+                    while (completedSaveMessages.size >= MAX_COMPLETED_MESSAGES) {
+                        val oldest = completedSaveMessages.keys.firstOrNull() ?: break
+                        completedSaveMessages.remove(oldest)
+                    }
+                    completedSaveMessages[saveRequestId] = msg
+                }
+                listener
+            }
+            callback?.invoke(msg)
         }
     }
 
@@ -245,9 +278,9 @@ class ShareReceiverActivity : AppCompatActivity() {
         return ShareUriFilter.extractSharedUris(intent, "$packageName.fileprovider")
     }
 
-    private fun queryDisplayName(uri: Uri): String? {
+    private fun queryDisplayName(resolver: android.content.ContentResolver, uri: Uri): String? {
         return try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     if (idx >= 0) cursor.getString(idx) else null

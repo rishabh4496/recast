@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
@@ -40,6 +41,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
@@ -80,6 +82,24 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingPhotoUri: Uri? = null
     private var pendingVideoUri: Uri? = null
+    private var chooserParamsAwaitingCamera: WebChromeClient.FileChooserParams? = null
+    private var toldCameraOff = false   // once is enough; after that, choosing a file goes straight to the files
+    // Its own instance: the camera result can arrive before onCreate has set `store`, after a restart.
+    private val captureStore by lazy { SecureStore(applicationContext) }
+    private var pendingShareRetryDeclined = false   // "Later" was chosen; do not ask again until a new share arrives
+
+    // Asked the first time the page wants a camera option and the app does not have camera access yet.
+    private val chooserCameraPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val params = chooserParamsAwaitingCamera ?: return@registerForActivityResult
+        chooserParamsAwaitingCamera = null
+        if (granted) {
+            openFileChooser(params, allowCamera = true)
+        } else {
+            showCameraOffDialog(params)
+        }
+    }
 
     private var pageDark: Boolean? = null   // what the page says about its theme
     private var mainFrameSslFailed = false
@@ -94,7 +114,12 @@ class MainActivity : AppCompatActivity() {
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val callback = filePathCallback ?: return@registerForActivityResult
+        val callback = filePathCallback
+        if (callback == null) {
+            // The page that asked for the file is gone: the app was restarted while the camera was open.
+            recoverOrphanedCapture(result.resultCode == RESULT_OK)
+            return@registerForActivityResult
+        }
         filePathCallback = null
 
         val uris = ArrayList<Uri>()
@@ -117,6 +142,7 @@ class MainActivity : AppCompatActivity() {
         }
         pendingPhotoUri = null
         pendingVideoUri = null
+        captureStore.clearPendingCapture()
         callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
     }
 
@@ -193,7 +219,9 @@ class MainActivity : AppCompatActivity() {
         }
         if (savedInstanceState != null && part.isEmpty()) {
             ensureSessionCookie(saved) {
-                webView.restoreState(savedInstanceState)
+                if (webView.restoreState(savedInstanceState) == null) {
+                    loadStartPage(part)
+                }
             }
         } else {
             loadStartPage(part)
@@ -204,6 +232,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         launchUpdateCheckStarted = false
+        if (intent.getBooleanExtra(EXTRA_SHARED, false)) pendingShareRetryDeclined = false   // new files: ask again
         val latest = store.loadConnection() ?: run {
             openConnectScreen()
             return
@@ -454,6 +483,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchFileChooser(params: WebChromeClient.FileChooserParams) {
+        val hasCamera = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (pageWantsCameraMedia(params) && !hasCamera && !toldCameraOff) {
+            // Ask first. The answer decides whether the camera options appear, or the user is told why they are missing.
+            chooserParamsAwaitingCamera = params
+            chooserCameraPermission.launch(Manifest.permission.CAMERA)
+            return
+        }
+        openFileChooser(params, allowCamera = hasCamera)
+    }
+
+    private fun pageWantsCameraMedia(params: WebChromeClient.FileChooserParams): Boolean {
+        val accept = params.acceptTypes?.filter { !it.isNullOrBlank() }.orEmpty()
+        return accept.isEmpty() || accept.any {
+            it.startsWith("image/") || it.startsWith("video/") || it == "*/*" ||
+                it.contains("jpg") || it.contains("png") || it.contains("webp") ||
+                it.contains("mp4") || it.contains("webm") || it.contains("mov")
+        }
+    }
+
+    private fun openFileChooser(params: WebChromeClient.FileChooserParams, allowCamera: Boolean) {
         val allowMultiple = params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
         val accept = params.acceptTypes?.filter { !it.isNullOrBlank() }.orEmpty()
         val wantsImage = accept.isEmpty() || accept.any { it.startsWith("image/") || it == "*/*" || it.contains("jpg") || it.contains("png") || it.contains("webp") }
@@ -477,31 +528,35 @@ class MainActivity : AppCompatActivity() {
         val initialIntents = ArrayList<Intent>()
         pendingPhotoUri = null
         pendingVideoUri = null
-
-        if (wantsImage) {
-            createTempMediaUri("photo_", ".jpg")?.let { uri ->
+        var photoPath: String? = null
+        var videoPath: String? = null
+        if (wantsImage && allowCamera) {
+            createTempMedia("photo_", ".jpg")?.let { (file, uri) ->
                 val photoIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
                     putExtra(MediaStore.EXTRA_OUTPUT, uri)
                     addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 if (photoIntent.resolveActivity(packageManager) != null) {
                     pendingPhotoUri = uri
+                    photoPath = file.absolutePath
                     initialIntents.add(photoIntent)
                 }
             }
         }
-        if (wantsVideo) {
-            createTempMediaUri("video_", ".mp4")?.let { uri ->
+        if (wantsVideo && allowCamera) {
+            createTempMedia("video_", ".mp4")?.let { (file, uri) ->
                 val videoIntent = Intent(MediaStore.ACTION_VIDEO_CAPTURE).apply {
                     putExtra(MediaStore.EXTRA_OUTPUT, uri)
                     addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 if (videoIntent.resolveActivity(packageManager) != null) {
                     pendingVideoUri = uri
+                    videoPath = file.absolutePath
                     initialIntents.add(videoIntent)
                 }
             }
         }
+        captureStore.savePendingCapture(photoPath, videoPath)
 
         val chooser = Intent.createChooser(contentIntent, getString(R.string.chooser_title)).apply {
             if (initialIntents.isNotEmpty()) {
@@ -514,15 +569,94 @@ class MainActivity : AppCompatActivity() {
         } catch (_: ActivityNotFoundException) {
             filePathCallback?.onReceiveValue(null)
             filePathCallback = null
+        } catch (_: SecurityException) {
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
         }
     }
 
-    private fun createTempMediaUri(prefix: String, extension: String): Uri? = try {
+    /**
+     * The page asked for photos or videos but camera access was refused. Say why the camera
+     * option is missing and how to turn it on, and still let the user pick existing files.
+     */
+    private fun showCameraOffDialog(params: WebChromeClient.FileChooserParams) {
+        if (isFinishing || isDestroyed) {
+            cancelFileChooser()
+            return
+        }
+        toldCameraOff = true
+        AlertDialog.Builder(this)
+            .setTitle(R.string.camera_off_title)
+            .setMessage(R.string.camera_off_message)
+            .setPositiveButton(R.string.camera_off_settings) { _, _ ->
+                cancelFileChooser()
+                openAppSettings()
+            }
+            .setNegativeButton(R.string.camera_off_files_only) { _, _ ->
+                openFileChooser(params, allowCamera = false)
+            }
+            .setOnCancelListener { cancelFileChooser() }
+            .show()
+    }
+
+    private fun cancelFileChooser() {
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
+        pendingPhotoUri = null
+        pendingVideoUri = null
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
+        )
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.external_open_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun createTempMedia(prefix: String, extension: String): Pair<File, Uri>? = try {
         val dir = File(cacheDir, "camera").apply { mkdirs() }
         val file = File.createTempFile(prefix, extension, dir)
-        FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        file to FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
     } catch (_: Exception) {
         null
+    }
+
+    /**
+     * The WebView that asked for the file is gone, so the capture cannot be handed to it. The
+     * photo or video is kept in the pending-share folder instead, and "Files waiting to send" offers it.
+     * Picks from the gallery in the same situation are not recovered here.
+     */
+    private fun recoverOrphanedCapture(resultOk: Boolean) {
+        val paths = captureStore.loadPendingCapturePaths()
+        captureStore.clearPendingCapture()
+        if (!resultOk) return
+        val captures = CaptureRecovery.capturesWithContent(paths) { File(it).length() }
+        if (captures.isEmpty()) return
+        io.execute {
+            val dir = captureStore.pendingShareDir()
+            val saved = captures.count { path ->
+                val file = File(path)
+                try {
+                    PendingShareFiles.copyAtomically(dir, "capture_${System.currentTimeMillis()}_${file.name}") { output ->
+                        file.inputStream().use { it.copyTo(output, RecastHttpClient.BUFFER_SIZE) }
+                    }
+                    file.delete()
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            if (saved > 0) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) maybeOfferPendingShareRetry()
+                }
+            }
+        }
     }
 
     private fun fileHasContent(uri: Uri): Boolean = try {
@@ -572,6 +706,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun maybeAskNotificationPermission() {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !Notifications.hasNotificationPermission(this)) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -664,7 +799,13 @@ class MainActivity : AppCompatActivity() {
                             status.visibility = View.VISIBLE
                             return@runOnUiThread
                         }
-                        store.saveGitHubToken(token)
+                        try {
+                            store.saveGitHubToken(token)
+                        } catch (error: Exception) {
+                            status.text = error.message ?: getString(R.string.update_check_failed)
+                            status.visibility = View.VISIBLE
+                            return@runOnUiThread
+                        }
                         store.dismissUpdateSetup()
                         dialog.dismiss()
                         if (update != null) {
@@ -751,7 +892,11 @@ class MainActivity : AppCompatActivity() {
         updateIo.execute {
             val result = runCatching {
                 val updater = GitHubUpdater(this)
+                var lastNotifyMs = 0L
                 val file = updater.download(update, token) { copied, total ->
+                    val now = System.currentTimeMillis()
+                    if (copied < total && now - lastNotifyMs < 200L) return@download
+                    lastNotifyMs = now
                     runOnUiThread {
                         if (dialog.isShowing) {
                             progress.progress = ((copied * 1000L) / total.coerceAtLeast(1L)).toInt().coerceIn(0, 1000)
@@ -968,9 +1113,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun maybeOfferPendingShareRetry() {
-        if (pendingSharesDialog?.isShowing == true || isFinishing || isDestroyed || UploadService.isPendingFilesUploadActive()) return
-        val count = store.getPendingSharedFiles().size
-        if (count == 0) return
+        if (isFinishing || isDestroyed) return
+        val dialogShowing = pendingSharesDialog?.isShowing == true
+        val count = if (dialogShowing) 0 else store.getPendingSharedFiles().size
+        if (!PendingShareRetryPolicy.shouldOffer(
+                count,
+                UploadService.isPendingFilesUploadActive(),
+                dialogShowing,
+                pendingShareRetryDeclined
+            )
+        ) return
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.pending_share_retry_title)
             .setMessage(resources.getQuantityString(R.plurals.pending_share_retry_message, count, count))
@@ -981,7 +1133,8 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, R.string.pending_share_retry_failed, Toast.LENGTH_LONG).show()
                 }
             }
-            .setNegativeButton(R.string.pending_share_retry_later, null)
+            .setNegativeButton(R.string.pending_share_retry_later) { _, _ -> pendingShareRetryDeclined = true }
+            .setOnCancelListener { pendingShareRetryDeclined = true }
             .create()
         pendingSharesDialog = dialog
         dialog.setOnDismissListener {

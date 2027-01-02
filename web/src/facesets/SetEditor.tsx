@@ -7,6 +7,7 @@ import { Button } from "../ui/ui";
 import { CheckSummary, GradeBadge, PictureDetails } from "./Check";
 import { FramePicker } from "./FramePicker";
 import { addedNote, isPicture, markUsed, pictureCount, usedPictures, useFileDrop } from "./helpers";
+import { isConfirmingClick } from "./confirm";
 import { allTags } from "./library";
 
 const MOVE = "application/x-recast-face-picture"; // a picture dragged inside the set
@@ -88,11 +89,23 @@ function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
       });
   };
   useEffect(() => {
-    if (asked) runCheck(); // a picture was added or removed
-  }, [membership]);
+    if (!asked) return;
+    if (count === 0) {
+      running.current?.abort();
+      running.current = null;
+      setChecking(false);
+      setCheck(null);
+      setCheckError(null);
+      setPlan(null);
+      setPicked(null);
+      return;
+    }
+    runCheck(); // a picture was added or removed
+  }, [membership, count]);
   useEffect(() => () => running.current?.abort(), []); // the set was closed: its check is dropped
 
   const askCheck = () => {
+    if (count === 0) return;
     setAsked(true);
     runCheck();
   };
@@ -107,7 +120,7 @@ function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
     if (text !== set.name) void run(() => api.changeFaceset(set.id, { name: text }));
   };
   const reorder = (from: number, to: number) => {
-    if (from === to) return;
+    if (from < 0 || to < 0 || from === to || from >= ids.length || to >= ids.length) return;
     const order = [...ids];
     order.splice(to, 0, ...order.splice(from, 1));
     void run(() => api.changeFaceset(set.id, { pictures: order }));
@@ -120,9 +133,10 @@ function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
     if (answer) onNotice(addedNote(answer));
   };
   const drop = useFileDrop((files) => void addPictures(files));
-  const removePicture = (id: string) => {
+  const removePicture = async (id: string) => {
     setAsking(null);
-    void run(() => api.deleteFacesetPicture(set.id, id));
+    const done = await run(() => api.deleteFacesetPicture(set.id, id));
+    if (done !== null) onNotice("Deleted a picture for good.");
   };
   const deleteSet = async () => {
     const done = await run(() => api.deleteFaceset(set.id));
@@ -180,20 +194,31 @@ function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
   const pickedInfo = picked ? infoOf.get(picked) : undefined;
   const pickedId = picked !== null && ids.includes(picked) ? picked : null;
 
+  const [nameDraft, setNameDraft] = useState(set.name);
+  const nameFocused = useRef(false);
+  useEffect(() => {
+    if (!nameFocused.current) setNameDraft(set.name);
+  }, [set.name]);
+
   return (
     <section className="fs-editor" aria-label="Open face set" data-over={drop.over} {...drop.zone}>
-      <input className="fs-name" aria-label="Set name" defaultValue={set.name} maxLength={60}
+      <input className="fs-name" aria-label="Set name" value={nameDraft} maxLength={60}
+        onFocus={() => { nameFocused.current = true; }}
+        onChange={(event) => setNameDraft(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter") event.currentTarget.blur();
           if (event.key === "Escape") {
-            event.currentTarget.value = set.name;
+            setNameDraft(set.name);
             event.currentTarget.blur();
           }
         }}
         onBlur={(event) => {
+          nameFocused.current = false;
           const text = event.currentTarget.value.trim();
-          if (text) rename(text);
-          else event.currentTarget.value = set.name;
+          if (text) {
+            setNameDraft(text);
+            rename(text);
+          } else setNameDraft(set.name);
         }} />
 
       <div className="fs-status">
@@ -258,11 +283,11 @@ function Editor({ set, notice, onNotice, onDeleted, onOpen }: {
         </a>
         {asking === "set" ? (
           <>
-            <Button className="fs-danger" emoji="🗑️" disabled={busy} onClick={() => void deleteSet()}>Delete for good</Button>
-            <Button look="soft" emoji="↩️" onClick={() => setAsking(null)}>Keep</Button>
+            <Button className="fs-danger" emoji="🗑️" disabled={busy} onClick={(event) => { if (isConfirmingClick(event.detail)) void deleteSet(); }}>Delete for good</Button>
+            <Button look="soft" emoji="↩️" disabled={busy} onClick={() => setAsking(null)}>Keep</Button>
           </>
         ) : (
-          <Button look="ghost" emoji="🗑️" onClick={() => setAsking("set")}>Delete set</Button>
+          <Button look="ghost" emoji="🗑️" disabled={busy} onClick={() => setAsking("set")}>Delete set</Button>
         )}
       </div>
 
@@ -398,13 +423,13 @@ function Tile({ id, url, index, count, busy, asking, info, planned, planning, pi
           <Button look="ghost" className="fs-tile-btn" emoji="🔍" aria-pressed={picked} aria-label={`${picked ? "Hide" : "Show"} the numbers of picture ${index + 1}`}
             onClick={onPick}>{picked ? "Hide" : "Details"}</Button>
           {planning && info.grade === "poor" && (planned
-            ? <Button look="soft" className="fs-tile-btn" emoji="↩️" onClick={onLeaveOut}>Keep it</Button>
-            : <Button look="soft" className="fs-tile-btn" emoji="🧹" onClick={onPutBack}>Remove it</Button>)}
+            ? <Button look="soft" className="fs-tile-btn" emoji="↩️" disabled={busy} onClick={onLeaveOut}>Keep it</Button>
+            : <Button look="soft" className="fs-tile-btn" emoji="🧹" disabled={busy} onClick={onPutBack}>Remove it</Button>)}
         </div>
       )}
       {asking ? (
         <div className="fs-tile-tools">
-          <Button className="fs-danger fs-tile-btn" emoji="🗑️" disabled={busy} onClick={onRemove}>Delete for good</Button>
+          <Button className="fs-danger fs-tile-btn" emoji="🗑️" disabled={busy} onClick={(event) => { if (isConfirmingClick(event.detail)) onRemove(); }}>Delete for good</Button>
           <Button look="soft" className="fs-tile-btn" onClick={onKeep}>Keep</Button>
         </div>
       ) : (
@@ -461,12 +486,19 @@ function TagsEditor({ tags, all, disabled, onSave }: { tags: string[]; all: stri
 function NoteEditor({ note, disabled, onSave }: { note: string; disabled: boolean; onSave(note: string): void }) {
   const id = useId();
   const [text, setText] = useState(note);
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!focused.current) setText(note);
+  }, [note]);
   return (
     <section className="fs-meta-block" aria-label="Note">
       <label htmlFor={id} className="fs-meta-title">Note</label>
       <textarea id={id} className="fs-input fs-note-box" rows={2} maxLength={500} value={text} disabled={disabled}
-        placeholder="Anything to remember about this set" onChange={(event) => setText(event.target.value)}
+        placeholder="Anything to remember about this set"
+        onFocus={() => { focused.current = true; }}
+        onChange={(event) => setText(event.target.value)}
         onBlur={() => {
+          focused.current = false;
           const next = text.trim();
           setText(next);
           if (next !== note) onSave(next);

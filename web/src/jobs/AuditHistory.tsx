@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
-import { api } from "../api/client";
+import { api, swapAuditFileUrl } from "../api/client";
 import type { JobState, SwapAudit } from "../api/types";
 import { onPhone } from "../phone/onPhone";
 import { formatBytes } from "../settings/format";
 import { useStore } from "../store";
 import { Button } from "../ui/ui";
+import { AuditView, Health } from "./AuditView";
 import "./jobs.css";
 
-export const OUTCOME_LABELS: Record<SwapAudit["outcome"], string> = { done: "Done", cancelled: "Stopped", error: "Failed" };
+export const OUTCOME_LABELS: Record<SwapAudit["outcome"], string> = { running: "Running", done: "Done", cancelled: "Stopped", error: "Failed" };
 const KIND_LABELS: Record<SwapAudit["kind"], string> = { swap: "Full swap", draft: "Quick draft", redo: "Fix (bad places only)" };
 const STAGE_LABELS: Record<string, string> = { scan: "Scan", prepass: "Prepass", swap: "Swap", finalize: "Finalize" };
 const TIME_LABELS: Record<string, string> = {
@@ -166,17 +167,15 @@ async function saveJson(record: SwapAudit): Promise<string | null> {
       useStore.getState().toast(`Audit saved to ${path}`, "success");
       return path;
     }
-    const file = new Blob([JSON.stringify(record, null, 2)], { type: "application/json;charset=utf-8" });
-    const url = URL.createObjectURL(file);
+    // A link to the server's file, as for face sets: the phone app only saves downloads that come from a real address.
     const link = document.createElement("a");
-    link.href = url;
+    link.href = swapAuditFileUrl(record.id);
     link.download = `recast-swap-audit-${record.id}.json`;
     link.style.position = "fixed";
     link.style.left = "-10000px";
     document.body.append(link);
     link.click();
     link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
     useStore.getState().toast("Audit JSON download started. Check your Downloads folder.", "success");
   } catch (error) {
     useStore.getState().toast(`Could not download this audit: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -202,6 +201,16 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
   const results = record.results ?? [];
   const names = targetNames(record);
   const [savedTo, setSavedTo] = useState("");
+  const [saving, setSaving] = useState(false);
+  const detailed = Boolean(record.analysis);
+  const [full, setFull] = useState<SwapAudit | null>(null);
+  useEffect(() => {
+    if (!open || !detailed) return;
+    let stopped = false;
+    // A conversion that ends later rewrites the record, so it is read again then.
+    api.swapAudit(record.id).then((value) => { if (!stopped) setFull(value); }).catch(() => { /* the row's own numbers stay */ });
+    return () => { stopped = true; };
+  }, [open, detailed, record.id, record.conversion?.length]);
 
   return (
     <li className="job-audit-row" data-outcome={record.outcome}>
@@ -209,6 +218,8 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
         <summary>
           <span className={`job-audit-outcome is-${record.outcome}`}>{OUTCOME_LABELS[record.outcome] ?? record.outcome}</span>
           <span className="job-audit-name">{names}</span>
+          {(record.analysis?.findings[0]?.level === "bad" || record.analysis?.findings[0]?.level === "warn")
+            && <Health findings={record.analysis.findings} />}
           <span className="job-audit-date">{formatTimestamp(record.finished)}</span>
         </summary>
         <div className={`job-audit-details${compact ? " is-compact" : ""}`}>
@@ -224,7 +235,9 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
             <div><dt>Mask model</dt><dd>{modelName(record.models.mask)}</dd></div>
           </dl>
 
-          {stages.length > 0 && (
+          {detailed && open && <AuditView record={full ?? record} />}
+
+          {!detailed && stages.length > 0 && (
             <div className="job-audit-block">
               <h4>Pipeline stages</h4>
               <ul className="job-audit-rows" aria-label="Pipeline stage wall times">
@@ -242,7 +255,7 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
             </div>
           )}
 
-          {measured.rows.length > 0 && (
+          {!detailed && measured.rows.length > 0 && (
             <div className="job-audit-block">
               <h4>Measured processor time · {formatMilliseconds(measured.totalMs)} total</h4>
               <ul className="job-audit-rows" aria-label="Measured model processor times">
@@ -282,8 +295,13 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
                 : `${formatBytes(item.input_bytes)} → ${formatBytes(item.output_bytes)}${item.encoder ? ` · ${item.encoder}` : ""}`}
             </p>
           ))}
-          <Button look="soft" className="job-audit-download"
-            onClick={() => void saveJson(record).then((path) => { if (path) setSavedTo(path); })}>Download audit JSON</Button>
+          <Button look="soft" className="job-audit-download" disabled={saving}
+            onClick={() => {
+              // One save at a time: a second click while the server writes would start a second export.
+              setSaving(true);
+              setSavedTo("");
+              void saveJson(record).then((path) => { if (path) setSavedTo(path); }).finally(() => setSaving(false));
+            }}>{saving ? "Saving…" : "Download audit JSON"}</Button>
           {savedTo && <p className="job-audit-results job-audit-saved" role="status">Saved to {savedTo}</p>}
         </div>
       </details>
@@ -294,6 +312,7 @@ export function AuditRecord({ record, open, compact = false, onToggle }: {
 export function AuditHistory({ compact = false, limit = 25 }: { compact?: boolean; limit?: number }) {
   const titleId = useId();
   const jobs = useStore((s) => s.jobs);
+  const connected = useStore((s) => s.connected);
   const running = jobs.some((job) => job.state === "running");
   const [records, setRecords] = useState<SwapAudit[]>([]);
   const [loading, setLoading] = useState(true);
@@ -322,21 +341,26 @@ export function AuditHistory({ compact = false, limit = 25 }: { compact?: boolea
     setFinishedIds(session.finished);
   }, [jobs]);
 
-  const refresh = useCallback(() => api.swapAudits(limit).then((value) => {
-      if (!mounted.current) return;
+  // Only the newest request may write. An older answer that arrives late must not replace newer records.
+  const requestSeq = useRef(0);
+  const refresh = useCallback(() => {
+    const seq = ++requestSeq.current;
+    return api.swapAudits(limit).then((value) => {
+      if (!mounted.current || seq !== requestSeq.current) return;
       setRecords(value);
       setProblem("");
       setLoading(false);
     }).catch((error: unknown) => {
-      if (!mounted.current) return;
+      if (!mounted.current || seq !== requestSeq.current) return;
       setProblem(error instanceof Error ? error.message : String(error));
       setLoading(false);
-    }), [limit]);
+    });
+  }, [limit]);
 
-  // Refresh on arrival and when returning to the foreground.
+  // Refresh on arrival, when returning to the foreground, and after reconnecting.
   useEffect(() => {
     if (visible) void refresh();
-  }, [refresh, visible]);
+  }, [connected, refresh, visible]);
 
   // The idle backstop stays off during renders and while hidden.
   useEffect(() => {

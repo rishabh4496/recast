@@ -25,17 +25,17 @@ export function Studio({ stage }: { stage: RefObject<HTMLElement | null> }) {
     } as CSSProperties}>
       {showLeft && <aside className="zone-left" aria-label="Faces and media"><Library /></aside>}
       <Splitter className="split-left" label="Cast panel" upright value={left * scale} min={LIMITS.left[0] * scale}
-        max={Math.min(LIMITS.left[1], room - (rightOpen ? right : 0)) * scale} onChange={(value) => setLayout({ left: value / scale })}
+        max={Math.max(LIMITS.left[0], Math.min(LIMITS.left[1], room - (rightOpen ? right : 0))) * scale} onChange={(value) => setLayout({ left: value / scale })}
         onReset={() => setLayout({ left: LAYOUT.left })} open={leftOpen} onOpen={(open) => setLayout({ leftOpen: open })} arrows={["‹", "›"]} />
       <main className="zone-stage" ref={stage}><Stage /></main>
       <Splitter className="split-right" label="Settings panel" upright flip value={right * scale} min={LIMITS.right[0] * scale}
-        max={Math.min(LIMITS.right[1], room - (leftOpen ? left : 0)) * scale} onChange={(value) => setLayout({ right: value / scale })}
+        max={Math.max(LIMITS.right[0], Math.min(LIMITS.right[1], room - (leftOpen ? left : 0))) * scale} onChange={(value) => setLayout({ right: value / scale })}
         onReset={() => setLayout({ right: LAYOUT.right })} open={rightOpen} onOpen={(open) => setLayout({ rightOpen: open })} arrows={["›", "‹"]} />
       {showRight && (
         <aside className="zone-right" aria-label="Models and settings">
           <Controls />
           <Splitter className="split-jobs" label="Swap panel" upright={false} flip value={jobs || jobsBox.current?.offsetHeight || LIMITS.jobs[0]}
-            min={LIMITS.jobs[0]} max={Math.min(LIMITS.jobs[1], (height / scale) * 0.55)} onChange={(value) => setLayout({ jobs: value })}
+            min={LIMITS.jobs[0]} max={Math.max(LIMITS.jobs[0], Math.min(LIMITS.jobs[1], (height / scale) * 0.55))} onChange={(value) => setLayout({ jobs: value })}
             onReset={() => setLayout({ jobs: LAYOUT.jobs })} />
           <div className="jobs-box" ref={jobsBox} style={jobs ? { height: jobs } : undefined}><Jobs /></div>
         </aside>

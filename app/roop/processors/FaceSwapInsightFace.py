@@ -41,7 +41,7 @@ class FaceSwapInsightFace():
 
     def Initialize(self, plugin_options:dict):
         name = plugin_options.get("model", "inswapper")
-        if self.plugin_options is not None and (self.plugin_options["devicename"] != plugin_options["devicename"] or self.name != name):
+        if self.plugin_options is not None and (self.plugin_options["devicename"] != plugin_options["devicename"] or getattr(self, "name", None) != name):
             self.Release()
 
         self.plugin_options = plugin_options
@@ -118,7 +118,9 @@ class FaceSwapInsightFace():
         latent = source_face.normed_embedding.reshape((1, -1))
         if self.name == 'inswapper':
             latent = latent @ self.emap
-            latent /= np.linalg.norm(latent)
+            norm = float(np.linalg.norm(latent))
+            if norm > 1e-8:
+                latent /= norm
         return latent.astype(np.float32)
 
 

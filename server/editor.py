@@ -14,7 +14,7 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import lru_cache
@@ -152,25 +152,41 @@ def photo(edit, target, path):
 
 
 def write_picture(path, frame, quality=96):
-    how = {".jpg": [cv2.IMWRITE_JPEG_QUALITY, quality], ".webp": [cv2.IMWRITE_WEBP_QUALITY, quality]}.get(path.suffix, [])
-    ok, data = cv2.imencode(path.suffix, frame, how)
+    suffix = path.suffix.lower()
+    how = {".jpg": [cv2.IMWRITE_JPEG_QUALITY, quality], ".webp": [cv2.IMWRITE_WEBP_QUALITY, quality]}.get(suffix, [])
+    ok, data = cv2.imencode(suffix, frame, how)
     if not ok:
         raise MediaError("The picture could not be saved")
     path.write_bytes(data.tobytes())
 
 
 # ── files ────────────────────────────────────────────────────────────────────
+def _probe_key(path):
+    try:
+        st = os.stat(path)
+        return (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (path, None, None)
+
+
 @lru_cache(maxsize=512)
-def probe(path):
+def _probe_cached(path, mtime_ns, size):
     """What ffmpeg knows about a file: {audio, matrix, delay, duration}. `delay` is how much
     later than the file the picture starts, in seconds."""
-    answer = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_entries",
-                             "format=start_time,duration:stream=codec_type,start_time,color_space:stream_disposition=attached_pic",
-                             *INPUT_OPTIONS, path],
-                            capture_output=True, **NO_WINDOW)
+    del mtime_ns, size
     try:
-        info = json.loads(answer.stdout or b"{}")
-    except ValueError:
+        answer = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_entries",
+                                 "format=start_time,duration:stream=codec_type,start_time,color_space,channels,channel_layout:stream_disposition=attached_pic",
+                                 *INPUT_OPTIONS, path],
+                                capture_output=True, timeout=20, **NO_WINDOW)
+        stdout = answer.stdout or b"{}"
+    except (OSError, subprocess.SubprocessError):
+        stdout = b"{}"
+    try:
+        info = json.loads(stdout)
+    except (TypeError, ValueError):
+        info = {}
+    if not isinstance(info, dict):
         info = {}
 
     def number(value):
@@ -179,12 +195,36 @@ def probe(path):
         except (TypeError, ValueError):
             return 0.0
         return value if math.isfinite(value) else 0.0
-    streams, file = info.get("streams", []), info.get("format", {})
-    video = next((s for s in streams if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")), {})
-    return {"audio": any(s.get("codec_type") == "audio" for s in streams), "matrix": video.get("color_space"),
+    streams = info.get("streams") or []
+    file = info.get("format") or {}
+    video = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"
+                  and not (s.get("disposition") or {}).get("attached_pic")), {})
+    audio_tracks = sum(isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams)
+    try:
+        first_picture = subprocess.run(
+            ["ffprobe", "-v", "error", "-read_intervals", "%+#1", "-select_streams", "V:0",
+             "-show_packets", "-show_entries", "packet=pts_time", "-of", "default=nw=1:nk=1",
+             *INPUT_OPTIONS, path],
+            capture_output=True, timeout=15, **NO_WINDOW,
+        ).stdout.decode(errors="replace").split()[0]
+        picture_start = float(first_picture)
+        if not math.isfinite(picture_start):
+            picture_start = None
+    except (IndexError, OSError, ValueError, subprocess.SubprocessError):
+        picture_start = None
+    return {"audio": bool(audio_tracks), "audio_tracks": audio_tracks, "matrix": video.get("color_space"),
             "start": number(file.get("start_time")),
-            "delay": max(0.0, number(video.get("start_time")) - number(file.get("start_time"))),
+            "delay": max(0.0, (picture_start if picture_start is not None else number(video.get("start_time")))
+                         - number(file.get("start_time"))),
             "duration": number(file.get("duration"))}
+
+
+def probe(path):
+    return _probe_cached(*_probe_key(path))
+
+
+probe.cache_clear = _probe_cached.cache_clear
+probe.cache_info = _probe_cached.cache_info
 
 
 def real_times(target):
@@ -211,7 +251,7 @@ def part_span(part, target, times):
         t_end = times[e]
         video_end = (times[e - 1] + times[e]) / 2
     else:
-        step = times[-1] - times[-2]
+        step = times[-1] - times[-2] if len(times) >= 2 else frame_step
         t_end = times[-1] + (step if 0 < step < 1 else frame_step)
         video_end = None
     duration = max(t_end - t_start, frame_step)
@@ -228,7 +268,7 @@ def part_span(part, target, times):
 def frame_rate(target):
     """As a fraction, so that 29.97 stays 30000/1001 and nothing drifts over a long video."""
     times = real_times(target)
-    if times is not None:       # the average would leave out frames wherever a phone was faster
+    if times is not None and len(times) >= 2:  # the average would leave out frames wherever a phone was faster
         pace = 1 / max(float(np.percentile(np.diff(times), 25)), 1 / 120)
         if pace > target.fps * 1.01:
             return Fraction(min((24, 25, 30, 48, 50, 60, 90, 120), key=lambda rate: abs(math.log(rate / pace))) if pace > 22 else max(1, round(pace)))
@@ -322,7 +362,10 @@ class Editor:
             if job.state == "queued":
                 job.state, job.message = "cancelled", "Stopped"
             elif self.process:
-                self.process.kill()
+                try:
+                    self.process.kill()
+                except OSError:
+                    pass
         self._tell(job)
 
     def uses(self, target):
@@ -386,8 +429,10 @@ class Editor:
                                (part_span(part, target, times)[0] / float(part.speed) * float(rate))))
                   for part, target, times in zip(edit.parts, targets, all_times)]
         total, done = sum(counts), 0
-        sound = edit.format != "gif" and (edit.music is not None or (
-            edit.keep_sound and any(part.volume and probe(str(t.path))["audio"] for part, t in zip(edit.parts, targets))))
+        source_tracks = max((probe(str(target.path)).get("audio_tracks", int(probe(str(target.path))["audio"]))
+                             for part, target in zip(edit.parts, targets) if edit.keep_sound and part.volume), default=0)
+        sound_track_count = max(source_tracks, 1 if edit.music else 0)
+        sound = edit.format != "gif" and sound_track_count > 0
         ending = "webm" if edit.format == "webm" else "mp4"
         for index, (part, target, count, times) in enumerate(zip(edit.parts, targets, counts, all_times)):
             job.message = "Making the video" if len(counts) == 1 else f"Making part {index + 1} of {len(counts)}"
@@ -407,15 +452,25 @@ class Editor:
         if edit.format == "gif":
             output = ["-filter_complex", "[0:v]split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a", "-loop", "0"]
         elif sound:
-            self._sound(job, targets, counts, rate, folder / "sound.raw")
-            inputs += ["-f", "s16le", "-ar", str(RATE), "-ac", "2", "-protocol_whitelist", "file,pipe",
-                       "-i", str(folder / "sound.raw")]
-            mix = "[1:a]anull[out]"
+            sound_paths = [folder / f"sound-{track}.raw" for track in range(sound_track_count)]
+            self._sound(job, targets, counts, rate, sound_paths)
+            for path in sound_paths:
+                inputs += ["-f", "s16le", "-ar", str(RATE), "-ac", "2", "-protocol_whitelist", "file,pipe",
+                           "-i", str(path)]
+            audio_maps = ["-map", "0:v:0"]
             if edit.music:
-                inputs += [*(["-stream_loop", "-1"] if edit.music.loop else []), *INPUT_OPTIONS, "-i", str(job.music)]
-                mix = (f"[2:a:0]aresample={RATE},aformat=channel_layouts=stereo,volume={edit.music.volume}[m];"
-                       "[1:a][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.98:level=false:latency=true[out]")
-            output = ["-filter_complex", mix, "-map", "0:v:0", "-map", "[out]", "-c:v", "copy",
+                inputs += [*( ["-stream_loop", "-1"] if edit.music.loop else []), *INPUT_OPTIONS, "-i", str(job.music)]
+                music_input = 1 + len(sound_paths)
+                mix = (f"[1:a:0]aresample={RATE},aformat=channel_layouts=stereo[base];"
+                       f"[{music_input}:a:0]aresample={RATE},aformat=channel_layouts=stereo,volume={edit.music.volume}[m];"
+                       "[base][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.98:level=false:latency=true[out]")
+                audio_maps += ["-filter_complex", mix, "-map", "[out]"]
+                audio_maps += [arg for track in range(1, len(sound_paths))
+                               for arg in ("-map", f"{track + 1}:a:0")]
+            else:
+                audio_maps += [arg for track in range(len(sound_paths))
+                               for arg in ("-map", f"{track + 1}:a:0")]
+            output = [*audio_maps, "-c:v", "copy",
                       *(["-c:a", "libopus", "-b:a", "160k"] if edit.format == "webm" else ["-c:a", "aac", "-b:a", "192k"]),
                       "-t", f"{float(total / rate):.6f}"]
         self._ffmpeg(job, [*inputs, *output, *(["-movflags", "+faststart"] if edit.format == "mp4" else []), str(result)])
@@ -424,13 +479,14 @@ class Editor:
     def _video(self, job, part, target, path, chain, rate, count, progress):
         edit, frames = job.edit, None
         fps, delay = Fraction(target.fps).limit_denominator(1001), probe(str(target.path))["delay"]
-        if target.path.suffix == ".webp":  # ffmpeg cannot read animated ones
+        suffix = target.path.suffix.lower()
+        if suffix == ".webp":  # ffmpeg cannot read animated ones
             from roop import capturer
             with capturer._capture_lock:
                 capturer._load_animated_webp(str(target.path))
                 frames = (capturer._awebp_frames or [])[part.start:part.end]
             source = ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{target.width}x{target.height}", "-r", str(fps), "-i", "-"]
-        elif target.path.suffix == ".gif":  # its frames can last differently long, but count as equally long everywhere in Recast
+        elif suffix == ".gif":  # its frames can last differently long, but count as equally long everywhere in Recast
             source = [*INPUT_OPTIONS, "-i", str(target.path)]
             chain = f"trim=start_frame={part.start}:end_frame={part.end},settb=1/90000,setpts=N/({fps})/TB,{chain}"
         else:
@@ -454,42 +510,47 @@ class Editor:
                            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
                            "-frames:v", count, "-r", str(rate), str(path)], progress, frames)
 
-    def _sound(self, job, targets, counts, rate, path):
-        """The sound of all parts as raw samples, every part exactly as long as its picture."""
+    def _sound(self, job, targets, counts, rate, paths):
+        """Write one stereo stream per source track ordinal; a missing track is silence."""
         edit, frames, written = job.edit, 0, 0
-        with open(path, "wb") as out:
+        with ExitStack() as outputs:
+            files = [outputs.enter_context(open(path, "wb")) for path in paths]
             for part, target, count in zip(edit.parts, targets, counts):
                 frames += count
                 wanted = round(frames / rate * RATE) - written
                 written += wanted
-                info, left = probe(str(target.path)), wanted * 4  # two channels of two bytes
-                if edit.keep_sound and part.volume and info["audio"]:
-                    times = real_times(target)
-                    if times is None:
-                        fps = Fraction(target.fps).limit_denominator(1001)
-                        seek = ["-ss", f"{info['delay'] + part.start / float(fps):.6f}"]
-                        length = (part.end - part.start) / float(fps)
-                    else:
-                        length, _, _, audio_seek = part_span(part, target, times)
-                        seek = ["-ss", f"{audio_seek:.6f}"] if audio_seek is not None else []
-                    tempo = [2.0] * (part.speed > 2) + [0.5] * (part.speed < 0.5)
-                    tempo.append(part.speed / (tempo[0] if tempo else 1))
-                    chain = [f"aresample={RATE}:async=1:first_pts=0", "aformat=channel_layouts=stereo",
-                             *(f"atempo={value}" for value in tempo if value != 1), f"volume={part.volume}"]
-                    args = [*seek, "-t", f"{length:.6f}",
-                            *INPUT_OPTIONS, "-i", str(target.path), "-map", "0:a:0", "-vn", "-af", ",".join(chain), "-f", "s16le", "-ar", RATE, "-ac", "2", "-"]
-                    with tempfile.TemporaryFile() as log, self._started(job, args, stdout=subprocess.PIPE, stderr=log) as process:
-                        while left and (data := process.stdout.read(min(left, 1 << 20))):
-                            out.write(data)
-                            left -= len(data)
-                        if left:    # otherwise the rest is not wanted
-                            self._end(job, process, log)
-                while left:
-                    self._check_stop(job)
-                    out.write(bytes(min(left, 1 << 20)))
-                    left -= min(left, 1 << 20)
+                info = probe(str(target.path))
+                audio_tracks = info.get("audio_tracks", int(info["audio"]))
+                times = real_times(target) if edit.keep_sound and part.volume else None
+                for track, out in enumerate(files):
+                    left = wanted * 4  # stable stereo layout, two channels of two bytes
+                    if edit.keep_sound and part.volume and track < audio_tracks:
+                        if times is None:
+                            fps = Fraction(target.fps).limit_denominator(1001)
+                            seek = ["-ss", f"{info['delay'] + part.start / float(fps):.6f}"]
+                            length = (part.end - part.start) / float(fps)
+                        else:
+                            length, _, _, audio_seek = part_span(part, target, times)
+                            seek = ["-ss", f"{audio_seek:.6f}"] if audio_seek is not None else []
+                        tempo = [2.0] * (part.speed > 2) + [0.5] * (part.speed < 0.5)
+                        tempo.append(part.speed / (tempo[0] if tempo else 1))
+                        chain = [f"aresample={RATE}:async=1:first_pts=0", "aformat=channel_layouts=stereo",
+                                 *(f"atempo={value}" for value in tempo if value != 1), f"volume={part.volume}"]
+                        args = [*seek, "-t", f"{length:.6f}",
+                                *INPUT_OPTIONS, "-i", str(target.path), "-map", f"0:a:{track}", "-vn", "-af", ",".join(chain),
+                                "-f", "s16le", "-ar", RATE, "-ac", "2", "-"]
+                        with tempfile.TemporaryFile() as log, self._started(job, args, stdout=subprocess.PIPE, stderr=log) as process:
+                            while left and (data := process.stdout.read(min(left, 1 << 20))):
+                                out.write(data)
+                                left -= len(data)
+                            if left:    # otherwise the rest is not wanted
+                                self._end(job, process, log)
+                    while left:
+                        self._check_stop(job)
+                        silence = min(left, 1 << 20)
+                        out.write(bytes(silence))
+                        left -= silence
 
-    # ── running ffmpeg ───────────────────────────────────────────────────────
     def _check_stop(self, job):
         if job.cancelled:
             raise Stopped
@@ -506,7 +567,10 @@ class Editor:
         finally:
             with self.lock:
                 self.process = None
-            process.kill()  # does nothing to one that has ended
+            try:
+                process.kill()  # does nothing to one that has ended
+            except OSError:
+                pass
             process.wait()
             process.stdout.close()
 

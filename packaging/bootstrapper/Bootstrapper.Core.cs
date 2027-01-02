@@ -705,10 +705,11 @@ namespace RecastBootstrapper
                     {
                         if (stop.IsCancellationRequested)
                         {
-                            report(t, ItemState.Failed, t.Received, "Transfer cancelled.");
+                            // Stopped by the person or by another file's failure. The prefix is kept, so this is not a failed transfer.
+                            report(t, ItemState.Queued, t.Received, null);
                             stop.Token.ThrowIfCancellationRequested();
                         }
-                        report(t, ItemState.Failed, t.Received, error.Message);
+                        report(t, ItemState.Failed, t.Received, Describe(error));
                         stop.Cancel();
                         throw;
                     }
@@ -782,7 +783,7 @@ namespace RecastBootstrapper
                     if (attempt >= 3 || !(error is InvalidDataException || error is HttpRequestException
                         || error is IOException || error is TimeoutException || error is OperationCanceledException)
                         || (error.HResult & 0xffff) == 112) throw;
-                    retry = "Retrying " + item.Name + " (" + (attempt + 1) + "/3). " + error.Message;
+                    retry = "Retrying " + item.Name + " (" + (attempt + 1) + "/3). " + Describe(error);
                 }
                 await Task.Delay(500 * attempt, token).ConfigureAwait(false);
             }
@@ -791,61 +792,87 @@ namespace RecastBootstrapper
         private async Task FetchAsync(DownloadItem item, string partial, long offset, CancellationToken token,
                                       Action<ItemState, long, string> report, Action<int> received)
         {
-            using (var request = new HttpRequestMessage(HttpMethod.Get, item.Url))
+            Uri origin = new Uri(item.Url, UriKind.Absolute);
+            Uri current = origin;
+            HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { origin.AbsoluteUri };
+            int redirects = 0;
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
                 timeout.CancelAfter(IdleTimeoutMs);
                 try
                 {
-                    using (HttpResponseMessage response = await publicClient.SendAsync(request,
-                        HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false))
-                    using (timeout.Token.Register(response.Dispose))
+                    while (true)
                     {
-                        if (response.StatusCode == HttpStatusCode.PartialContent)
+                        using (var request = new HttpRequestMessage(HttpMethod.Get, current))
                         {
-                            ContentRangeHeaderValue range = response.Content.Headers.ContentRange;
-                            if (range == null || range.Unit != "bytes" || range.From != offset
-                                || range.To != item.Size - 1 || range.Length != item.Size)
-                                throw new InvalidDataException("Invalid byte range for " + item.Name + ".");
-                        }
-                        else if (response.StatusCode == HttpStatusCode.OK)
-                        {
-                            // Some hosts ignore Range and send the complete payload.
-                            if (offset != 0) report(ItemState.Downloading, 0, "Restarting " + item.Name + " from the beginning.");
-                            offset = 0;
-                        }
-                        else
-                        {
-                            int code = (int)response.StatusCode;
-                            string message = item.Name + " download failed (HTTP " + code + ").";
-                            if (code == 416) throw new InvalidDataException(message);
-                            if (code == 408 || code == 429 || code >= 500) throw new HttpRequestException(message);
-                            throw new WebException(message);
-                        }
-                        if (response.Content.Headers.ContentLength > item.Size - offset)
-                            throw new InvalidDataException(item.Name + " exceeds its expected size.");
-                        using (Stream input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                        using (FileStream output = new FileStream(partial, offset == 0 ? FileMode.Create : FileMode.Append,
-                            FileAccess.Write, FileShare.None, 256 * 1024, FileOptions.SequentialScan))
-                        {
-                            if (output.Length != offset) throw new IOException("Partial file changed while downloading " + item.Name + ".");
-                            byte[] buffer = new byte[256 * 1024];
-                            long copied = offset;
-                            while (true)
+                            if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
+                            using (HttpResponseMessage response = await publicClient.SendAsync(request,
+                                HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false))
+                            using (timeout.Token.Register(response.Dispose))
                             {
-                                timeout.CancelAfter(IdleTimeoutMs);
-                                int count = await input.ReadAsync(buffer, 0, buffer.Length, timeout.Token).ConfigureAwait(false);
-                                timeout.CancelAfter(Timeout.Infinite);
-                                token.ThrowIfCancellationRequested();
-                                if (count == 0) break;
-                                copied += count;
-                                if (copied > item.Size) throw new InvalidDataException(item.Name + " exceeds its expected size.");
-                                await output.WriteAsync(buffer, 0, count, token).ConfigureAwait(false);
-                                received(count);
+                                int code = (int)response.StatusCode;
+                                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                                {
+                                    Uri target = response.Headers.Location;
+                                    if (redirects >= 8 || target == null)
+                                        throw new WebException("The download returned an invalid or excessive redirect chain.");
+                                    if (!target.IsAbsoluteUri) target = new Uri(current, target);
+                                    if (!IsAllowedRedirect(target) || !visited.Add(target.AbsoluteUri))
+                                        throw new WebException("The download redirected to an untrusted URL.");
+                                    current = target;
+                                    redirects++;
+                                    timeout.CancelAfter(IdleTimeoutMs);
+                                    continue;
+                                }
+
+                                if (response.StatusCode == HttpStatusCode.PartialContent)
+                                {
+                                    ContentRangeHeaderValue range = response.Content.Headers.ContentRange;
+                                    if (range == null || range.Unit != "bytes" || range.From != offset
+                                        || range.To != item.Size - 1 || range.Length != item.Size)
+                                        throw new InvalidDataException("Invalid byte range for " + item.Name + ".");
+                                }
+                                else if (response.StatusCode == HttpStatusCode.OK)
+                                {
+                                    // Some hosts ignore Range and send the complete payload.
+                                    if (offset != 0) report(ItemState.Downloading, 0, "Restarting " + item.Name + " from the beginning.");
+                                    offset = 0;
+                                }
+                                else
+                                {
+                                    string message = item.Name + " download failed (HTTP " + code + ").";
+                                    if (code == 407) throw new WebException(item.Name + " download was refused by the network proxy (HTTP 407). "
+                                        + "Check the proxy settings in Windows, then try again.");
+                                    if (code == 416) throw new InvalidDataException(message);
+                                    if (code == 408 || code == 429 || code >= 500) throw new HttpRequestException(message);
+                                    throw new WebException(message);
+                                }
+                                if (response.Content.Headers.ContentLength > item.Size - offset)
+                                    throw new InvalidDataException(item.Name + " exceeds its expected size.");
+                                using (Stream input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                                using (FileStream output = new FileStream(partial, offset == 0 ? FileMode.Create : FileMode.Append,
+                                    FileAccess.Write, FileShare.None, 256 * 1024, FileOptions.SequentialScan))
+                                {
+                                    if (output.Length != offset) throw new IOException("Partial file changed while downloading " + item.Name + ".");
+                                    byte[] buffer = new byte[256 * 1024];
+                                    long copied = offset;
+                                    while (true)
+                                    {
+                                        timeout.CancelAfter(IdleTimeoutMs);
+                                        int count = await input.ReadAsync(buffer, 0, buffer.Length, timeout.Token).ConfigureAwait(false);
+                                        timeout.CancelAfter(Timeout.Infinite);
+                                        token.ThrowIfCancellationRequested();
+                                        if (count == 0) break;
+                                        copied += count;
+                                        if (copied > item.Size) throw new InvalidDataException(item.Name + " exceeds its expected size.");
+                                        await output.WriteAsync(buffer, 0, count, token).ConfigureAwait(false);
+                                        received(count);
+                                    }
+                                    if (copied != item.Size) throw new IOException(item.Name + " ended before all bytes arrived.");
+                                    output.Flush(true);
+                                }
+                                return;
                             }
-                            if (copied != item.Size) throw new IOException(item.Name + " ended before all bytes arrived.");
-                            output.Flush(true);
                         }
                     }
                 }
@@ -858,9 +885,28 @@ namespace RecastBootstrapper
             }
         }
 
+        // The hosts behind a download change by region and over time, and SHA-256 decides what is accepted.
+        private static bool IsAllowedRedirect(Uri target)
+        {
+            return target.Scheme == Uri.UriSchemeHttps && String.IsNullOrEmpty(target.UserInfo);
+        }
+
+        // The outer message of an HttpRequestException is generic ("An error occurred while sending the request.");
+        // the DNS or socket cause sits in the inner exceptions.
+        internal static string Describe(Exception error)
+        {
+            if (error.InnerException == null) return error.Message;
+            string root = error.GetBaseException().Message;
+            return String.IsNullOrWhiteSpace(root) ? error.Message : error.Message + " " + root;
+        }
+
         private static HttpClient CreatePublicClient()
         {
-            HttpClientHandler handler = new HttpClientHandler { AllowAutoRedirect = true, MaxAutomaticRedirections = 8, MaxConnectionsPerServer = 8 };
+            // Windows-integrated proxies (NTLM, Kerberos) answer 407 until the signed-in user's credentials are offered.
+            HttpClientHandler handler = new HttpClientHandler {
+                AllowAutoRedirect = false, MaxConnectionsPerServer = 8,
+                DefaultProxyCredentials = CredentialCache.DefaultCredentials
+            };
             HttpClient client = new HttpClient(handler);
             client.Timeout = Timeout.InfiniteTimeSpan;
             client.DefaultRequestHeaders.UserAgent.ParseAdd("Recast-Windows-Bootstrapper");
@@ -1407,8 +1453,16 @@ namespace RecastBootstrapper
         private readonly RuntimeManifest runtimeManifest;
         private readonly ModelSelection modelCatalog;
         private readonly Func<Stream> openEmbeddedAppSetup;
+        private readonly Func<Stream> openEmbeddedAppInputs;
+        internal Func<string, string, string, bool, Action<string>, CancellationToken, Task> AppInstaller = RunEmbeddedAppInstallerAsync;
 
         public OnlineInstallEngine(RuntimeManifest runtimeManifest, ModelSelection modelCatalog, Func<Stream> openEmbeddedAppSetup)
+            : this(runtimeManifest, modelCatalog, openEmbeddedAppSetup, null)
+        {
+        }
+
+        public OnlineInstallEngine(RuntimeManifest runtimeManifest, ModelSelection modelCatalog,
+            Func<Stream> openEmbeddedAppSetup, Func<Stream> openEmbeddedAppInputs)
         {
             if (runtimeManifest == null) throw new ArgumentNullException("runtimeManifest");
             if (modelCatalog == null) throw new ArgumentNullException("modelCatalog");
@@ -1416,6 +1470,7 @@ namespace RecastBootstrapper
             this.runtimeManifest = runtimeManifest;
             this.modelCatalog = modelCatalog;
             this.openEmbeddedAppSetup = openEmbeddedAppSetup;
+            this.openEmbeddedAppInputs = openEmbeddedAppInputs;
         }
 
         public static IList<StageInfo> Stages
@@ -1423,13 +1478,13 @@ namespace RecastBootstrapper
             get
             {
                 return new[] {
-                    new StageInfo { Id = "app", Title = "Recast app" },
                     new StageInfo { Id = "downloads", Title = "Tools and models" },
                     new StageInfo { Id = "extract", Title = "Extract tools" },
                     new StageInfo { Id = "python", Title = "Python" },
                     new StageInfo { Id = "pytorch", Title = "PyTorch and CUDA" },
                     new StageInfo { Id = "libraries", Title = "Recast libraries" },
                     new StageInfo { Id = "tensorrt", Title = "TensorRT RTX" },
+                    new StageInfo { Id = "app", Title = "Recast app" },
                     new StageInfo { Id = "verify", Title = "Offline checks" },
                     new StageInfo { Id = "cleanup", Title = "Clean up" }
                 };
@@ -1487,12 +1542,12 @@ namespace RecastBootstrapper
                 using (var log = new StreamWriter(Path.Combine(logDir, "setup.log"), true, new UTF8Encoding(false)))
                 {
                     var status = new InstallProgress(BuildPlan(options), runtimeManifest.EstimatedRuntimeBytes, progress, log);
-                    status.Begin("app", "Installing Recast v" + options.Version + "...");
+                    status.Begin("downloads", "Preparing Recast v" + options.Version + "...");
                     try { await InstallAsync(options, status, cancellationToken).ConfigureAwait(false); }
                     catch (Exception error)
                     {
-                        status.FinishPackages(error.Message);
-                        status.Line(cancellationToken.IsCancellationRequested ? "Setup cancelled." : "Setup failed. " + error.Message);
+                        status.FinishPackages(DownloadCoordinator.Describe(error));
+                        status.Line(cancellationToken.IsCancellationRequested ? "Setup cancelled." : "Setup failed. " + DownloadCoordinator.Describe(error));
                         throw;
                     }
                 }
@@ -1512,10 +1567,7 @@ namespace RecastBootstrapper
             CheckRunningApp(appDir);
             HashSet<string> prepared = PreparedInputs(modelsDir, cancellationToken);
             CheckSpace(appDir, stagingDir, modelsDir, selectedModels, prepared, cancellationToken);
-
-            string embeddedSetupPath = ExtractEmbeddedAppSetup(stagingDir, options.Version, cancellationToken);
-            await RunEmbeddedAppInstallerAsync(embeddedSetupPath, appDir, modelsDir, options.DesktopShortcut, status.Line, cancellationToken).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
+            PrepareStaging(stagingDir);
 
             status.Begin("downloads", "Downloading runtime tools and selected AI models...");
             string uvZipPath = Path.Combine(stagingDir, runtimeManifest.Uv.Name);
@@ -1547,11 +1599,11 @@ namespace RecastBootstrapper
                 uvZipPath, toolsDir, runtimeManifest.Uv.ExtractFiles, cancellationToken);
             string uvExe = uvFiles["uv.exe"];
 
-            string binDir = Path.Combine(appDir, "bin");
+            string stagedBinDir = Path.Combine(stagingDir, "bin");
             status.Local(1.0 / 3, "Extracting FFmpeg...");
-            SafeZipExtractor.ExtractLeafFiles(ffmpegZipPath, binDir, runtimeManifest.Ffmpeg.ExtractFiles, cancellationToken);
+            SafeZipExtractor.ExtractLeafFiles(ffmpegZipPath, stagedBinDir, runtimeManifest.Ffmpeg.ExtractFiles, cancellationToken);
             status.Local(2.0 / 3, "Checking FFmpeg...");
-            await VerifyFfmpegAsync(binDir, status.Line, cancellationToken).ConfigureAwait(false);
+            await VerifyFfmpegAsync(stagedBinDir, status.Line, cancellationToken).ConfigureAwait(false);
 
             status.Begin("python", "Preparing Python " + runtimeManifest.PythonVersion + "...");
             string uvPythonDir = Path.Combine(stagingDir, "uv-python");
@@ -1609,9 +1661,10 @@ namespace RecastBootstrapper
             status.FinishPackages(null);
 
             status.Begin("libraries", "Downloading and installing ONNX Runtime GPU and Recast libraries...");
-            string insightfaceWheelPath = PathPolicy.ResolveUnder(appDir, runtimeManifest.InsightfaceWheel);
-            string engineReqPath = PathPolicy.ResolveUnder(appDir, runtimeManifest.EngineRequirements);
-            string serverReqPath = PathPolicy.ResolveUnder(appDir, runtimeManifest.ServerRequirements);
+            string inputsRoot = ExtractEmbeddedAppInputs(stagingDir, cancellationToken) ?? appDir;
+            string insightfaceWheelPath = PathPolicy.ResolveUnder(inputsRoot, runtimeManifest.InsightfaceWheel);
+            string engineReqPath = PathPolicy.ResolveUnder(inputsRoot, runtimeManifest.EngineRequirements);
+            string serverReqPath = PathPolicy.ResolveUnder(inputsRoot, runtimeManifest.ServerRequirements);
             if (!File.Exists(insightfaceWheelPath))
                 throw new FileNotFoundException("The bundled InsightFace wheel is missing from the Recast app.", insightfaceWheelPath);
             if (!File.Exists(engineReqPath) || !File.Exists(serverReqPath))
@@ -1622,15 +1675,16 @@ namespace RecastBootstrapper
                 "--index-url", runtimeManifest.PypiIndexUrl,
                 insightfaceWheelPath, "numpy>=1.26,<2.0", "-r", engineReqPath, "-r", serverReqPath
             };
-            await RunCheckedUvAsync(uvExe, depsArgs, appDir, uvEnv, pythonEnvRemovals,
+            await RunCheckedUvAsync(uvExe, depsArgs, inputsRoot, uvEnv, pythonEnvRemovals,
                 status, cancellationToken, 1800000).ConfigureAwait(false);
             status.FinishPackages(null);
 
             status.Begin("tensorrt", "Checking TensorRT RTX acceleration libraries...");
             string trtTarget = Path.Combine(appDir, "app", "optional", "tensorrt-rtx");
+            string trtProbeRoot = File.Exists(Path.Combine(inputsRoot, "server", "setup.py")) ? inputsRoot : appDir;
             CheckRunningApp(appDir);
             await EnsureTensorRtAsync(trtTarget,
-                folder => TensorRtSatisfiedAsync(appDir, runtimePython, folder, status.Line, cancellationToken),
+                folder => TensorRtSatisfiedAsync(trtProbeRoot, runtimePython, folder, status.Line, cancellationToken),
                 async delegate(string pending)
                 {
                     status.Local(-1, "Downloading and installing TensorRT RTX acceleration libraries...");
@@ -1640,11 +1694,22 @@ namespace RecastBootstrapper
                         "--no-deps", "--only-binary=:all:", "--link-mode=copy"
                     };
                     trtArgs.AddRange(runtimeManifest.TensorrtPackages);
-                    await RunCheckedUvAsync(uvExe, trtArgs, appDir, uvEnv, pythonEnvRemovals,
+                    await RunCheckedUvAsync(uvExe, trtArgs, inputsRoot, uvEnv, pythonEnvRemovals,
                         status, cancellationToken, 1200000).ConfigureAwait(false);
                     CheckRunningApp(appDir);
                 }, status.Line, cancellationToken).ConfigureAwait(false);
             status.FinishPackages(null);
+
+            // Install and register the app (shortcuts, Uninstall entry, models.path)
+            // only after tools, models, Python, PyTorch, libraries and TensorRT succeed.
+            status.Begin("app", "Installing Recast v" + options.Version + "...");
+            CheckRunningApp(appDir);
+            string embeddedSetupPath = ExtractEmbeddedAppSetup(stagingDir, options.Version, cancellationToken);
+            await AppInstaller(embeddedSetupPath, appDir, modelsDir, options.DesktopShortcut, status.Line, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            string binDir = Path.Combine(appDir, "bin");
+            foreach (string fileName in runtimeManifest.Ffmpeg.ExtractFiles)
+                PromoteFile(Path.Combine(stagedBinDir, fileName), Path.Combine(binDir, fileName), cancellationToken);
 
             status.Begin("verify", "Verifying Python, PyTorch, ONNX Runtime, and TensorRT...");
             EnsureMsvcRuntimeDlls(runtimeRoot);
@@ -1666,6 +1731,68 @@ namespace RecastBootstrapper
             await CleanupStagingAsync(stagingDir, uvExe, uvEnv, status.Line, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             status.Finish("Recast v" + options.Version + " is installed and ready.");
+        }
+
+        private string ExtractEmbeddedAppInputs(string stagingDir, CancellationToken token)
+        {
+            if (openEmbeddedAppInputs == null) return null;
+            using (Stream input = openEmbeddedAppInputs())
+            {
+                if (input == null) return null;
+                string inputsDir = Path.Combine(stagingDir, "app-inputs");
+                if (Directory.Exists(inputsDir)) Directory.Delete(inputsDir, true);
+                Directory.CreateDirectory(inputsDir);
+                using (ZipArchive archive = new ZipArchive(input, ZipArchiveMode.Read))
+                {
+                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    {
+                        if (String.IsNullOrEmpty(entry.Name)) continue;
+                        string destination = PathPolicy.ResolveUnder(inputsDir, entry.FullName);
+                        Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                        string partial = destination + ".part";
+                        if (File.Exists(partial)) File.Delete(partial);
+                        try
+                        {
+                            using (Stream entryStream = entry.Open())
+                            using (FileStream output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                                                                      256 * 1024, FileOptions.SequentialScan))
+                            {
+                                SafeZipExtractor.CopyStream(entryStream, output, token);
+                                output.Flush(true);
+                            }
+                            Integrity.Promote(partial, destination, token);
+                        }
+                        finally
+                        {
+                            if (File.Exists(partial)) File.Delete(partial);
+                        }
+                    }
+                }
+                return inputsDir;
+            }
+        }
+
+        private static void PromoteFile(string source, string destination, CancellationToken token)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(destination));
+            string partial = destination + ".part";
+            if (File.Exists(partial)) File.Delete(partial);
+            try
+            {
+                using (FileStream input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read,
+                                                         256 * 1024, FileOptions.SequentialScan))
+                using (FileStream output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                                                          256 * 1024, FileOptions.SequentialScan))
+                {
+                    SafeZipExtractor.CopyStream(input, output, token);
+                    output.Flush(true);
+                }
+                Integrity.Promote(partial, destination, token);
+            }
+            finally
+            {
+                if (File.Exists(partial)) File.Delete(partial);
+            }
         }
 
         private string ExtractEmbeddedAppSetup(string stagingDir, string version, CancellationToken token)
@@ -2256,12 +2383,34 @@ namespace RecastBootstrapper
         internal static void InstallPythonTree(string source, string destination, CancellationToken token)
         {
             string pending = destination + ".installing";
+            string backup = destination + ".previous";
             token.ThrowIfCancellationRequested();
+            if (!Directory.Exists(destination) && Directory.Exists(backup))
+                Directory.Move(backup, destination);
             if (Directory.Exists(pending)) Directory.Delete(pending, true);
             CopyDirectoryRecursive(source, pending, token);
             token.ThrowIfCancellationRequested();
-            if (Directory.Exists(destination)) Directory.Delete(destination, true);
-            Directory.Move(pending, destination);
+            bool movedOld = false;
+            if (Directory.Exists(destination))
+            {
+                if (Directory.Exists(backup)) Directory.Delete(backup, true);
+                Directory.Move(destination, backup);
+                movedOld = true;
+            }
+            try
+            {
+                Directory.Move(pending, destination);
+            }
+            catch
+            {
+                if (movedOld && !Directory.Exists(destination) && Directory.Exists(backup))
+                    Directory.Move(backup, destination);
+                throw;
+            }
+            if (movedOld && Directory.Exists(backup))
+            {
+                try { Directory.Delete(backup, true); } catch { }
+            }
         }
 
         private static void CopyDirectoryRecursive(string sourceDir, string destinationDir, CancellationToken token)

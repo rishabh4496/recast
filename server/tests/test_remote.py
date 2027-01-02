@@ -7,6 +7,8 @@ import ssl
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import quote, urlsplit
 
 import cv2
@@ -15,7 +17,9 @@ import numpy as np
 from websockets.sync.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from server.remote import PHONE_PATHS, PhoneAccess, _private_client, phone_route_allowed
+from server import updates
+from server.captures import CaptureJob
+from server.remote import PHONE_PATHS, PhoneAccess, _host_allowed, _private_client, phone_route_allowed
 from server.tests.test_api import ApiCase
 
 
@@ -224,6 +228,47 @@ class PhoneCase(ApiCase):
         self.assertEqual(expired.status_code, 410)
         self.assertEqual(expired.json()["detail"], "That pairing code has expired. Make a new code in Settings → Phone.")
 
+    @patch("server.remote.socket.gethostname", return_value="Rishabh")
+    def test_public_fqdn_sharing_the_computer_name_is_rejected(self, _hostname):
+        self.assertTrue(_host_allowed("rishabh:8601"))
+        self.assertTrue(_host_allowed("rishabh.local:8601"))
+        self.assertFalse(_host_allowed("rishabh.attacker.example:8601"))
+
+    def test_phone_capture_result_redacts_faceset_folder(self):
+        faceset = self.client.post("/api/facesets", json={"name": "Review"}).json()
+        job = CaptureJob(faceset["id"])
+        job.state = "done"
+        job.result = {"faceset": faceset, "scanned": 1, "added": 1, "views": ["front"],
+                      "missing": [], "timed_out": False}
+        self.client.app.state.capture_jobs.jobs[job.id] = job
+
+        token, _ = self.pair()
+        response = self.lan.get(self.base + f"/api/facesets/{faceset['id']}/capture-angles/{job.id}",
+                                headers=self.bearer(token))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("folder", response.json()["result"]["faceset"])
+
+    def test_install_rejects_queued_swap_before_spawning_installer(self):
+        queue = self.client.app.state.jobs
+        job_id = "round6-review-queued"
+        with queue.lock:
+            queue.jobs[job_id] = SimpleNamespace(state="queued")
+        spawned = []
+
+        def launch(_manager, guard=None):
+            with guard():
+                spawned.append(True)
+            return {"started": True, "filename": "review.exe"}
+
+        try:
+            with patch.object(updates.UpdateManager, "launch_installer", launch):
+                response = self.client.post("/api/updates/install")
+        finally:
+            with queue.lock:
+                queue.jobs.pop(job_id, None)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(spawned, [])
+
     def test_phone_settings_redact_output_paths_but_desktop_settings_keep_them(self):
         output = str(self.client.app.state.context.data.parent / "custom-output")
         self.assertEqual(self.client.patch("/api/settings", json={"output_dir": output}).status_code, 200)
@@ -257,6 +302,21 @@ class PhoneCase(ApiCase):
         self.assertEqual(large.status_code, 413)
         unknown = client.post(self.base + "/api/phone/pair", content=iter([b"{}"]))     # no length given
         self.assertEqual(unknown.status_code, 413)
+
+    def test_two_turn_ons_at_once_make_one_listener(self):
+        bound = []
+        real_bind = self.phone._bind
+
+        async def counted():
+            bound.append(1)
+            await real_bind()
+
+        async def both():
+            await asyncio.gather(self.phone.set_enabled(True), self.phone.set_enabled(True))
+
+        with patch.object(self.phone, "_bind", counted):
+            self.client.portal.call(both)
+        self.assertEqual(len(bound), 1)
 
     def test_closing_recast_keeps_phone_access_on(self):
         self.enable()

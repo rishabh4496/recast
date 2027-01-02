@@ -10,6 +10,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -131,11 +132,21 @@ class ConnectActivity : AppCompatActivity() {
             pairWithComputer(origin, code, fp, PairingEntryPoint.MANUAL)
         }
         findViewById<Button>(R.id.rejectButton).setOnClickListener {
-            pendingManualOrigin = null
-            pendingManualCode = null
-            pendingManualFp = null
-            showManualMode()
+            returnToManualEntry()
         }
+        // Back on the fingerprint check returns to the typed address and code, as Reject does. On the other
+        // screens Back keeps its normal meaning. Before, Back closed the app and lost what was typed.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (screenMode == ScreenMode.FINGERPRINT) {
+                    returnToManualEntry()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    isEnabled = true    // Android 12+ keeps a root screen alive, so this is needed again
+                }
+            }
+        })
 
         if (updateAddressMode) {
             val current = store.loadConnection()
@@ -205,6 +216,10 @@ class ConnectActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!updateAddressMode && store.isConnected()) {
+            openMainAndFlushPending()
+            return
+        }
         refreshPendingBanner()
     }
 
@@ -376,13 +391,25 @@ class ConnectActivity : AppCompatActivity() {
     private fun openMainAndFlushPending() {
         val pending = store.getPendingSharedFiles()
         if (pending.isNotEmpty()) {
-            UploadService.startForPendingFiles(this)
+            try {
+                UploadService.startForPendingFiles(this)
+            } catch (_: IllegalStateException) {
+                // Android refuses a background start (API 31+) when pairing finished while the app was
+                // in the background. The files stay saved, and MainActivity offers to send them.
+            }
         }
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
         }
         startActivity(intent)
         finish()
+    }
+
+    private fun returnToManualEntry() {
+        pendingManualOrigin = null
+        pendingManualCode = null
+        pendingManualFp = null
+        showManualMode()
     }
 
     private fun showScanMode() {

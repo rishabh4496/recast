@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { TargetFace } from "../api/types";
 import { useStore } from "../store";
 
@@ -10,17 +10,26 @@ export function FaceBoxes({ targetId }: { targetId: string }) {
   const faces = useStore((s) => s.people[targetId] ?? NONE);
   const sources = useStore((s) => s.sources), assignments = useStore((s) => s.assignments), assign = useStore((s) => s.assign);
   const [open, setOpen] = useState<string | null>(null);
+  const triggers = useRef<Record<string, HTMLButtonElement | null>>({});
   useEffect(() => {
     if (!open) return;
     const close = (event: Event) => {
-      if (event instanceof KeyboardEvent ? event.key === "Escape" : !(event.target as Element).closest(".stage-face")) setOpen(null);
+      if (event instanceof KeyboardEvent) {
+        if (event.key !== "Escape") return;
+        event.stopPropagation();
+        const id = open;
+        setOpen(null);
+        triggers.current[id]?.focus();
+      } else if (!(event.target instanceof Element) || !event.target.closest(".stage-face")) {
+        setOpen(null);
+      }
     };
     addEventListener("pointerdown", close);
     addEventListener("keydown", close);
     return () => { removeEventListener("pointerdown", close); removeEventListener("keydown", close); };
   }, [open]);
   if (!visible) return null;
-  const choose = (face: string, source: string | null) => { assign(face, source); setOpen(null); };
+  const choose = (face: string, source: string | null) => { assign(face, source); setOpen(null); triggers.current[face]?.focus(); };
   return faces.map((face, index) => {
     const [x1, y1, x2, y2] = face.box, width = x2 - x1, height = y2 - y1, corner = Math.min(width, height) * 0.2;
     const source = sources.find((item) => item.id === assignments[face.id]);
@@ -30,7 +39,7 @@ export function FaceBoxes({ targetId }: { targetId: string }) {
           <path d={`M0 ${corner}V0H${corner}M${width - corner} 0H${width}V${corner}M${width} ${height - corner}V${height}H${width - corner}M${corner} ${height}H0V${height - corner}`} />
         </svg>
         <div className="stage-face-menu stage-ui">
-          <button type="button" className="stage-face-name" aria-expanded={open === face.id} onClick={() => setOpen(open === face.id ? null : face.id)}>
+          <button ref={(node) => { triggers.current[face.id] = node; }} type="button" className="stage-face-name" aria-expanded={open === face.id} onClick={() => setOpen(open === face.id ? null : face.id)}>
             {source ? <img src={source.thumb} alt="" /> : <span aria-hidden>👤</span>}
             <span>{source ? source.name : `Person ${index + 1}: choose a face`}</span>
           </button>

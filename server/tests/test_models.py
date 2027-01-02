@@ -19,6 +19,7 @@ from server import models
 from server.models import add_routes
 from roop import model_files
 from roop import blend
+from roop import downloads
 
 
 BODY = b"model bytes" * 2048
@@ -202,6 +203,28 @@ class ModelsTest(unittest.TestCase):
             row = next(item for item in deleted.json()["models"]
                        if item["kind"] == "masks" and item["id"] == "clip")
             self.assertFalse(row["installed"])
+
+    def test_stop_reaches_the_clip_weights_that_are_kept_outside_the_models_folder(self):
+        cache = Path(self.temp.name, "clip-cache")
+        with mock.patch.dict(os.environ, {"RECAST_CLIP_CACHE_DIR": str(cache)}):
+            self.manager.active_key = ("masks", "clip")
+            self.manager.stop_event = threading.Event()
+            self.manager._download_event(str(cache / "ViT-B-16.pt.part"), 3, 10, "running")
+            self.assertEqual(self.manager.downloads[("masks", "clip")]["done"], 3)
+            self.manager.stop_event.set()
+            with self.assertRaises(downloads.DownloadStopped):
+                self.manager._download_event(str(cache / "ViT-B-16.pt.part"), 4, 10, "running")
+
+    def test_stop_reaches_clip_weights_in_custom_subdir_inside_models_dir(self):
+        cache = self.models_dir / "custom-clip-cache"
+        with mock.patch.dict(os.environ, {"RECAST_CLIP_CACHE_DIR": str(cache)}):
+            self.manager.active_key = ("masks", "clip")
+            self.manager.stop_event = threading.Event()
+            self.manager._download_event(str(cache / "ViT-B-16.pt.part"), 3, 10, "running")
+            self.assertEqual(self.manager.downloads[("masks", "clip")]["done"], 3)
+            self.manager.stop_event.set()
+            with self.assertRaises(downloads.DownloadStopped):
+                self.manager._download_event(str(cache / "ViT-B-16.pt.part"), 4, 10, "running")
 
     def test_standard_and_uninstalled_models_cannot_be_deleted(self):
         answer = self.client.delete("/api/models/swappers/hyperswap_zero")

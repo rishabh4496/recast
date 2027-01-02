@@ -142,6 +142,8 @@ export function Strip() {
   const scrollerRef = useRef<HTMLDivElement>(null), contentRef = useRef<HTMLDivElement>(null);
   const partBtnsRef = useRef(new Map<string, HTMLButtonElement>());
   const reorderRef = useRef<ReorderDrag | null>(null), seekingRef = useRef(false);
+  const trimElRef = useRef<{ el: HTMLDivElement; pointerId: number } | null>(null);
+  const trimActiveRef = useRef(false);
   const scrollRafRef = useRef(0), edgeRafRef = useRef(0);
   const pendingZoomRef = useRef<{ time: number; viewX: number } | null>(null);
 
@@ -153,6 +155,7 @@ export function Strip() {
   const layout = useMemo(() => buildLayout(displayClips, targets, zoom, viewportWidth), [displayClips, targets, zoom, viewportWidth]);
   const layoutRef = useRef(layout); layoutRef.current = layout;
   const hasClips = clips.length > 0;
+  useEffect(() => { if (!hasClips && zoom !== null) setZoom(null); }, [hasClips, zoom]);
 
   const contentX = (clientX: number) => {
     const el = contentRef.current, r = el?.getBoundingClientRect();
@@ -204,7 +207,11 @@ export function Strip() {
     return () => el.removeEventListener("wheel", onWheel);
   }, [hasClips]);
 
-  useEffect(() => () => { cancelAnimationFrame(scrollRafRef.current); cancelAnimationFrame(edgeRafRef.current); }, []);
+  useEffect(() => () => {
+    cancelAnimationFrame(scrollRafRef.current);
+    cancelAnimationFrame(edgeRafRef.current);
+    if (trimActiveRef.current) hold(false);
+  }, [hold]);
 
   const onScroll = () => {
     if (scrollRafRef.current) return;
@@ -231,6 +238,8 @@ export function Strip() {
     const cssScale = content && r && r.width > 0 ? r.width / Math.max(1, content.offsetWidth) : 1;
     const frame = edge === "start" ? part.clip.start : part.clip.end;
     hold(true);
+    trimActiveRef.current = true;
+    trimElRef.current = { el: e.currentTarget, pointerId: e.pointerId };
     setTrimDrag({
       key: part.key, edge, frozen: useEditor.getState().clips, pastTop: useEditor.getState().past.at(-1), startX: e.clientX, cssScale,
       start: part.clip.start, end: part.clip.end, frame, pxPerFrame: part.width / Math.max(1, part.clip.end - part.clip.start),
@@ -250,7 +259,10 @@ export function Strip() {
   };
   const finishTrim = (e: PointerEvent<HTMLDivElement> | null, cancel: boolean) => {
     if (!trimDrag) return;
-    if (e && e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    const cap = e ? { el: e.currentTarget, pointerId: e.pointerId } : trimElRef.current;
+    if (cap && cap.el.hasPointerCapture(cap.pointerId)) cap.el.releasePointerCapture(cap.pointerId);
+    trimElRef.current = null;
+    trimActiveRef.current = false;
     hold(false);
     if (cancel && useEditor.getState().past.at(-1) !== trimDrag.pastTop) undo();
     setTrimDrag(null);
@@ -361,7 +373,7 @@ export function Strip() {
           <div className="strip-content" ref={contentRef} style={{ width: Math.max(viewportWidth, layout.totalWidth) }}>
             <div className="strip-ruler" aria-hidden="true" {...seekHandlers}>
               {ticks.map((t) => (
-                <div key={t.key} className={`strip-tick${t.major ? " is-major" : ""}${t.x < 8 ? " is-edge" : ""}`} style={{ transform: `translate3d(${t.x.toFixed(1)}px, 0, 0)` }}>
+                <div key={t.key} className={`strip-tick${t.major ? " is-major" : ""}${t.x < 8 ? " is-edge" : ""}${layout.totalWidth > 96 && t.x > layout.totalWidth - 52 ? " is-end" : ""}`} style={{ transform: `translate3d(${t.x.toFixed(1)}px, 0, 0)` }}>
                   <i />{t.label && <span>{t.label}</span>}
                 </div>
               ))}

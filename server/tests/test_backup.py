@@ -466,6 +466,37 @@ class SwapTest(unittest.TestCase):
                 backup._swap(target, root / "missing", trash)
             self.assertEqual(sorted(p.name for p in target.iterdir()), ["keep.txt", "new.txt"], "the old folder is back when the new one cannot be placed")
 
+    def test_stage_finishing_does_not_clear_busy_while_restore_is_running(self):
+        import threading
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            desk = backup.Desk(SimpleNamespace(data=root))
+            desk.temp.mkdir(parents=True)
+            seen = []
+
+            class ObservedBackup(backup.Backup):
+                @property
+                def state(self):
+                    return self._state
+
+                @state.setter
+                def state(self, value):
+                    self._state = value
+                    if value == "checked":
+                        seen.append(self.busy)
+
+            item = ObservedBackup("check", "b.recast")
+            desk.items[item.id] = item
+            upload = desk.temp / f"{item.id}.recast"
+            upload.write_bytes(zipped([]))
+            with mock.patch.object(backup, "inspect", return_value={"ok": True}):
+                desk.stage(item, upload)
+            self.assertEqual(item.state, "checked")
+            self.assertFalse(item.busy)
+            self.assertTrue(seen == [True])
+
 
 if __name__ == "__main__":
     unittest.main()

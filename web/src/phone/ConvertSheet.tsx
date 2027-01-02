@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { ConvertEstimate, ConvertGoal, ConvertPreset, ConvertProfileId } from "../api/types";
 import { formatBytes } from "../settings/format";
 import { useStore } from "../store";
 import { ConverterProfileDetails } from "../convert/ConverterProfileDetails";
-import { converterProfileById, CONVERT_PROFILES, formatConvertRatio, formatDuration, GOALS, makeConvertRequest, PRESETS } from "../convert/helpers";
+import { converterProfileById, CONVERT_PROFILES, formatConvertRatio, formatDuration, GOALS, makeConvertRequest, PRESETS, validTargetMb } from "../convert/helpers";
 import { Button } from "../ui/ui";
 import { Sheet } from "./Sheet";
 
@@ -20,6 +20,9 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
   const toast = useStore((state) => state.toast);
   const settings = useStore((state) => state.settings);
   const savedProfileId = settings?.converter_profile ?? "a";
+  const savedProfileRef = useRef(savedProfileId);
+  savedProfileRef.current = savedProfileId;
+  const sessionRef = useRef(0);
   const [preset, setPreset] = useState<ConvertPreset>(() => converterProfileById(savedProfileId).settings.preset);
   const [goal, setGoal] = useState<ConvertGoal>(() => converterProfileById(savedProfileId).settings.goal);
   const [targetMb, setTargetMb] = useState("200");
@@ -30,24 +33,28 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
   const [estimateError, setEstimateError] = useState<string | null>(null);
   const [estimateLoading, setEstimateLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  // A blank or out-of-range target size must not be sent: the request would quietly use a different size.
+  const targetReady = goal !== "target_size" || validTargetMb(targetMb) !== null;
 
   const request = useMemo(() => makeConvertRequest({ kind: sourceKind, id: sourceId }, preset, goal, targetMb, maxShrink, smoothGradients),
     [sourceKind, sourceId, preset, goal, targetMb, maxShrink, smoothGradients]);
 
   useEffect(() => {
+    sessionRef.current += 1;
     setEstimate(null);
     setEstimateError(null);
     setEstimateLoading(false);
     setSubmitting(false);
     if (!open) return;
-    const profile = converterProfileById(savedProfileId);
+    // Reset only when opening or changing source; background profile updates must not wipe in-progress edits.
+    const profile = converterProfileById(savedProfileRef.current);
     setPreset(profile.settings.preset);
     setGoal(profile.settings.goal);
     setTargetMb("200");
     setMaxShrink(profile.settings.maxShrink);
     setSmoothGradients(profile.settings.smoothGradients);
     setOpenProfileId(null);
-  }, [open, sourceKind, sourceId, savedProfileId]);
+  }, [open, sourceKind, sourceId]);
 
   const applyProfile = (id: ConvertProfileId) => {
     const profile = converterProfileById(id);
@@ -59,6 +66,12 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
 
   useEffect(() => {
     if (!open || !sourceId) return;
+    if (!targetReady) {
+      setEstimate(null);
+      setEstimateError(null);
+      setEstimateLoading(false);
+      return;
+    }
     let current = true;
     const controller = new AbortController();
     setEstimateLoading(true);
@@ -72,18 +85,21 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
       }).finally(() => { if (current) setEstimateLoading(false); });
     }, 250);
     return () => { current = false; window.clearTimeout(timer); controller.abort(); };
-  }, [open, request, sourceId]);
+  }, [open, request, sourceId, targetReady]);
 
   const submit = async () => {
-    if (!sourceId || submitting) return;
+    if (!sourceId || submitting || !targetReady) return;
+    const session = sessionRef.current;
     setSubmitting(true);
     try {
       const job = await startConvert(request);
       if (job) {
         toast("Compressing started", "info");
-        onClose();
+        if (sessionRef.current === session) onClose();
       }
-    } finally { setSubmitting(false); }
+    } finally {
+      if (sessionRef.current === session) setSubmitting(false);
+    }
   };
 
   return (
@@ -141,7 +157,9 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
           </div>
           {goal === "target_size" && <div className="cvt-phone-target">
             <label htmlFor="cvt-phone-target-mb">Target size in MB</label>
-            <input id="cvt-phone-target-mb" type="number" inputMode="numeric" min={1} max={50000} value={targetMb} onChange={(event) => setTargetMb(event.target.value)} />
+            <input id="cvt-phone-target-mb" type="number" inputMode="numeric" min={1} max={50000} value={targetMb} aria-invalid={!targetReady}
+              onChange={(event) => setTargetMb(event.target.value)} />
+            {!targetReady && <small className="cvt-phone-warning" role="status">Type a size from 1 to 50,000 MB to start.</small>}
             <div className="cvt-phone-chips" aria-label="Common target sizes">
               {[100, 200, 350, 500].map((value) => <button key={value} type="button" aria-pressed={Number(targetMb) === value}
                 onClick={() => setTargetMb(String(value))}>{value} MB</button>)}
@@ -159,11 +177,12 @@ export function ConvertSheet({ open, onClose, sourceKind, sourceId, name, size }
             <p className="cvt-phone-ratio">~{formatConvertRatio(estimate.input_bytes, estimate.estimated_bytes)}</p>
             <small>{estimate.width} × {estimate.height} · {formatDuration(estimate.duration)} · {estimate.encoder_label}</small>
             {estimate.warning && <p className="cvt-phone-warning" role="status">{estimate.warning}</p>}
-          </> : estimateError ? <p className="cvt-phone-estimate-note" role="status">{estimateError} You can still start the conversion.</p>
+          </> : !targetReady ? <p className="cvt-phone-estimate-note">Enter a valid target size to update the estimate.</p>
+            : estimateError ? <p className="cvt-phone-estimate-note" role="status">{estimateError} You can still start the conversion.</p>
             : <p className="cvt-phone-estimate-note">{size && size > 0 ? `Original size: ${formatBytes(size)}.` : "Getting the video size and estimate…"}</p>}
         </section>
 
-        <Button look="solid" className="ph-wide-btn cvt-phone-start" disabled={!sourceId || submitting} onClick={() => void submit()}>
+        <Button look="solid" className="ph-wide-btn cvt-phone-start" disabled={!sourceId || submitting || !targetReady} onClick={() => void submit()}>
           {submitting ? "Starting…" : "Start compressing"}
         </Button>
       </div>

@@ -192,6 +192,10 @@ function MaskTextInput({ value }: { value: string }) {
   const setOption = useStore((s) => s.setOption);
   const [text, setText] = useState(value);
   const pushed = useRef(value);
+  const latestText = useRef(text);
+  const latestSetOption = useRef(setOption);
+  latestText.current = text;
+  latestSetOption.current = setOption;
 
   useEffect(() => {
     if (value !== pushed.current) {
@@ -209,6 +213,13 @@ function MaskTextInput({ value }: { value: string }) {
     }, 450);
     return () => window.clearTimeout(timer);
   }, [text, setOption]);
+
+  useEffect(() => () => {
+    if (latestText.current !== pushed.current) {
+      pushed.current = latestText.current;
+      latestSetOption.current("mask_text", latestText.current);
+    }
+  }, []);
 
   const flush = () => {
     if (text === pushed.current) return;

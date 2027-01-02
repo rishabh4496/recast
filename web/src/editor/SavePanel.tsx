@@ -49,7 +49,7 @@ export function SavePanel() {
           </div>
           <Button look="solid" emoji="🎬" onClick={() => swapResult(result)}>Open in Studio</Button>
           <div className="tool-row">
-            <Button emoji="✂️" title="Start a new edit with this file" onClick={() => openResult(result)}>Edit it</Button>
+            <Button emoji="✂️" title="Start a new edit with this file" disabled={busy !== null} onClick={() => openResult(result)}>Edit it</Button>
             <a className="btn btn-soft" href={resultUrl(result, true)} download>
               <span className="btn-emoji" aria-hidden>⬇️</span><span>Download</span>
             </a>

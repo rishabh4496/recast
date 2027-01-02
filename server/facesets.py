@@ -76,8 +76,11 @@ def meta(info):
     note = info.get("note")
     quality = info.get("quality")
     valid = (isinstance(quality, dict) and isinstance(quality.get("score"), (int, float))
-             and 0 <= number(quality.get("score")) <= 100 and quality.get("grade") in ("good", "ok", "poor")
-             and isinstance(quality.get("fingerprint"), str) and isinstance(quality.get("checked"), (int, float)))
+             and not isinstance(quality.get("score"), bool) and math.isfinite(quality.get("score"))
+             and 0 <= quality["score"] <= 100 and quality.get("grade") in ("good", "ok", "poor")
+             and isinstance(quality.get("fingerprint"), str)
+             and isinstance(quality.get("checked"), (int, float))
+             and not isinstance(quality.get("checked"), bool) and math.isfinite(quality.get("checked")))
     return {
         "created": number(info.get("created")), "updated": number(info.get("updated")),
         "favourite": info.get("favourite") is True, "in_cast": info.get("in_cast") is True, "tags": tags,
@@ -99,54 +102,79 @@ def export_name(name, taken):
 
 def write_fsz(file, data, pictures):
     """`pictures` are the files of the set `data`, in order."""
-    about = {"format": "recast-faceset", "version": FSZ_FORMAT, "name": data["name"], "tags": data["tags"]}
+    note = data.get("note")
+    about = {
+        "format": "recast-faceset",
+        "version": FSZ_FORMAT,
+        "name": data["name"],
+        "tags": data["tags"],
+        "favourite": data.get("favourite") is True,
+        "note": note.strip()[:MAX_NOTE] if isinstance(note, str) else "",
+    }
     with zipfile.ZipFile(file, "w", zipfile.ZIP_STORED) as archive:  # PNGs do not get smaller
         archive.writestr(ABOUT, json.dumps(about, ensure_ascii=False))
         for number, picture in enumerate(pictures, 1):
             archive.write(picture, f"{number:03}.png")
 
 
-def read_about(data: bytes, stem):
-    """(name, tags) for the set in a .fsz file called `stem`. The name inside the file only gives back what a
-    file name cannot hold: a file that was renamed keeps its new name. Older files have no recast.json."""
+def read_about_meta(data: bytes, stem):
+    """(name, tags, favourite, note) for the set in a .fsz file called `stem`. The name inside the file only gives back
+    what a file name cannot hold: a file that was renamed keeps its new name. Older files have no recast.json."""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             if archive.getinfo(ABOUT).file_size > MAX_ABOUT:
-                return stem[:60], []
+                return stem[:60], [], False, ""
             about = json.loads(archive.read(ABOUT))
         name, tags = about.get("name"), clean_tags(about.get("tags", []))
+        favourite = about.get("favourite") is True
+        raw_note = about.get("note")
+        note = raw_note.strip()[:MAX_NOTE] if isinstance(raw_note, str) else ""
         same = isinstance(name, str) and name.strip() and export_name(name, set()) == f"{stem}.fsz"
-        return (" ".join(name.split()) if same else stem)[:60], tags
+        return (" ".join(name.split()) if same else stem)[:60], tags, favourite, note
     except (KeyError, ValueError, AttributeError, zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError):
-        return stem[:60], []
+        return stem[:60], [], False, ""
 
 
-def fsz_files(filename, file):
+def read_about(data: bytes, stem):
+    """(name, tags) for the set in a .fsz file called `stem`."""
+    name, tags, _, _ = read_about_meta(data, stem)
+    return name, tags
+
+
+def fsz_files(filename, file, max_files=None, max_bytes=None):
     """(name, bytes) of each face set in an upload: the .fsz file itself, or every .fsz inside a .zip.
     Sizes and counts are checked from the zip headers before anything is read. Yields one file at a time."""
+    file_limit = MAX_IMPORT_FILES if max_files is None else max_files
+    byte_limit = MAX_IMPORT_BYTES if max_bytes is None else max_bytes
     stem, ext = clean_name(filename)
     if ext == ".fsz":
-        data = file.read(MAX_FSZ_BYTES + 1)
+        if file_limit < 1:
+            raise EngineError(f"An upload can hold up to {MAX_IMPORT_FILES} face sets, {MAX_IMPORT_BYTES // 1024 ** 3} GB unpacked")
+        data = file.read(min(MAX_FSZ_BYTES, max(0, byte_limit)) + 1)
         if len(data) > MAX_FSZ_BYTES:
             raise EngineError("This faceset is too large")
+        if len(data) > byte_limit:
+            raise EngineError(f"An upload can hold up to {MAX_IMPORT_FILES} face sets, {MAX_IMPORT_BYTES // 1024 ** 3} GB unpacked")
         yield f"{stem}{ext}", data
         return
     if ext != ".zip":
         raise EngineError(f"{stem}{ext} is not a .fsz or .zip file")
     spool = tempfile.TemporaryFile()   # an upload is a SpooledTemporaryFile, which zipfile cannot read entries from
     copied = 0
-    for chunk in iter(lambda: file.read(1024 * 1024), b""):
-        copied += len(chunk)
-        if copied > MAX_IMPORT_BYTES:
-            spool.close()
-            raise EngineError("This zip file is too large")
-        spool.write(chunk)
-    spool.seek(0)
     try:
-        archive = zipfile.ZipFile(spool)
-    except zipfile.BadZipFile:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            copied += len(chunk)
+            if copied > MAX_IMPORT_BYTES or copied > byte_limit:
+                raise EngineError("This zip file is too large")
+            spool.write(chunk)
+        spool.seek(0)
+        try:
+            archive = zipfile.ZipFile(spool)
+        except zipfile.BadZipFile:
+            raise EngineError("This is not a valid zip file")
+    except BaseException:
         spool.close()
-        raise EngineError("This is not a valid zip file")
+        raise
     with archive, spool:
         entries = []
         for info in archive.infolist():
@@ -158,18 +186,26 @@ def fsz_files(filename, file):
             if info.file_size > MAX_FSZ_BYTES:
                 raise EngineError("A faceset in this zip is too large")
             entries.append(info)
-        if len(entries) > MAX_IMPORT_FILES or sum(info.file_size for info in entries) > MAX_IMPORT_BYTES:
-            raise EngineError(f"A zip can hold up to {MAX_IMPORT_FILES} face sets, {MAX_IMPORT_BYTES // 1024 ** 3} GB unpacked")
+        if len(entries) > file_limit or sum(info.file_size for info in entries) > byte_limit:
+            raise EngineError(f"A zip can hold up to {file_limit} face sets, {MAX_IMPORT_BYTES // 1024 ** 3} GB unpacked")
         if not entries:
             raise EngineError("No .fsz face set in this zip file")
         for info in entries:
+            member = None
             try:
-                data = archive.open(info).read(MAX_FSZ_BYTES + 1)
+                member = archive.open(info)
+                data = member.read(min(MAX_FSZ_BYTES, max(0, byte_limit)) + 1)
             except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError,
                     EOFError, ValueError, lzma.LZMAError, zlib.error) as error:
                 raise EngineError("A faceset in this zip cannot be read") from error
+            finally:
+                close = getattr(member, "close", None)
+                if close is not None:
+                    close()
             if len(data) > MAX_FSZ_BYTES:
                 raise EngineError("A faceset in this zip is too large")
+            if len(data) > byte_limit:
+                raise EngineError(f"An upload can hold up to {MAX_IMPORT_FILES} face sets, {MAX_IMPORT_BYTES // 1024 ** 3} GB unpacked")
             yield clean_name(info.filename.split("/")[-1])[0] + ".fsz", data
 
 
@@ -196,11 +232,12 @@ class Facesets:
             return True
 
     def info(self, key):
-        data = self.sets[key]
-        return {"id": key, "name": data["name"], "created": data["created"], "updated": data["updated"],
-                "favourite": data["favourite"], "tags": list(data["tags"]), "note": data["note"], "used": data["used"],
-                "quality": self._quality(data), "in_cast": data["in_cast"], "folder": str(self.folder / key),
-                "pictures": [{"id": p, "url": f"/api/facesets/{key}/pictures/{p}"} for p in data["pictures"]]}
+        with self.lock:
+            data = self.sets[key]
+            return {"id": key, "name": data["name"], "created": data["created"], "updated": data["updated"],
+                    "favourite": data["favourite"], "tags": list(data["tags"]), "note": data["note"], "used": data["used"],
+                    "quality": self._quality(data), "in_cast": data["in_cast"], "folder": str(self.folder / key),
+                    "pictures": [{"id": p, "url": f"/api/facesets/{key}/pictures/{p}"} for p in data["pictures"]]}
 
     def _quality(self, data):
         """The last picture check, only while the pictures are still the same."""
@@ -219,11 +256,13 @@ class Facesets:
             self.sets[key]["updated"] = time.time()
         write_json(self.folder / key / "set.json", self.sets[key])
 
-    def create(self, name, crops=(), tags=()):
+    def create(self, name, crops=(), tags=(), favourite=False, note=""):
         with self.lock:
             key = uuid.uuid4().hex
             (self.folder / key).mkdir(parents=True)
-            self.sets[key] = {"name": name, "pictures": [], **meta({"created": time.time(), "tags": list(tags)})}
+            self.sets[key] = {"name": name, "pictures": [],
+                              **meta({"created": time.time(), "tags": list(tags), "favourite": favourite is True,
+                                      "note": note.strip() if isinstance(note, str) else ""})}
             try:
                 self.add(key, crops)
             except BaseException:
@@ -322,9 +361,15 @@ class Facesets:
 
     def remove_picture(self, key, picture):
         with self.lock:
-            self.sets[key]["pictures"].remove(picture)
+            pictures = self.sets[key]["pictures"]
+            original = list(pictures)
+            pictures.remove(picture)
+            try:
+                self._save(key)
+            except BaseException:
+                self.sets[key]["pictures"] = original
+                raise
             self.file(key, picture).unlink(missing_ok=True)
-            self._save(key)
 
     def delete(self, key):
         with self.lock:
@@ -395,10 +440,16 @@ class Facesets:
     def import_many(self, uploads):
         """One new set per .fsz file, also those inside .zip files. A file that cannot be read is named in `failed`."""
         made, failed = [], []
+        files_left, bytes_left = MAX_IMPORT_FILES, MAX_IMPORT_BYTES
         for upload in uploads:
             label = "".join(clean_name(upload.filename or "file"))
+            if files_left <= 0 or bytes_left <= 0:
+                failed.append({"name": label, "why": f"An upload can hold up to {MAX_IMPORT_FILES} face sets, {MAX_IMPORT_BYTES // 1024 ** 3} GB unpacked"})
+                continue
             try:
-                for name, data in fsz_files(upload.filename or "", upload.file):
+                for name, data in fsz_files(upload.filename or "", upload.file, max_files=files_left, max_bytes=bytes_left):
+                    files_left -= 1
+                    bytes_left -= len(data)
                     try:
                         crops = self.main_faces(name, data)
                     except (EngineError, OSError, ValueError, cv2.error) as error:
@@ -409,17 +460,25 @@ class Facesets:
                     elif len(crops) > MAX_FACESET_IMAGES:
                         failed.append({"name": name, "why": f"More than {MAX_FACESET_IMAGES} pictures"})
                     else:
-                        title, tags = read_about(data, clean_name(name)[0])
-                        made.append(self.create(title, crops, tags))
+                        title, tags, favourite, note = read_about_meta(data, clean_name(name)[0])
+                        made.append(self.create(title, crops, tags, favourite=favourite, note=note))
             except EngineError as error:
                 failed.append({"name": label, "why": str(error)})
-        return [self.info(key) for key in made], failed
+        with self.lock:
+            return [self.info(key) for key in made if key in self.sets], failed
 
     def source(self, key):
         """(face set, thumbnail) for swapping."""
         with self.lock:
             files = [self.file(key, picture) for picture in self.sets[key]["pictures"]]
-        frames = [frame for frame in (read_image(file.read_bytes()) for file in files) if frame is not None]
+        frames = []
+        for file in files:
+            try:
+                frame = read_image(file.read_bytes())
+            except OSError:
+                continue
+            if frame is not None:
+                frames.append(frame)
         found = self.engine.source_from_pictures(frames)
         if not found:
             raise EngineError("Add at least one picture with a clear face first")
@@ -429,14 +488,18 @@ class Facesets:
         """(file name, bytes) of a .fsz file."""
         with self.lock:
             data, out = self.sets[key], io.BytesIO()
-            write_fsz(out, data, [self.file(key, picture) for picture in data["pictures"]])
+            try:
+                write_fsz(out, data, [self.file(key, picture) for picture in data["pictures"]])
+            except FileNotFoundError:
+                raise EngineError("A face set changed while it was exported. Try again") from None
         return export_name(data["name"], set()), out.getvalue()
 
     def export_many(self, keys):
         """A temp .zip with one .fsz per set, written and not held in memory. Returns (path, file name). The caller deletes the path.
         The lock is held only to read the list of pictures, not while the zip is written."""
         with self.lock:
-            plan = [({"name": self.sets[key]["name"], "tags": list(self.sets[key]["tags"])},
+            plan = [({"name": self.sets[key]["name"], "tags": list(self.sets[key]["tags"]),
+                      "favourite": self.sets[key]["favourite"], "note": self.sets[key]["note"]},
                      [self.file(key, picture) for picture in self.sets[key]["pictures"]]) for key in keys]
         fd, path = tempfile.mkstemp(suffix=".zip")
         taken = set()

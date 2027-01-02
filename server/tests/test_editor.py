@@ -210,6 +210,50 @@ class EditorTest(ApiCase):
                 else:
                     self.assertLess(later, threshold)
 
+    def test_edits_keep_ordinal_audio_tracks_and_silence_missing_tracks(self):
+        root = Path(self.fixture_dir.name)
+
+        def make(path, frequencies, stereo=False):
+            args = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=96x64:rate=12:duration=1"]
+            for frequency in frequencies:
+                args += ["-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000:duration=1"]
+            args += ["-map", "0:v:0"]
+            args += [arg for index in range(len(frequencies)) for arg in ("-map", f"{index + 1}:a:0")]
+            args += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+            for index in range(len(frequencies)):
+                args += [f"-c:a:{index}", "aac"]
+                if stereo:
+                    args += [f"-ac:a:{index}", "2"]
+            args.append(str(path))
+            run(*args)
+
+        dual, single = root / "dual-edit.mp4", root / "single-edit.mp4"
+        make(dual, (440, 880))
+        make(single, (550,), stereo=True)
+        first = self.upload("targets", dual.name, dual.read_bytes()).json()[0]
+        second = self.upload("targets", single.name, single.read_bytes()).json()[0]
+        _, data = self.result(self.start_edit([{"target_id": first["id"], "end": 6},
+                                               {"target_id": second["id"], "end": 6}]))
+        _, _, info = self.video_frames(data, "mp4")
+        audio_streams = [stream for stream in info["streams"] if stream["codec_type"] == "audio"]
+        self.assertEqual(len(audio_streams), 2)
+        self.assertEqual([stream["channel_layout"] for stream in audio_streams], ["stereo", "stereo"])
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "edited.mp4"
+            output.write_bytes(data)
+
+            def rms(track, start, end):
+                raw = run("ffmpeg", "-v", "error", "-i", str(output), "-map", f"0:a:{track}", "-ac", "1",
+                          "-ar", "48000", "-f", "f32le", "-")
+                samples = np.frombuffer(raw, np.float32)
+                return float(np.sqrt(np.mean(samples[int(start * 48000):int(end * 48000)] ** 2)))
+
+            self.assertGreater(rms(1, 0.1, 0.4), 0.04)
+            self.assertLess(rms(1, 0.6, 0.9), 0.01)
+            self.assertGreater(rms(0, 0.6, 0.9), 0.04)
+
     def test_picture_changes_fit_sizes_and_all_formats(self):
         a = self.upload_clip()
         target_path = Path(self.dir.name, "uploads", a["id"], f"{a['id']}.mp4")

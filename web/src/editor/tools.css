@@ -4,6 +4,7 @@
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 12px;
   overflow-y: auto;
@@ -80,19 +81,20 @@
 .tool-foot {
   flex: none;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 12px 14px 14px;
   border-top: 1px solid var(--line);
   background: linear-gradient(0deg, var(--raise), transparent);
 }
 .tool-save { width: 100%; min-height: 44px; font-size: 15px; }
-.tool-summary { margin: 0; text-align: center; font: 600 12px/1.3 var(--font-mono); color: var(--ink-2); }
+.tool-summary { margin: 0; text-align: center; font: 600 12px/1.3 var(--font-mono); color: var(--ink-2); overflow-wrap: anywhere; }
 .tool-small { margin: 0; text-align: center; font-size: 12px; color: var(--ink-2); }
-.tool-progress-box { display: grid; gap: 6px; }
+.tool-progress-box { display: grid; gap: 6px; min-width: 0; }
 .tool-progress { height: 8px; overflow: hidden; border-radius: 8px; background: var(--raise-2); }
 .tool-progress span { display: block; height: 100%; border-radius: 8px; background: var(--accent); transition: width 0.3s ease; }
 .tool-progress-box .tool-row { justify-content: space-between; }
-.tool-status { margin: 0; font: 600 12px/1.3 var(--font-mono); color: var(--ink-2); }
+.tool-status { margin: 0; font: 600 12px/1.3 var(--font-mono); color: var(--ink-2); overflow-wrap: anywhere; }
 .tool-error {
   margin: 0;
   padding: 8px 10px;
@@ -101,6 +103,7 @@
   color: var(--bad);
   font-size: 13px;
   line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 .tool-done {
   display: grid;

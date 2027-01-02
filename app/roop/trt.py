@@ -28,6 +28,7 @@ _CACHE_SAVE_LOCKS_LOCK = threading.Lock()
 _CUDA_GRAPH_WARNED = set()
 _CUDA_GRAPH_WARN_LOCK = threading.Lock()
 _GRAPH_REWRITE_VERSION = 7
+_GFPGAN_FP32_OPS = ("Add", "Div", "Pow", "ReduceSum", "Resize", "Sqrt")
 _PINNED_CACHE_LIMIT = 32 << 20
 _PINNED_CACHE_MAX_ITEMS = 16
 _DEVICE_CACHE_LIMIT = 64 << 20
@@ -401,6 +402,11 @@ class TensorRTSession:
         from onnxconverter_common.float16 import DEFAULT_OP_BLOCK_LIST, convert_float_to_float16
 
         tag = "fp16" if self.precision == "FP16" else "mixed"
+        # GFPGAN's StyleGAN decoder normalises its weights in arithmetic that half precision cannot hold:
+        # TensorRT accepts the graph and returns a flat brown picture. Its own tag drops the graphs cached before.
+        gfpgan = self.model_path.stem.lower().startswith("gfpgan")
+        if gfpgan:
+            tag += "-fp32demod"
         calibration_digest = (_file_hash(self.calibration_data)[:12]
                               if self.calibration_data and Path(self.calibration_data).is_file() else "none")
         graph_path = self.cache_dir / (
@@ -412,7 +418,7 @@ class TensorRTSession:
             model = onnx.load(str(self.model_path))
             converted = None
             self.precision_method = "onnxconverter-common all FP16 internal ops"
-            if self.precision == "MIXED" and self.calibration_data:
+            if self.precision == "MIXED" and self.calibration_data and not gfpgan:
                 try:
                     from modelopt.onnx.autocast import convert_to_mixed_precision
                     converted = convert_to_mixed_precision(
@@ -426,7 +432,10 @@ class TensorRTSession:
             if converted is None:
                 block_list = []
                 node_block_list = []
-                if self.precision == "MIXED":
+                if gfpgan:
+                    block_list = list(_GFPGAN_FP32_OPS)
+                    self.precision_method = "onnxconverter-common; GFPGAN weight normalisation and resizing in FP32"
+                elif self.precision == "MIXED":
                     block_list = []
                     if self.model_path.stem.lower().startswith("xseg"):
                         # XSeg expresses instance normalization as a square and
@@ -461,6 +470,15 @@ class TensorRTSession:
                     op_block_list=block_list, node_block_list=node_block_list,
                     check_fp16_ready=False,
                 )
+                if gfpgan:
+                    del converted.graph.value_info[:]      # the converter leaves the old types on the ops kept in FP32
+                    try:
+                        shape_inference = getattr(onnx, "shape_inference", None)
+                        if shape_inference is None:
+                            from onnx import shape_inference
+                        converted = shape_inference.infer_shapes(converted)
+                    except Exception:
+                        pass
                 if self.precision == "MIXED":
                     repaired = _repair_mixed_constant_types(converted)
                     self.precision_method += f"; converted {repaired} scalar constants to matching FP16"

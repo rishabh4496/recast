@@ -67,15 +67,24 @@ class Mask_XSegZero():
 
     def _run_numpy(self, img1) -> Frame:
         pictures = np.asarray(img1)
-        single = pictures.ndim == 3
+        single = pictures.ndim in (2, 3)
+        if pictures.ndim == 2:
+            pictures = cv2.cvtColor(pictures, cv2.COLOR_GRAY2BGR)
         if single:
             pictures = pictures[None]
+        if pictures.ndim == 3:
+            pictures = np.stack([cv2.cvtColor(item, cv2.COLOR_GRAY2BGR) for item in pictures])
+        elif pictures.ndim == 4 and pictures.shape[3] == 4:
+            pictures = np.stack([cv2.cvtColor(item, cv2.COLOR_BGRA2BGR) for item in pictures])
         face = np.stack([cv2.resize(item, (256, 256)) for item in pictures]).astype(np.float32)
         face /= 255
         found = []
         for session in self.sessions:
             name = session.get_inputs()[0].name
-            found.append(run_batch(session, None, {name: face})[0])
+            out = run_batch(session, None, {name: face})[0]
+            if out.ndim == 4 and out.shape[1] == 1 and out.shape[-1] != 1:
+                out = out.transpose(0, 2, 3, 1)
+            found.append(out)
         result = np.mean(found, axis=0)
         result -= 0.5
         result /= SOFT

@@ -90,14 +90,15 @@
 .ph-lite-toggle-icon { flex: none; display: block; }
 
 .ph-computer-label {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: min(36vw, 220px);
+  max-width: 220px;
 }
 
 /* Connection lost bar */
@@ -292,8 +293,17 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
+}
+.ph-upload-top > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ph-upload-top .ph-link-btn {
+  flex: none;
 }
 
 .ph-progress-track {
@@ -810,7 +820,16 @@ button.ph-preview-pill { cursor: pointer; min-height: 44px; min-width: 44px; pad
   background: var(--raise-2);
 }
 .ph-job-preview small { color: var(--ink-2); font-size: 12px; line-height: 1.35; }
-.ph-partial-link { color: var(--accent); font-size: 12px; text-decoration: underline; text-underline-offset: 2px; }
+.ph-partial-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 4px;
+  color: var(--accent);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 
 .ph-output-folder-card {
   flex-direction: row;
@@ -1299,7 +1318,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 44px; min-width: 44px; pad
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   gap: 12px;
   text-align: center;
 }
@@ -1308,6 +1327,7 @@ button.ph-preview-pill { cursor: pointer; min-height: 44px; min-width: 44px; pad
 .ph-pair-card {
   width: 100%;
   max-width: 400px;
+  margin-block: auto;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--radius);

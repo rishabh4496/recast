@@ -173,6 +173,44 @@ class TrackingDeduplication(unittest.TestCase):
         self.assertEqual(found, [measured])
         self.assertEqual(self.detector.calls, 1)
 
+    def test_lookahead_cache_cancelled_when_recognition_refreshes_between_frames(self):
+        emb_a = np.eye(512, dtype=np.float32)[0]
+        emb_b = np.zeros(512, dtype=np.float32)
+        emb_b[0], emb_b[1] = 0.8, 0.6
+
+        def research(pic, pts):
+            return make_face(200, embedding=emb_b)
+
+        tracker = ft.Tracker(research=research)
+        for _ in range(5):
+            tracker.add(None, [make_face(200, embedding=emb_a)])
+        track = tracker.tracks[0]
+
+        class FakeFuture:
+            def __init__(self, value):
+                self._value = value
+                self.cancelled = False
+
+            def cancel(self):
+                self.cancelled = True
+
+            def result(self):
+                return self._value
+
+        futures = []
+
+        def submit(fn, pic, pts):
+            fut = FakeFuture(make_face(200, embedding=emb_a))
+            futures.append((pts, fut))
+            return fut
+
+        ahead = tracker.look_ahead(6, None, submit)
+        self.assertTrue(hasattr(ahead[track.number][0], '_track_cache'))
+        tracker.add(None, [make_face(200, embedding=emb_b)])
+        tracker.add(None, None, ahead=ahead)
+        self.assertTrue(futures[0][1].cancelled)
+        np.testing.assert_allclose(track.faces[6].embedding[:2], emb_b[:2], atol=1e-6)
+
 
 if __name__ == '__main__':
     unittest.main()

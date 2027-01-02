@@ -48,6 +48,7 @@
 
         <activity
             android:name=".ConnectActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
@@ -58,6 +59,7 @@
 
         <activity
             android:name=".ShareReceiverActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode"
             android:taskAffinity=""
             android:excludeFromRecents="true"
             android:exported="true"

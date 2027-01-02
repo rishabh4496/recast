@@ -16,7 +16,8 @@ const MODES: { id: Mode; label: string; emoji: string }[] = [
   { id: "original", label: "Original", emoji: "🙂" },
 ];
 const isMedia = (file: File) => /^(image|video)\//.test(file.type) || /\.(mkv|avi|mov|webm|heic|avif)$/i.test(file.name);
-const isTyping = (event: Event) => event.target instanceof Element && event.target.matches("textarea, select, input:not([type=range], [type=checkbox])");
+const isTyping = (event: Event) => event.target instanceof Element && (event.target.matches("textarea, select, input:not([type=range], [type=checkbox])") || (event.target instanceof HTMLElement && event.target.isContentEditable));
+const hasOverlay = () => Boolean(document.querySelector("[role=dialog], dialog[open], [aria-modal=true], .menu-panel, .tl-keys-pop"));
 
 /** Larger or smaller by a step that feels the same at every size. */
 function stepBrush(step: 1 | -1) {
@@ -36,7 +37,7 @@ export function Stage() {
   useEffect(() => { viewport.calm = calm; }, [viewport, calm]);
   useEffect(() => {
     const press = (event: KeyboardEvent) => {
-      if (isTyping(event)) return;
+      if (isTyping(event) || hasOverlay()) return;
       const state = useStore.getState();
       const key = event.key.toLowerCase();
       if (state.paintMode && (event.ctrlKey || event.metaKey) && !event.altKey && (key === "z" || key === "y")) {
@@ -45,7 +46,7 @@ export function Stage() {
       }
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (key === "b" && !event.repeat) state.setPaintMode(!state.paintMode);
-      else if (state.paintMode && key === "escape" && !document.querySelector("[role=dialog], dialog[open], .menu-panel, .tl-keys-pop")) state.setPaintMode(false);
+      else if (state.paintMode && key === "escape") state.setPaintMode(false);
       else if (state.paintMode && (key === "[" || key === "]")) stepBrush(key === "]" ? 1 : -1);
       else if (event.key === "+" || event.key === "=") viewport.zoomBy(1.4);
       else if (event.key === "-") viewport.zoomBy(1 / 1.4);
@@ -81,7 +82,13 @@ function Editor({ target, viewport, stage }: { target: Target; viewport: Viewpor
     if (next === "split" || next === "side") setPaintMode(false); // painting needs one whole picture
   };
   useEffect(() => { // hold O to see the original
-    const key = (event: KeyboardEvent) => { if (event.key.toLowerCase() === "o" && !isTyping(event)) setPeek(event.type === "keydown"); };
+    const key = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() !== "o" || isTyping(event)) return;
+      if (event.type === "keydown") {
+        if (event.ctrlKey || event.metaKey || event.altKey || hasOverlay()) return;
+        setPeek(true);
+      } else setPeek(false);
+    };
     const release = () => setPeek(false);
     addEventListener("keydown", key);
     addEventListener("keyup", key);
@@ -101,7 +108,7 @@ function Editor({ target, viewport, stage }: { target: Target; viewport: Viewpor
           ))}
           <i className="stage-gap" />
           <button type="button" className="stage-tool" aria-pressed={peek} title="Hold to see the original (O)" onPointerDown={() => setPeek(true)}
-            onPointerUp={() => setPeek(false)} onPointerLeave={() => setPeek(false)}><span aria-hidden>👁️</span><span>Hold</span></button>
+            onPointerUp={() => setPeek(false)} onPointerCancel={() => setPeek(false)} onPointerLeave={() => setPeek(false)} onBlur={() => setPeek(false)}><span aria-hidden>👁️</span><span>Hold</span></button>
           <button type="button" className="stage-tool" aria-pressed={paintMode} title="Paint what should stay original (B)" onClick={() => setPaintMode(!paintMode)}>
             <span aria-hidden>🖌️</span><span>Paint</span></button>
           <button type="button" className="stage-tool" aria-pressed={loupe} title="Magnifier: original and swapped" onClick={() => setLoupe(!loupe)}>

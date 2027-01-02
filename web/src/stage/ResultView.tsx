@@ -28,15 +28,25 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
   const src = resultUrl(result.name);
   const loaded = (width: number, height: number) => { viewport.setMedia(width, height); setSize({ width, height }); };
   const toggle = () => {
+    playUntil.current = null;
     if (video.current?.paused) video.current.play().catch(() => {});
     else video.current?.pause();
   };
   /** Play a stretch with a little before and after it: alone it may be over in a blink. */
   const jump = (start: number, end: number) => {
-    if (!video.current) return;
-    playUntil.current = Math.min(end + 0.7, video.current.duration - 0.1);
-    video.current.currentTime = Math.max(0, start - 0.7);
-    video.current.play().catch(() => {});
+    const element = video.current;
+    if (!element) return;
+    const dur = element.duration;
+    if (!Number.isFinite(dur) || dur <= 0) {
+      playUntil.current = null;
+      element.currentTime = Math.max(0, start - 0.7);
+      element.play().catch(() => {});
+      return;
+    }
+    const from = Math.min(Math.max(0, start - 0.7), Math.max(0, dur - 0.1));
+    playUntil.current = Math.min(Math.max(end + 0.7, from + 0.1), dur);
+    element.currentTime = from;
+    element.play().catch(() => {});
   };
   // the picture moves out of the way of the problem finder
   useEffect(() => {
@@ -103,12 +113,12 @@ export function ResultView({ result, viewport }: { result: Result; viewport: Vie
       <div className="stage-bottom">
         {result.kind === "video" ? (
           <div className="stage-bar stage-player stage-ui">
-            <IconButton emoji={playing ? "⏸️" : "▶️"} text={playing ? "Pause" : "Play"} label={playing ? "Pause" : "Play"} onClick={toggle} />
-            <input type="range" min={0} max={time.total || 1} step={0.01} value={time.now} aria-label="Position" aria-valuetext={clock(time.now)}
+            <IconButton emoji={playing ? "⏸️" : "▶️"} text={playing ? "Pause" : "Play"} label={playing ? "Pause" : "Play"} disabled={failed} onClick={toggle} />
+            <input type="range" min={0} max={time.total || 1} step={0.01} value={time.now} disabled={failed} aria-label="Position" aria-valuetext={clock(time.now)}
               style={{ "--fill": `${(time.now / (time.total || 1)) * 100}%` } as CSSProperties}
-              onChange={(event) => { if (video.current) video.current.currentTime = Number(event.target.value); }} />
+              onChange={(event) => { playUntil.current = null; if (video.current) video.current.currentTime = Number(event.target.value); }} />
             <span className="mono">{clock(time.now)} / {clock(time.total)}</span>
-            <IconButton emoji={muted ? "🔇" : "🔊"} text={muted ? "Muted" : "Sound"} label={muted ? "Sound on" : "Sound off"} onClick={() => setMuted(!muted)} />
+            <IconButton emoji={muted ? "🔇" : "🔊"} text={muted ? "Muted" : "Sound"} label={muted ? "Sound on" : "Sound off"} disabled={failed} onClick={() => setMuted(!muted)} />
           </div>
         ) : <span />}
         <ZoomBar viewport={viewport} />

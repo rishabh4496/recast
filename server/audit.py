@@ -3,6 +3,7 @@
 Audit files are separate from resumable work folders: cleaning a checkpoint can
 never remove the record of a completed or failed run.
 """
+import hashlib
 import json
 import math
 import os
@@ -101,8 +102,22 @@ class AuditStore:
         with self._lock:
             return self._read(job_id)
 
-    def list(self, limit=50):
-        """Return newest valid records first, omitting damaged files."""
+    def tag(self, limit=50):
+        """Changes whenever a record is added, rewritten or removed. Costs one look at the folder."""
+        seen = []
+        try:
+            with os.scandir(self.root) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".json") and not entry.name.startswith("."):
+                        info = entry.stat()
+                        seen.append((entry.name, info.st_mtime_ns, info.st_size))
+        except OSError:
+            pass
+        return '"' + hashlib.sha256(repr((limit, sorted(seen))).encode("utf-8")).hexdigest()[:24] + '"'
+
+    def list(self, limit=50, light=False):
+        """Return newest valid records first, omitting damaged files. `light` leaves out the timelines, which
+        are most of a long run's record and are only drawn for one opened record."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("Swap audit limit must be a non-negative integer")
         limit = min(limit, self.MAX_LIST_LIMIT)
@@ -118,4 +133,8 @@ class AuditStore:
                 if record is not None:
                     records.append(record)
         records.sort(key=lambda item: (item["finished"], item["id"]), reverse=True)
-        return records[:limit]
+        records = records[:limit]
+        if light:
+            for record in records:
+                record.pop("telemetry", None)
+        return records

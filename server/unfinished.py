@@ -11,6 +11,8 @@ import os
 import pickle
 import re
 import shutil
+import tempfile
+import time
 import traceback
 from pathlib import Path, PureWindowsPath
 
@@ -19,6 +21,7 @@ from .options import SwapOptions
 
 JOB_FILE, FACES_FILE = "job.json", "faces.pkl"
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
+DAMAGED_DAYS = 14
 TARGET = ("id", "name", "kind", "width", "height", "frames", "fps", "has_audio", "hdr")
 
 
@@ -32,12 +35,16 @@ class _Pickler(pickle.Pickler):
 
 def _write(path, save, mode="wb"):
     """A file that is either complete or not there."""
-    new = path.with_suffix(".new")
-    with new.open(mode, encoding=None if "b" in mode else "utf-8") as file:
-        save(file)
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(new, path)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    new = Path(temp_name)
+    try:
+        with os.fdopen(fd, mode, encoding=None if "b" in mode else "utf-8") as file:
+            save(file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(new, path)
+    finally:
+        new.unlink(missing_ok=True)
 
 
 def _target_values(item):
@@ -49,11 +56,23 @@ def prepare(job, folder):
     inputs = folder / "inputs"
     inputs.mkdir(parents=True, exist_ok=True)
     items = []
+    used_names = set()
     for target, start, end, paints in job.items:
-        path = inputs / target.path.name
+        original_name = target.path.name
+        name = original_name
+        if name.casefold() in used_names:
+            name = f"{target.id}-{original_name}"
+            suffix = 2
+            while name.casefold() in used_names:
+                name = f"{target.id}-{suffix}-{original_name}"
+                suffix += 1
+        used_names.add(name.casefold())
+        path = inputs / name
         try:
             os.link(target.path, path)      # takes no space
         except OSError:
+            if path.exists():
+                path.unlink()
             shutil.copyfile(target.path, path)
         items.append((Target(path=path, **{name: getattr(target, name) for name in TARGET}), start, end, paints))
     faces = job.face_sets, job.target_faces, [paints for *_, paints in items]
@@ -166,11 +185,52 @@ def reopen_unverified(target, made, folder):
 def _parts(target, folder):
     try:
         state = json.loads((folder / "parts" / target.path.stem / "state.json").read_text("utf-8"))
-        if isinstance(state["frames"], int) and state["frames"] >= 0:
+        if type(state["frames"]) is int and state["frames"] >= 0:
             return state
         return {"frames": 0}
     except (OSError, ValueError, KeyError, TypeError):
         return {"frames": 0}
+
+
+def repair_missing_parts(job, folder):
+    """Rewind legacy checkpoints to the last complete part before a missing file."""
+    changed = False
+    for target, *_ in job.items:
+        if target.kind != "video":
+            continue
+        state_path = Path(folder) / "parts" / target.path.stem / "state.json"
+        try:
+            state = json.loads(state_path.read_text("utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if (not isinstance(state, dict) or state.get("version") == 2
+                or not isinstance(state.get("parts"), list)):
+            continue
+        root = state_path.parent.resolve()
+        kept = []
+        for part in state["parts"]:
+            if not isinstance(part, dict) or type(part.get("frames")) is not int or part["frames"] < 0:
+                break
+            filename = part.get("file")
+            if filename is None:
+                kept.append(part)  # an all-dropped part has no media file
+                continue
+            if not isinstance(filename, str) or not filename:
+                break
+            checkpoint = (state_path.parent / filename).resolve()
+            try:
+                valid = (checkpoint.parent == root and checkpoint.is_file() and checkpoint.stat().st_size > 0)
+            except OSError:
+                valid = False
+            if not valid:
+                break
+            kept.append(part)
+        if len(kept) != len(state["parts"]):
+            frames = sum(part["frames"] for part in kept)
+            repaired = {**state, "parts": kept, "frames": frames, "done": False}
+            _write(state_path, lambda file: json.dump(repaired, file), "w")
+            changed = True
+    return changed
 
 
 def is_done(target, folder):
@@ -222,15 +282,25 @@ def _restore(folder):
         if (not isinstance(name, str) or not name or name in (".", "..") or "\x00" in name or
                 Path(name).name != name or PureWindowsPath(name).name != name):
             raise ValueError("Saved job input filename is not safe")
+        start, end = item["start"], item["end"]
+        if type(start) is not int or type(end) is not int or not (0 <= start < end):
+            raise ValueError("Saved job frame range is not valid")
         path = inputs / name
         if path.resolve().parent != inputs.resolve():
             raise ValueError("Saved job input is outside its folder")
         if not path.is_file():
             raise FileNotFoundError(path)
-        items.append((Target(path=path, **_target_values(item)), item["start"], item["end"], []))
+        items.append((Target(path=path, **_target_values(item)), start, end, []))
+    if not (folder / FACES_FILE).is_file():
+        raise FileNotFoundError(folder / FACES_FILE)
+    partial_result = info.get("partial_result")
+    if (not isinstance(partial_result, str) or not partial_result or partial_result in (".", "..") or
+            "\x00" in partial_result or Path(partial_result).name != partial_result or
+            PureWindowsPath(partial_result).name != partial_result):
+        partial_result = None
     job = Job(items, SwapOptions.model_validate(info["options"]), [], [], info["batch"], info.get("kind", "swap"), id=info["id"], state="cancelled",
               message=info["message"], created=info["created"], folder=folder,
-              partial_result=info.get("partial_result"))
+              partial_result=partial_result)
     item_by_id = {target.id: (target, start, end) for target, start, end, _ in items}
     published = info.get("published", [])
     if isinstance(published, list):
@@ -260,10 +330,27 @@ def restore_all(work_dir):
     """The unfinished jobs of the last run, oldest first. Everything else in `work_dir` goes."""
     jobs = []
     for folder in work_dir.iterdir():
+        if folder.name.startswith(".damaged-"):
+            # Kept for a while so that its parts can be got back by hand, then cleared.
+            try:
+                if time.time() - folder.stat().st_mtime > DAMAGED_DAYS * 86400:
+                    shutil.rmtree(folder, ignore_errors=True)
+            except OSError:
+                pass
+            continue
         try:
             jobs.append(_restore(folder))
+        except PermissionError:
+            continue
         except (OSError, ValueError, KeyError, TypeError):
-            if folder.is_dir():
+            if folder.is_dir() and (folder / "parts").is_dir():
+                try:
+                    kept = work_dir / f".damaged-{folder.name}"
+                    os.replace(folder, kept)
+                    os.utime(kept)      # the days count from now
+                except OSError:
+                    pass
+            elif folder.is_dir():
                 shutil.rmtree(folder, ignore_errors=True)
             else:
                 folder.unlink(missing_ok=True)

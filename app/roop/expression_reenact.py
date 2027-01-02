@@ -62,13 +62,13 @@ def _make_delta(sparse: dict) -> np.ndarray:
     return d
 
 
-# landmark groups used across presets (insightface 106-pt, 512-px space)
-_MOUTH_CORNER_L = 52   # viewer's right, subject's left
-_MOUTH_CORNER_R = 61   # viewer's left, subject's right
-_INNER_LIP_LOWER = [58, 59, 60]   # bottom of inner lip ring
-_INNER_LIP_UPPER = [53, 54, 55, 56, 57]  # top of inner lip ring
-_LOWER_LIP_MID   = 66   # mid lower lip
-_UPPER_LIP_MID   = 62   # mid upper lip
+# landmark groups used across presets (insightface buffalo_l 106-pt, 512-px space)
+_MOUTH_CORNER_L = 52   # viewer's left, subject's right (iBUG 48)
+_MOUTH_CORNER_R = 61   # viewer's right, subject's left (iBUG 54)
+_INNER_LIP_LOWER = [54, 60, 57]   # bottom of inner lip ring
+_INNER_LIP_UPPER = [66, 62, 70]   # top of inner lip ring
+_LOWER_LIP_MID   = 60   # mid inner lower lip
+_UPPER_LIP_MID   = 62   # mid inner upper lip
 _CHIN            = 16   # chin tip
 
 _R_BROW_INNER = 50    # right brow, inner end  (near nose bridge)
@@ -86,10 +86,9 @@ EXPRESSION_PRESETS: dict[str, np.ndarray] = {
     'Happy': _make_delta({
         _MOUTH_CORNER_L:  (-8, -20),
         _MOUTH_CORNER_R:  ( 8, -20),
-        58:  ( 0,  8),   # lower inner lip mid-left
-        59:  ( 0, 10),   # lower inner lip center
-        60:  ( 0,  8),   # lower inner lip mid-right
-        _LOWER_LIP_MID:   ( 0,  8),
+        54:  ( 0,  8),   # lower inner lip left
+        57:  ( 0,  8),   # lower inner lip right
+        _LOWER_LIP_MID:   ( 0, 10),   # lower inner lip center
         # brows rise slightly with a smile
         _R_BROW_MID:      ( 0, -6),
         _L_BROW_MID:      ( 0, -6),
@@ -128,8 +127,9 @@ EXPRESSION_PRESETS: dict[str, np.ndarray] = {
         _R_BROW_OUTER:    ( 0,-16),
         _L_BROW_OUTER:    ( 0,-16),
         _CHIN:            ( 0, 28),    # jaw drops
-        59:               ( 0, 22),   # lower inner lip follows jaw
-        _LOWER_LIP_MID:   ( 0, 20),
+        54:               ( 0, 20),   # lower inner lip follows jaw
+        57:               ( 0, 20),
+        _LOWER_LIP_MID:   ( 0, 22),
         _UPPER_LIP_MID:   ( 0,-10),   # upper lip retracts up slightly
     }),
 
@@ -145,15 +145,15 @@ EXPRESSION_PRESETS: dict[str, np.ndarray] = {
         _MOUTH_CORNER_L:  (-6, 12),
         _MOUTH_CORNER_R:  ( 6, 12),
         _CHIN:            ( 0, 18),
-        59:               ( 0, 14),
+        _LOWER_LIP_MID:   ( 0, 14),
     }),
 
     # ── Disgusted ───────────────────────────────────────────────────────
     # Upper lip curled up (unilateral), nose wrinkle area, brows slightly down.
     'Disgusted': _make_delta({
         _UPPER_LIP_MID:   ( 0,-14),   # upper lip rises in center
-        53:               ( 0,-10),
-        57:               ( 0,-10),
+        66:               ( 0,-10),   # upper inner lip left
+        70:               ( 0,-10),   # upper inner lip right
         _MOUTH_CORNER_L:  (-4,  6),
         _MOUTH_CORNER_R:  ( 4,  6),
         _R_BROW_INNER:    ( 4,  8),
@@ -174,8 +174,8 @@ EXPRESSION_PRESETS: dict[str, np.ndarray] = {
         _MOUTH_CORNER_R:  ( 10,  6),
         _UPPER_LIP_MID:   ( 0, -6),    # upper lip retracts, teeth show
         _LOWER_LIP_MID:   ( 0,  8),
-        58:               ( 0,  4),
-        60:               ( 0,  4),
+        54:               ( 0,  4),
+        57:               ( 0,  4),
     }),
 
     # ── Terror ──────────────────────────────────────────────────────────
@@ -191,10 +191,9 @@ EXPRESSION_PRESETS: dict[str, np.ndarray] = {
         _CHIN:            ( 0, 34),    # jaw drops wide — scream
         _MOUTH_CORNER_L:  (-10, 16),
         _MOUTH_CORNER_R:  ( 10, 16),
-        58:               ( 0, 26),
-        59:               ( 0, 30),
-        60:               ( 0, 26),
-        _LOWER_LIP_MID:   ( 0, 28),
+        54:               ( 0, 26),
+        57:               ( 0, 26),
+        _LOWER_LIP_MID:   ( 0, 30),
         _UPPER_LIP_MID:   ( 0,-14),
     }),
 
@@ -204,10 +203,9 @@ EXPRESSION_PRESETS: dict[str, np.ndarray] = {
         _MOUTH_CORNER_L:  (-6,-14),
         _MOUTH_CORNER_R:  ( 6,-14),
         _CHIN:            ( 0, 14),    # slight jaw drop — mouth open
-        58:               ( 0, 10),
-        59:               ( 0, 14),
-        60:               ( 0, 10),
-        _LOWER_LIP_MID:   ( 0, 12),
+        54:               ( 0, 10),
+        57:               ( 0, 10),
+        _LOWER_LIP_MID:   ( 0, 14),
         _UPPER_LIP_MID:   ( 0, -8),
         _R_BROW_MID:      ( 0,-10),    # brows lift — blissful
         _L_BROW_MID:      ( 0,-10),

@@ -190,6 +190,7 @@ export function OverviewBar({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerEnd}
       onPointerCancel={handlePointerEnd}
+      onLostPointerCapture={handlePointerEnd}
     >
       <div className="tl-ov-track" aria-hidden="true" />
       <div

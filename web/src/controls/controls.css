@@ -5,6 +5,8 @@
   position: relative;
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* ── Header: title, quick look presets, tabs ─────────────────────────── */
@@ -13,8 +15,8 @@
   position: relative;
   z-index: 2;
   display: grid;
-  gap: 8px;
-  padding: 11px 10px 9px;
+  gap: 6px;
+  padding: 8px 10px 7px;
   border-bottom: 1px solid var(--line);
   background: linear-gradient(180deg, var(--raise), transparent);
 }
@@ -151,7 +153,7 @@
 .ctl-stage {
   position: relative;
   flex: 1;
-  min-height: 0;
+  min-height: 220px;
   perspective: 1100px;
 }
 .ctl-body {

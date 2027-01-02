@@ -226,7 +226,12 @@ class Tracker:
                 old_points, future = entry
                 points = self._points(track, index)
                 size = 112 * np.exp(track.predict(index)[3])
-                if np.hypot(*(points - old_points).T).max() <= AHEAD_DRIFT * size:
+                cache = getattr(old_points, "_track_cache", None)
+                skip_stale = cache is not None and (
+                    not self._can_skip_recognition(track, index)
+                    or cache.get("last_recognition") != track.last_recognition
+                )
+                if not skip_stale and np.hypot(*(points - old_points).T).max() <= AHEAD_DRIFT * size:
                     reused[track.number] = future
                     continue
                 future.cancel()
@@ -287,6 +292,7 @@ class Tracker:
                 'embedding': track.embedding,
                 'normed_embedding': track.normed_embedding,
                 'det_score': track.last_det_score,
+                'last_recognition': track.last_recognition,
             })
         return points
 

@@ -25,9 +25,9 @@ export function TerminalKeys() {
   return (
     <div className="term-keys" role="group" aria-label="Terminal keys">
       {keys.map(({ key, label, hint, off }) => (
-        <button key={key} type="button" className="term-key" title={hint} disabled={!ready || off}
+        <button key={key} type="button" className="term-key" aria-label={`${label} (${key.toUpperCase()})`} title={hint} disabled={!ready || off}
           data-armed={(key === "s" && armed) || undefined} onClick={() => void press(key)}>
-          <kbd>{key.toUpperCase()}</kbd><span>{label}</span>
+          <kbd aria-hidden="true">{key.toUpperCase()}</kbd><span>{label}</span>
         </button>
       ))}
       <p className="term-note" role="status">{note}</p>

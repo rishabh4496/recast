@@ -26,15 +26,36 @@ namespace RecastBootstrapper
         private const string EmbeddedRuntimeManifest = "RecastBootstrapper.runtime-assets.json";
         private const string EmbeddedAppVersion = "RecastBootstrapper.app-version.txt";
         private const string EmbeddedAppSetup = "RecastBootstrapper.Recast-App-Setup.exe";
+        private const string EmbeddedAppInputs = "RecastBootstrapper.app-inputs.zip";
+        private const string SetupMutexName = @"Local\RecastOnlineSetup";
 
         [STAThread]
         private static int Main(string[] args)
         {
-            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2 on .NET Framework 4.x
-            if (args != null && args.Any(arg => String.Equals(arg, "--unattended", StringComparison.OrdinalIgnoreCase)))
-                return RunUnattended(args);
+            using (var setupMutex = new Mutex(false, SetupMutexName))
+            {
+                bool ownsMutex = false;
+                try { ownsMutex = setupMutex.WaitOne(0); }
+                catch (AbandonedMutexException) { ownsMutex = true; }
+                if (!ownsMutex)
+                {
+                    string message = "Another Recast Setup is already running. Finish or close it before starting another setup.";
+                    bool unattended = args != null && args.Any(arg => String.Equals(arg, "--unattended", StringComparison.OrdinalIgnoreCase));
+                    if (unattended) Console.Error.WriteLine(message);
+                    else MessageBox.Show(message, "Recast Setup", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return 1;
+                }
 
-            return RunWindow(args ?? new string[0]);
+                try
+                {
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2 on .NET Framework 4.x
+                    if (args != null && args.Any(arg => String.Equals(arg, "--unattended", StringComparison.OrdinalIgnoreCase)))
+                        return RunUnattended(args);
+
+                    return RunWindow(args ?? new string[0]);
+                }
+                finally { setupMutex.ReleaseMutex(); }
+            }
         }
 
         private static int RunWindow(string[] args)
@@ -88,6 +109,11 @@ namespace RecastBootstrapper
             return typeof(Program).Assembly.GetManifestResourceStream(EmbeddedAppSetup);
         }
 
+        internal static Stream OpenEmbeddedAppInputs()
+        {
+            return typeof(Program).Assembly.GetManifestResourceStream(EmbeddedAppInputs);
+        }
+
         internal static long EmbeddedAppSetupBytes()
         {
             using (Stream input = OpenEmbeddedAppSetup())
@@ -122,8 +148,8 @@ namespace RecastBootstrapper
                     ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Recast");
                 string tempDir = GetArg(args, "--temp-dir")
                     ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Recast", "SetupCache");
-                string modelDir = GetArg(args, "--model-dir")
-                    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Recast", "data", "models");
+                string modelDir = ResolveUnattendedModelPath(
+                    GetArg(args, "--model-dir"), Preflight.LocalData("Recast", "data"), appDir);
                 string optionalArg = GetArg(args, "--optional") ?? "";
                 logPath = GetArg(args, "--log");
                 bool noLaunch = args.Any(a => String.Equals(a, "--no-launch", StringComparison.OrdinalIgnoreCase));
@@ -150,7 +176,7 @@ namespace RecastBootstrapper
                 };
 
                 writeLog("Starting Recast v" + version + " online install (unattended)");
-                OnlineInstallEngine engine = new OnlineInstallEngine(runtime, models, OpenEmbeddedAppSetup);
+                OnlineInstallEngine engine = new OnlineInstallEngine(runtime, models, OpenEmbeddedAppSetup, OpenEmbeddedAppInputs);
                 InstallOptions options = new InstallOptions {
                     Version = version,
                     AppDir = Path.GetFullPath(appDir),
@@ -192,6 +218,11 @@ namespace RecastBootstrapper
                     return arg.Substring(key.Length);
             }
             return null;
+        }
+
+        internal static string ResolveUnattendedModelPath(string requested, string dataDir, string appDir)
+        {
+            return String.IsNullOrWhiteSpace(requested) ? Preflight.SavedModelPath(dataDir, appDir) : requested;
         }
 
         // Writes on the reporting thread: Progress<T> would hand lines to the thread pool, out of order and after "SUCCESS".

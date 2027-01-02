@@ -107,6 +107,26 @@ class SecureStore(context: Context) {
     fun loadPendingUpdateApk(): File? = prefs.getString(KEY_PENDING_UPDATE_APK, null)
         ?.takeIf { it.isNotBlank() }?.let(::File)
 
+    /**
+     * Remembers the camera captures that were requested, so a capture taken while the app was
+     * killed can still be found when the camera returns. Keeping them in memory lost the photo.
+     */
+    fun savePendingCapture(photoPath: String?, videoPath: String?) {
+        prefs.edit().apply {
+            if (photoPath.isNullOrBlank()) remove(KEY_PENDING_CAPTURE_PHOTO) else putString(KEY_PENDING_CAPTURE_PHOTO, photoPath)
+            if (videoPath.isNullOrBlank()) remove(KEY_PENDING_CAPTURE_VIDEO) else putString(KEY_PENDING_CAPTURE_VIDEO, videoPath)
+        }.apply()
+    }
+
+    fun loadPendingCapturePaths(): List<String> = listOfNotNull(
+        prefs.getString(KEY_PENDING_CAPTURE_PHOTO, null)?.takeIf { it.isNotBlank() },
+        prefs.getString(KEY_PENDING_CAPTURE_VIDEO, null)?.takeIf { it.isNotBlank() }
+    )
+
+    fun clearPendingCapture() {
+        prefs.edit().remove(KEY_PENDING_CAPTURE_PHOTO).remove(KEY_PENDING_CAPTURE_VIDEO).apply()
+    }
+
     fun pendingShareDir(): File = File(appContext.filesDir, "pending_share").apply { mkdirs() }
 
     fun getPendingSharedFiles(): List<File> {
@@ -184,5 +204,7 @@ class SecureStore(context: Context) {
         private const val KEY_GITHUB_TOKEN_ENC = "github_read_token_enc"
         private const val KEY_UPDATE_SETUP_DISMISSED = "update_setup_dismissed"
         private const val KEY_PENDING_UPDATE_APK = "pending_update_apk"
+        private const val KEY_PENDING_CAPTURE_PHOTO = "pending_capture_photo"
+        private const val KEY_PENDING_CAPTURE_VIDEO = "pending_capture_video"
     }
 }

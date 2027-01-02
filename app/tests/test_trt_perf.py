@@ -286,6 +286,83 @@ class TensorRTPerfTests(unittest.TestCase):
         self.assertEqual(wrapper.run_cuda(["out"], {"x": 1}, stream=stream),
                          [["out"], {"x": 1}, stream])
 
+    def test_gfpgan_keeps_its_weight_normalisation_in_full_precision(self):
+        import tempfile
+
+        calls = {}
+
+        def convert(model, **options):
+            calls[model.name] = options["op_block_list"]
+            return model
+
+        class Model:
+            def __init__(self, path):
+                self.name = Path(path).stem
+                self.graph = SimpleNamespace(node=[], value_info=["stale"])
+
+        float16 = SimpleNamespace(DEFAULT_OP_BLOCK_LIST=[], convert_float_to_float16=convert)
+        onnx = SimpleNamespace(load=Model, save=lambda model, path: Path(path).write_bytes(b"graph"))
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(sys.modules, {"onnx": onnx, "onnxconverter_common": SimpleNamespace(float16=float16),
+                                              "onnxconverter_common.float16": float16}), \
+                mock.patch("roop.trt._repair_mixed_constant_types", return_value=0):
+            names = {}
+            for name in ("GFPGANv1.4", "other"):
+                session = object.__new__(TensorRTSession)
+                session.model_path = Path(folder, name + ".onnx")
+                session.model_path.write_bytes(name.encode())
+                session.cache_dir = Path(folder)
+                session.precision = "MIXED"
+                session.calibration_data = None
+                names[name] = session._prepare_graph()[0].name
+
+        self.assertEqual(sorted(calls["GFPGANv1.4"]), ["Add", "Div", "Pow", "ReduceSum", "Resize", "Sqrt"])
+        self.assertEqual(calls["other"], [])
+        self.assertIn(".mixed-fp32demod.", names["GFPGANv1.4"])     # a graph cached before this is not used again
+        self.assertIn(".mixed.", names["other"])
+
+    def test_gfpgan_mixed_constant_repair_still_works_after_clearing_value_info(self):
+        import tempfile
+        import numpy as np
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+
+        x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])
+        y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])
+        scale = numpy_helper.from_array(np.array([0.5], dtype=np.float32), name="scale")
+        keep = numpy_helper.from_array(np.array([1.0], dtype=np.float32), name="keep")
+        graph = helper.make_graph(
+            [
+                helper.make_node("Cast", ["x"], ["h"], to=TensorProto.FLOAT16),
+                helper.make_node("Mul", ["h", "scale"], ["hm"]),
+                helper.make_node("Cast", ["hm"], ["hf"], to=TensorProto.FLOAT),
+                helper.make_node("Add", ["hf", "keep"], ["y"]),
+            ],
+            "gfpgan_tiny", [x], [y], [scale, keep],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+        model.ir_version = 8
+        model.graph.value_info.append(helper.make_tensor_value_info("stale", TensorProto.FLOAT, [1, 2]))
+
+        float16 = SimpleNamespace(
+            DEFAULT_OP_BLOCK_LIST=[],
+            convert_float_to_float16=lambda m, **_: m,
+        )
+        with tempfile.TemporaryDirectory() as folder,                 mock.patch.dict(sys.modules, {"onnxconverter_common": SimpleNamespace(float16=float16),
+                                              "onnxconverter_common.float16": float16}):
+            session = object.__new__(TensorRTSession)
+            session.model_path = Path(folder, "GFPGANv1.4.onnx")
+            onnx.save(model, session.model_path)
+            session.cache_dir = Path(folder)
+            session.precision = "MIXED"
+            session.calibration_data = None
+            out_path, _ = session._prepare_graph()
+            repaired_model = onnx.load(str(out_path))
+
+        inits = {init.name: init.data_type for init in repaired_model.graph.initializer}
+        self.assertEqual(inits["scale"], TensorProto.FLOAT16)
+        self.assertEqual(inits["keep"], TensorProto.FLOAT)
+
 
 if __name__ == "__main__":
     unittest.main()

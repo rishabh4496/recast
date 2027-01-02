@@ -222,7 +222,7 @@ def player_times(path, frames, fps):
                 start = float(_ffprobe(str(path), "-read_intervals", "%+#1", "-show_entries", "packet=pts_time", "-of", "csv=p=0").split(b",")[0])
             except ValueError:
                 start = 0
-        if start > 0.005:
+        if fps and start > 0.005:
             times = start + np.arange(frames) / fps
     return None if times is None else np.round(times, 6).tolist()
 

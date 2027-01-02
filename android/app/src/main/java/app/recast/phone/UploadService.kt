@@ -18,7 +18,6 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 
 /**
@@ -31,7 +30,6 @@ class UploadService : Service() {
     private val runGates = ConcurrentHashMap<Int, UploadRunGate>()
     private val requestIds = ConcurrentHashMap<Int, String>()
     private val pendingStartIds = ConcurrentHashMap.newKeySet<Int>()
-    private val pendingFileStartIds = ConcurrentHashMap.newKeySet<Int>()
 
     override fun onCreate() {
         super.onCreate()
@@ -60,7 +58,7 @@ class UploadService : Service() {
             ?: UUID.randomUUID().toString()
         val gate = UploadRunGate()
         pendingStartIds.add(startId)
-        if (usePendingFiles) pendingFileStartIds.add(startId)
+        if (usePendingFiles) pendingLease.begin(startId)
         runGates[startId] = gate
         requestIds[startId] = requestId
 
@@ -77,6 +75,9 @@ class UploadService : Service() {
         for ((id, gate) in runGates.entries.toList()) {
             val requestId = requestIds.remove(id)
             runGates.remove(id)
+            // Stop the transfer itself; otherwise it keeps sending while the user is told it failed.
+            // Its worker releases the pending-files lease when it returns, not here.
+            gate.cancel()
             if (gate.claimTerminal()) {
                 UploadTimeoutReport.send(
                     message = message,
@@ -91,16 +92,14 @@ class UploadService : Service() {
             }
         }
         pendingStartIds.clear()
-        pendingFileStartIds.clear()
-        pendingFilesActive.set(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
-        worker.shutdownNow()
-        pendingFileStartIds.clear()
-        pendingFilesActive.set(false)
+        // Not shutdownNow(): queued runs must still reach finishService, which releases their lease.
+        // Every run was cancelled above, so the queued ones return at once without sending anything.
+        worker.shutdown()
         super.onDestroy()
     }
 
@@ -134,6 +133,8 @@ class UploadService : Service() {
     }
 
     private fun runUploadAttempt(uris: List<Uri>, usePendingFiles: Boolean, requestId: String, gate: UploadRunGate) {
+        // The service already timed this run out and reported it. Never start its transfer now.
+        if (gate.isFinished()) return
         val config = store.loadConnection()
         if (config == null) {
             if (gate.claimTerminal()) {
@@ -164,7 +165,8 @@ class UploadService : Service() {
         }
 
         val client = RecastHttpClient(config.origin, config.fingerprintHex, config.token)
-        client.uploadTargets(parts) { index, count, fileName, sent, total ->
+        gate.attachCancel { client.cancelUpload() }
+        client.uploadTargets(parts, isCancelled = gate::isCancelled) { index, count, fileName, sent, total ->
             if (gate.isFinished()) return@uploadTargets
             val title = getString(R.string.notif_uploading, index + 1, count)
             val builder = NotificationCompat.Builder(this, Notifications.CHANNEL_UPLOADS)
@@ -185,7 +187,7 @@ class UploadService : Service() {
 
         if (gate.claimTerminal()) {
             if (usePendingFiles) {
-                store.clearPendingSharedFiles()
+                pendingFiles.forEach { it.delete() }
             }
 
             val doneTitle = if (parts.size == 1) {
@@ -245,7 +247,8 @@ class UploadService : Service() {
             openStream = {
                 contentResolver.openInputStream(uri)
                     ?: throw IOException("Could not open shared file")
-            }
+            },
+            fixedLength = false
         )
     }
 
@@ -273,9 +276,7 @@ class UploadService : Service() {
 
     private fun finishService(startId: Int) {
         pendingStartIds.remove(startId)
-        if (pendingFileStartIds.remove(startId) && pendingFileStartIds.isEmpty()) {
-            pendingFilesActive.set(false)
-        }
+        pendingLease.end(startId)
         if (pendingStartIds.isEmpty()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
@@ -297,9 +298,9 @@ class UploadService : Service() {
         private const val EXTRA_URIS = "uris"
         private const val EXTRA_PENDING_FILES = "pending_files"
         private const val EXTRA_REQUEST_ID = "request_id"
-        private val pendingFilesActive = AtomicBoolean(false)
+        private val pendingLease = PendingUploadLease()
 
-        fun isPendingFilesUploadActive(): Boolean = pendingFilesActive.get()
+        fun isPendingFilesUploadActive(): Boolean = pendingLease.isActive()
 
         fun addListener(requestId: String, listener: (String, Boolean, String?) -> Unit) {
             UploadCompletionRegistry.addListener(requestId, listener)
@@ -331,7 +332,7 @@ class UploadService : Service() {
         }
 
         fun startForPendingFiles(context: Context, requestId: String = UUID.randomUUID().toString()): String {
-            if (!pendingFilesActive.compareAndSet(false, true)) return ""
+            if (!pendingLease.reserve()) return ""
             val intent = Intent(context, UploadService::class.java).apply {
                 putExtra(EXTRA_PENDING_FILES, true)
                 putExtra(EXTRA_REQUEST_ID, requestId)
@@ -339,7 +340,7 @@ class UploadService : Service() {
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (error: Exception) {
-                pendingFilesActive.set(false)
+                pendingLease.release()
                 throw error
             }
             return requestId

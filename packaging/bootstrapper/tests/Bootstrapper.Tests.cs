@@ -58,6 +58,7 @@ internal static partial class BootstrapperTests
         Run("model paths cannot escape the selected directory", TestModelPathSafety);
         Run("SHA-256 validation checks both file size and content", TestIntegrity);
         Run("downloads obey concurrency limit, verify SHA-256, and skip verified files", TestParallelDownloads);
+        Run("download redirects stay on HTTPS", () => WithFolder(TestDownloadRedirects));
         Run("process argument quoting handles spaces and embedded quotes", TestArgumentQuoting);
 
         Run("short bodies resume by byte range and verified files are reused", () => WithFolder(TestResume));
@@ -80,10 +81,14 @@ internal static partial class BootstrapperTests
         Run("concurrent logs and stage transitions are serialized", TestConcurrentReporting);
         Run("model disk needs include derived outputs and credit partial files", () => WithFolder(TestModelSpace));
         Run("normalized Inno paths retain drive roots", () => WithFolder(TestFolders));
+        Run("failed download never installs or registers the app", () => WithFolder(TestDeferredAppInstall));
 #if UI_TESTS
         Run("saved model paths, legacy locations and disk estimates", () => WithFolder(TestUiPreflight));
         Run("staging junction cannot claim an unrelated directory", TestStagingJunction);
         Run("welcome summary and terminal headings across repaint batches", () => WithFolder(TestWindow));
+        Run("round7: sibling stopped by another failure is not reported as cancelled", () => WithFolder(TestSiblingFailureMessage));
+        Run("round7: network failure keeps its real cause", () => WithFolder(TestNetworkFailureMessage));
+        Run("round7: Windows-authenticated proxy receives the signed-in credentials", () => WithFolder(TestProxyCredentials));
 #endif
         Console.WriteLine("{0} passed; {1} failed", passed, failed);
         return failed == 0 ? 0 : 1;
@@ -319,6 +324,66 @@ internal static partial class BootstrapperTests
         }
     }
 
+    private static void TestDownloadRedirects(string dir)
+    {
+        string githubPath = Path.Combine(dir, "github-model");
+        var github = new ScriptedHandler();
+        github.Reply = delegate(HttpRequestMessage request)
+        {
+            if (github.Requests == 1)
+            {
+                Assert(request.RequestUri.Host == "github.com", "first request should use the manifest host");
+                var redirect = new HttpResponseMessage((HttpStatusCode)302);
+                redirect.Headers.Location = new Uri("https://release-assets.githubusercontent.com/recast/model");
+                return redirect;
+            }
+            Assert(request.RequestUri.Host == "release-assets.githubusercontent.com", "GitHub asset redirect was not followed");
+            return Body("hello");
+        };
+        Fetch(githubPath, github, null, CancellationToken.None, "https://github.com/recast/model");
+        Assert(github.Requests == 2 && File.ReadAllText(githubPath) == "hello", "verified GitHub redirect failed");
+
+        string huggingfacePath = Path.Combine(dir, "huggingface-model");
+        var huggingface = new ScriptedHandler();
+        huggingface.Reply = delegate(HttpRequestMessage request)
+        {
+            if (huggingface.Requests == 1)
+            {
+                var redirect = new HttpResponseMessage((HttpStatusCode)307);
+                redirect.Headers.Location = new Uri("https://huggingface.co/recast/model?download=true");
+                return redirect;
+            }
+            if (huggingface.Requests == 2)
+            {
+                Assert(request.RequestUri.Host == "huggingface.co", "Hugging Face intermediate redirect was not followed");
+                var redirect = new HttpResponseMessage((HttpStatusCode)302);
+                redirect.Headers.Location = new Uri("https://us.aws.cdn.hf.co/recast/model?signature=test");
+                return redirect;
+            }
+            Assert(request.RequestUri.Host == "us.aws.cdn.hf.co", "Hugging Face CDN redirect was not followed");
+            return Body("hello");
+        };
+        Fetch(huggingfacePath, huggingface, null, CancellationToken.None, "https://huggingface.co/recast/model");
+        Assert(huggingface.Requests == 3 && File.ReadAllText(huggingfacePath) == "hello", "verified Hugging Face redirect chain failed");
+
+        foreach (string destination in new[] {
+            "http://release-assets.githubusercontent.com/recast/model",
+            "https://user@release-assets.githubusercontent.com/recast/model"
+        })
+        {
+            var blocked = new ScriptedHandler();
+            blocked.Reply = request => {
+                var redirect = new HttpResponseMessage((HttpStatusCode)302);
+                redirect.Headers.Location = new Uri(destination);
+                return redirect;
+            };
+            string blockedPath = Path.Combine(dir, "blocked-" + blocked.GetHashCode());
+            AssertThrows<WebException>(() => Fetch(blockedPath, blocked, null, CancellationToken.None,
+                "https://github.com/recast/model"), "unsafe redirect destination was accepted: " + destination);
+            Assert(blocked.Requests == 1 && !File.Exists(blockedPath), "unsafe redirect sent another request or wrote a file");
+        }
+    }
+
     private static void WithFolder(Action<string> test)
     {
         string path = Path.Combine(Path.GetTempPath(), "recast-engine-" + Guid.NewGuid().ToString("N"));
@@ -356,11 +421,11 @@ internal static partial class BootstrapperTests
     private const string Hello = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
     private static void Fetch(string path, ScriptedHandler handler, IProgress<DownloadProgress> changes = null,
-                              CancellationToken token = default(CancellationToken))
+                              CancellationToken token = default(CancellationToken), string url = "https://example.invalid/test")
     {
         using (var client = new HttpClient(handler, false))
         using (var coordinator = new DownloadCoordinator(client))
-            coordinator.DownloadFilesAsync(new[] { new DownloadItem("test", "https://example.invalid/test", path, 5, Hello) },
+            coordinator.DownloadFilesAsync(new[] { new DownloadItem("test", url, path, 5, Hello) },
                 1, token, changes).GetAwaiter().GetResult();
     }
 
@@ -508,6 +573,11 @@ internal static partial class BootstrapperTests
             Path.Combine(dir, "missing"), dest, CancellationToken.None), "broken copy should fail");
         Assert(File.ReadAllText(Path.Combine(dest, "python.exe")) == "ready", "failed copy removed the current Python");
 
+        Directory.Move(dest, dest + ".previous");
+        OnlineInstallEngine.InstallPythonTree(source, dest, CancellationToken.None);
+        Assert(File.ReadAllText(Path.Combine(dest, "python.exe")) == "ready" && !Directory.Exists(dest + ".previous"),
+            "interrupted Python swap should recover backup");
+
         var catalog = new ModelSelection { PostInstall = new List<ModelAsset> {
             new ModelAsset { Path = "buffalo_l/test", Bytes = 5, Sha256 = Hello },
             new ModelAsset { Path = "hyperswap_zero_256.onnx", Bytes = 5, Sha256 = Hello }
@@ -564,11 +634,10 @@ internal static partial class BootstrapperTests
             && plan.Count(i => i.Kind == "model") == 13 && plan.Any(i => i.DisplayName == "PyTorch")
             && plan.Select(i => i.Id).Distinct().Count() == plan.Count, "unexpected queued items");
         Assert(String.Join(",", OnlineInstallEngine.Stages.Select(s => s.Id)) ==
-            "app,downloads,extract,python,pytorch,libraries,tensorrt,verify,cleanup", "stage order changed");
+            "downloads,extract,python,pytorch,libraries,tensorrt,app,verify,cleanup", "stage order changed");
         var sink = new Capture<SetupStatus>();
         var log = new StringWriter();
         var session = new InstallProgress(plan, runtime.EstimatedRuntimeBytes, sink, log);
-        session.Begin("app", "Starting");
         session.Begin("downloads", "Fetching");
         foreach (ItemProgress item in plan.Where(i => i.Kind == "model" || i.Kind == "tool"))
         {
@@ -578,7 +647,7 @@ internal static partial class BootstrapperTests
             session.Report(new DownloadProgress { Name = item.Id, Received = 0, State = ItemState.Downloading });
             session.Report(new DownloadProgress { Name = item.Id, Received = item.TotalBytes, State = ItemState.Done });
         }
-        Assert(sink[2].Item.State == ItemState.Downloading && sink[2].Item.ReceivedBytes > 0, "snapshot changed later");
+        Assert(sink[1].Item.State == ItemState.Downloading && sink[1].Item.ReceivedBytes > 0, "snapshot changed later");
         Assert(sink.Last().StagePercent == 100 && sink.Last().BytesPerSecond == 0 && sink.Last().EtaSeconds == -1,
             "idle speed or download totals are wrong");
         session.Begin("extract", "Extract");
@@ -604,6 +673,7 @@ internal static partial class BootstrapperTests
         session.FinishPackages("failed");
         Assert(sink.Last().Item.Error == "failed" && sink.Last().Item.State == ItemState.Failed, "runtime error lost");
         session.Begin("tensorrt", "TensorRT");
+        session.Begin("app", "Recast app");
         session.Begin("verify", "Verify");
         session.Line("verified output");
         session.Begin("cleanup", "Clean");
@@ -873,6 +943,89 @@ internal static partial class BootstrapperTests
         string[] args = OnlineInstallEngine.SetupArguments(dir + "\\", dir + "\\models\\", false, "test.log");
         Assert(args.Contains("/DIR=" + dir) && args.Contains("/MODELDIR=" + dir + "\\models"),
             "trailing slash leaked into Inno arguments");
+    }
+
+    private static void TestDeferredAppInstall(string dir)
+    {
+        TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+
+        HttpListener server = new HttpListener();
+        server.Prefixes.Add("http://127.0.0.1:" + port + "/");
+        server.Start();
+        Task serverTask = Task.Run(delegate
+        {
+            while (server.IsListening)
+            {
+                HttpListenerContext context;
+                try { context = server.GetContext(); }
+                catch (HttpListenerException) { break; }
+                catch (ObjectDisposedException) { break; }
+                context.Response.StatusCode = 404;
+                context.Response.Close();
+            }
+        });
+
+        try
+        {
+            RuntimeManifest runtime = new RuntimeManifest {
+                PythonVersion = "3.12",
+                EstimatedRuntimeBytes = 100,
+                Uv = new RuntimeArchiveAsset { Name = "uv.zip", Url = "http://127.0.0.1:" + port + "/uv.zip", Bytes = 5, Sha256 = Hello, ExtractFiles = new List<string> { "uv.exe" } },
+                Ffmpeg = new RuntimeArchiveAsset { Name = "ff.zip", Url = "http://127.0.0.1:" + port + "/ff.zip", Bytes = 5, Sha256 = Hello, ExtractFiles = new List<string> { "ffmpeg.exe", "ffprobe.exe" } },
+                TorchPackages = new List<string> { "torch==2.13.0+cu126" },
+                TensorrtPackages = new List<string> { "onnxconverter-common==1.16.0" },
+                InsightfaceWheel = "app/vendor/insightface.whl",
+                EngineRequirements = "app/requirements-engine.txt",
+                ServerRequirements = "server/requirements.txt"
+            };
+            ModelSelection catalog = new ModelSelection {
+                Recommended = new List<ModelAsset>(),
+                PostInstall = new List<ModelAsset>(),
+                RecommendedFiles = new List<string>(),
+                Optional = new Dictionary<string, List<string>>(),
+                Assets = new Dictionary<string, ModelAsset>()
+            };
+            int appInstallCalls = 0;
+            var engine = new OnlineInstallEngine(runtime, catalog, () => new MemoryStream(new byte[] { 1 }));
+            engine.AppInstaller = delegate
+            {
+                Interlocked.Increment(ref appInstallCalls);
+                return Task.FromResult(0);
+            };
+
+            string appDir = Path.Combine(dir, "app");
+            string tempDir = Path.Combine(dir, "temp");
+            string modelsDir = Path.Combine(dir, "models");
+            Directory.CreateDirectory(appDir);
+            Directory.CreateDirectory(tempDir);
+            Directory.CreateDirectory(modelsDir);
+
+            InstallOptions options = new InstallOptions {
+                Version = "1.0",
+                AppDir = appDir,
+                TempRoot = tempDir,
+                ModelsDir = modelsDir,
+                OptionalModelKeys = new string[0]
+            };
+            AssertThrows<WebException>(() => engine.RunAsync(options, null, CancellationToken.None).GetAwaiter().GetResult(),
+                "download failure should abort install");
+            Assert(appInstallCalls == 0, "app installer ran before downloads succeeded");
+            Assert(!File.Exists(Path.Combine(appDir, "Recast.exe")), "Recast.exe should not exist after failed download");
+            Assert(!Directory.Exists(Path.Combine(appDir, "bin")), "bin folder should not be written before app install");
+            Assert(!File.Exists(Path.Combine(appDir, "allow-model-downloads.marker")), "marker should not be written after failed download");
+            string stagingDir = Path.Combine(tempDir, "RecastOnlineSetup-v1.0");
+            Assert(File.Exists(Path.Combine(stagingDir, ".recast-bootstrapper-cache")),
+                "staging ownership marker must be written before downloads so cleanup and retries work");
+        }
+        finally
+        {
+            server.Stop();
+            server.Close();
+            try { serverTask.Wait(1000); } catch { }
+        }
     }
 
     private static void TestArgumentQuoting()

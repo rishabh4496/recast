@@ -83,6 +83,88 @@ class ProjectsTest(ApiCase):
         self.assertIsInstance(saved_target_face[0], Face)
         self.assertEqual((saved_target_face[1], saved_target_face[2]), (b"face-thumb", 0))
 
+    def test_open_uses_the_saved_copy_when_the_active_upload_was_removed(self):
+        project = self.save()
+        ctx = self.client.app.state.context
+        original = ctx.targets[self.target].path
+        original.unlink()
+
+        opened = self.client.post(f"/api/projects/{project['id']}/open")
+
+        self.assertEqual(opened.status_code, 200, opened.text)
+        restored = ctx.targets[self.target].path
+        self.assertNotEqual(restored, original)
+        self.assertTrue(restored.is_file())
+        self.assertEqual(restored.read_bytes(), (Path(self.dir.name) / "projects" / project["id"] / "files" /
+                                                  next(path.name for path in (Path(self.dir.name) / "projects" /
+                                                                               project["id"] / "files").iterdir())).read_bytes())
+
+    def test_project_open_does_not_invert_queue_and_target_locks(self):
+        ctx = self.client.app.state.context
+        project_id = "f" * 32
+        folder = Path(self.dir.name) / "projects" / project_id
+        projects._make_project(folder, project_id, "Empty", {}, [], [], None)
+        info = projects.check(folder)
+        job_lock_held = threading.Event()
+        open_waiting_for_jobs = threading.Event()
+        original_uses = ctx.jobs.uses
+
+        def gated_uses(target):
+            open_waiting_for_jobs.set()
+            return original_uses(target)
+
+        ctx.jobs.uses = gated_uses
+
+        def problem_lookup():
+            with ctx.jobs.lock:
+                job_lock_held.set()
+                if not open_waiting_for_jobs.wait(5):
+                    raise TimeoutError("project open did not check target use")
+                with ctx.table_lock:
+                    pass
+
+        problem = threading.Thread(target=problem_lookup, daemon=True)
+        opening = threading.Thread(target=projects._open, args=(ctx, folder, info), daemon=True)
+        problem.start()
+        self.assertTrue(job_lock_held.wait(3))
+        opening.start()
+        problem.join(3)
+        opening.join(3)
+        ctx.jobs.uses = original_uses
+        self.assertFalse(problem.is_alive(), "the queue-to-table lock path must finish")
+        self.assertFalse(opening.is_alive(), "the table-to-queue lock path must finish")
+
+    def test_new_studio_does_not_invert_queue_and_target_locks(self):
+        ctx = self.client.app.state.context
+        job_lock_held = threading.Event()
+        new_waiting_for_jobs = threading.Event()
+        original_uses = ctx.jobs.uses
+
+        def gated_uses(target):
+            new_waiting_for_jobs.set()
+            return original_uses(target)
+
+        ctx.jobs.uses = gated_uses
+
+        def problem_lookup():
+            with ctx.jobs.lock:
+                job_lock_held.set()
+                if not new_waiting_for_jobs.wait(5):
+                    raise TimeoutError("new studio did not check target use")
+                with ctx.table_lock:
+                    pass
+
+        problem = threading.Thread(target=problem_lookup, daemon=True)
+        opening = threading.Thread(target=lambda: self.client.post("/api/projects/new"), daemon=True)
+        problem.start()
+        self.assertTrue(job_lock_held.wait(3))
+        opening.start()
+        problem.join(3)
+        opening.join(3)
+        ctx.jobs.uses = original_uses
+        self.assertFalse(problem.is_alive(), "the queue-to-table lock path must finish")
+        self.assertFalse(opening.is_alive(), "the table-to-queue lock path must finish")
+
     def test_save_over_and_failure_leave_old_project_complete(self):
         project = self.save(state={"version": 1})
         saved_path = Path(self.dir.name, "projects", project["id"])

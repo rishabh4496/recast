@@ -300,14 +300,14 @@ function VideoTimeline({ target, targets, onSelectTarget }: {
 
   // Trim actions shared by buttons and keyboard shortcuts.
   const setStartHere = useCallback(() => {
-    const f = useStore.getState().frame;
+    const f = clamp(useStore.getState().frame, 0, Math.max(0, target.frames - 1));
     const [, end] = useStore.getState().trims[target.id] ?? [0, target.frames];
     const nextEnd = Math.max(end, f + 1);
     setTrim(target.id, [f, nextEnd]);
   }, [target.id, target.frames, setTrim]);
 
   const setEndHere = useCallback(() => {
-    const f = useStore.getState().frame;
+    const f = clamp(useStore.getState().frame, 0, Math.max(0, target.frames - 1));
     const [start] = useStore.getState().trims[target.id] ?? [0, target.frames];
     const nextStart = Math.min(start, f);
     setTrim(target.id, [nextStart, f + 1]);
@@ -854,6 +854,7 @@ const ScrubBubble = forwardRef<ScrubBubbleHandle, { targetId: string; fps: numbe
 
 function ShortcutsPopover({ open, setOpen }: { open: boolean; setOpen: (open: boolean) => void }) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -861,7 +862,10 @@ function ShortcutsPopover({ open, setOpen }: { open: boolean; setOpen: (open: bo
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setOpen(false);
+      buttonRef.current?.focus();
     };
     window.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onKey);
@@ -874,6 +878,7 @@ function ShortcutsPopover({ open, setOpen }: { open: boolean; setOpen: (open: bo
   return (
     <div className="tl-keys-wrap" ref={rootRef}>
       <button
+        ref={buttonRef}
         type="button"
         className="tl-btn"
         aria-expanded={open}

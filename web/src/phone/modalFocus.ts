@@ -2,12 +2,22 @@ import { useEffect, type RefObject } from "react";
 
 const FOCUSABLE = 'a[href], button, input, select, textarea, audio[controls], video[controls], [tabindex]';
 
+function isFocusableItem(item: HTMLElement): boolean {
+  if (item.tabIndex < 0 || item.hasAttribute("disabled") || item.hasAttribute("hidden")) return false;
+  if (item.getAttribute("aria-hidden") === "true") return false;
+  if (typeof item.closest === "function" && item.closest('[hidden], [aria-hidden="true"], fieldset[disabled]')) return false;
+  const view = item.ownerDocument?.defaultView;
+  if (view && typeof view.getComputedStyle === "function") {
+    const style = view.getComputedStyle(item);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+  }
+  return true;
+}
+
 /** Keep Tab inside the open dialog, including when it has no controls. */
 export function trapTabWithin(event: Pick<KeyboardEvent, "key" | "shiftKey" | "preventDefault">, dialog: HTMLElement) {
   if (event.key !== "Tab") return;
-  const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((item) =>
-    item.tabIndex >= 0 && !item.hasAttribute("disabled") && !item.hasAttribute("hidden") &&
-    item.getAttribute("aria-hidden") !== "true");
+  const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(isFocusableItem);
   if (!items.length) {
     event.preventDefault();
     dialog.focus();

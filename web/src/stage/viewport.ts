@@ -53,6 +53,12 @@ export class Viewport {
     this.room = height;
     this.side = side;
     if (this.fitted) this.fit(); // a zoomed picture stays where the user has put it
+    else {
+      const bars = (place: string) => Math.max(0, ...[...(this.root?.querySelectorAll<HTMLElement>(`${place} .stage-bar`) ?? [])].map((bar) => bar.offsetHeight + 16));
+      let above = bars(".stage-top"), below = bars(".stage-bottom");
+      if (this.room) below += this.room; else above = below = Math.max(MARGIN.y, above, below);
+      this.rest = { x: this.side ? -this.side / 2 : 0, y: (above - below) / 2 };
+    }
   }
   /** Zoom so that the point under (x, y), measured from the stage's centre, stays where it is. */
   zoomTo(zoom: number, x = 0, y = 0) {

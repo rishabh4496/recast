@@ -17,13 +17,17 @@ export function EditStage() {
   const playing = useEditor((s) => s.playing), cropping = useEditor((s) => s.cropping);
   const [live, setLive] = useState(false); // a video is on show; after pausing it stays until the same frame has come as a picture
   const target = (here.clip && targets.get(here.clip.target_id)) ?? null, size = outputSize({ clips, out }, targets);
-  const still = useStill(here.clip, target, here.frame, !playing || !live);
+  const { still, failed } = useStill(here.clip, target, here.frame, !playing || !live);
   const current = still !== null && still.clip.key === here.clip?.key && still.frame === here.frame;
-  useEffect(() => { if (!playing && (current || cropping)) setLive(false); }, [playing, current, cropping]);
+  useEffect(() => {
+    if (!playing && (current || cropping || !target || target.kind === "image" || failed)) setLive(false);
+  }, [playing, current, cropping, target, failed]);
 
   const drop = (event: DragEvent) => {
     event.preventDefault();
-    void useEditor.getState().addFiles([...event.dataTransfer.files]);
+    const files = [...event.dataTransfer.files];
+    if (!files.length) return;
+    void useEditor.getState().addFiles(files);
   };
   // The picture of another part comes with its own turn and crop, the one of this part follows every change.
   const clip = still?.clip.key === here.clip?.key ? here.clip : (still?.clip ?? null);
@@ -116,25 +120,47 @@ function Empty() {
 }
 
 /** The frame as a picture, once decoded. Loads one at a time and always goes on with the newest wish, so scrubbing stays live. */
-function useStill(clip: Clip | null, target: Target | null, frame: number, wanted: boolean): Still | null {
+function useStill(clip: Clip | null, target: Target | null, frame: number, wanted: boolean): { still: Still | null; failed: boolean } {
   const [still, setStill] = useState<Still | null>(null);
-  const wish = useRef<Still | null>(null), busy = useRef(false);
+  const [failed, setFailed] = useState(false);
+  const wish = useRef<Still | null>(null), busy = useRef(false), alive = useRef(true), wantedRef = useRef(wanted);
+  wantedRef.current = wanted;
   const key = clip?.key;
   useEffect(() => {
-    if (!wanted || !clip || !target) return;
+    alive.current = true;
+    return () => { alive.current = false; wish.current = null; };
+  }, []);
+  useEffect(() => {
+    if (!clip || !target) {
+      wish.current = null;
+      setStill(null);
+      setFailed(false);
+      return;
+    }
+    if (!wanted) {
+      wish.current = null;
+      return;
+    }
     wish.current = { url: frameUrl(target.id, frame), clip, target, frame };
+    setFailed(false);
     const load = async () => {
       const next = wish.current;
-      if (busy.current || !next) return;
+      if (!alive.current || !wantedRef.current || busy.current || !next) return;
       busy.current = true;
       const image = new Image();
       image.src = next.url;
       const loaded = await image.decode().then(() => true, () => false);
       busy.current = false;
-      if (loaded) setStill(next);
-      if (wish.current !== next) void load();
+      if (!alive.current) return;
+      if (loaded && wish.current) {
+        if (next === wish.current || wantedRef.current) setStill(next);
+        setFailed(false);
+      } else if (!loaded && wish.current === next) {
+        setFailed(true);
+      }
+      if (wish.current && wish.current !== next && wantedRef.current) void load();
     };
     void load();
   }, [wanted, key, target, frame]); // eslint-disable-line react-hooks/exhaustive-deps
-  return clip ? still : null;
+  return { still: clip ? still : null, failed };
 }

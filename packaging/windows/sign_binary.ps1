@@ -103,6 +103,14 @@ function Split-CommandLine([string]$CommandLine) {
     return $tokens.ToArray()
 }
 
+function Test-CodeSigningCertificate($Certificate) {
+    if (-not $Certificate.HasPrivateKey) { return $false }
+    $ekuExtension = $Certificate.Extensions | Where-Object { $_.Oid.Value -eq "2.5.29.37" } | Select-Object -First 1
+    if (-not $ekuExtension) { return $false }
+    $eku = [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($ekuExtension, $ekuExtension.Critical)
+    return [bool]($eku.EnhancedKeyUsages | Where-Object { $_.Value -eq "1.3.6.1.5.5.7.3.3" })
+}
+
 function Get-CodeSigningCertificate([string]$Thumbprint) {
     $wanted = ($Thumbprint -replace '\s', '').ToUpperInvariant()
     if (-not $wanted) { throw "A certificate thumbprint is required." }
@@ -112,27 +120,96 @@ function Get-CodeSigningCertificate([string]$Thumbprint) {
     )) {
         foreach ($certificate in @(Get-ChildItem -Path $store.Path -ErrorAction SilentlyContinue)) {
             if (($certificate.Thumbprint -replace '\s', '').ToUpperInvariant() -ne $wanted) { continue }
-            if (-not $certificate.HasPrivateKey) { continue }
-            $ekuExtension = $certificate.Extensions | Where-Object { $_.Oid.Value -eq "2.5.29.37" } | Select-Object -First 1
-            if (-not $ekuExtension) { continue }
-            $eku = [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($ekuExtension, $ekuExtension.Critical)
-            if (-not ($eku.EnhancedKeyUsages | Where-Object { $_.Value -eq "1.3.6.1.5.5.7.3.3" })) { continue }
+            if (-not (Test-CodeSigningCertificate $certificate)) { continue }
             return [pscustomobject]@{ Certificate = $certificate; Machine = $store.Machine }
         }
     }
     throw "No code-signing certificate with a private key and thumbprint $wanted was found in CurrentUser\My or LocalMachine\My."
 }
 
+function Import-PfxCodeSigningCertificate([string]$FilePath) {
+    $password = [Environment]::GetEnvironmentVariable("RECAST_SIGN_PFX_PASSWORD")
+    $securePassword = ConvertTo-SecureString -String $password -AsPlainText -Force
+    $pfxCertificates = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
+    $before = @{}
+    $pfxThumbprints = @{}
+    $temporaryThumbprints = New-Object 'System.Collections.Generic.List[string]'
+    $keepImportedCertificates = $false
+    try {
+        $pfxCertificates.Import($FilePath, $password, [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+        $signingCertificates = @($pfxCertificates | Where-Object { Test-CodeSigningCertificate $_ })
+        if ($signingCertificates.Count -ne 1) {
+            throw "The PFX must contain exactly one code-signing certificate with a private key."
+        }
+        $wanted = ($signingCertificates[0].Thumbprint -replace '\s', '').ToUpperInvariant()
+        foreach ($certificate in $pfxCertificates) {
+            $thumbprint = ($certificate.Thumbprint -replace '\s', '').ToUpperInvariant()
+            $pfxThumbprints[$thumbprint] = $true
+        }
+        $storePath = "Cert:\CurrentUser\My"
+        $existingCertificates = @(Get-ChildItem -Path $storePath -ErrorAction SilentlyContinue)
+        foreach ($certificate in $existingCertificates) {
+            $thumbprint = ($certificate.Thumbprint -replace '\s', '').ToUpperInvariant()
+            $before[$thumbprint] = $true
+        }
+        $matching = @($existingCertificates | Where-Object {
+            ($_.Thumbprint -replace '\s', '').ToUpperInvariant() -eq $wanted
+        })
+        if ($matching.Count -gt 0) {
+            if (-not (Test-CodeSigningCertificate $matching[0])) {
+                throw "A matching certificate already exists in CurrentUser\My without a usable private key."
+            }
+            $keepImportedCertificates = $true
+            return [pscustomobject]@{ Certificate = $matching[0]; Machine = $false; TemporaryThumbprints = @() }
+        }
+
+        $imported = @(Import-PfxCertificate -FilePath $FilePath -CertStoreLocation $storePath -Password $securePassword -ErrorAction Stop)
+        foreach ($certificate in $imported) {
+            $thumbprint = ($certificate.Thumbprint -replace '\s', '').ToUpperInvariant()
+            if (-not $before.ContainsKey($thumbprint) -and -not $temporaryThumbprints.Contains($thumbprint)) {
+                $temporaryThumbprints.Add($thumbprint)
+            }
+        }
+        $stored = @(Get-ChildItem -Path $storePath -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Thumbprint -replace '\s', '').ToUpperInvariant() -eq $wanted -and (Test-CodeSigningCertificate $_)
+        })
+        if ($stored.Count -ne 1) { throw "The PFX code-signing certificate could not be imported into CurrentUser\My." }
+        $keepImportedCertificates = $true
+        return [pscustomobject]@{
+            Certificate = $stored[0]
+            Machine = $false
+            TemporaryThumbprints = @($temporaryThumbprints.ToArray())
+        }
+    } finally {
+        if (-not $keepImportedCertificates) {
+            foreach ($certificate in @(Get-ChildItem -Path "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue)) {
+                $thumbprint = ($certificate.Thumbprint -replace '\s', '').ToUpperInvariant()
+                if (-not $before.ContainsKey($thumbprint) -and $pfxThumbprints.ContainsKey($thumbprint)) {
+                    Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $thumbprint) -Force -DeleteKey -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        foreach ($certificate in $pfxCertificates) { $certificate.Dispose() }
+        $securePassword.Dispose()
+        $password = $null
+    }
+}
+
 function Invoke-NativeSigner([string]$Executable, [string[]]$Arguments) {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $null = & $Executable @Arguments 2>&1
+        $output = @(& $Executable @Arguments 2>&1 | ForEach-Object { [string]$_ })
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousPreference
     }
-    if ($exitCode -ne 0) { throw "Signing or verification command failed with exit code $exitCode." }
+    if ($exitCode -ne 0) {
+        # Keep the tool's own last lines so a failed sign says why (certificate, timestamp server, ...).
+        $detail = @($output | Where-Object { $_.Trim() } | Select-Object -Last 5) -join " | "
+        if ($detail) { throw "Signing or verification command failed with exit code $exitCode. Last output: $detail" }
+        throw "Signing or verification command failed with exit code $exitCode."
+    }
 }
 
 $signTool = $null
@@ -141,9 +218,16 @@ if ($CertThumbprint -or $PfxPath -or -not $AllowUntrustedTestCert) {
     $signTool = Find-SignTool
     if (-not $signTool) { throw "signtool.exe was not found on PATH or in Windows Kits 10 x64 folders." }
 }
-if ($CertThumbprint) { $storeCertificate = Get-CodeSigningCertificate $CertThumbprint }
+$temporaryPfxThumbprints = @()
+if ($CertThumbprint) {
+    $storeCertificate = Get-CodeSigningCertificate $CertThumbprint
+} elseif ($PfxPath) {
+    $storeCertificate = Import-PfxCodeSigningCertificate ([IO.Path]::GetFullPath($PfxPath))
+    $temporaryPfxThumbprints = @($storeCertificate.TemporaryThumbprints)
+}
 
 $results = New-Object 'System.Collections.Generic.List[object]'
+try {
 foreach ($inputPath in $Path) {
     $file = [IO.Path]::GetFullPath($inputPath)
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "File to sign was not found: $file" }
@@ -155,12 +239,10 @@ foreach ($inputPath in $Path) {
         $arguments += $file
         Invoke-NativeSigner $signTool $arguments
     } elseif ($PfxPath) {
-        $password = [Environment]::GetEnvironmentVariable("RECAST_SIGN_PFX_PASSWORD")
-        $arguments = @("sign", "/fd", "SHA256", "/f", [IO.Path]::GetFullPath($PfxPath), "/p", $password)
+        $arguments = @("sign", "/fd", "SHA256", "/sha1", $storeCertificate.Certificate.Thumbprint)
         if (-not $SkipTimestamp) { $arguments += @("/tr", $TimestampUrl, "/td", "SHA256") }
         $arguments += $file
         Invoke-NativeSigner $signTool $arguments
-        $password = $null
     } else {
         $tokens = @(Split-CommandLine $SignCommand)
         $hasFilePlaceholder = $false
@@ -205,6 +287,11 @@ foreach ($inputPath in $Path) {
         thumbprint = $signature.SignerCertificate.Thumbprint
         timestamped = [bool]$timestamped
     })
+}
+} finally {
+    foreach ($thumbprint in $temporaryPfxThumbprints) {
+        Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $thumbprint) -Force -DeleteKey -ErrorAction SilentlyContinue
+    }
 }
 
 if ($Json) {

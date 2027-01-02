@@ -12,8 +12,8 @@ import { timeAgo } from "./format";
 import { useBackClose } from "./history";
 import { trapTabWithin, useModalFocus } from "./modalFocus";
 
-export function resultViewerKeyAction(key: string, defaultPrevented: boolean, targetIsControl: boolean) {
-  if (defaultPrevented) return null;
+export function resultViewerKeyAction(key: string, defaultPrevented: boolean, targetIsControl: boolean, covered = false) {
+  if (defaultPrevented || covered) return null;
   if (key === "Escape") return "close";
   if (targetIsControl) return null;
   if (key === "ArrowLeft") return "previous";
@@ -29,7 +29,8 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   const jobs = useStore((s) => s.jobs);
   const converts = useStore((s) => s.converts);
   const cancelConvert = useStore((s) => s.cancelConvert);
-  const swapResult = useStore((s) => s.swapResult);
+  const useResult = useStore((s) => s.useResult);
+  const selectTarget = useStore((s) => s.selectTarget);
   const deleteResult = useStore((s) => s.deleteResult);
   const fullJob = useStore((s) => s.fullJob);
   const toast = useStore((s) => s.toast);
@@ -38,6 +39,7 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   const [openName, setOpenName] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Result | null>(null);
   const [swappingFurther, setSwappingFurther] = useState(false);
+  const [fullQualityPending, setFullQualityPending] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [compressing, setCompressing] = useState<Result | null>(null);
 
@@ -46,17 +48,22 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
   const activeConverts = converts.filter((job) => job.state === "queued" || job.state === "running").sort((a, b) => b.created - a.created);
   const recentConvert = converts.filter((job) => job.state === "done").sort((a, b) => b.created - a.created)[0] ?? null;
 
-  const refreshResults = useCallback(async () => {
+  const refreshResults = useCallback(async (force = false) => {
+    const before = useStore.getState().results;
     setRefreshing(true);
     try {
-      useStore.setState({ results: await api.results() });
+      const latest = await api.results();
+      // Do not let an automatic mount refresh clobber newer WebSocket additions or deletions.
+      if (force || useStore.getState().results === before) {
+        useStore.setState({ results: latest });
+      }
     } catch (error) {
       toast(error instanceof Error ? error.message : "Could not refresh output files", "error");
     } finally {
       setRefreshing(false);
     }
   }, [toast]);
-  useEffect(() => { void refreshResults(); }, [refreshResults]);
+  useEffect(() => { void refreshResults(false); }, [refreshResults]);
 
   // Map result name -> originating draft job when still known.
   const draftJobFor = (name: string): Job | null =>
@@ -91,7 +98,7 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
       <section className="ph-card ph-results-shell">
         <header className="ph-card-head">
           <h2><span aria-hidden>✨</span> Results{sorted.length > 0 ? ` (${sorted.length})` : ""}</h2>
-          <button type="button" className="ph-mini-btn" disabled={refreshing} onClick={() => void refreshResults()}>
+          <button type="button" className="ph-mini-btn" disabled={refreshing} onClick={() => void refreshResults(true)}>
             {refreshing ? "Refreshing…" : "Refresh"}
           </button>
         </header>
@@ -132,6 +139,8 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
           total={sorted.length}
           draftJob={draftJobFor(active.name)}
           swappingFurther={swappingFurther}
+          fullQualityPending={fullQualityPending}
+          covered={Boolean(confirmDelete || compressing)}
           onClose={() => setOpenName(null)}
           onPrev={openIndex > 0 ? () => go(-1) : undefined}
           onNext={openIndex < sorted.length - 1 ? () => go(1) : undefined}
@@ -144,9 +153,12 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
             if (outcome === "unavailable") toast("Sharing isn't available here. Try Save instead.", "info");
           }}
           onSwapFurther={async () => {
+            if (swappingFurther) return;
             setSwappingFurther(true);
             try {
-              await swapResult(active.name);
+              const target = await useResult(active.name);
+              if (!target) return;
+              selectTarget(target.id);
               setOpenName(null);
               onOpenSwap();
             } finally {
@@ -154,12 +166,18 @@ export function ResultsTab({ onOpenSwap, onOpenQueue }: {
             }
           }}
           onFullQuality={async (jobId) => {
-            const before = useStore.getState().jobs.length;
-            await fullJob(jobId);
-            if (useStore.getState().jobs.length > before) {
-              toast("Queued in full quality", "success");
-              setOpenName(null);
-              onOpenQueue();
+            if (fullQualityPending) return;
+            setFullQualityPending(true);
+            try {
+              const beforeIds = new Set(useStore.getState().jobs.map((job) => job.id));
+              await fullJob(jobId);
+              if (useStore.getState().jobs.some((job) => !beforeIds.has(job.id) && job.state !== "done")) {
+                toast("Queued in full quality", "success");
+                setOpenName(null);
+                onOpenQueue();
+              }
+            } finally {
+              setFullQualityPending(false);
             }
           }}
           onDelete={() => setConfirmDelete(active)}
@@ -196,7 +214,7 @@ export function isPartial(name: string) {
 }
 
 function ResultViewer({
-  result, index, total, draftJob, swappingFurther,
+  result, index, total, draftJob, swappingFurther, fullQualityPending, covered,
   onClose, onPrev, onNext, onSave, onShare, onSwapFurther, onFullQuality, onDelete, onCompress,
 }: {
   result: Result;
@@ -204,6 +222,8 @@ function ResultViewer({
   total: number;
   draftJob: Job | null;
   swappingFurther: boolean;
+  fullQualityPending: boolean;
+  covered: boolean;
   onClose: () => void;
   onPrev?: () => void;
   onNext?: () => void;
@@ -225,14 +245,15 @@ function ResultViewer({
       const target = event.target;
       const targetIsControl = target instanceof HTMLElement &&
         Boolean(target.closest('video, input, textarea, select, [contenteditable="true"], [role="slider"]'));
-      const action = resultViewerKeyAction(event.key, event.defaultPrevented, targetIsControl);
+      const outside = Boolean(dialogRef.current && target instanceof Node && !dialogRef.current.contains(target));
+      const action = resultViewerKeyAction(event.key, event.defaultPrevented, targetIsControl, covered || outside);
       if (action === "close") onClose();
       else if (action === "previous" && onPrev) onPrev();
       else if (action === "next" && onNext) onNext();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, onPrev, onNext]);
+  }, [covered, onClose, onPrev, onNext]);
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if ((event.target as HTMLElement).closest("video, button")) return;
@@ -292,8 +313,8 @@ function ResultViewer({
 
       <footer className="ph-viewer-footer">
         {draftJob && (
-          <Button look="solid" emoji="💎" className="ph-wide-btn" onClick={() => void onFullQuality(draftJob.id)}>
-            Swap in full quality
+          <Button look="solid" emoji="💎" className="ph-wide-btn" disabled={fullQualityPending} onClick={() => void onFullQuality(draftJob.id)}>
+            {fullQualityPending ? "Queueing…" : "Swap in full quality"}
           </Button>
         )}
         <div className="ph-viewer-bar">

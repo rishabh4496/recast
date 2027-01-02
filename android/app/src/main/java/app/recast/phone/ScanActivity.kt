@@ -1,9 +1,13 @@
 package app.recast.phone
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.Toast
@@ -24,14 +28,17 @@ class ScanActivity : AppCompatActivity() {
     private lateinit var barcodeView: DecoratedBarcodeView
     private var handled = false
 
+    private var scanning = false
+
     private val cameraPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
             startScanning()
         } else {
-            Toast.makeText(this, R.string.scan_permission_denied, Toast.LENGTH_LONG).show()
-            finishWithManual()
+            // Stay here: once "Don't ask again" is chosen, the system never asks again, so the
+            // only way to allow the camera is the Settings button. Typing the code stays available.
+            showPermissionDenied()
         }
     }
 
@@ -78,6 +85,9 @@ class ScanActivity : AppCompatActivity() {
         findViewById<Button>(R.id.scanManualButton).setOnClickListener {
             finishWithManual()
         }
+        findViewById<Button>(R.id.scanSettingsButton).setOnClickListener {
+            openAppSettings()
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startScanning()
@@ -87,8 +97,28 @@ class ScanActivity : AppCompatActivity() {
     }
 
     private fun startScanning() {
+        scanning = true
+        findViewById<Button>(R.id.scanSettingsButton).visibility = View.GONE
+        barcodeView.setStatusText("")
         barcodeView.decodeContinuous(callback)
         barcodeView.resume()
+    }
+
+    private fun showPermissionDenied() {
+        barcodeView.setStatusText(getString(R.string.scan_permission_denied))
+        findViewById<Button>(R.id.scanSettingsButton).visibility = View.VISIBLE
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
+        )
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.external_open_failed, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun finishWithManual() {
@@ -98,9 +128,9 @@ class ScanActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (!handled && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            barcodeView.resume()
-        }
+        if (handled || ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        // Back from Settings with camera access now allowed: start scanning, without asking again.
+        if (scanning) barcodeView.resume() else startScanning()
     }
 
     override fun onPause() {
